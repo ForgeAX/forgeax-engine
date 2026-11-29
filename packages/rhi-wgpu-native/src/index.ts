@@ -66,11 +66,10 @@ export function createNativeWindow(options: NativeWindowOptions): Result<NativeW
     return ok(bindNativeWindow(native));
   } catch (cause) {
     return err(
-      new RhiErrorClass({
-        code: 'rhi-not-available',
-        expected: 'the native addon can create a window on its calling thread',
-        hint: cause instanceof Error ? cause.message : String(cause),
-      }),
+      RhiErrorClass.unavailable(
+        'the native addon can create a window on its calling thread',
+        cause instanceof Error ? cause.message : String(cause),
+      ),
     );
   }
 }

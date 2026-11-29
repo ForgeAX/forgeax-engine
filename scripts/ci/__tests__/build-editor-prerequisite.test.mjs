@@ -158,7 +158,7 @@ test('Editor action keeps the source-only contract while Engine CI owns its fast
     'utf8',
   );
   const coreStart = workflow.indexOf('  core-build:');
-  const nextJob = workflow.indexOf('\n  shared-app-inputs:', coreStart);
+  const nextJob = workflow.indexOf('\n  app-shard-0:', coreStart);
   const coreBuild = workflow.slice(coreStart, nextJob);
   assert.doesNotMatch(coreBuild, /build-editor-prerequisite\.mjs/);
   assert.match(coreBuild, /uses: \.\/\.github\/actions\/prepare-wgpu-wasm/);

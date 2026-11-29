@@ -141,7 +141,7 @@ for (const mode of ['field', 'screen'] as const) {
       expect(visibleSupport(image).missing).toBe(0);
       expect(h.errors).toEqual([]);
       if (process.env.FORGEAX_GI_CAPTURE_ACCEPTANCE === '1')
-        await h.captureAcceptance(mode === 'screen' ? 'angularMeasure' : undefined);
+        await h.captureAcceptance(mode === 'screen' ? 'screenProbeAngularMeasure(ray' : undefined);
     } catch (error) {
       await h.recordFailure(error);
       throw error;

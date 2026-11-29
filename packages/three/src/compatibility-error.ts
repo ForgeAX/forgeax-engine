@@ -3,6 +3,7 @@ export type ThreeCompatibilityErrorCode =
   | 'three-migration-required'
   | 'three-invalid-value'
   | 'three-interop-invalid'
+  | 'three-direct-kernel-unsupported'
   | 'three-owner-failed'
   | 'renderer-not-ready'
   | 'renderer-disposed'

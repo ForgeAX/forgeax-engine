@@ -48,6 +48,7 @@ import { Tilemap } from './components/tilemap';
 import { Visibility } from './components/visibility';
 import { VolumetricCloudLayer } from './components/volumetric-cloud-layer';
 import { ProjectedDecal } from './decals/component';
+import { Cloth, SoftBody } from './deformation/component';
 import { VolumetricFog } from './volume/component';
 
 export const RENDER_COMPONENTS: readonly Component[] = [
@@ -70,6 +71,8 @@ export const RENDER_COMPONENTS: readonly Component[] = [
   DynamicResolution,
   DepthOfField,
   Fog,
+  Cloth,
+  SoftBody,
   GpuMeshVertexSource,
   Instances,
   Layer,

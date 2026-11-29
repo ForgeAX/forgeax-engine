@@ -146,55 +146,65 @@ export function terrainMaterialChannels(
   });
 }
 
+function resolveLayerChannels(
+  layer: TerrainSource['layers'][number],
+  assetAt: (id: string) => Asset | undefined,
+): Result<TerrainMaterialChannels, TerrainError> {
+  const resolved = resolveMaterialAsset(String(layer.material), assetAt);
+  if (!resolved.ok)
+    return terrainFailure(
+      'terrain-layer-invalid',
+      String(layer.material),
+      'a fully resolved ordinary Standard material',
+      resolved.error,
+    );
+  const resolvedMaterial = resolved.value.asset;
+  const defaults = Object.fromEntries(
+    (resolvedMaterial.parameters ?? []).flatMap((parameter) =>
+      !('default' in parameter) || parameter.default === undefined || !supported.has(parameter.name)
+        ? []
+        : [[parameter.name, parameter.default] as const],
+    ),
+  );
+  const material = { ...resolvedMaterial, values: { ...defaults, ...resolvedMaterial.values } };
+  for (const name of ['normalTexture', 'metallicRoughnessTexture', 'occlusionTexture']) {
+    const value = material.values?.[name];
+    const guid = terrainTextureGuid(value);
+    const data = guid === undefined ? undefined : assetAt(guid);
+    if (data?.kind === 'texture' && data.colorSpace !== 'linear')
+      return terrainFailure(
+        'terrain-layer-invalid',
+        name,
+        'linear data textures for normal and ORM channels',
+      );
+  }
+  const heightData = layer.blend === 'height' ? assetAt(String(layer.height)) : undefined;
+  if (heightData?.kind === 'texture' && heightData.colorSpace !== 'linear')
+    return terrainFailure(
+      'terrain-layer-invalid',
+      String(layer.material),
+      'a linear height blend texture',
+    );
+  return terrainMaterialChannels(material);
+}
+
 /** Validate ordinary sources once; the Renderer samples shared original images. */
 export function createTerrainLayerPlan(
   source: TerrainSource,
   assets: Readonly<Record<string, Asset>>,
   active: ReadonlySet<number>,
 ) {
-  const table = Object.fromEntries(
-    Object.entries(assets).filter(([, asset]) => asset.kind === 'material'),
-  ) as Record<string, MaterialAsset>;
+  return planTerrainLayers(source, (id) => assets[id], active);
+}
+
+export function planTerrainLayers(
+  source: TerrainSource,
+  assetAt: (id: string) => Asset | undefined,
+  active: ReadonlySet<number>,
+) {
   const layers: TerrainMaterialChannels[] = [];
   for (const layer of source.layers) {
-    const resolved = resolveMaterialAsset(String(layer.material), table);
-    if (!resolved.ok)
-      return terrainFailure(
-        'terrain-layer-invalid',
-        String(layer.material),
-        'a fully resolved ordinary Standard material',
-        resolved.error,
-      );
-    const resolvedMaterial = resolved.value.asset;
-    const defaults = Object.fromEntries(
-      (resolvedMaterial.parameters ?? []).flatMap((parameter) =>
-        !('default' in parameter) ||
-        parameter.default === undefined ||
-        !supported.has(parameter.name)
-          ? []
-          : [[parameter.name, parameter.default] as const],
-      ),
-    );
-    const material = { ...resolvedMaterial, values: { ...defaults, ...resolvedMaterial.values } };
-    for (const name of ['normalTexture', 'metallicRoughnessTexture', 'occlusionTexture']) {
-      const value = material.values?.[name];
-      const guid = terrainTextureGuid(value);
-      const data = guid === undefined ? undefined : assets[guid];
-      if (data?.kind === 'texture' && data.colorSpace !== 'linear')
-        return terrainFailure(
-          'terrain-layer-invalid',
-          name,
-          'linear data textures for normal and ORM channels',
-        );
-    }
-    const heightData = layer.blend === 'height' ? assets[layer.height] : undefined;
-    if (heightData?.kind === 'texture' && heightData.colorSpace !== 'linear')
-      return terrainFailure(
-        'terrain-layer-invalid',
-        String(layer.material),
-        'a linear height blend texture',
-      );
-    const projected = terrainMaterialChannels(material);
+    const projected = resolveLayerChannels(layer, assetAt);
     if (!projected.ok) return projected;
     layers.push(projected.value);
   }
@@ -209,7 +219,7 @@ export function createTerrainLayerPlan(
       ...(layer.blend === 'height' ? [String(layer.height)] : []),
     ]) {
       if (reference === undefined) continue;
-      const texture = assets[reference];
+      const texture = assetAt(reference);
       if (
         texture?.kind !== 'texture' ||
         !['rgba8unorm', 'rgba8unorm-srgb'].includes(texture.format) ||

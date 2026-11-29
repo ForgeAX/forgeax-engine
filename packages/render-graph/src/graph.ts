@@ -919,28 +919,24 @@ export class RenderGraph<Ctx = unknown> {
       const { name, descriptor } = pass;
 
       if (descriptor.compute && !caps.compute) {
-        return err(
-          new RenderGraphError({
-            code: 'cap-missing',
-            expected: `pass '${name}' is a compute pass but caps.compute is false`,
-            hint: 'use a render pass path or enable compute on the backend',
-            detail: { cap: 'compute', passName: name } satisfies CapMissingDetail,
-          }),
-        );
+        return RenderGraphError.failure({
+          code: 'cap-missing',
+          expected: `pass '${name}' is a compute pass but caps.compute is false`,
+          hint: 'use a render pass path or enable compute on the backend',
+          detail: { cap: 'compute', passName: name } satisfies CapMissingDetail,
+        });
       }
 
       if (descriptor.storageBuffer && !caps.storageBuffer) {
-        return err(
-          new RenderGraphError({
-            code: 'cap-missing',
-            expected: `pass '${name}' requires storage buffer but caps.storageBuffer is false`,
-            hint: 'switch to uniform buffer or enable storageBuffer on the backend',
-            detail: {
-              cap: 'storageBuffer',
-              passName: name,
-            } satisfies CapMissingDetail,
-          }),
-        );
+        return RenderGraphError.failure({
+          code: 'cap-missing',
+          expected: `pass '${name}' requires storage buffer but caps.storageBuffer is false`,
+          hint: 'switch to uniform buffer or enable storageBuffer on the backend',
+          detail: {
+            cap: 'storageBuffer',
+            passName: name,
+          } satisfies CapMissingDetail,
+        });
       }
     }
     return null;
@@ -981,17 +977,15 @@ export class RenderGraph<Ctx = unknown> {
         // ordering/contract token.
         if (key === 'swapchain') continue;
         if (!this.resources.has(key)) {
-          return err(
-            new RenderGraphError({
-              code: 'unknown-resource',
-              expected: `pass '${pass.name}' references resource key '${key}' but it is not registered`,
-              hint: `call addResource('${key}', ...) before compile, or remove '${key}' from pass '${pass.name}'`,
-              detail: {
-                resourceKey: key,
-                passName: pass.name,
-              } satisfies DanglingReadDetail,
-            }),
-          );
+          return RenderGraphError.failure({
+            code: 'unknown-resource',
+            expected: `pass '${pass.name}' references resource key '${key}' but it is not registered`,
+            hint: `call addResource('${key}', ...) before compile, or remove '${key}' from pass '${pass.name}'`,
+            detail: {
+              resourceKey: key,
+              passName: pass.name,
+            } satisfies DanglingReadDetail,
+          });
         }
       }
     }
@@ -1024,18 +1018,16 @@ export class RenderGraph<Ctx = unknown> {
       const meta = entry.colorTarget;
       if (!meta || VALID_GPU_TEXTURE_FORMAT_SET.has(meta.format)) continue;
 
-      return err(
-        new RenderGraphError({
-          code: 'invalid-format',
-          expected: `addColorTarget format must be a valid GPU texture format; received '${meta.format}'`,
-          hint: `replace '${meta.format}' with one of detail.expected before recompiling`,
-          detail: {
-            resourceKey: entry.key,
-            format: meta.format,
-            expected: VALID_GPU_TEXTURE_FORMATS,
-          },
-        }),
-      );
+      return RenderGraphError.failure({
+        code: 'invalid-format',
+        expected: `addColorTarget format must be a valid GPU texture format; received '${meta.format}'`,
+        hint: `replace '${meta.format}' with one of detail.expected before recompiling`,
+        detail: {
+          resourceKey: entry.key,
+          format: meta.format,
+          expected: VALID_GPU_TEXTURE_FORMATS,
+        },
+      });
     }
     return ok(undefined);
   }
@@ -1089,17 +1081,15 @@ export class RenderGraph<Ctx = unknown> {
         const source = result.get(entry.aliasedFrom);
         if (source === undefined) {
           discardStaged();
-          return err(
-            new RenderGraphError({
-              code: 'alias-source-missing',
-              expected: `alias '${entry.key}' source '${entry.aliasedFrom}' must resolve to a compiled color target`,
-              hint: `register color target '${entry.aliasedFrom}' before compiling alias '${entry.key}'`,
-              detail: {
-                aliasKey: entry.key,
-                sourceKey: entry.aliasedFrom,
-              } satisfies AliasSourceDetail,
-            }),
-          );
+          return RenderGraphError.failure({
+            code: 'alias-source-missing',
+            expected: `alias '${entry.key}' source '${entry.aliasedFrom}' must resolve to a compiled color target`,
+            hint: `register color target '${entry.aliasedFrom}' before compiling alias '${entry.key}'`,
+            detail: {
+              aliasKey: entry.key,
+              sourceKey: entry.aliasedFrom,
+            } satisfies AliasSourceDetail,
+          });
         }
         result.set(entry.key, source);
         continue;
@@ -1153,17 +1143,15 @@ export class RenderGraph<Ctx = unknown> {
 
       if (!texResult.ok) {
         discardStaged();
-        return err(
-          new RenderGraphError({
-            code: 'resource-alloc-failed',
-            expected: `device.createTexture must succeed for color target '${entry.key}'`,
-            hint: `retry after recovering the RHI allocation failure for '${entry.key}'`,
-            detail: {
-              resourceKey: entry.key,
-              rhiCode: texResult.error.code,
-            },
-          }),
-        );
+        return RenderGraphError.failure({
+          code: 'resource-alloc-failed',
+          expected: `device.createTexture must succeed for color target '${entry.key}'`,
+          hint: `retry after recovering the RHI allocation failure for '${entry.key}'`,
+          detail: {
+            resourceKey: entry.key,
+            rhiCode: texResult.error.code,
+          },
+        });
       }
 
       const viewResult = device.createTextureView(texResult.value, {});
@@ -1174,17 +1162,15 @@ export class RenderGraph<Ctx = unknown> {
           // A cleanup failure must not hide the allocation error.
         }
         discardStaged();
-        return err(
-          new RenderGraphError({
-            code: 'resource-alloc-failed',
-            expected: `device.createTextureView must succeed for color target '${entry.key}'`,
-            hint: `retry after recovering the RHI view allocation failure for '${entry.key}'`,
-            detail: {
-              resourceKey: entry.key,
-              rhiCode: viewResult.error.code,
-            },
-          }),
-        );
+        return RenderGraphError.failure({
+          code: 'resource-alloc-failed',
+          expected: `device.createTextureView must succeed for color target '${entry.key}'`,
+          hint: `retry after recovering the RHI view allocation failure for '${entry.key}'`,
+          detail: {
+            resourceKey: entry.key,
+            rhiCode: viewResult.error.code,
+          },
+        });
       }
 
       const pooled: PooledTexture = {
@@ -1232,17 +1218,15 @@ export class RenderGraph<Ctx = unknown> {
       for (const key of pass.descriptor.reads) {
         const imported = this.resources.get(key)?.descriptor.lifetime === 'persistent';
         if (key !== 'swapchain' && !imported && !writers.has(key)) {
-          return err(
-            new RenderGraphError({
-              code: 'dangling-read',
-              expected: `pass '${pass.name}' reads key '${key}' but no pass writes it`,
-              hint: `add a pass that writes '${key}', or remove '${key}' from pass '${pass.name}' reads`,
-              detail: {
-                resourceKey: key,
-                passName: pass.name,
-              } satisfies DanglingReadDetail,
-            }),
-          );
+          return RenderGraphError.failure({
+            code: 'dangling-read',
+            expected: `pass '${pass.name}' reads key '${key}' but no pass writes it`,
+            hint: `add a pass that writes '${key}', or remove '${key}' from pass '${pass.name}' reads`,
+            detail: {
+              resourceKey: key,
+              passName: pass.name,
+            } satisfies DanglingReadDetail,
+          });
         }
       }
       for (const key of pass.descriptor.writes) writers.add(key);

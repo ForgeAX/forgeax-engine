@@ -39,6 +39,10 @@ pub struct JsWindowFacts {
     pub height: u32,
     pub scale_factor: f64,
     pub visible: bool,
+    pub safe_area_top: Option<f64>,
+    pub safe_area_right: Option<f64>,
+    pub safe_area_bottom: Option<f64>,
+    pub safe_area_left: Option<f64>,
 }
 
 #[napi(object)]
@@ -601,6 +605,10 @@ impl KernelNativeWindow {
                     height: s.height,
                     scale_factor: if scale > 0.0 { scale } else { 1.0 },
                     visible,
+                    safe_area_top: Some(0.0),
+                    safe_area_right: Some(0.0),
+                    safe_area_bottom: Some(0.0),
+                    safe_area_left: Some(0.0),
                 }
             }
             None => JsWindowFacts {
@@ -608,6 +616,10 @@ impl KernelNativeWindow {
                 height: 0,
                 scale_factor: 1.0,
                 visible: false,
+                safe_area_top: Some(0.0),
+                safe_area_right: Some(0.0),
+                safe_area_bottom: Some(0.0),
+                safe_area_left: Some(0.0),
             },
         }
     }

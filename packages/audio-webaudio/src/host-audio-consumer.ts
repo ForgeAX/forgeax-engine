@@ -29,15 +29,14 @@ export interface HostAudioConsumer {
 }
 
 function decodeError(sourceKey: string, cause: unknown): AudioError {
-  return new AudioError({
-    code: 'decode-failed',
-    expected: `browser-decodable audio bytes for sourceKey ${sourceKey}`,
-    hint: 'verify the audio media type and source bytes',
-    detail: {
+  return AudioError.fromDetail(
+    `browser-decodable audio bytes for sourceKey ${sourceKey}`,
+    {
       code: 'decode-failed',
       reason: cause instanceof Error ? cause.message : String(cause),
     },
-  });
+    'verify the audio media type and source bytes',
+  );
 }
 
 interface DecodeEntry {
@@ -362,16 +361,15 @@ export function createHostAudioConsumer(
             if (!validAudioStream(intent.stream)) {
               lastError = {
                 sourceKey: intent.sourceKey,
-                error: new AudioError({
-                  code: 'stream-failed',
-                  expected: 'a bounded PCM16 stream manifest',
-                  hint: 'load the verified stream through the audio asset owner',
-                  detail: {
+                error: AudioError.fromDetail(
+                  'a bounded PCM16 stream manifest',
+                  {
                     code: 'stream-failed',
                     reason: 'unsupported-format',
                     message: 'invalid stream publication',
                   },
-                }),
+                  'load the verified stream through the audio asset owner',
+                ),
               };
               return intent.asset;
             }

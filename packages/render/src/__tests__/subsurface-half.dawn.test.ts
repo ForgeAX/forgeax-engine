@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { halfFloat } from '@forgeax/engine-math';
-import { type GraphBuffer, RenderGraphBuilder } from '@forgeax/engine-render-graph';
+import { RenderGraphBuilder } from '@forgeax/engine-render-graph';
 import { createShaderModule, createShaderModuleImmediate } from '@forgeax/engine-rhi-webgpu';
 import { expect, it, vi } from 'vitest';
 import { compileShader } from '../../../shader-compiler/src/compile';
@@ -19,7 +19,7 @@ const ROW_BYTES = 512;
 it.each([
   false,
   true,
-])('executes the native half-resolution graph and preserves mixed cells, emission and empty work (Default GBuffer %s)', async (compact) => {
+])('executes the native full-resolution graph and preserves profile boundaries, emission and empty work (Default GBuffer %s)', async (compact) => {
   const readShader = (name: string) =>
     readFileSync(new URL(`../../../shader/src/${name}.wgsl`, import.meta.url), 'utf8');
   const compiled = await compileShader(readShader('subsurface-diffusion'), {
@@ -32,13 +32,6 @@ it.each([
     subsurfaceTopology([1], { ...DEFAULT_STANDARD_PROFILE, renderPath: 'deferred' }, device, false),
   ).toEqual({ quality: 'high' });
   const graph = new RenderGraphBuilder<RenderPipelineFrame>();
-  const graphBuffers = new Map<string, GraphBuffer>();
-  const createBuffer = graph.createBuffer.bind(graph);
-  vi.spyOn(graph, 'createBuffer').mockImplementation((label, descriptor) => {
-    const buffer = createBuffer(label, descriptor);
-    if (buffer.ok) graphBuffers.set(label, buffer.value);
-    return buffer;
-  });
   const target = (label: string, format: GPUTextureFormat, usage: number) => {
     const texture = device.createTexture({ label, size: SIZE, format, usage }).unwrap();
     const resource = graph
@@ -63,6 +56,8 @@ it.each([
   const diffuse = target('diffuse', 'rgba16float', sampled);
   const profileFormat = compact ? 'r32uint' : 'rg32uint';
   const profiles = target('profiles', profileFormat, sampled);
+  const material = target('material', 'r32uint', sampled);
+  const pigment = target('pigment', 'r32uint', sampled);
   const normal = target('normal', profileFormat, sampled);
   const depth = target(
     'depth',
@@ -73,46 +68,18 @@ it.each([
     scene: scene.target,
     diffuse: diffuse.target,
     profiles: profiles.target.view,
+    material: material.target.view,
     normal: normal.target.view,
     depth: depth.target.view,
     size: SIZE,
-    scale: [1, 1],
+    albedo: pigment.target.view,
     quality: 'high',
     ...(compact ? { compact: true } : {}),
   }).unwrap();
-  const argumentsResource = graphBuffers.get('subsurface-indirect');
-  if (argumentsResource === undefined) throw new Error('Subsurface commands were not declared');
-  const commandRead = device
-    .createBuffer({ size: 40, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ })
-    .unwrap();
   const colorRead = device
     .createBuffer({
       size: ROW_BYTES * SIZE.height,
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-    })
-    .unwrap();
-  const readArgs = graph
-    .importBuffer(
-      'read-commands',
-      { size: 40, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ },
-      () => commandRead,
-    )
-    .unwrap();
-  graph
-    .addCopyPass('read-submitted-commands', {
-      accesses: [
-        { resource: argumentsResource, usage: 'copy-src' },
-        { resource: readArgs, usage: 'copy-dst' },
-      ],
-      encodeDirect: (encoder, _frame, resources) => {
-        encoder.copyBufferToBuffer(
-          resources.buffer(argumentsResource).unwrap(),
-          0,
-          resources.buffer(readArgs).unwrap(),
-          0,
-          40,
-        );
-      },
     })
     .unwrap();
   const execution = graph.compile({ device, surfaceSize: SIZE }).unwrap();
@@ -137,6 +104,12 @@ it.each([
       )
       .unwrap();
   };
+  const models = new Uint32Array(normalPayload.length).fill(5 << 24);
+  // These ordinary Subsurface pixels deliberately encode valid-looking diffusion profiles.
+  models[55 * rowWords + 30] = 2 << 24;
+  if (!compact) normalPayload[55 * rowWords + 30 * profileStride + 1] = 1 << 18;
+  write(pigment.texture, new Uint32Array(normalPayload.length).fill(0xffffffff));
+  write(material.texture, models);
   write(normal.texture, normalPayload);
   const seed = createShaderModuleImmediate(device, {
     code: `
@@ -167,7 +140,15 @@ it.each([
       standardSceneShaders: { subsurface: compiled.value.wgsl },
       shaderModuleFactory,
     },
-    camera: { near: 0.1, far: 30, projection: 'orthographic' },
+    camera: {
+      near: 0.1,
+      far: 30,
+      projection: 'orthographic',
+      orthoLeft: -0.05,
+      orthoRight: 0.05,
+      orthoTop: 0.1,
+      orthoBottom: -0.1,
+    },
     bindGroupCounts: { createBindGroup: 0, keys: [] },
     frameState: {
       pipelinePreparationPending: false,
@@ -180,18 +161,24 @@ it.each([
     if (active) {
       for (let y = 2; y < 38; y++) {
         for (let x = 0; x < 20; x++) {
+          const row = x < 16 ? 1 : 2;
+          const shape = x < 16 ? 255 : 65535;
           profilePayload[y * rowWords + x * profileStride + (profileStride - 1)] =
-            ((x === 9 ? 128 : 255) << 24) | (x < 16 ? (compact ? 1 : 255) : compact ? 2 : 65535);
+            ((x === 9 ? 128 : 255) << 24) | (compact ? row : shape);
           const offset = y * (ROW_BYTES / 2) + x * 4;
-          diffusePayload.set([x < 8 ? 4 : x >= 16 ? neighborEnergy : 0, x % 2, 0, 0], offset);
+          const energy = x < 8 ? 4 : x >= 16 ? neighborEnergy : 0;
+          diffusePayload.set([energy, x % 2, 0, compact ? row : 0], offset);
         }
       }
       const mixed = 18 * rowWords + 24 * profileStride + profileStride - 1;
       profilePayload[mixed] = compact ? 0xff000001 : 0xff0000ff;
       profilePayload[mixed + profileStride] = compact ? 0xff000003 : 0xff00ff00;
       const mixedColors = 18 * (ROW_BYTES / 2) + 24 * 4;
-      diffusePayload.set([1, 0.25, 0, 0, 7, 0.5, 0, 0], mixedColors);
+      diffusePayload.set([1, 0.25, 0, compact ? 1 : 0, 7, 0.5, 0, compact ? 3 : 0], mixedColors);
     }
+    profilePayload[55 * rowWords + 30 * profileStride + profileStride - 1] = compact
+      ? 0xff000001
+      : 0xff0000ff;
     write(profiles.texture, profilePayload);
     write(diffuse.texture, halfFloat.f32ToF16Bytes(new Uint8Array(diffusePayload.buffer)));
     const encoder = device.createCommandEncoder().unwrap();
@@ -234,14 +221,11 @@ it.each([
     const mapped = (await colorRead.mapAsync(GPUMapMode.READ)).unwrap();
     const pixels = new Uint16Array(mapped.getMappedRange().unwrap().slice(0));
     mapped.unmap();
-    const mappedCommands = (await commandRead.mapAsync(GPUMapMode.READ)).unwrap();
-    const indirect = [...new Uint32Array(mappedCommands.getMappedRange().unwrap())];
-    mappedCommands.unmap();
     const pixel = (x: number, y: number) => {
       const offset = y * (ROW_BYTES / 2) + x * 4;
       return Array.from(pixels.subarray(offset, offset + 4), halfFloat.f16ToF32);
     };
-    return { indirect, pixel };
+    return { pixel };
   };
   native.pushErrorScope('validation');
   let validation: GPUError | null;
@@ -263,11 +247,6 @@ it.each([
     const first = await render(true, 0);
     const brighterNeighbor = await render(true, 16);
     const empty = await render(false, 0);
-    expect(first.indirect.slice(6)).toEqual([3, 1, 0, 0]);
-    expect(first.indirect[0]).toBeGreaterThan(0);
-    expect(first.indirect[3]).toBeGreaterThan(0);
-    expect(first.indirect[0]).toBeGreaterThanOrEqual(first.indirect[3] ?? 0);
-    expect(empty.indirect).toEqual(Array(10).fill(0));
     expect(first.pixel(8, 16)[0]).toBeGreaterThan(0.2);
     expect(first.pixel(7, 15)[0]).toBeLessThan(4);
     expect(first.pixel(9, 16)[0]).toBeGreaterThan(0.125);
@@ -283,6 +262,12 @@ it.each([
       expect(first.pixel(8, y)[1]).toBe(0.5);
       expect(first.pixel(9, y)[1]).toBe(1.5);
     }
+    const pigments = new Uint32Array(normalPayload.length).fill(0xffffffff);
+    pigments[16 * rowWords + 8] = 0xff000000;
+    write(pigment.texture, pigments);
+    const mark = await render(true, 0);
+    expect(mark.pixel(8, 16)).toEqual([0.125, 0.5, 8000, 0.75]);
+    expect(mark.pixel(9, 16)).toEqual(first.pixel(9, 16));
     expect(compileDiffusion).toHaveBeenCalledOnce();
   } finally {
     validation = await native.popErrorScope();

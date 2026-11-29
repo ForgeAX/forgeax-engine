@@ -1040,8 +1040,8 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
       expect(byName.get('roughnessChannel')?.offset).toBe(52);
       expect(byName.get('aoChannel')?.offset).toBe(56);
       expect(byName.get('extraChannel')?.offset).toBe(60);
-      expect(byName.get('subsurfaceRadius')?.offset).toBe(32);
-      expect(byName.get('subsurfaceWeight')?.offset).toBe(44);
+      expect(byName.get('profileShapeMm')?.offset).toBe(32);
+      expect(byName.get('scatterMask')?.offset).toBe(44);
       expect(byName.get('emissive')?.offset).toBe(64);
       expect(byName.get('emissiveIntensity')?.offset).toBe(76);
       expect(byName.get('occlusionStrength')?.offset).toBe(80);
@@ -1141,8 +1141,8 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
         baseColor: [0.125, 0.25, 0.5, 1] as readonly number[],
         metallic: 0.5,
         roughness: 0.25,
-        subsurfaceRadius: [9, 6, 3] as readonly number[],
-        subsurfaceWeight: 0.5,
+        profileShapeMm: [9, 6, 3] as readonly number[],
+        scatterMask: 0.5,
         metallicChannel: 2,
         roughnessChannel: 1,
         aoChannel: 0,

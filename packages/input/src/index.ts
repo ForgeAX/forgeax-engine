@@ -35,20 +35,9 @@ export {
   type BrowserInputBackendOptions,
   type PointerLockProvider,
 } from './browser-backend';
-export {
-  type CanvasInputBoundary,
-  createCanvasInputBoundary,
-} from './canvas-input-boundary';
-export {
-  type CompositeBackendOptions,
-  type CompositeInputBackend,
-  type CompositeInputLease,
-  makeCompositeBackend,
-} from './composite-backend';
-export {
-  InputFrameStartScan,
-  InputSet,
-} from './frame-start-scan-system';
+export * from './canvas-input-boundary';
+export * from './composite-backend';
+export * from './frame-start-scan-system';
 export type {
   GamepadFeedback,
   GamepadFeedbackAdmission,
@@ -95,14 +84,5 @@ export type {
 } from './input-snapshot';
 export { createInputSnapshot, snapshotFromSample } from './input-snapshot';
 export { inputBackendPlugin, ownedInputBackendPlugin } from './plugin-service';
-export {
-  GAMEPAD_FEEDBACK_KEY,
-  INPUT_BACKEND_KEY,
-  INPUT_MAP_KEY,
-  INPUT_SNAPSHOT_RESOURCE_KEY,
-} from './resources';
-export {
-  isUiOwnedEvent,
-  resolveUiOwnership,
-  type UiOwnershipResult,
-} from './ui-ownership';
+export * from './resources';
+export * from './ui-ownership';

@@ -147,8 +147,19 @@ export function observeDisplayP3Configuration(
 export interface OutputColorSpaceState {
   requested: OutputColorSpace;
   report: OutputColorSpaceReport;
+  /** Canvas composition requested with the surface; fixed for the Renderer's lifetime. */
+  readonly alphaMode: SurfaceAlphaMode;
 }
 
-export function createOutputColorSpaceState(requested: OutputColorSpace): OutputColorSpaceState {
-  return { requested, report: appliedOutputColorSpace(requested) };
+/**
+ * How the page composites the canvas. `'premultiplied'` blends it over the
+ * content behind using the alpha the frame wrote; `'opaque'` ignores that alpha.
+ */
+export type SurfaceAlphaMode = 'premultiplied' | 'opaque';
+
+export function createOutputColorSpaceState(
+  requested: OutputColorSpace,
+  alphaMode: SurfaceAlphaMode = 'premultiplied',
+): OutputColorSpaceState {
+  return { requested, report: appliedOutputColorSpace(requested), alphaMode };
 }

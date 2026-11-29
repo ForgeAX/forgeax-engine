@@ -52,17 +52,9 @@ export function prepareRuntimeAsset(
 
   if (!prepared.ok || prepared.value.kind !== 'material') return prepared;
   const root = prepared.value;
-  const table: Record<string, MaterialAsset> = { root };
-  let current = root;
-  while (current.parent !== undefined) {
-    const key = materialGuidText(current.parent);
-    if (Object.hasOwn(table, key)) break; // The material owner reports the concrete cycle.
-    const parent = source(key);
-    if (parent?.kind !== 'material') break; // Preserve the material owner's missing-parent error.
-    table[key] = parent;
-    current = parent;
-  }
-  const resolved = resolveMaterialAsset('root', table);
+  const resolved = resolveMaterialAsset('root', (id) =>
+    id === 'root' ? root : source(id.toLowerCase()),
+  );
   if (!resolved.ok) return resolved;
   const selected = selectMaterialStaticContract(resolved.value.asset);
   const {

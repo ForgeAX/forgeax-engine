@@ -858,6 +858,7 @@ async function makeWebGPURenderer(
       uiFormats.storage,
       uiFormats.view,
       internals.outputColorSpace.requested,
+      internals.outputColorSpace.alphaMode,
     );
     if (!configured.ok) {
       ui.owner.dispose();
@@ -2780,7 +2781,7 @@ async function makeWebGPURenderer(
     const shaderState = candidateShaderState ?? activeShaderState;
     // Optional GI can prepare behind a ready direct picture. Its completion is
     // observable without delaying draw or changing that submitted presentation.
-    return [
+    const pending = [
       internals.device.pipelineLibrary?.pendingRuntimeCompilation?.(),
       gpuStore.pendingCubemapCompletion(),
       volumePreparation.pendingCompletion(activeDeviceScope),
@@ -2790,6 +2791,8 @@ async function makeWebGPURenderer(
       shaderState.sharedShaderModuleAdapter?.pendingCompletion(),
       shaderState.sharedImmediateShaderModuleAdapter?.pendingCompletion(),
     ].filter((value) => value !== undefined);
+    cameraViews.collectFieldPreparations(pending);
+    return pending;
   };
   /** Publish the receipt of a submitted frame with its completion and observations. */
   const issueFrameReceipt = (

@@ -1,12 +1,15 @@
+import { randomUUID } from 'node:crypto';
+import { readFile, rename, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import {
   createStandardPbrArtifactReceipt,
   DEFAULT_STANDARD_PBR_PARAM_SCHEMA,
   DEFAULT_UNLIT_PARAM_SCHEMA,
 } from '@forgeax/engine-shader';
-import { compileShader, reachableShaderImportIds } from '@forgeax/engine-shader-compiler';
 import type { ShaderProgramContract, ShaderReflection } from '@forgeax/engine-types';
-import { loadEngineShaderEntries } from '../../../vite-plugin-shader/src/engine-inputs/load-engine-shader-entries';
-import { waterInfoRasterEngineEntries } from '../../../vite-plugin-shader/src/engine-inputs/water-info-raster-roster';
+import { afterAll } from 'vitest';
+import type { loadEngineShaderEntries } from '../../../vite-plugin-shader/src/engine-inputs/load-engine-shader-entries';
 import { STANDARD_CLUSTER_TEST_REFLECTION } from './cluster-test-abi';
 
 type FixtureEntry = {
@@ -211,12 +214,20 @@ const baseMaterialShaders = [
 
 // Renderer fixtures publish the real selected Engine utility programs.
 type EngineFixtureInputs = Awaited<ReturnType<typeof loadEngineShaderEntries>>;
-async function nativeUtilityFixture(
+type UtilityProgram = {
+  readonly identifier: string;
+  readonly sourcePath: string;
+  readonly entry: FixtureEntry;
+};
+
+async function compileUtilityPrograms(
   shaders: readonly EngineFixtureInputs['standardOutputV2'][],
   imports: EngineFixtureInputs['imports'],
 ) {
-  const entries: FixtureEntry[] = [];
-  const materialShaders = [];
+  const { compileShader, reachableShaderImportIds } = await import(
+    '@forgeax/engine-shader-compiler'
+  );
+  const programs: UtilityProgram[] = [];
   for (const shader of shaders) {
     const reachable = reachableShaderImportIds(shader.source, imports, shader.defines ?? {});
     const compiled = await compileShader(shader.source, {
@@ -231,36 +242,40 @@ async function nativeUtilityFixture(
     if (shader.reservedIdentifier === undefined)
       throw new Error(`Engine shader fixture '${shader.id}' has no reserved identifier`);
     const { manifestEntry } = compiled.value;
-    entries.push({
-      hash: manifestEntry.hash,
-      wgsl: manifestEntry.wgsl,
-      glsl: '',
-      bindings:
-        typeof manifestEntry.bindings === 'string'
-          ? manifestEntry.bindings
-          : JSON.stringify(manifestEntry.bindings),
-      ...(shader.programContract === undefined ? {} : { programContract: shader.programContract }),
-    });
-    materialShaders.push({
+    programs.push({
       identifier: shader.reservedIdentifier,
       sourcePath: shader.id,
-      hash: manifestEntry.hash,
-      composedWgsl: manifestEntry.wgsl,
-      paramSchema: '[]',
-      variants: [],
+      entry: {
+        hash: manifestEntry.hash,
+        wgsl: manifestEntry.wgsl,
+        glsl: '',
+        bindings:
+          typeof manifestEntry.bindings === 'string'
+            ? manifestEntry.bindings
+            : JSON.stringify(manifestEntry.bindings),
+        ...(shader.programContract === undefined
+          ? {}
+          : { programContract: shader.programContract }),
+      },
     });
   }
-  return { entries, materialShaders };
+  return programs;
 }
-const fixtureInputs = await loadEngineShaderEntries();
-export const waterInfoShaderFixture = await nativeUtilityFixture(
-  waterInfoRasterEngineEntries(fixtureInputs),
-  fixtureInputs.imports,
-);
-export const nativeOutputShaderFixture = await nativeUtilityFixture(
-  [fixtureInputs.standardOutputV2],
-  fixtureInputs.imports,
-);
+
+function nativeUtilityFixture(programs: readonly UtilityProgram[]) {
+  return {
+    entries: programs.map(({ entry }) => entry),
+    materialShaders: programs.map(({ identifier, sourcePath, entry }) => ({
+      identifier,
+      sourcePath,
+      hash: entry.hash,
+      composedWgsl: entry.wgsl,
+      paramSchema: '[]',
+      variants: [],
+    })),
+  };
+}
+
 const deferredDefines = [false, true].flatMap((cluster) =>
   [false, true].flatMap((screenAo) =>
     [false, true].flatMap((extended) =>
@@ -273,13 +288,53 @@ const deferredDefines = [false, true].flatMap((cluster) =>
     ),
   ),
 );
-const nativeDeferredShaderFixture = await nativeUtilityFixture(
-  deferredDefines.map((defines) => ({
-    ...fixtureInputs.standardDeferred,
-    defines: { ...fixtureInputs.standardDeferred.defines, ...defines },
-  })),
-  fixtureInputs.imports,
-);
+async function compileFixturePrograms() {
+  const { loadEngineShaderEntries } = await import(
+    '../../../vite-plugin-shader/src/engine-inputs/load-engine-shader-entries'
+  );
+  const { waterInfoRasterEngineEntries } = await import(
+    '../../../vite-plugin-shader/src/engine-inputs/water-info-raster-roster'
+  );
+  const inputs = await loadEngineShaderEntries();
+  const water = await compileUtilityPrograms(waterInfoRasterEngineEntries(inputs), inputs.imports);
+  const output = await compileUtilityPrograms([inputs.standardOutputV2], inputs.imports);
+  const deferred = await compileUtilityPrograms(
+    deferredDefines.map((defines) => ({
+      ...inputs.standardDeferred,
+      defines: { ...inputs.standardDeferred.defines, ...defines },
+    })),
+    inputs.imports,
+  );
+  return { water, output, deferred };
+}
+
+async function fixturePrograms() {
+  const directory = process.env.FORGEAX_RENDER_FIXTURE_DIR;
+  if (!directory) return compileFixturePrograms();
+
+  // This directory belongs to a single Coverage child and a single checkout.
+  // Isolated workers can race on first use. Publish only complete compiler output.
+  const file = join(directory, 'render-utility-programs.json.gz');
+  try {
+    return JSON.parse(gunzipSync(await readFile(file)).toString('utf8')) as Awaited<
+      ReturnType<typeof compileFixturePrograms>
+    >;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+
+  const programs = await compileFixturePrograms();
+  const temporary = join(directory, `render-utility-${randomUUID()}.tmp`);
+  await writeFile(temporary, gzipSync(JSON.stringify(programs), { level: 1 }));
+  await rename(temporary, file);
+  return programs;
+}
+
+const programs = await fixturePrograms();
+export const waterInfoShaderFixture = nativeUtilityFixture(programs.water);
+export const nativeOutputShaderFixture = nativeUtilityFixture(programs.output);
+const nativeDeferredShaderFixture = nativeUtilityFixture(programs.deferred);
+
 const deferredBase = nativeDeferredShaderFixture.materialShaders.at(0);
 if (deferredBase === undefined) throw new Error('Missing native Deferred fixture');
 const deferredMaterial = {
@@ -312,15 +367,23 @@ const materialShaders = [
   deferredMaterial,
 ];
 
-/**
- * Build the smallest manifest that exercises renderer post-process assembly.
- * The fixture is intentionally self-contained so package tests do not depend
- * on a generated app dist directory or on the caller's working directory.
- */
+/** Publish immutable fixture bytes once per suite and release them with the suite. */
+export function fixtureManifestUrl(json: () => string): () => string {
+  let url: string | undefined;
+  afterAll(() => {
+    if (url !== undefined) URL.revokeObjectURL(url);
+    url = undefined;
+  });
+  return () => (url ??= URL.createObjectURL(new Blob([json()], { type: 'application/json' })));
+}
+
+const baseUrl = fixtureManifestUrl(() => renderLifecycleManifestJson());
+const wavesUrl = fixtureManifestUrl(() => renderLifecycleManifestJson({ waterWaves: true }));
+
 export function renderLifecycleManifestUrl(
   options: { readonly waterWaves?: boolean } = {},
 ): string {
-  return `data:application/json,${encodeURIComponent(renderLifecycleManifestJson(options))}`;
+  return options.waterWaves ? wavesUrl() : baseUrl();
 }
 
 export function renderLifecycleManifestJson(

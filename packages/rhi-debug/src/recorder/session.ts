@@ -1,6 +1,6 @@
 import type { RenderPipeline, RhiDevice } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugError } from '../errors';
+import { createRhiDebugError, debugFailure, type RhiDebugError } from '../errors';
 import { assembleTape, type EncodedTape } from './assemble';
 import { createRecorderProxy, type RecordableBackend, type RecorderBackend } from './proxy';
 import { ResourceRegistry } from './resource-registry';
@@ -60,21 +60,20 @@ export function attachRecorder(
         readonly options: CaptureFrameOptions;
         readonly resolve: (result: Result<EncodedTape, RhiDebugError>) => void;
         readonly signal?: AbortSignal;
-        abortListener?: () => void;
       }
     | undefined;
 
   const fail = <T>(
     code: 'capture-unavailable' | 'capture-busy',
     cause: string,
-  ): Result<T, RhiDebugError> => err(createRhiDebugError(code, { stage: 'capture', cause }));
+  ): Result<T, RhiDebugError> => debugFailure(code, { stage: 'capture', cause });
 
   const settle = (result: Result<EncodedTape, RhiDebugError>): void => {
     const request = active;
     if (request === undefined) return;
     active = undefined;
     if (!result.ok) generation += 1;
-    request.signal?.removeEventListener('abort', request.abortListener ?? (() => {}));
+    request.signal?.removeEventListener('abort', abort);
     if (!result.ok && proxy.recorder.getState() === 'error') proxy.recorder.disposeError();
     phase = phase === 'disposed' ? 'disposed' : 'idle';
     request.resolve(result);
@@ -104,22 +103,13 @@ export function attachRecorder(
     phase = 'armed';
     generation += 1;
     return new Promise<Result<EncodedTape, RhiDebugError>>((resolve) => {
-      const request = {
+      active = {
         generation,
         frames,
         options: captureOptions,
         resolve,
         ...(signal === undefined ? {} : { signal }),
-      } as {
-        readonly generation: number;
-        readonly frames: number;
-        readonly options: CaptureFrameOptions;
-        readonly resolve: (result: Result<EncodedTape, RhiDebugError>) => void;
-        readonly signal?: AbortSignal;
-        abortListener?: () => void;
       };
-      request.abortListener = abort;
-      active = request;
       signal?.addEventListener('abort', abort, { once: true });
     });
   };

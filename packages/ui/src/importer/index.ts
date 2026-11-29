@@ -19,12 +19,11 @@ export type UiSource = Pick<
 function importFailure(reason: string): ImportResult<UiAsset> {
   return {
     ok: false,
-    error: new ImportError({
-      code: 'import-internal-error',
-      expected: 'a valid UI author source and readable local companions',
-      hint: 'Fix the UI source or add the referenced companion file.',
-      detail: { reason },
-    }),
+    error: ImportError.internal(
+      'a valid UI author source and readable local companions',
+      { reason },
+      'Fix the UI source or add the referenced companion file.',
+    ),
   };
 }
 

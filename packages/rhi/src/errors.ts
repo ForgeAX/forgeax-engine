@@ -372,6 +372,25 @@ export class RhiError extends Error {
     this.hint = args.hint;
     this.detail = args.detail;
   }
+  static runtimeFailure(expected: string, hint: string, detail?: RhiErrorDetail): RhiError {
+    return new RhiError({ code: 'webgpu-runtime-error', expected, hint, detail });
+  }
+
+  static invalidDescriptor(expected: string, hint: string, detail?: RhiErrorDetail): RhiError {
+    return new RhiError({ code: 'rhi-descriptor-invalid', expected, hint, detail });
+  }
+
+  static alreadyDestroyed(expected: string, hint: string, detail?: RhiErrorDetail): RhiError {
+    return new RhiError({ code: 'destroy-after-destroy', expected, hint, detail });
+  }
+
+  static featureNotEnabled(expected: string, hint: string, detail?: RhiErrorDetail): RhiError {
+    return new RhiError({ code: 'feature-not-enabled', expected, hint, detail });
+  }
+
+  static unavailable(expected: string, hint: string, detail?: RhiErrorDetail): RhiError {
+    return new RhiError({ code: 'rhi-not-available', expected, hint, detail });
+  }
 }
 
 // Result<T, E> + ok / err live in `@forgeax/engine-types` (tweak-20260612-result-

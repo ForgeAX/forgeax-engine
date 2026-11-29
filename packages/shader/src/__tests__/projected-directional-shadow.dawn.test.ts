@@ -5,9 +5,20 @@ import { deferredShaderImports } from './deferred-shader.fixture';
 it('projects reverse-Z contact, tile edges, and cascade transitions on native depth', async () => {
   const program = await compileShader(
     `
+#import forgeax_view::common::{shadowMap}
+#import forgeax_pbr::shadow_pcf::{filteredSubsurfaceShadow}
 #import forgeax_pbr::lighting_directional::{canUseProjectedDirectionalPcf, evalProjectedDirectionalShadow}
 @group(1) @binding(0) var<storage, read_write> output: array<f32>;
 @compute @workgroup_size(1) fn sample(@builtin(global_invocation_id) id: vec3<u32>) {
+  if (id.x >= 9u) {
+    // Half the texture is clear. Adjacent layers have a 0.5 cm and 5 cm blocker.
+    let i = id.x - 9u;
+    let u = select(select(0.75, 0.25, i == 0u), 0.5, i == 3u);
+    let layer = select(2, 3, i >= 2u);
+    output[id.x] = filteredSubsurfaceShadow(shadowMap, vec2f(u,0.5), vec2f(1.0,0.5),
+      layer, 0.5, 100.0, 0.0, i == 4u, select(0.5,0.0,i == 5u));
+    return;
+  }
   let point = array<vec4f, 9>(
     vec4f(-0.5, 0.0, 0.5, -6.0), vec4f(0.5, 0.0, 0.5, -6.0),
     vec4f(0.0, 0.0, 0.5, -6.0), vec4f(0.5, 0.0, 0.5, -9.0),
@@ -97,7 +108,7 @@ struct Out { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) laye
         { binding: 7, resource: uniform(caster) },
       ],
     });
-    const size = 9 * Float32Array.BYTES_PER_ELEMENT;
+    const size = 15 * Float32Array.BYTES_PER_ELEMENT;
     const output = device.createBuffer({
       size,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
@@ -129,7 +140,7 @@ struct Out { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) laye
     pass.setPipeline(receiver);
     pass.setBindGroup(0, viewGroup);
     pass.setBindGroup(1, outputGroup);
-    pass.dispatchWorkgroups(9);
+    pass.dispatchWorkgroups(15);
     pass.end();
     encoder.copyBufferToBuffer(output, 0, readback, 0, size);
     device.queue.submit([encoder.finish()]);
@@ -137,6 +148,15 @@ struct Out { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) laye
     const actual = Array.from(new Float32Array(readback.getMappedRange()));
     readback.unmap();
     const expected = [1, 0.5, 0.75, 0.25, 0, 1, 1, 1, 0.725];
+    const transmitted = (cm: number) => Math.exp(0.05 * Math.log(0.5) * cm);
+    expected.push(
+      1,
+      transmitted(0.5),
+      transmitted(5),
+      (1 + transmitted(5)) / 2,
+      transmitted(5 / 0.55),
+      1,
+    );
     for (const [index, visibility] of expected.entries())
       expect(actual[index], `projected shadow sample ${index}`).toBeCloseTo(visibility, 5);
   } finally {

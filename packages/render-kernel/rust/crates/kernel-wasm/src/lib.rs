@@ -6,7 +6,7 @@ use forgeax_render_kernel_core::batch_accel::{
     batch_cull_world_aabbs, batch_sort_transparent_into, batch_transform_and_cull,
 };
 use forgeax_render_kernel_core::cull::CullParams;
-use forgeax_render_kernel_core::scene::{MaterialMeta, MeshMeta};
+use forgeax_render_kernel_core::scene::{DirtyRange, MaterialMeta, MeshMeta, RetainedRenderScene};
 use forgeax_render_kernel_core::{KernelCoreError, RenderKernelCore};
 use wasm_bindgen::prelude::*;
 
@@ -74,7 +74,32 @@ pub struct WasmRenderKernel {
     receipt_words: [u32; 10],
     // Packed GPU buffers for 4-BGL RHI replay (96B/object, 64B/light)
     scene_objects_gpu: Vec<u8>,
+    scene_objects_gpu_dirty: Vec<u8>,
+    dirty_ranges_scratch: Vec<DirtyRange>,
+    dirty_ranges_words: Vec<u32>,
     scene_lights_gpu: Vec<u8>,
+}
+
+#[inline]
+fn pack_object_row_into(scene: &RetainedRenderScene, row: usize, out: &mut Vec<u8>) {
+    let world = &scene.transforms[row];
+    let dp = &scene.draw_params[row];
+    let skin_slot = scene.skin_slots[row];
+    for &v in world {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for &v in &dp[0..4] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for &v in &dp[4..7] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    let p7 = if skin_slot != 0 {
+        skin_slot as f32
+    } else {
+        dp[7]
+    };
+    out.extend_from_slice(&p7.to_le_bytes());
 }
 
 #[wasm_bindgen]
@@ -90,6 +115,9 @@ impl WasmRenderKernel {
             cull_lights_words: Vec::with_capacity(256),
             receipt_words: [0; 10],
             scene_objects_gpu: Vec::new(),
+            scene_objects_gpu_dirty: Vec::new(),
+            dirty_ranges_scratch: Vec::with_capacity(32),
+            dirty_ranges_words: Vec::with_capacity(96),
             scene_lights_gpu: Vec::new(),
         }
     }
@@ -381,32 +409,71 @@ impl WasmRenderKernel {
         self.core.draw_instance_rows.len()
     }
 
+    /// Total packed GPU byte size of all live scene objects (`object_count * 96`).
+    pub fn scene_objects_total_bytes(&self) -> usize {
+        self.core.scene.object_count() * 96
+    }
+
     /// Packs live scene objects into 96-byte GPU rows matching `kernel-wgpu/src/scene_gpu.rs`.
     pub fn pack_scene_objects_gpu(&mut self) -> usize {
         let count = self.core.scene.object_count();
         self.scene_objects_gpu.clear();
         self.scene_objects_gpu.reserve(count * 96);
         for row in 0..count {
-            let world = &self.core.scene.transforms[row];
-            let dp = &self.core.scene.draw_params[row];
-            let skin_slot = self.core.scene.skin_slots[row];
-            for &v in world {
-                self.scene_objects_gpu.extend_from_slice(&v.to_le_bytes());
-            }
-            for &v in &dp[0..4] {
-                self.scene_objects_gpu.extend_from_slice(&v.to_le_bytes());
-            }
-            for &v in &dp[4..7] {
-                self.scene_objects_gpu.extend_from_slice(&v.to_le_bytes());
-            }
-            let p7 = if skin_slot != 0 { skin_slot as f32 } else { dp[7] };
-            self.scene_objects_gpu.extend_from_slice(&p7.to_le_bytes());
+            pack_object_row_into(&self.core.scene, row, &mut self.scene_objects_gpu);
         }
         self.scene_objects_gpu.len()
     }
 
     pub fn scene_objects_gpu_ptr(&self) -> *const u8 {
         self.scene_objects_gpu.as_ptr()
+    }
+
+    /// Packs only dirty scene object ranges from the latest `commit_scene_delta` into a compact
+    /// staging buffer. Returns the number of contiguous ranges; each range is encoded as 3 u32s
+    /// `[dst_byte_offset, byte_len, src_byte_offset]` at `dirty_ranges_ptr()`.
+    pub fn pack_dirty_scene_objects_gpu(&mut self) -> usize {
+        self.core
+            .scene
+            .merged_dirty_ranges(&mut self.dirty_ranges_scratch);
+        self.scene_objects_gpu_dirty.clear();
+        self.dirty_ranges_words.clear();
+        if self.dirty_ranges_scratch.is_empty() {
+            return 0;
+        }
+        let mut total_rows = 0usize;
+        for r in &self.dirty_ranges_scratch {
+            total_rows += r.row_count as usize;
+        }
+        self.scene_objects_gpu_dirty.reserve(total_rows * 96);
+        self.dirty_ranges_words
+            .reserve(self.dirty_ranges_scratch.len() * 3);
+        for r in &self.dirty_ranges_scratch {
+            let start = r.start_row as usize;
+            let count = r.row_count as usize;
+            let src_off = self.scene_objects_gpu_dirty.len() as u32;
+            for row in start..(start + count) {
+                pack_object_row_into(&self.core.scene, row, &mut self.scene_objects_gpu_dirty);
+            }
+            let dst_off = (start * 96) as u32;
+            let byte_len = (count * 96) as u32;
+            self.dirty_ranges_words.push(dst_off);
+            self.dirty_ranges_words.push(byte_len);
+            self.dirty_ranges_words.push(src_off);
+        }
+        self.dirty_ranges_scratch.len()
+    }
+
+    pub fn scene_objects_gpu_dirty_ptr(&self) -> *const u8 {
+        self.scene_objects_gpu_dirty.as_ptr()
+    }
+
+    pub fn dirty_ranges_ptr(&self) -> *const u32 {
+        self.dirty_ranges_words.as_ptr()
+    }
+
+    pub fn lights_dirty(&self) -> bool {
+        self.core.scene.lights_dirty
     }
 
     /// Packs live scene lights into 64-byte GPU records matching `kernel-wgpu/src/scene_gpu.rs`.

@@ -185,7 +185,11 @@ function writeVisibility(rig: InterpolationRig, mode: WallMode): void {
 }
 
 function createSurface(device: GPUDevice, textures: GPUTexture[]) {
-  const depth = device.createTexture({ size: [8, 4], format: 'depth32float', usage: 4 | 16 });
+  const depth = device.createTexture({
+    size: [8, 4],
+    format: 'depth32float',
+    usage: 4 | 16 | GPUTextureUsage.COPY_SRC,
+  });
   const normal = device.createTexture({ size: [8, 4], format: 'rg32uint', usage: 4 | 2 });
   const visibility = device.createTexture({
     size: [33, 33, 33],
@@ -1057,7 +1061,11 @@ it('reconstructs Screen Probe lighting from plane-compatible uniform and adaptiv
         { bytesPerRow: 32 },
         [8, 4],
       );
-    const furthestDepth = device.createTexture({ size: [4, 2], format: 'r32float', usage: 4 | 8 });
+    const furthestDepth = device.createTexture({
+      size: [4, 2],
+      format: 'r32float',
+      usage: 4 | 8 | 1,
+    });
     textures.push(furthestDepth);
     const furthestDepthView = furthestDepth.createView();
     const seedSource = readFileSync(
@@ -1164,20 +1172,29 @@ it('reconstructs Screen Probe lighting from plane-compatible uniform and adaptiv
     }
     frameWords[7] = savedPhase;
     device.queue.writeBuffer(frame, 0, frameData);
+    // The fixture supplies both the plane and the step in one depth draw.
+    const foregroundDepth = makeBuffer(bytes(Float32Array.of(0)), GPUBufferUsage.UNIFORM);
+    const foregroundShader = device.createShaderModule({
+      code: `@group(0) @binding(0) var<uniform> stepDepth: f32;
+        @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+          let corners = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+          return vec4f(corners[i], 0.5, 1.0);
+        }
+        @fragment fn fragment(@builtin(position) p: vec4f) -> @builtin(frag_depth) f32 {
+          return select(0.5, stepDepth, p.x >= 6.0);
+        }`,
+    });
     const foreground = device.createRenderPipeline({
       layout: 'auto',
-      vertex: {
-        module: device.createShaderModule({
-          code: `@vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
-            let corners = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
-            return vec4f(corners[i], 0.5, 1.0);
-          }`,
-        }),
-        entryPoint: 'vertex',
-      },
+      vertex: { module: foregroundShader, entryPoint: 'vertex' },
+      fragment: { module: foregroundShader, entryPoint: 'fragment', targets: [] },
       depthStencil: { format: 'depth32float', depthCompare: 'always', depthWriteEnabled: true },
     });
-    const placeForeground = (depthValue?: number) => {
+    const foregroundInputs = device.createBindGroup({
+      layout: foreground.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer: foregroundDepth } }],
+    });
+    const placeForeground = async (depthValue?: number) => {
       const encoder = device.createCommandEncoder();
       const pass = encoder.beginRenderPass({
         colorAttachments: [],
@@ -1190,24 +1207,60 @@ it('reconstructs Screen Probe lighting from plane-compatible uniform and adaptiv
       });
       if (depthValue !== undefined) {
         pass.setPipeline(foreground);
-        pass.setViewport(0, 0, 8, 4, depthValue, depthValue);
-        pass.setScissorRect(6, 0, 2, 4);
+        device.queue.writeBuffer(foregroundDepth, 0, Float32Array.of(depthValue));
+        pass.setBindGroup(0, foregroundInputs);
         pass.draw(3);
       }
       pass.end();
       device.queue.submit([encoder.finish()]);
+      // Finish the fixture depth write before the next case seeds its depth pyramid.
+      await device.queue.onSubmittedWorkDone();
     };
     // At view depth 1, a 0.32 depth step exceeds the foreground rejection
     // distance (0.30), even though the off-axis receiver ray shortens its projection.
     const offAxisOffset = 2 * 16;
     new Float32Array(frameData.buffer)[17] = 0.6;
     device.queue.writeBuffer(frame, 0, frameData);
+    // Read the seeded foreground cell as well as the AO output. This fixture
+    // requires the depth producer to publish the actual orthographic step.
+    const depthReadback = makeBuffer(new Uint8Array(4 * 256), GPUBufferUsage.MAP_READ);
+    const sampleForeground = async (deviceDepth: number) => {
+      await placeForeground(deviceDepth);
+      // Verify the native geometry input before dispatching its depth reduction.
+      const capture = device.createCommandEncoder();
+      capture.copyTextureToBuffer(
+        { texture: depth, aspect: 'depth-only' },
+        { buffer: depthReadback, bytesPerRow: 256 },
+        [8, 4],
+      );
+      device.queue.submit([capture.finish()]);
+      await depthReadback.mapAsync(GPUMapMode.READ);
+      const row = new Float32Array(depthReadback.getMappedRange()).slice(0, 8);
+      depthReadback.unmap();
+      expect([...row]).toEqual([
+        ...Array(6).fill(0.5),
+        Math.fround(deviceDepth),
+        Math.fround(deviceDepth),
+      ]);
+      const ao = await computeAo(aoBuffer, offAxisOffset);
+      const encoder = device.createCommandEncoder();
+      encoder.copyTextureToBuffer(
+        { texture: furthestDepth, origin: [3, 0] },
+        { buffer: depthReadback },
+        [1, 1],
+      );
+      device.queue.submit([encoder.finish()]);
+      await depthReadback.mapAsync(GPUMapMode.READ);
+      const seededDepth = new Float32Array(depthReadback.getMappedRange())[0];
+      depthReadback.unmap();
+      // Orthographic reverse-Z with near=0.5 and far=1.5.
+      expect(seededDepth).toBeCloseTo(1.5 - deviceDepth, 5);
+      return ao;
+    };
     const offAxisOpen = await computeAo(aoBuffer, offAxisOffset);
-    placeForeground(0.73);
-    const nearForeground = await computeAo(aoBuffer, offAxisOffset);
-    placeForeground(0.82);
-    const farForeground = await computeAo(aoBuffer, offAxisOffset);
-    placeForeground();
+    const nearForeground = await sampleForeground(0.73);
+    const farForeground = await sampleForeground(0.82);
+    await placeForeground();
     new Float32Array(frameData.buffer)[17] = 0.5;
     device.queue.writeBuffer(frame, 0, frameData);
     results['short-range-ao-orthographic-off-axis-open'] = offAxisOpen;
@@ -1270,9 +1323,9 @@ it('reconstructs Screen Probe lighting from plane-compatible uniform and adaptiv
       readback.unmap();
       return out;
     };
-    placeForeground(0.73);
+    await placeForeground(0.73);
     const paddedInterior = await computePaddedAo(1 * 16);
-    placeForeground();
+    await placeForeground();
     results['short-range-ao-padded-hzb-interior'] = paddedInterior;
     expect(paddedInterior[3]).toBeCloseTo(1, 3);
 

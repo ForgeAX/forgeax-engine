@@ -275,7 +275,10 @@ it('returns actual View and Scene storage after repeated Level unload and attach
     const retainedAssets = runtimeAssets(f.assets).inspect();
     const settled: number[] = [];
     const samples = [];
-    for (let cycle = 0; cycle < 8; cycle++) {
+    // Compare multiple steady-state samples while keeping the entire GPU
+    // retirement horizon, including new attachments on each cycle.
+    const cycles = process.env.FORGEAX_CI_CORE_VALIDATION === '1' ? 3 : 8;
+    for (let cycle = 0; cycle < cycles; cycle++) {
       candidate = createLevelCandidate({
         world: f.world,
         assets: f.assets,

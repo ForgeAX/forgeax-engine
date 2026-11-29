@@ -59,13 +59,15 @@ export const DEFAULT_NET_RECOVERY_POLICY: NetRecoveryPolicy = Object.freeze({
   reconnectDelaysMs: Object.freeze([0, 100, 200, 400, 800]),
 });
 
-function policyError(field: string, reason: string): NetError {
-  return new NetError({
-    code: 'recovery-policy-invalid',
-    expected: 'finite positive recovery policy bounds',
-    hint: 'provide positive safe integers and a finite non-negative delay sequence',
-    detail: { field, reason },
-  });
+function policyError(field: string, reason: string) {
+  return err<NetError>(
+    new NetError({
+      code: 'recovery-policy-invalid',
+      expected: 'finite positive recovery policy bounds',
+      hint: 'provide positive safe integers and a finite non-negative delay sequence',
+      detail: { field, reason },
+    }),
+  );
 }
 
 function isPositiveSafeInteger(value: unknown): value is number {
@@ -84,16 +86,14 @@ export function validateNetRecoveryPolicy(policy: NetRecoveryPolicy): Result<voi
   ];
   for (const field of positiveFields) {
     if (!isPositiveSafeInteger(policy[field]))
-      return err(policyError(field, 'value must be a positive safe integer'));
+      return policyError(field, 'value must be a positive safe integer');
   }
   if (
     !Array.isArray(policy.reconnectDelaysMs) ||
     policy.reconnectDelaysMs.length === 0 ||
     policy.reconnectDelaysMs.some((delay) => !Number.isSafeInteger(delay) || delay < 0)
   )
-    return err(
-      policyError('reconnectDelaysMs', 'values must be a non-empty finite delay sequence'),
-    );
+    return policyError('reconnectDelaysMs', 'values must be a non-empty finite delay sequence');
   return ok(undefined);
 }
 

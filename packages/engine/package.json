@@ -53,7 +53,6 @@
     "@forgeax/engine-image": "workspace:*",
     "@forgeax/engine-import": "workspace:*",
     "@forgeax/engine-input": "workspace:*",
-    "@forgeax/engine-interaction": "workspace:*",
     "@forgeax/engine-math": "workspace:*",
     "@forgeax/engine-mesh-io": "workspace:*",
     "@forgeax/engine-modeling": "workspace:*",

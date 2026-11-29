@@ -2,40 +2,18 @@ import {
   getModelingKernelWasm,
   type ModelingKernelWasmExports,
 } from '@forgeax/modeling-kernel-wasm';
-import {
-  ATTRIBUTE_FORMATS,
-  type AttributeFormat,
-  type AttributeKey,
-  CANONICAL_ATTRIBUTE_KEYS,
-  formatArrayCtor,
-  type OutputMode,
-  PRIMITIVE_TOPOLOGIES,
-  type PrimitiveTopology,
-  type RawAttributeChannels,
-  type RawMeshData,
-  type RawSubmesh,
-  type VertexLayoutDeclaration,
-} from './layout';
-import { err, errorCodeFromId, KernelError, type KernelResult, ok } from './result';
+import { readBuiltMesh } from './built-mesh';
+import type { OutputMode, RawMeshData } from './layout';
+import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
 
 export type KernelRegionMode = 'merged' | 'perFace' | 'perIsland';
 export type KernelSubdivisionScheme = 'catmullClark' | 'simple';
 export type KernelSubdivisionBoundary = 'edgeOnly' | 'edgeAndCorner';
-export type KernelCornerChannelName =
-  | 'uv0'
-  | 'uv1'
-  | 'uv2'
-  | 'uv3'
-  | 'uv4'
-  | 'uv5'
-  | 'uv6'
-  | 'uv7'
-  | 'color';
+export type KernelCornerChannelName = (typeof KERNEL_CORNER_CHANNELS)[number];
 
-export const KERNEL_CORNER_CHANNELS: readonly KernelCornerChannelName[] = [
+export const KERNEL_CORNER_CHANNELS = [
   'uv0',
   'uv1',
   'uv2',
@@ -45,7 +23,7 @@ export const KERNEL_CORNER_CHANNELS: readonly KernelCornerChannelName[] = [
   'uv6',
   'uv7',
   'color',
-];
+] as const;
 
 export interface RustEditMeshCounts {
   readonly vertexCount: number;
@@ -85,18 +63,6 @@ export interface RustCornerChannelView {
   readonly dim: number;
   readonly values: Float32Array;
   readonly set: Uint8Array;
-}
-
-function readLastError(wasm: ModelingKernelWasmExports): KernelError {
-  const code = errorCodeFromId(wasm.mk_last_error_code());
-  const mem = new Uint8Array(wasm.memory.buffer);
-  const fPtr = wasm.mk_last_error_field_ptr();
-  const fLen = wasm.mk_last_error_field_len();
-  const rPtr = wasm.mk_last_error_reason_ptr();
-  const rLen = wasm.mk_last_error_reason_len();
-  const field = fLen > 0 ? textDecoder.decode(mem.subarray(fPtr, fPtr + fLen)) : 'kernel';
-  const reason = rLen > 0 ? textDecoder.decode(mem.subarray(rPtr, rPtr + rLen)) : 'unknown error';
-  return new KernelError(code, field, reason);
 }
 
 const meshLeakRegistry =
@@ -149,15 +115,15 @@ export class RustEditMesh {
   private isDisposedState = false;
   private memoryGeneration = 0;
   private lastBuffer: ArrayBufferLike;
-  private readonly unregisterToken = {};
 
   constructor(
-    private readonly wasm: ModelingKernelWasmExports,
+    /** WASM instance owning this mesh handle and its scratch memory. */
+    readonly wasm: ModelingKernelWasmExports,
     handle: bigint,
   ) {
     this.handle = handle;
     this.lastBuffer = wasm.memory.buffer;
-    meshLeakRegistry?.register(this, { wasm, handle }, this.unregisterToken);
+    meshLeakRegistry?.register(this, { wasm, handle }, this);
   }
 
   /** Raw arena handle for cross-mesh WASM operations. */
@@ -179,11 +145,13 @@ export class RustEditMesh {
     return this.isDisposedState;
   }
 
-  private checkAlive(): KernelResult<void> {
-    if (this.isDisposed) {
-      return err(new KernelError('kernel-invalid-handle', 'handle', 'EditMesh has been disposed'));
-    }
-    return ok(undefined);
+  private disposedError(): KernelResult<never> {
+    return err(new KernelError('kernel-invalid-handle', 'handle', 'EditMesh has been disposed'));
+  }
+
+  private countResult(count: number): KernelResult<number> {
+    this.trackBuffer();
+    return count < 0 ? err(readKernelError(this.wasm)) : ok(count);
   }
 
   private trackBuffer(): void {
@@ -290,11 +258,8 @@ export class RustEditMesh {
   }
 
   addVertex(x: number, y: number, z: number): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
-    const v = this.wasm.mk_mesh_add_vertex(this.handle, x, y, z);
-    this.trackBuffer();
-    return v < 0 ? err(readLastError(this.wasm)) : ok(v);
+    if (this.isDisposed) return this.disposedError();
+    return this.countResult(this.wasm.mk_mesh_add_vertex(this.handle, x, y, z));
   }
 
   removeVertex(v: number): void {
@@ -308,12 +273,9 @@ export class RustEditMesh {
   }
 
   addFace(loop: readonly number[], material = 0): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const ptr = writeI32Scratch(this.wasm, loop);
-    const f = this.wasm.mk_mesh_add_face(this.handle, ptr, loop.length, material);
-    this.trackBuffer();
-    return f < 0 ? err(readLastError(this.wasm)) : ok(f);
+    return this.countResult(this.wasm.mk_mesh_add_face(this.handle, ptr, loop.length, material));
   }
 
   removeFace(f: number): void {
@@ -372,28 +334,27 @@ export class RustEditMesh {
     readonly material?: number;
     readonly tag?: number;
   }): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const [sx, sy, sz] = options.size;
     const [nx, ny, nz] = options.segments ?? [1, 1, 1];
     const [cx, cy, cz] = options.center ?? [0, 0, 0];
-    const count = this.wasm.mk_mesh_box(
-      this.handle,
-      sx,
-      sy,
-      sz,
-      nx,
-      ny,
-      nz,
-      cx,
-      cy,
-      cz,
-      options.label ?? 0,
-      options.material ?? 0,
-      options.tag ?? -1,
+    return this.countResult(
+      this.wasm.mk_mesh_box(
+        this.handle,
+        sx,
+        sy,
+        sz,
+        nx,
+        ny,
+        nz,
+        cx,
+        cy,
+        cz,
+        options.label ?? 0,
+        options.material ?? 0,
+        options.tag ?? -1,
+      ),
     );
-    this.trackBuffer();
-    return count < 0 ? err(readLastError(this.wasm)) : ok(count);
   }
 
   plane(options: {
@@ -406,30 +367,28 @@ export class RustEditMesh {
     readonly material?: number;
     readonly tag?: number;
   }): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const [cx, cy, cz] = options.center ?? [0, 0, 0];
-    const count = this.wasm.mk_mesh_plane(
-      this.handle,
-      options.width,
-      options.height,
-      options.widthSegments ?? 1,
-      options.heightSegments ?? 1,
-      cx,
-      cy,
-      cz,
-      options.label ?? 0,
-      options.material ?? 0,
-      options.tag ?? -1,
+    return this.countResult(
+      this.wasm.mk_mesh_plane(
+        this.handle,
+        options.width,
+        options.height,
+        options.widthSegments ?? 1,
+        options.heightSegments ?? 1,
+        cx,
+        cy,
+        cz,
+        options.label ?? 0,
+        options.material ?? 0,
+        options.tag ?? -1,
+      ),
     );
-    this.trackBuffer();
-    return count < 0 ? err(readLastError(this.wasm)) : ok(count);
   }
 
   /** Evaluate FXSL v1 selector bytes directly in Rust and return matched IDs in ascending order. */
   evalFxsl(fxslBytes: Uint8Array, checkCardinality = true): KernelResult<Int32Array> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const metaBytes = 8;
     const base = this.wasm.mk_scratch_ensure(metaBytes + Math.max(1, fxslBytes.byteLength));
     const bytesPtr = base + metaBytes;
@@ -442,7 +401,7 @@ export class RustEditMesh {
       base,
     );
     this.trackBuffer();
-    if (status !== 0) return err(readLastError(this.wasm));
+    if (status !== 0) return err(readKernelError(this.wasm));
     const meta = new Uint32Array(this.wasm.memory.buffer, base, 2);
     const ptr = meta[0] ?? 0;
     const count = meta[1] ?? 0;
@@ -455,8 +414,7 @@ export class RustEditMesh {
     faces: ArrayLike<number>,
     delta: readonly [number, number, number],
   ): KernelResult<void> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const ptr = writeI32Scratch(this.wasm, faces);
     const status = this.wasm.mk_mesh_translate(
       this.handle,
@@ -466,7 +424,7 @@ export class RustEditMesh {
       delta[1],
       delta[2],
     );
-    return status === 0 ? ok(undefined) : err(readLastError(this.wasm));
+    return status === 0 ? ok(undefined) : err(readKernelError(this.wasm));
   }
 
   scale(
@@ -474,8 +432,7 @@ export class RustEditMesh {
     factors: readonly [number, number, number],
     pivot?: readonly [number, number, number],
   ): KernelResult<void> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const ptr = writeI32Scratch(this.wasm, faces);
     const status = this.wasm.mk_mesh_scale(
       this.handle,
@@ -489,7 +446,7 @@ export class RustEditMesh {
       pivot?.[1] ?? 0,
       pivot?.[2] ?? 0,
     );
-    return status === 0 ? ok(undefined) : err(readLastError(this.wasm));
+    return status === 0 ? ok(undefined) : err(readKernelError(this.wasm));
   }
 
   rotate(
@@ -498,8 +455,7 @@ export class RustEditMesh {
     degrees: number,
     pivot?: readonly [number, number, number],
   ): KernelResult<void> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const ptr = writeI32Scratch(this.wasm, faces);
     const axisId = axis === 'x' ? 0 : axis === 'y' ? 1 : 2;
     const status = this.wasm.mk_mesh_rotate(
@@ -513,53 +469,40 @@ export class RustEditMesh {
       pivot?.[1] ?? 0,
       pivot?.[2] ?? 0,
     );
-    return status === 0 ? ok(undefined) : err(readLastError(this.wasm));
+    return status === 0 ? ok(undefined) : err(readKernelError(this.wasm));
   }
 
   tagFaces(faces: ArrayLike<number>, name: string): KernelResult<void> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
-    const encoded = textEncoder.encode(name);
-    const faceBytes = faces.length * 4;
-    const base = this.wasm.mk_scratch_ensure(faceBytes + Math.max(1, encoded.byteLength));
-    const faceView = new Int32Array(this.wasm.memory.buffer, base, faces.length);
-    for (let i = 0; i < faces.length; i++) faceView[i] = faces[i] ?? 0;
-    const namePtr = base + faceBytes;
-    new Uint8Array(this.wasm.memory.buffer, namePtr, encoded.byteLength).set(encoded);
-    const status = this.wasm.mk_mesh_tag_faces(
-      this.handle,
-      base,
-      faces.length,
-      namePtr,
-      encoded.byteLength,
-    );
+    if (this.isDisposed) return this.disposedError();
+    const result = this.setFaceString(this.wasm.mk_mesh_tag_faces, faces, name);
     this.trackBuffer();
-    return status === 0 ? ok(undefined) : err(readLastError(this.wasm));
+    return result;
   }
 
   setMaterial(faces: ArrayLike<number>, slot: string): KernelResult<void> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
-    const encoded = textEncoder.encode(slot);
+    if (this.isDisposed) return this.disposedError();
+    return this.setFaceString(this.wasm.mk_mesh_set_material, faces, slot);
+  }
+
+  private setFaceString(
+    operation: ModelingKernelWasmExports['mk_mesh_tag_faces'],
+    faces: ArrayLike<number>,
+    value: string,
+  ): KernelResult<void> {
     const faceBytes = faces.length * 4;
-    const base = this.wasm.mk_scratch_ensure(faceBytes + Math.max(1, encoded.byteLength));
-    const faceView = new Int32Array(this.wasm.memory.buffer, base, faces.length);
-    for (let i = 0; i < faces.length; i++) faceView[i] = faces[i] ?? 0;
-    const slotPtr = base + faceBytes;
-    new Uint8Array(this.wasm.memory.buffer, slotPtr, encoded.byteLength).set(encoded);
-    const status = this.wasm.mk_mesh_set_material(
-      this.handle,
-      base,
-      faces.length,
-      slotPtr,
-      encoded.byteLength,
-    );
-    return status === 0 ? ok(undefined) : err(readLastError(this.wasm));
+    const encoded = textEncoder.encode(value);
+    const len = encoded.byteLength;
+    const base = this.wasm.mk_scratch_ensure(faceBytes + Math.max(1, len));
+    const ptr = base + faceBytes;
+    const view = new Int32Array(this.wasm.memory.buffer, base, faces.length);
+    for (let i = 0; i < faces.length; i++) view[i] = faces[i] ?? 0;
+    new Uint8Array(this.wasm.memory.buffer, ptr, len).set(encoded);
+    const status = operation(this.handle, base, faces.length, ptr, len);
+    return status === 0 ? ok(undefined) : err(readKernelError(this.wasm));
   }
 
   markEdges(edges: ArrayLike<number>, flag: number, enable = true): KernelResult<void> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const ptr = writeI32Scratch(this.wasm, edges);
     const status = this.wasm.mk_mesh_mark_edges(
       this.handle,
@@ -568,7 +511,28 @@ export class RustEditMesh {
       flag,
       enable ? 1 : 0,
     );
-    return status === 0 ? ok(undefined) : err(readLastError(this.wasm));
+    return status === 0 ? ok(undefined) : err(readKernelError(this.wasm));
+  }
+
+  private applyFaceRegion(
+    operation: ModelingKernelWasmExports['mk_mesh_extrude'],
+    faces: ArrayLike<number>,
+    amount: number,
+    options: { readonly region?: KernelRegionMode; readonly label?: number },
+  ): number {
+    const facesPtr = writeI32Scratch(this.wasm, faces, 8);
+    const base = facesPtr - 8;
+    const status = operation(
+      this.handle,
+      facesPtr,
+      faces.length,
+      amount,
+      regionModeId(options.region ?? 'merged'),
+      options.label ?? 0,
+      base,
+    );
+    this.trackBuffer();
+    return status === 0 ? base : -1;
   }
 
   extrude(
@@ -579,24 +543,9 @@ export class RustEditMesh {
       readonly label?: number;
     },
   ): KernelResult<{ readonly top: number; readonly side: number }> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
-    const faceBytes = faces.length * 4;
-    const base = this.wasm.mk_scratch_ensure(8 + faceBytes);
-    const facesPtr = base + 8;
-    const faceView = new Int32Array(this.wasm.memory.buffer, facesPtr, faces.length);
-    for (let i = 0; i < faces.length; i++) faceView[i] = faces[i] ?? 0;
-    const status = this.wasm.mk_mesh_extrude(
-      this.handle,
-      facesPtr,
-      faces.length,
-      options.distance,
-      regionModeId(options.region ?? 'merged'),
-      options.label ?? 0,
-      base,
-    );
-    this.trackBuffer();
-    if (status !== 0) return err(readLastError(this.wasm));
+    if (this.isDisposed) return this.disposedError();
+    const base = this.applyFaceRegion(this.wasm.mk_mesh_extrude, faces, options.distance, options);
+    if (base < 0) return err(readKernelError(this.wasm));
     const counts = new Uint32Array(this.wasm.memory.buffer, base, 2);
     return ok({ top: counts[0] ?? 0, side: counts[1] ?? 0 });
   }
@@ -609,24 +558,9 @@ export class RustEditMesh {
       readonly label?: number;
     },
   ): KernelResult<{ readonly inner: number; readonly rim: number }> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
-    const faceBytes = faces.length * 4;
-    const base = this.wasm.mk_scratch_ensure(8 + faceBytes);
-    const facesPtr = base + 8;
-    const faceView = new Int32Array(this.wasm.memory.buffer, facesPtr, faces.length);
-    for (let i = 0; i < faces.length; i++) faceView[i] = faces[i] ?? 0;
-    const status = this.wasm.mk_mesh_inset(
-      this.handle,
-      facesPtr,
-      faces.length,
-      options.thickness,
-      regionModeId(options.region ?? 'merged'),
-      options.label ?? 0,
-      base,
-    );
-    this.trackBuffer();
-    if (status !== 0) return err(readLastError(this.wasm));
+    if (this.isDisposed) return this.disposedError();
+    const base = this.applyFaceRegion(this.wasm.mk_mesh_inset, faces, options.thickness, options);
+    if (base < 0) return err(readKernelError(this.wasm));
     const counts = new Uint32Array(this.wasm.memory.buffer, base, 2);
     return ok({ inner: counts[0] ?? 0, rim: counts[1] ?? 0 });
   }
@@ -641,21 +575,20 @@ export class RustEditMesh {
       readonly faceBudget?: number;
     },
   ): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const ptr = writeI32Scratch(this.wasm, faces);
-    const outFaces = this.wasm.mk_mesh_subdivide(
-      this.handle,
-      ptr,
-      faces.length,
-      options.levels,
-      options.scheme === 'simple' ? 1 : 0,
-      options.boundary === 'edgeOnly' ? 0 : 1,
-      options.creaseSharpness ?? Number.POSITIVE_INFINITY,
-      options.faceBudget ?? 500_000,
+    return this.countResult(
+      this.wasm.mk_mesh_subdivide(
+        this.handle,
+        ptr,
+        faces.length,
+        options.levels,
+        options.scheme === 'simple' ? 1 : 0,
+        options.boundary === 'edgeOnly' ? 0 : 1,
+        options.creaseSharpness ?? Number.POSITIVE_INFINITY,
+        options.faceBudget ?? 500_000,
+      ),
     );
-    this.trackBuffer();
-    return outFaces < 0 ? err(readLastError(this.wasm)) : ok(outFaces);
   }
 
   offset(
@@ -666,64 +599,39 @@ export class RustEditMesh {
       readonly label?: number;
     },
   ): KernelResult<{ readonly top: number; readonly side: number }> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
-    const faceBytes = faces.length * 4;
-    const base = this.wasm.mk_scratch_ensure(8 + faceBytes);
-    const facesPtr = base + 8;
-    const faceView = new Int32Array(this.wasm.memory.buffer, facesPtr, faces.length);
-    for (let i = 0; i < faces.length; i++) faceView[i] = faces[i] ?? 0;
-    const status = this.wasm.mk_mesh_offset(
-      this.handle,
-      facesPtr,
-      faces.length,
-      options.distance,
-      regionModeId(options.region ?? 'merged'),
-      options.label ?? 0,
-      base,
-    );
-    this.trackBuffer();
-    if (status !== 0) return err(readLastError(this.wasm));
+    if (this.isDisposed) return this.disposedError();
+    const base = this.applyFaceRegion(this.wasm.mk_mesh_offset, faces, options.distance, options);
+    if (base < 0) return err(readKernelError(this.wasm));
     const counts = new Uint32Array(this.wasm.memory.buffer, base, 2);
     return ok({ top: counts[0] ?? 0, side: counts[1] ?? 0 });
   }
 
   mirror(axis: 'x' | 'y' | 'z', weldDistance = 1e-5): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const axisId = axis === 'x' ? 0 : axis === 'y' ? 1 : 2;
-    const copies = this.wasm.mk_mesh_mirror(this.handle, axisId, weldDistance);
-    this.trackBuffer();
-    return copies < 0 ? err(readLastError(this.wasm)) : ok(copies);
+    return this.countResult(this.wasm.mk_mesh_mirror(this.handle, axisId, weldDistance));
   }
 
   weld(distance: number): KernelResult<{ readonly merged: number; readonly collapsed: number }> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const base = this.wasm.mk_scratch_ensure(8);
     const status = this.wasm.mk_mesh_weld(this.handle, distance, base);
     this.trackBuffer();
-    if (status !== 0) return err(readLastError(this.wasm));
+    if (status !== 0) return err(readKernelError(this.wasm));
     const counts = new Uint32Array(this.wasm.memory.buffer, base, 2);
     return ok({ merged: counts[0] ?? 0, collapsed: counts[1] ?? 0 });
   }
 
   flipFaces(faces: ArrayLike<number>): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const ptr = writeI32Scratch(this.wasm, faces);
-    const n = this.wasm.mk_mesh_flip(this.handle, ptr, faces.length);
-    this.trackBuffer();
-    return n < 0 ? err(readLastError(this.wasm)) : ok(n);
+    return this.countResult(this.wasm.mk_mesh_flip(this.handle, ptr, faces.length));
   }
 
   deleteFaces(faces: ArrayLike<number>): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const ptr = writeI32Scratch(this.wasm, faces);
-    const n = this.wasm.mk_mesh_delete(this.handle, ptr, faces.length);
-    this.trackBuffer();
-    return n < 0 ? err(readLastError(this.wasm)) : ok(n);
+    return this.countResult(this.wasm.mk_mesh_delete(this.handle, ptr, faces.length));
   }
 
   projectUv(
@@ -735,23 +643,22 @@ export class RustEditMesh {
       readonly channel?: 'uv0' | 'uv1';
     },
   ): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const ptr = writeI32Scratch(this.wasm, faces);
     const modeId = options.mode === 'box' ? 0 : options.mode === 'planar' ? 1 : 2;
     const axisId = options.axis === 'x' ? 0 : options.axis === 'z' ? 2 : 1;
     const chId = options.channel === 'uv1' ? 1 : 0;
-    const n = this.wasm.mk_mesh_uv_project(
-      this.handle,
-      ptr,
-      faces.length,
-      modeId,
-      axisId,
-      options.scale,
-      chId,
+    return this.countResult(
+      this.wasm.mk_mesh_uv_project(
+        this.handle,
+        ptr,
+        faces.length,
+        modeId,
+        axisId,
+        options.scale,
+        chId,
+      ),
     );
-    this.trackBuffer();
-    return n < 0 ? err(readLastError(this.wasm)) : ok(n);
   }
 
   unwrapUv(
@@ -761,14 +668,13 @@ export class RustEditMesh {
       readonly channel?: 'uv0' | 'uv1';
     } = {},
   ): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const ptr = writeI32Scratch(this.wasm, faces);
     const seamId = options.seams === 'sharp' ? 1 : 0;
     const chId = options.channel === 'uv1' ? 1 : 0;
-    const islands = this.wasm.mk_mesh_uv_unwrap(this.handle, ptr, faces.length, seamId, chId);
-    this.trackBuffer();
-    return islands < 0 ? err(readLastError(this.wasm)) : ok(islands);
+    return this.countResult(
+      this.wasm.mk_mesh_uv_unwrap(this.handle, ptr, faces.length, seamId, chId),
+    );
   }
 
   packUv(
@@ -781,22 +687,21 @@ export class RustEditMesh {
       readonly channel?: 'uv0' | 'uv1';
     },
   ): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const ptr = writeI32Scratch(this.wasm, faces);
     const chId = options.channel === 'uv1' ? 1 : 0;
-    const islands = this.wasm.mk_mesh_uv_pack(
-      this.handle,
-      ptr,
-      faces.length,
-      options.resolution,
-      options.paddingTexels,
-      options.normalize === false ? 0 : 1,
-      options.rotate === false ? 0 : 1,
-      chId,
+    return this.countResult(
+      this.wasm.mk_mesh_uv_pack(
+        this.handle,
+        ptr,
+        faces.length,
+        options.resolution,
+        options.paddingTexels,
+        options.normalize === false ? 0 : 1,
+        options.rotate === false ? 0 : 1,
+        chId,
+      ),
     );
-    this.trackBuffer();
-    return islands < 0 ? err(readLastError(this.wasm)) : ok(islands);
   }
 
   cylinder(options: {
@@ -811,26 +716,25 @@ export class RustEditMesh {
     readonly material?: number;
     readonly tag?: number;
   }): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const [cx, cy, cz] = options.center ?? [0, 0, 0];
-    const n = this.wasm.mk_mesh_cylinder(
-      this.handle,
-      options.radiusTop,
-      options.radiusBottom,
-      options.height,
-      options.radialSegments,
-      options.heightSegments ?? 1,
-      options.openEnded ? 1 : 0,
-      cx,
-      cy,
-      cz,
-      options.label ?? 0,
-      options.material ?? 0,
-      options.tag ?? -1,
+    return this.countResult(
+      this.wasm.mk_mesh_cylinder(
+        this.handle,
+        options.radiusTop,
+        options.radiusBottom,
+        options.height,
+        options.radialSegments,
+        options.heightSegments ?? 1,
+        options.openEnded ? 1 : 0,
+        cx,
+        cy,
+        cz,
+        options.label ?? 0,
+        options.material ?? 0,
+        options.tag ?? -1,
+      ),
     );
-    this.trackBuffer();
-    return n < 0 ? err(readLastError(this.wasm)) : ok(n);
   }
 
   sphere(options: {
@@ -842,23 +746,22 @@ export class RustEditMesh {
     readonly material?: number;
     readonly tag?: number;
   }): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const [cx, cy, cz] = options.center ?? [0, 0, 0];
-    const n = this.wasm.mk_mesh_sphere(
-      this.handle,
-      options.radius,
-      options.widthSegments,
-      options.heightSegments,
-      cx,
-      cy,
-      cz,
-      options.label ?? 0,
-      options.material ?? 0,
-      options.tag ?? -1,
+    return this.countResult(
+      this.wasm.mk_mesh_sphere(
+        this.handle,
+        options.radius,
+        options.widthSegments,
+        options.heightSegments,
+        cx,
+        cy,
+        cz,
+        options.label ?? 0,
+        options.material ?? 0,
+        options.tag ?? -1,
+      ),
     );
-    this.trackBuffer();
-    return n < 0 ? err(readLastError(this.wasm)) : ok(n);
   }
 
   torus(options: {
@@ -872,25 +775,24 @@ export class RustEditMesh {
     readonly material?: number;
     readonly tag?: number;
   }): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const [cx, cy, cz] = options.center ?? [0, 0, 0];
-    const n = this.wasm.mk_mesh_torus(
-      this.handle,
-      options.radius,
-      options.tube,
-      options.radialSegments,
-      options.tubularSegments,
-      options.angle ?? 360,
-      cx,
-      cy,
-      cz,
-      options.label ?? 0,
-      options.material ?? 0,
-      options.tag ?? -1,
+    return this.countResult(
+      this.wasm.mk_mesh_torus(
+        this.handle,
+        options.radius,
+        options.tube,
+        options.radialSegments,
+        options.tubularSegments,
+        options.angle ?? 360,
+        cx,
+        cy,
+        cz,
+        options.label ?? 0,
+        options.material ?? 0,
+        options.tag ?? -1,
+      ),
     );
-    this.trackBuffer();
-    return n < 0 ? err(readLastError(this.wasm)) : ok(n);
   }
 
   revolve(options: {
@@ -901,8 +803,7 @@ export class RustEditMesh {
     readonly material?: number;
     readonly tag?: number;
   }): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const bytes = options.points.length * 16;
     const ptr = this.wasm.mk_scratch_ensure(Math.max(16, bytes + 8));
     const aligned = (ptr + 7) & ~7;
@@ -912,18 +813,18 @@ export class RustEditMesh {
       view[i * 2] = p?.[0] ?? 0;
       view[i * 2 + 1] = p?.[1] ?? 0;
     }
-    const n = this.wasm.mk_mesh_revolve(
-      this.handle,
-      aligned,
-      options.points.length,
-      options.segments,
-      options.angle ?? 360,
-      options.label ?? 0,
-      options.material ?? 0,
-      options.tag ?? -1,
+    return this.countResult(
+      this.wasm.mk_mesh_revolve(
+        this.handle,
+        aligned,
+        options.points.length,
+        options.segments,
+        options.angle ?? 360,
+        options.label ?? 0,
+        options.material ?? 0,
+        options.tag ?? -1,
+      ),
     );
-    this.trackBuffer();
-    return n < 0 ? err(readLastError(this.wasm)) : ok(n);
   }
 
   appendMesh(
@@ -934,23 +835,21 @@ export class RustEditMesh {
       readonly tag?: number;
     } = {},
   ): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
-    if (source.isDisposed) {
-      return err(new KernelError('kernel-invalid-handle', 'source', 'source EditMesh is disposed'));
-    }
+    if (this.isDisposed) return this.disposedError();
+    const invalid = this.checkOperand(source, 'source');
+    if (invalid) return invalid;
     const [tx, ty, tz] = options.translate ?? [0, 0, 0];
-    const n = this.wasm.mk_mesh_append(
-      this.handle,
-      source.handle,
-      tx,
-      ty,
-      tz,
-      options.label ?? 0,
-      options.tag ?? -1,
+    return this.countResult(
+      this.wasm.mk_mesh_append(
+        this.handle,
+        source.handle,
+        tx,
+        ty,
+        tz,
+        options.label ?? 0,
+        options.tag ?? -1,
+      ),
     );
-    this.trackBuffer();
-    return n < 0 ? err(readLastError(this.wasm)) : ok(n);
   }
 
   arrayFaces(
@@ -975,8 +874,7 @@ export class RustEditMesh {
           readonly tag?: number;
         },
   ): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const prefBytes = textEncoder.encode(options.prefix);
     const faceBytes = faces.length * 4;
     const base = this.wasm.mk_scratch_ensure(faceBytes + Math.max(1, prefBytes.byteLength));
@@ -989,45 +887,44 @@ export class RustEditMesh {
     const [vx, vy, vz] = isLinear ? options.offset : options.axis;
     const [cx, cy, cz] = isLinear ? [0, 0, 0] : (options.center ?? [0, 0, 0]);
     const angleDeg = isLinear ? 360 : (options.angle ?? 360);
-    const n = this.wasm.mk_mesh_array(
-      this.handle,
-      base,
-      faces.length,
-      isLinear ? 0 : 1,
-      options.count,
-      vx,
-      vy,
-      vz,
-      angleDeg,
-      cx,
-      cy,
-      cz,
-      prefPtr,
-      prefBytes.byteLength,
-      options.label ?? 0,
-      options.tag ?? -1,
+    return this.countResult(
+      this.wasm.mk_mesh_array(
+        this.handle,
+        base,
+        faces.length,
+        isLinear ? 0 : 1,
+        options.count,
+        vx,
+        vy,
+        vz,
+        angleDeg,
+        cx,
+        cy,
+        cz,
+        prefPtr,
+        prefBytes.byteLength,
+        options.label ?? 0,
+        options.tag ?? -1,
+      ),
     );
-    this.trackBuffer();
-    return n < 0 ? err(readLastError(this.wasm)) : ok(n);
   }
 
   fillHoles(
     edges: ArrayLike<number>,
     options: { readonly material?: number; readonly label?: number; readonly tag?: number } = {},
   ): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const ptr = writeI32Scratch(this.wasm, edges);
-    const n = this.wasm.mk_mesh_fill_holes(
-      this.handle,
-      ptr,
-      edges.length,
-      options.material ?? -1,
-      options.label ?? 0,
-      options.tag ?? -1,
+    return this.countResult(
+      this.wasm.mk_mesh_fill_holes(
+        this.handle,
+        ptr,
+        edges.length,
+        options.material ?? -1,
+        options.label ?? 0,
+        options.tag ?? -1,
+      ),
     );
-    this.trackBuffer();
-    return n < 0 ? err(readLastError(this.wasm)) : ok(n);
   }
 
   taper(
@@ -1040,8 +937,7 @@ export class RustEditMesh {
       readonly origin?: readonly [number, number, number];
     },
   ): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const ptr = writeI32Scratch(this.wasm, faces);
     const axisId = options.axis === 'x' ? 0 : options.axis === 'y' ? 1 : 2;
     let axesMask = 0;
@@ -1050,23 +946,23 @@ export class RustEditMesh {
     }
     const [r0, r1] = options.range ?? [0, 0];
     const [ox, oy, oz] = options.origin ?? [0, 0, 0];
-    const n = this.wasm.mk_mesh_taper(
-      this.handle,
-      ptr,
-      faces.length,
-      axisId,
-      options.factor,
-      axesMask,
-      options.range !== undefined ? 1 : 0,
-      r0,
-      r1,
-      options.origin !== undefined ? 1 : 0,
-      ox,
-      oy,
-      oz,
+    return this.countResult(
+      this.wasm.mk_mesh_taper(
+        this.handle,
+        ptr,
+        faces.length,
+        axisId,
+        options.factor,
+        axesMask,
+        options.range !== undefined ? 1 : 0,
+        r0,
+        r1,
+        options.origin !== undefined ? 1 : 0,
+        ox,
+        oy,
+        oz,
+      ),
     );
-    this.trackBuffer();
-    return n < 0 ? err(readLastError(this.wasm)) : ok(n);
   }
 
   sweepPolyline(options: {
@@ -1079,8 +975,7 @@ export class RustEditMesh {
     readonly material?: number;
     readonly tag?: number;
   }): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const profF64 = options.profile.length * 2;
     const pathF64 = options.path.length * 3;
     const base = this.wasm.mk_scratch_ensure((profF64 + pathF64) * 8 + 16);
@@ -1100,23 +995,23 @@ export class RustEditMesh {
       pathView[i * 3 + 2] = p?.[2] ?? 0;
     }
     const [ux, uy, uz] = options.up ?? [0, 1, 0];
-    const n = this.wasm.mk_mesh_sweep_polyline(
-      this.handle,
-      aligned,
-      options.profile.length,
-      pathPtr,
-      options.path.length,
-      options.caps === false ? 0 : 1,
-      options.sharpAngle ?? 40,
-      ux,
-      uy,
-      uz,
-      options.label ?? 0,
-      options.material ?? 0,
-      options.tag ?? -1,
+    return this.countResult(
+      this.wasm.mk_mesh_sweep_polyline(
+        this.handle,
+        aligned,
+        options.profile.length,
+        pathPtr,
+        options.path.length,
+        options.caps === false ? 0 : 1,
+        options.sharpAngle ?? 40,
+        ux,
+        uy,
+        uz,
+        options.label ?? 0,
+        options.material ?? 0,
+        options.tag ?? -1,
+      ),
     );
-    this.trackBuffer();
-    return n < 0 ? err(readLastError(this.wasm)) : ok(n);
   }
 
   panelLinePlane(
@@ -1132,30 +1027,29 @@ export class RustEditMesh {
       readonly tolerance?: number;
     },
   ): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const ptr = writeI32Scratch(this.wasm, faces);
     const [px, py, pz] = options.point;
     const [nx, ny, nz] = options.normal;
-    const n = this.wasm.mk_mesh_panel_line_plane(
-      this.handle,
-      ptr,
-      faces.length,
-      px,
-      py,
-      pz,
-      nx,
-      ny,
-      nz,
-      options.width,
-      options.depth,
-      options.material ?? -1,
-      options.label ?? 0,
-      options.tag ?? -1,
-      options.tolerance ?? 1e-5,
+    return this.countResult(
+      this.wasm.mk_mesh_panel_line_plane(
+        this.handle,
+        ptr,
+        faces.length,
+        px,
+        py,
+        pz,
+        nx,
+        ny,
+        nz,
+        options.width,
+        options.depth,
+        options.material ?? -1,
+        options.label ?? 0,
+        options.tag ?? -1,
+        options.tolerance ?? 1e-5,
+      ),
     );
-    this.trackBuffer();
-    return n < 0 ? err(readLastError(this.wasm)) : ok(n);
   }
 
   bevel(
@@ -1168,8 +1062,7 @@ export class RustEditMesh {
       readonly tag?: number;
     },
   ): KernelResult<{ readonly bevel: number; readonly corner: number }> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const edgeBytes = edges.length * 4;
     const base = this.wasm.mk_scratch_ensure(8 + edgeBytes);
     const edgesPtr = base + 8;
@@ -1187,7 +1080,7 @@ export class RustEditMesh {
       base,
     );
     this.trackBuffer();
-    if (rc !== 0) return err(readLastError(this.wasm));
+    if (rc !== 0) return err(readKernelError(this.wasm));
     const counts = new Uint32Array(this.wasm.memory.buffer, base, 2);
     return ok({ bevel: counts[0] ?? 0, corner: counts[1] ?? 0 });
   }
@@ -1197,16 +1090,14 @@ export class RustEditMesh {
     op: 'union' | 'difference' | 'intersection',
     eps = 1e-5,
   ): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
-    if (tool.isDisposed) {
-      return err(new KernelError('kernel-invalid-handle', 'tool', 'tool EditMesh is disposed'));
-    }
+    if (this.isDisposed) return this.disposedError();
+    const invalid = this.checkOperand(tool, 'tool');
+    if (invalid) return invalid;
     const opId = op === 'union' ? 0 : op === 'difference' ? 1 : 2;
     const n = this.wasm.mk_mesh_boolean(this.handle, tool.handle, opId, eps);
     this.trackBuffer();
     this.memoryGeneration++;
-    return n < 0 ? err(readLastError(this.wasm)) : ok(n);
+    return n < 0 ? err(readKernelError(this.wasm)) : ok(n);
   }
 
   autoUv(
@@ -1220,172 +1111,66 @@ export class RustEditMesh {
       readonly channel?: 'uv0' | 'uv1';
     },
   ): KernelResult<number> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const ptr = writeI32Scratch(this.wasm, faces);
     const chId = options.channel === 'uv1' ? 1 : 0;
-    const charts = this.wasm.mk_mesh_uv_auto(
-      this.handle,
-      ptr,
-      faces.length,
-      options.maxNormalDeviation ?? 45,
-      options.respectSharp === false ? 0 : 1,
-      options.resolution,
-      options.paddingTexels,
-      options.rotate === false ? 0 : 1,
-      chId,
+    return this.countResult(
+      this.wasm.mk_mesh_uv_auto(
+        this.handle,
+        ptr,
+        faces.length,
+        options.maxNormalDeviation ?? 45,
+        options.respectSharp === false ? 0 : 1,
+        options.resolution,
+        options.paddingTexels,
+        options.rotate === false ? 0 : 1,
+        chId,
+      ),
     );
-    this.trackBuffer();
-    return charts < 0 ? err(readLastError(this.wasm)) : ok(charts);
-  }
-
-  private readBuiltChannels(channelCount: number): RawAttributeChannels | undefined {
-    if (channelCount === 0) return undefined;
-    const channels: RawAttributeChannels = {};
-    const chPtr = this.wasm.mk_scratch_ensure(16);
-    for (let i = 0; i < channelCount; i++) {
-      this.wasm.mk_mesh_built_channel_meta(this.handle, i, chPtr);
-      const chMeta = new Uint32Array(this.wasm.memory.buffer, chPtr, 4);
-      const key = CANONICAL_ATTRIBUTE_KEYS[chMeta[0] ?? 0] as AttributeKey;
-      const fmt = ATTRIBUTE_FORMATS[chMeta[1] ?? 0] as AttributeFormat;
-      const Ctor = formatArrayCtor(fmt);
-      const copied = new Uint8Array(
-        this.wasm.memory.buffer,
-        chMeta[2] ?? 0,
-        chMeta[3] ?? 0,
-      ).slice();
-      channels[key] = new Ctor(copied.buffer);
-    }
-    return channels;
-  }
-
-  private readBuiltLayout(): VertexLayoutDeclaration[] {
-    const layoutLen = this.wasm.mk_mesh_built_layout_len(this.handle);
-    const layout: VertexLayoutDeclaration[] = [];
-    const lPtr = this.wasm.mk_scratch_ensure(8);
-    for (let i = 0; i < layoutLen; i++) {
-      this.wasm.mk_mesh_built_layout_entry(this.handle, i, lPtr);
-      const entry = new Uint32Array(this.wasm.memory.buffer, lPtr, 2);
-      layout.push({
-        key: CANONICAL_ATTRIBUTE_KEYS[entry[0] ?? 0] as AttributeKey,
-        format: ATTRIBUTE_FORMATS[entry[1] ?? 0] as AttributeFormat,
-      });
-    }
-    return layout;
-  }
-
-  private readBuiltSubmeshes(submeshCount: number): RawSubmesh[] {
-    const submeshes: RawSubmesh[] = [];
-    const sPtr = this.wasm.mk_scratch_ensure(20);
-    for (let i = 0; i < submeshCount; i++) {
-      this.wasm.mk_mesh_built_submesh_meta(this.handle, i, sPtr);
-      const sub = new Uint32Array(this.wasm.memory.buffer, sPtr, 5);
-      submeshes.push(
-        Object.freeze({
-          indexOffset: sub[0] ?? 0,
-          indexCount: sub[1] ?? 0,
-          vertexCount: sub[2] ?? 0,
-          topology: PRIMITIVE_TOPOLOGIES[sub[3] ?? 3] as PrimitiveTopology,
-          materialSlot: sub[4] ?? 0,
-        }),
-      );
-    }
-    return submeshes;
-  }
-
-  private readBuiltIndices(
-    indexKind: number,
-    indexPtr: number,
-    indexCount: number,
-  ): Uint16Array | Uint32Array | undefined {
-    if (indexKind === 1) {
-      return new Uint16Array(this.wasm.memory.buffer, indexPtr, indexCount).slice();
-    }
-    if (indexKind === 2) {
-      return new Uint32Array(this.wasm.memory.buffer, indexPtr, indexCount).slice();
-    }
-    return undefined;
   }
 
   /** Export directly to engine-agnostic `RawMeshData` (zero FXEM round-trip). */
   toRawMeshData(outputMode: OutputMode = 'interleaved'): KernelResult<RawMeshData> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const status = this.wasm.mk_mesh_build_render(this.handle, outputModeId(outputMode));
     this.trackBuffer();
-    if (status !== 0) return err(readLastError(this.wasm));
+    if (status !== 0) return err(readKernelError(this.wasm));
 
-    const metaPtr = this.wasm.mk_scratch_ensure(64);
-    if (this.wasm.mk_mesh_built_meta(this.handle, metaPtr) !== 0) {
-      return err(readLastError(this.wasm));
-    }
-    const metaU32 = new Uint32Array(this.wasm.memory.buffer, metaPtr, 16);
-    const vertexCount = metaU32[0] ?? 0;
-    const arrayStride = metaU32[1] ?? 0;
-    const layoutMask = metaU32[2] ?? 0;
-    const interleavedPtr = metaU32[3] ?? 0;
-    const interleavedByteLen = metaU32[4] ?? 0;
-    const indexKind = metaU32[5] ?? 0;
-    const indexPtr = metaU32[6] ?? 0;
-    const indexCount = metaU32[7] ?? 0;
-    const channelCount = metaU32[8] ?? 0;
-    const submeshCount = metaU32[9] ?? 0;
-    const aabb = new Float32Array(this.wasm.memory.buffer, metaPtr + 40, 6).slice();
-    const interleaved =
-      interleavedByteLen > 0
-        ? new Float32Array(
-            new Uint8Array(this.wasm.memory.buffer, interleavedPtr, interleavedByteLen).slice()
-              .buffer,
-          )
-        : undefined;
-    const indices = this.readBuiltIndices(indexKind, indexPtr, indexCount);
-    const channels = this.readBuiltChannels(channelCount);
-    const layout = this.readBuiltLayout();
-    const submeshes = this.readBuiltSubmeshes(submeshCount);
-
-    return ok(
-      Object.freeze({
-        backend: 'rust' as const,
-        outputMode,
-        vertexCount,
-        arrayStride,
-        layoutMask,
-        layout: Object.freeze(layout),
-        ...(interleaved === undefined ? {} : { interleaved }),
-        ...(channels === undefined ? {} : { channels }),
-        ...(indices === undefined ? {} : { indices }),
-        submeshes: Object.freeze(submeshes),
-        materialSlotNames: Object.freeze(['Default']),
-        aabb,
-      }),
-    );
+    return readBuiltMesh(this.wasm, this.handle, 'mesh', outputMode);
   }
 
   clone(): KernelResult<RustEditMesh> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
+    if (this.isDisposed) return this.disposedError();
     const h = this.wasm.mk_mesh_clone(this.handle);
     this.trackBuffer();
-    if (h === 0n) return err(readLastError(this.wasm));
+    if (h === 0n) return err(readKernelError(this.wasm));
     return ok(new RustEditMesh(this.wasm, h));
   }
 
+  private checkOperand(other: RustEditMesh, name: string): KernelResult<never> | undefined {
+    if (other.isDisposed)
+      return err(new KernelError('kernel-invalid-handle', name, `${name} EditMesh is disposed`));
+    if (other.wasm !== this.wasm)
+      return err(
+        new KernelError('kernel-invalid-handle', name, 'meshes belong to different WASM instances'),
+      );
+    return undefined;
+  }
+
   assignFrom(source: RustEditMesh): KernelResult<void> {
-    const alive = this.checkAlive();
-    if (!alive.ok) return alive;
-    if (source.isDisposed) {
-      return err(new KernelError('kernel-invalid-handle', 'source', 'source EditMesh is disposed'));
-    }
+    if (this.isDisposed) return this.disposedError();
+    const invalid = this.checkOperand(source, 'source');
+    if (invalid) return invalid;
     const status = this.wasm.mk_mesh_assign(this.handle, source.handle);
     this.trackBuffer();
     this.memoryGeneration++;
-    return status === 0 ? ok(undefined) : err(readLastError(this.wasm));
+    return status === 0 ? ok(undefined) : err(readKernelError(this.wasm));
   }
 
   dispose(): void {
     if (this.isDisposedState) return;
     this.isDisposedState = true;
-    meshLeakRegistry?.unregister(this.unregisterToken);
+    meshLeakRegistry?.unregister(this);
     this.wasm.mk_mesh_dispose(this.handle);
     this.handle = 0n;
   }
@@ -1408,7 +1193,7 @@ export function createRustEditMesh(): KernelResult<RustEditMesh> {
     );
   }
   const handle = wasm.mk_mesh_create();
-  if (handle === 0n) return err(readLastError(wasm));
+  if (handle === 0n) return err(readKernelError(wasm));
   return ok(new RustEditMesh(wasm, handle));
 }
 

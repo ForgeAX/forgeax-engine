@@ -9,19 +9,10 @@ import { ok, type Result } from '@forgeax/engine-types';
 import { createWechatClock } from './clock.js';
 import type { WechatCanvas, WechatHost } from './native.js';
 
-export {
-  createWechatAudioBackend,
-  type WechatAudioOptions,
-  type WechatAudioSource,
-} from './audio.js';
+export * from './audio.js';
 export { createWechatTextReader, type WechatTextSource } from './files.js';
 export type { WechatCanvas, WechatHost, WechatWindowInfo } from './native.js';
-export {
-  createWechatSocketConnector,
-  type WechatSocketOptions,
-  type WechatSocketSource,
-  type WechatSocketTask,
-} from './network.js';
+export * from './network.js';
 
 export interface WechatPlatform extends Platform {
   readonly canvas: WechatCanvas;
@@ -180,14 +171,6 @@ export type {
 export { createWechatInputBackend } from './input.js';
 export type { WechatKeyboardEvent, WechatKeyboardSource } from './keyboard.js';
 export { createWechatPackageFetcher, type WechatPackageSource } from './package-fetch.js';
-export {
-  createWechatRemotePackageFetcher,
-  type WechatDownloadSource,
-  type WechatRemotePackageOptions,
-} from './remote-fetch.js';
-export {
-  createWechatFileStore,
-  createWechatRecordStore,
-  type WechatStorageSource,
-} from './storage.js';
+export * from './remote-fetch.js';
+export * from './storage.js';
 export { createWechatWasmHost, createWechatWgpuHost, type WechatWasmSource } from './wasm.js';

@@ -557,17 +557,12 @@ export class RhiWgpuDevice {
     /**
      * @param {any} desc_js
      * @param {RhiWgpuShaderModule} module
-     * @param {RhiWgpuPipelineLayout | null} [layout]
+     * @param {any | null} [layout]
      * @returns {RhiWgpuComputePipeline}
      */
     createComputePipeline(desc_js, module, layout) {
         _assertClass(module, RhiWgpuShaderModule);
-        let ptr0 = 0;
-        if (!isLikeNone(layout)) {
-            _assertClass(layout, RhiWgpuPipelineLayout);
-            ptr0 = layout.__destroy_into_raw();
-        }
-        const ret = wasm.rhiwgpudevice_createComputePipeline(this.__wbg_ptr, desc_js, module.__wbg_ptr, ptr0);
+        const ret = wasm.rhiwgpudevice_createComputePipeline(this.__wbg_ptr, desc_js, module.__wbg_ptr, isLikeNone(layout) ? 0 : addToExternrefTable0(layout));
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -2258,6 +2253,78 @@ export function start() {
 }
 
 /**
+ * A WebGL program's two stages -> one validated WGSL module, as JSON.
+ *
+ * The stages are linked as a WebGL program links them: uniforms are shared by
+ * name in one block, and the fragment stage reads the vertex stage's outputs
+ * by name. Failures throw as `translate_glsl_stage` does; a parse position
+ * refers to the stage that failed.
+ * @param {string} vertex
+ * @param {string} fragment
+ * @param {string} options_json
+ * @returns {string}
+ */
+export function translate_glsl_program(vertex, fragment, options_json) {
+    let deferred5_0;
+    let deferred5_1;
+    try {
+        const ptr0 = passStringToWasm0(vertex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(fragment, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ret = wasm.translate_glsl_program(ptr0, len0, ptr1, len1, ptr2, len2);
+        var ptr4 = ret[0];
+        var len4 = ret[1];
+        if (ret[3]) {
+            ptr4 = 0; len4 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred5_0 = ptr4;
+        deferred5_1 = len4;
+        return getStringFromWasm0(ptr4, len4);
+    } finally {
+        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+    }
+}
+
+/**
+ * One GLSL stage -> validated WGSL and its interface, as JSON.
+ *
+ * Vulkan GLSL must declare explicit locations and bindings. With `webgl` the
+ * frontend resolves a WebGL program's loose interface itself: bare uniforms,
+ * combined samplers, unlocated varyings and `gl_FragColor`. A parse failure
+ * throws the `parse` payload shape for the first diagnostic with every
+ * diagnostic in `summary`; a validation failure throws the validator's prose.
+ * @param {string} source
+ * @param {string} options_json
+ * @returns {string}
+ */
+export function translate_glsl_stage(source, options_json) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        const ptr0 = passStringToWasm0(source, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.translate_glsl_stage(ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
  * `naga::Module` -> `ModuleInfo`. On failure throws a `JsError` whose message is the
  * validator's prose diagnostic (no source position is attached).
  * @param {ParsedModule} parsed
@@ -3670,18 +3737,18 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1933, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1939, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h9a8e4b1067196a8b);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("Event")], shim_idx: 9, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h09995749915d5b17);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("Event")], shim_idx: 11, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h97ed1a418acbcee5);
             return ret;
         },
         __wbindgen_generic_0000000000000003: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 11, ret: RustStruct { name: "RhiWgpuCompletionRequest", unique_crate_identifier: "wgpu-wasm-be790ca1f18a4bd9" }, inner_ret: Some(RustStruct { name: "RhiWgpuCompletionRequest", unique_crate_identifier: "wgpu-wasm-be790ca1f18a4bd9" }) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__hc3cc56db47cb764c);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 13, ret: RustStruct { name: "RhiWgpuCompletionRequest", unique_crate_identifier: "wgpu-wasm-be790ca1f18a4bd9" }, inner_ret: Some(RustStruct { name: "RhiWgpuCompletionRequest", unique_crate_identifier: "wgpu-wasm-be790ca1f18a4bd9" }) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__heb711a0de9369028);
             return ret;
         },
         __wbindgen_generic_0000000000000004: function(arg0) {
@@ -3750,13 +3817,13 @@ function __wbg_get_imports() {
     };
 }
 
-function wasm_bindgen__convert__closures_____invoke__hc3cc56db47cb764c(arg0, arg1) {
-    const ret = wasm.wasm_bindgen__convert__closures_____invoke__hc3cc56db47cb764c(arg0, arg1);
+function wasm_bindgen__convert__closures_____invoke__heb711a0de9369028(arg0, arg1) {
+    const ret = wasm.wasm_bindgen__convert__closures_____invoke__heb711a0de9369028(arg0, arg1);
     return RhiWgpuCompletionRequest.__wrap(ret);
 }
 
-function wasm_bindgen__convert__closures_____invoke__h09995749915d5b17(arg0, arg1, arg2) {
-    wasm.wasm_bindgen__convert__closures_____invoke__h09995749915d5b17(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h97ed1a418acbcee5(arg0, arg1, arg2) {
+    wasm.wasm_bindgen__convert__closures_____invoke__h97ed1a418acbcee5(arg0, arg1, arg2);
 }
 
 function wasm_bindgen__convert__closures_____invoke__h9a8e4b1067196a8b(arg0, arg1, arg2) {

@@ -7,7 +7,7 @@
 
 use crate::arena::FrameBumpArena;
 use crate::cull::CullRecord;
-use crate::draw_list::{emit_draw_renderers, DrawListStats, DrawRenderersArgs};
+use crate::draw_list::{emit_draw_renderers, DrawItem, DrawListStats, DrawRenderersArgs};
 use crate::pso::PsoTable;
 use crate::scene::RetainedRenderScene;
 
@@ -214,7 +214,7 @@ fn resolve_tex_handle(temps: &[TempTexEntry], handle: u32) -> Result<u32, PlanEr
 
 /// Compiles & lowers `input_cmds` into `out_phys_cmds` with zero per-draw heap allocations.
 #[allow(clippy::too_many_arguments)]
-pub fn plan_and_lower_frame(
+pub(crate) fn plan_and_lower_frame(
     frame_id: u64,
     surface_width: u32,
     surface_height: u32,
@@ -224,6 +224,7 @@ pub fn plan_and_lower_frame(
     pso_table: &mut PsoTable,
     pool: &mut TransientTexturePool,
     arena: &mut FrameBumpArena,
+    draw_items_scratch: &mut Vec<DrawItem>,
     out_phys_cmds: &mut Vec<u32>,
     out_submitted_bitmap: &mut Vec<u32>,
     out_instance_rows: &mut Vec<u32>,
@@ -560,6 +561,7 @@ pub fn plan_and_lower_frame(
                     &args,
                     pso_table,
                     arena,
+                    draw_items_scratch,
                     out_phys_cmds,
                     out_submitted_bitmap,
                     out_instance_rows,

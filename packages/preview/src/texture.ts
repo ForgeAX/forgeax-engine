@@ -2,19 +2,16 @@ import {
   defineTool,
   type SnapshotRef,
   type ToolContribution,
-  type ToolPreviewContract,
   type ToolSchema,
   type ToolSubjectRef,
 } from '@forgeax/engine-tool-runtime';
-import { nativePreviewPlugin, subjectDescriptor } from './domains/subject.js';
+import { nativePreviewPlugin, nativePreviewTool } from './domains/subject.js';
 import { executeTexturePreview } from './domains/texture.js';
-import { previewHostCapability } from './host/preview-host.js';
 import {
   domainFailure,
-  type PreviewDomainResult,
+  enginePreviewDescriptor,
   type PreviewDomainRunner,
   previewRuntimeUnavailable,
-  REQUIRED_PREVIEW_EVIDENCE,
   validateDomainValue,
 } from './host.js';
 import { isNonemptyString, isSafeInteger, parsePreviewRequest } from './request-schema.js';
@@ -100,36 +97,17 @@ const texturePreviewArgsSchema: ToolSchema<TexturePreviewRequest> = {
     '{"type":"object","required":["subject","snapshot","binding"],"properties":{"subject":{"type":"object","required":["kind","guid"],"properties":{"kind":{"const":"TextureAsset"},"guid":{"type":"string"}}},"snapshot":{"type":"object","required":["revision","digest"]},"binding":{"type":"object","required":["guid","width","height","format","colorSpace","alpha","mipLevels","channels"]}}}',
 };
 
-const texturePreviewResultSchema: ToolSchema<unknown> = {
-  parse: (value) => ({ ok: true, value }),
-  describe: '{"type":"object","required":["subject","snapshot","report","artifacts"]}',
-};
-
-export const texturePreviewDescriptor = {
-  id: 'asset.texture.preview',
-  title: 'Preview texture asset',
-  summary: 'Presents one texture on an aspect-correct quad with alpha checker evidence.',
-  realm: 'engine' as const,
-  argsSchema: texturePreviewArgsSchema,
-  resultSchema: texturePreviewResultSchema,
-  evidence: REQUIRED_PREVIEW_EVIDENCE,
-  preview: {
-    realm: 'engine' as const,
-    subject: { kind: 'TextureAsset', guid: '<request>' },
-    snapshot: { revision: 0, digest: '<request>' },
-    requiredEvidence: REQUIRED_PREVIEW_EVIDENCE,
-  } satisfies ToolPreviewContract,
-};
-
-function defaultTextureRunner(
-  request: TexturePreviewRequest,
-): Promise<PreviewDomainResult<TexturePreviewReport>> {
-  return Promise.resolve(previewRuntimeUnavailable(request.subject, request.snapshot, 'texture'));
-}
+export const texturePreviewDescriptor = enginePreviewDescriptor(
+  'texture',
+  'Preview texture asset',
+  'TextureAsset',
+  'Presents one texture on an aspect-correct quad with alpha checker evidence.',
+  texturePreviewArgsSchema,
+);
 
 export function createTexturePreviewContribution(
   runner: PreviewDomainRunner<TexturePreviewRequest, TexturePreviewReport> = async (request) =>
-    defaultTextureRunner(request),
+    previewRuntimeUnavailable(request.subject, request.snapshot, 'texture'),
 ): ToolContribution<TexturePreviewRequest, unknown> {
   return defineTool(texturePreviewDescriptor, async (request, context) => {
     const result = await runner(request, context);
@@ -165,23 +143,10 @@ export function createTexturePreviewContribution(
         },
       );
     }
-    const validated = validateDomainValue(result.value, request);
-    if (!validated.ok) return validated;
-    return { ok: true, value: validated.value };
+    return validateDomainValue(result.value, request);
   });
 }
 
-export const texturePreview = defineTool(subjectDescriptor('texture'), (args, context) => {
-  const host = context.require(previewHostCapability);
-  if (!host.ok) return host;
-  return host.value.withSession(async (mechanisms) =>
-    executeTexturePreview(args, {
-      ...(mechanisms.subject === undefined ? {} : { subject: mechanisms.subject }),
-      ...(mechanisms.renderer === undefined ? {} : { renderer: mechanisms.renderer }),
-      runId: mechanisms.runId,
-      ...(mechanisms.artifacts === undefined ? {} : { artifacts: mechanisms.artifacts }),
-    }),
-  );
-});
+export const texturePreview = nativePreviewTool('texture', executeTexturePreview);
 export const texturePreviewPlugin = nativePreviewPlugin('texture', texturePreview);
 export default texturePreviewPlugin;

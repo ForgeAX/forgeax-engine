@@ -1,5 +1,7 @@
 import type { Asset, AssetGuid, Result, TaskContext } from '@forgeax/engine-types';
 import { err, isValidAssetGuidString, ok } from '@forgeax/engine-types';
+import { authoringError, authoringFailure } from './errors.js';
+import type { AssetVerificationReport } from './evidence/verification-report.js';
 import {
   AssetGuid as AssetGuidCodec,
   isValidPackSourceKey,
@@ -127,22 +129,6 @@ export type PackAuthoringErrorCode =
   | 'pack-source-mutation-unsupported'
   | 'pack-source-write-failed';
 
-function authoringError(
-  code: PackAuthoringErrorCode,
-  expected: string,
-  hint: string,
-  detail: Readonly<Record<string, unknown>> = {},
-  actual?: string,
-): PackAuthoringError {
-  return {
-    code,
-    expected,
-    hint,
-    ...(actual === undefined ? {} : { actual }),
-    detail,
-  };
-}
-
 function failure<T = never>(error: PackAuthoringError): Result<T, PackAuthoringError> {
   return err(error);
 }
@@ -156,36 +142,30 @@ function validateSceneComponents(
 ): Result<readonly ScriptablePackSceneComponentInput[] | undefined, PackAuthoringError> {
   if (value === undefined) return ok(undefined);
   if (!Array.isArray(value)) {
-    return failure(
-      parameterFailure(
-        '$.sceneComponents',
-        'an array of component schema records',
-        value,
-        'sceneComponents is not an array',
-      ),
+    return invalidParameter(
+      '$.sceneComponents',
+      'an array of component schema records',
+      value,
+      'sceneComponents is not an array',
     );
   }
   const components: ScriptablePackSceneComponentInput[] = [];
   const names = new Set<string>();
   for (const [componentIndex, candidate] of value.entries()) {
     if (!isRecord(candidate) || typeof candidate.name !== 'string' || !isRecord(candidate.fields)) {
-      return failure(
-        parameterFailure(
-          `$.sceneComponents[${componentIndex}]`,
-          'a component record with name and fields',
-          candidate,
-          'scene component schema is malformed',
-        ),
+      return invalidParameter(
+        `$.sceneComponents[${componentIndex}]`,
+        'a component record with name and fields',
+        candidate,
+        'scene component schema is malformed',
       );
     }
     if (candidate.name.length === 0 || names.has(candidate.name)) {
-      return failure(
-        parameterFailure(
-          `$.sceneComponents[${componentIndex}].name`,
-          'a non-empty unique component name',
-          candidate.name,
-          'scene component names must be unique',
-        ),
+      return invalidParameter(
+        `$.sceneComponents[${componentIndex}].name`,
+        'a non-empty unique component name',
+        candidate.name,
+        'scene component names must be unique',
       );
     }
     names.add(candidate.name);
@@ -196,13 +176,11 @@ function validateSceneComponents(
         (typeof field !== 'string' &&
           (!isRecord(field) || typeof field.type !== 'string' || field.type.length === 0))
       ) {
-        return failure(
-          parameterFailure(
-            `$.sceneComponents[${componentIndex}].fields.${fieldName}`,
-            'a field type string or { type: string }',
-            field,
-            'scene component field schema is malformed',
-          ),
+        return invalidParameter(
+          `$.sceneComponents[${componentIndex}].fields.${fieldName}`,
+          'a field type string or { type: string }',
+          field,
+          'scene component field schema is malformed',
         );
       }
       fields[fieldName] = field as string | { readonly type: string };
@@ -241,6 +219,10 @@ function parameterFailure(
     'repair the parameter declaration or the instance values, then inspect and rebuild',
     { propertyPath, reason, actual: typeof actual === 'string' ? actual : JSON.stringify(actual) },
   );
+}
+
+function invalidParameter(propertyPath: string, expected: string, actual: unknown, reason: string) {
+  return err(parameterFailure(propertyPath, expected, actual, reason));
 }
 
 function numericType(type: PackParameterType): boolean {
@@ -409,13 +391,11 @@ export function normalizeParameterValue(
   if (parameter.type === 'asset-guid' && typeof value === 'string') {
     const parsed = AssetGuidCodec.parse(value);
     if (!parsed.ok) {
-      return failure(
-        parameterFailure(
-          propertyPath,
-          'a valid AssetGuid UUID string',
-          value,
-          'asset GUID parser rejected the value',
-        ),
+      return invalidParameter(
+        propertyPath,
+        'a valid AssetGuid UUID string',
+        value,
+        'asset GUID parser rejected the value',
       );
     }
     return ok(parsed.value);
@@ -428,13 +408,11 @@ export function validateParameterDefinitions(
   propertyPath = '$.parameters',
 ): Result<readonly PackParameterDefinition[], PackAuthoringError> {
   if (!Array.isArray(parameters) || parameters.length === 0) {
-    return failure(
-      parameterFailure(
-        propertyPath,
-        'a non-empty parameter descriptor array',
-        parameters,
-        'parameters must be explicit and non-empty',
-      ),
+    return invalidParameter(
+      propertyPath,
+      'a non-empty parameter descriptor array',
+      parameters,
+      'parameters must be explicit and non-empty',
     );
   }
   const names = new Set<string>();
@@ -442,33 +420,27 @@ export function validateParameterDefinitions(
   for (const [index, candidate] of parameters.entries()) {
     const path = `${propertyPath}[${index}]`;
     if (!isRecord(candidate))
-      return failure(
-        parameterFailure(
-          path,
-          'a parameter descriptor object',
-          candidate,
-          'descriptor is not an object',
-        ),
+      return invalidParameter(
+        path,
+        'a parameter descriptor object',
+        candidate,
+        'descriptor is not an object',
       );
     const name = candidate.name;
     if (typeof name !== 'string' || !/^[A-Za-z][A-Za-z0-9_.-]*$/.test(name)) {
-      return failure(
-        parameterFailure(
-          `${path}.name`,
-          'a unique identifier-like parameter name',
-          name,
-          'parameter name is invalid',
-        ),
+      return invalidParameter(
+        `${path}.name`,
+        'a unique identifier-like parameter name',
+        name,
+        'parameter name is invalid',
       );
     }
     if (names.has(name))
-      return failure(
-        parameterFailure(
-          `${path}.name`,
-          'a unique parameter name',
-          name,
-          'parameter name is duplicated',
-        ),
+      return invalidParameter(
+        `${path}.name`,
+        'a unique parameter name',
+        name,
+        'parameter name is duplicated',
       );
     names.add(name);
     const unknown = Object.keys(candidate).find(
@@ -476,24 +448,20 @@ export function validateParameterDefinitions(
         !['name', 'type', 'default', 'minimum', 'maximum', 'values', 'kind', 'apply'].includes(key),
     );
     if (unknown !== undefined) {
-      return failure(
-        parameterFailure(
-          `${path}.${unknown}`,
-          'only name, type, default, minimum, maximum, values, kind, and apply fields',
-          candidate[unknown],
-          'parameter descriptors are a closed authoring schema',
-        ),
+      return invalidParameter(
+        `${path}.${unknown}`,
+        'only name, type, default, minimum, maximum, values, kind, and apply fields',
+        candidate[unknown],
+        'parameter descriptors are a closed authoring schema',
       );
     }
     const type = candidate.type;
     if (typeof type !== 'string' || !(PACK_PARAMETER_TYPES as readonly string[]).includes(type)) {
-      return failure(
-        parameterFailure(
-          `${path}.type`,
-          PACK_PARAMETER_TYPES.join(' | '),
-          type,
-          'parameter type is not supported',
-        ),
+      return invalidParameter(
+        `${path}.type`,
+        PACK_PARAMETER_TYPES.join(' | '),
+        type,
+        'parameter type is not supported',
       );
     }
     const typed = {
@@ -518,13 +486,11 @@ export function validateParameterDefinitions(
             ['__proto__', 'prototype', 'constructor'].includes(part),
         )
       ) {
-        return failure(
-          parameterFailure(
-            `${path}.apply`,
-            'build or a safe { asset, path } binding',
-            apply,
-            'invalid live parameter binding',
-          ),
+        return invalidParameter(
+          `${path}.apply`,
+          'build or a safe { asset, path } binding',
+          apply,
+          'invalid live parameter binding',
         );
       }
       const bindingPath = apply.path;
@@ -533,13 +499,11 @@ export function validateParameterDefinitions(
         if (target === undefined || target === 'build' || target.asset !== apply.asset) continue;
         const length = Math.min(target.path.length, apply.path.length);
         if (target.path.slice(0, length).every((part, index) => part === bindingPath[index])) {
-          return failure(
-            parameterFailure(
-              `${path}.apply`,
-              'disjoint live parameter paths',
-              apply,
-              `binding overlaps parameter ${previous.name}`,
-            ),
+          return invalidParameter(
+            `${path}.apply`,
+            'disjoint live parameter paths',
+            apply,
+            `binding overlaps parameter ${previous.name}`,
           );
         }
       }
@@ -552,59 +516,49 @@ export function validateParameterDefinitions(
         typed.values.some((item) => typeof item !== 'string') ||
         new Set(typed.values).size !== typed.values.length
       ) {
-        return failure(
-          parameterFailure(
-            `${path}.values`,
-            'unique non-empty strings for enum',
-            typed.values,
-            'enum values are malformed',
-          ),
+        return invalidParameter(
+          `${path}.values`,
+          'unique non-empty strings for enum',
+          typed.values,
+          'enum values are malformed',
         );
       }
     } else if (typed.type === 'enum') {
-      return failure(
-        parameterFailure(
-          `${path}.values`,
-          'a non-empty enum choices array',
-          typed.values,
-          'enum has no choices',
-        ),
+      return invalidParameter(
+        `${path}.values`,
+        'a non-empty enum choices array',
+        typed.values,
+        'enum has no choices',
       );
     }
     if (
       typed.kind !== undefined &&
       (typed.type !== 'asset-guid' || typeof typed.kind !== 'string')
     ) {
-      return failure(
-        parameterFailure(
-          `${path}.kind`,
-          'a kind constraint only on asset-guid parameters',
-          typed.kind,
-          'kind is misplaced',
-        ),
+      return invalidParameter(
+        `${path}.kind`,
+        'a kind constraint only on asset-guid parameters',
+        typed.kind,
+        'kind is misplaced',
       );
     }
     for (const field of ['minimum', 'maximum'] as const) {
       const bound = typed[field];
       if (bound !== undefined && (typeof bound !== 'number' || !Number.isFinite(bound))) {
-        return failure(
-          parameterFailure(
-            `${path}.${field}`,
-            'a finite numeric bound',
-            bound,
-            'numeric bound is invalid',
-          ),
+        return invalidParameter(
+          `${path}.${field}`,
+          'a finite numeric bound',
+          bound,
+          'numeric bound is invalid',
         );
       }
     }
     if (!numericType(typed.type) && (typed.minimum !== undefined || typed.maximum !== undefined)) {
-      return failure(
-        parameterFailure(
-          path,
-          'minimum/maximum only on numeric parameters',
-          typed,
-          'numeric bounds are not meaningful for this parameter type',
-        ),
+      return invalidParameter(
+        path,
+        'minimum/maximum only on numeric parameters',
+        typed,
+        'numeric bounds are not meaningful for this parameter type',
       );
     }
     if (
@@ -612,9 +566,7 @@ export function validateParameterDefinitions(
       typed.maximum !== undefined &&
       typed.minimum > typed.maximum
     ) {
-      return failure(
-        parameterFailure(path, 'minimum <= maximum', typed, 'numeric bounds are reversed'),
-      );
+      return invalidParameter(path, 'minimum <= maximum', typed, 'numeric bounds are reversed');
     }
     const defaultResult = normalizeParameterValue(typed, typed.default, `${path}.default`);
     if (!defaultResult.ok) return defaultResult;
@@ -878,13 +830,11 @@ function validateRuntimePackOutputs(
         !isScriptablePackAssetKind(kind),
     )
   ) {
-    return failure(
-      parameterFailure(
-        '$.runtime.outputs',
-        'a non-empty sourceKey-to-ordinary-asset-kind table',
-        candidate,
-        'declare every asset produced by the runtime entry',
-      ),
+    return invalidParameter(
+      '$.runtime.outputs',
+      'a non-empty sourceKey-to-ordinary-asset-kind table',
+      candidate,
+      'declare every asset produced by the runtime entry',
     );
   }
   return ok(Object.freeze({ ...candidate }) as ScriptablePackRuntimeOutputs);
@@ -907,13 +857,11 @@ function validatePackRuntime(
     ) ||
     new Set(candidate.dependencies).size !== candidate.dependencies.length
   ) {
-    return failure(
-      parameterFailure(
-        '$.runtime',
-        'runtime generation metadata with unique canonical asset UUID dependencies',
-        candidate,
-        'declare a complete read closure',
-      ),
+    return invalidParameter(
+      '$.runtime',
+      'runtime generation metadata with unique canonical asset UUID dependencies',
+      candidate,
+      'declare a complete read closure',
     );
   }
   const dependencies = Object.freeze([...candidate.dependencies]);
@@ -932,13 +880,11 @@ function validatePackRuntime(
     !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(candidate.export) ||
     candidate.export === 'default'
   ) {
-    return failure(
-      parameterFailure(
-        '$.runtime.export',
-        'a named generator export in the Pack source module',
-        candidate.export,
-        'declare the exported runtime generator, alongside the default Pack definition',
-      ),
+    return invalidParameter(
+      '$.runtime.export',
+      'a named generator export in the Pack source module',
+      candidate.export,
+      'declare the exported runtime generator, alongside the default Pack definition',
     );
   }
   return ok(
@@ -960,59 +906,50 @@ export function validatePackDefinition(
   PackAuthoringError
 > {
   if (!isRecord(value))
-    return failure(
-      parameterFailure('$', 'a Pack definition object', value, 'definition is not an object'),
-    );
+    return invalidParameter('$', 'a Pack definition object', value, 'definition is not an object');
   const unknown = Object.keys(value).find((key) => !isScriptablePackField(key));
   if (unknown !== undefined) {
-    return failure(
-      parameterFailure(
-        `$.${unknown}`,
-        'only schemaVersion, packageId, name, plugins, parameters, sceneComponents, runtime, and build fields',
-        value[unknown],
-        'legacy static output declarations and external asset tables are not part of v2 authoring',
-      ),
+    return invalidParameter(
+      `$.${unknown}`,
+      'only schemaVersion, packageId, name, plugins, parameters, sceneComponents, runtime, and build fields',
+      value[unknown],
+      'legacy static output declarations and external asset tables are not part of v2 authoring',
     );
   }
   if (value.schemaVersion !== '2.0.0') {
-    return failure(
-      parameterFailure(
-        '$.schemaVersion',
-        "the literal '2.0.0'",
-        value.schemaVersion,
-        'authoring source schema is unsupported',
-      ),
+    return invalidParameter(
+      '$.schemaVersion',
+      "the literal '2.0.0'",
+      value.schemaVersion,
+      'authoring source schema is unsupported',
     );
   }
   if (!isPackageId(value.packageId)) {
-    return failure(
-      authoringError(
-        'pack-package-id-invalid',
-        'a 16-byte PackageId',
-        'use definePackageId() for the stable source identity',
-        { sourcePath, propertyPath: '$.packageId' },
-        typeof value.packageId === 'string' ? value.packageId : undefined,
-      ),
+    return authoringFailure(
+      'pack-package-id-invalid',
+      'a 16-byte PackageId',
+      'use definePackageId() for the stable source identity',
+      { sourcePath, propertyPath: '$.packageId' },
+      typeof value.packageId === 'string' ? value.packageId : undefined,
     );
   }
   if (value.name !== undefined && typeof value.name !== 'string') {
-    return failure(
-      parameterFailure('$.name', 'a string when present', value.name, 'display name is malformed'),
+    return invalidParameter(
+      '$.name',
+      'a string when present',
+      value.name,
+      'display name is malformed',
     );
   }
   if (value.plugins !== undefined && value.plugins !== true)
-    return failure(
-      parameterFailure(
-        '$.plugins',
-        'the literal true when a Pack produces plugins',
-        value.plugins,
-        'plugin production is an explicit capability',
-      ),
+    return invalidParameter(
+      '$.plugins',
+      'the literal true when a Pack produces plugins',
+      value.plugins,
+      'plugin production is an explicit capability',
     );
   if (typeof value.build !== 'function') {
-    return failure(
-      parameterFailure('$.build', 'a build function', value.build, 'build is not callable'),
-    );
+    return invalidParameter('$.build', 'a build function', value.build, 'build is not callable');
   }
   const sceneComponents = validateSceneComponents(value.sceneComponents);
   if (!sceneComponents.ok) return sceneComponents;
@@ -1055,33 +992,36 @@ export function resolvePackParameterValues(
   overrides: unknown = {},
   inheritedValues?: Readonly<Record<string, PackParameterValue>>,
 ): Result<PackParameterValues<NonEmptyParameters>, PackAuthoringError> {
+  return resolveParameterValues(definition.parameters, overrides, inheritedValues);
+}
+
+function resolveParameterValues(
+  parameters: readonly PackParameterDefinition[],
+  overrides: unknown,
+  inheritedValues?: Readonly<Record<string, PackParameterValue>>,
+  names?: ReadonlySet<string>,
+): Result<PackParameterValues<NonEmptyParameters>, PackAuthoringError> {
   if (!isRecord(overrides)) {
-    return failure(
-      parameterFailure(
-        '$.values',
-        'an object of sparse parameter overrides',
-        overrides,
-        'values is not an object',
-      ),
+    return invalidParameter(
+      '$.values',
+      'an object of sparse parameter overrides',
+      overrides,
+      'values is not an object',
     );
   }
-  const descriptors = new Map(
-    definition.parameters.map((parameter) => [parameter.name, parameter]),
-  );
+  const descriptors = names ?? new Set(parameters.map((parameter) => parameter.name));
   for (const name of Object.keys(overrides)) {
     if (!descriptors.has(name)) {
-      return failure(
-        parameterFailure(
-          `$.values.${name}`,
-          'a declared parameter name',
-          name,
-          'instance contains an unknown parameter',
-        ),
+      return invalidParameter(
+        `$.values.${name}`,
+        'a declared parameter name',
+        name,
+        'instance contains an unknown parameter',
       );
     }
   }
   const values: Record<string, PackParameterValue> = {};
-  for (const parameter of definition.parameters) {
+  for (const parameter of parameters) {
     const raw = Object.hasOwn(overrides, parameter.name)
       ? overrides[parameter.name]
       : (inheritedValues?.[parameter.name] ?? parameter.default);
@@ -1139,17 +1079,15 @@ function jsonError(
   actual: unknown,
   reason: string,
 ): Result<never, PackAuthoringError> {
-  return failure(
-    authoringError(
-      'pack-parameter-invalid',
-      expected,
-      'repair the v3 pack.json authoring data, then rerun scan or rebuild',
-      {
-        propertyPath,
-        reason,
-        actual: typeof actual === 'string' ? actual : JSON.stringify(actual),
-      },
-    ),
+  return authoringFailure(
+    'pack-parameter-invalid',
+    expected,
+    'repair the v3 pack.json authoring data, then rerun scan or rebuild',
+    {
+      propertyPath,
+      reason,
+      actual: typeof actual === 'string' ? actual : JSON.stringify(actual),
+    },
   );
 }
 
@@ -1158,25 +1096,21 @@ function parsePackageId(
   propertyPath: string,
 ): Result<PackageId, PackAuthoringError> {
   if (typeof value !== 'string') {
-    return failure(
-      authoringError(
-        'pack-package-id-invalid',
-        'a UUID string',
-        'repair packageId in the authoring file',
-        { propertyPath, value },
-      ),
+    return authoringFailure(
+      'pack-package-id-invalid',
+      'a UUID string',
+      'repair packageId in the authoring file',
+      { propertyPath, value },
     );
   }
   const parsed = PackageId.parse(value);
   if (!parsed.ok) {
-    return failure(
-      authoringError(
-        'pack-package-id-invalid',
-        'a 36-character RFC 4122 UUID',
-        'repair packageId or use the authoring gateway to mint one',
-        { propertyPath, value },
-        value,
-      ),
+    return authoringFailure(
+      'pack-package-id-invalid',
+      'a 36-character RFC 4122 UUID',
+      'repair packageId or use the authoring gateway to mint one',
+      { propertyPath, value },
+      value,
     );
   }
   return ok(parsed.value);
@@ -1418,126 +1352,87 @@ export type PackParameterSubjectReader = (
   | undefined
   | Promise<PackParameterInheritanceSubject | undefined>;
 
-function subjectId(subject: PackParameterInheritanceSubject): string {
-  return PackageId.format(subject.packageId).toLowerCase();
-}
-
 /** Resolve one finite parent chain. Every instance keeps its own packageId. */
 export async function resolvePackParameterInheritance(
   subject: PackParameterInheritanceSubject,
   readParent: PackParameterSubjectReader,
 ): Promise<Result<ResolvedPackParameterInheritance, PackAuthoringError>> {
   const visited = new Set<string>();
-
-  async function visit(
-    current: PackParameterInheritanceSubject,
-    path: readonly string[],
-  ): Promise<Result<ResolvedPackParameterInheritance, PackAuthoringError>> {
-    const currentId = subjectId(current);
-    if (visited.has(currentId) || path.includes(currentId)) {
-      return failure(
-        authoringError(
-          'pack-parent-cycle',
-          'a finite acyclic Pack parent chain',
-          'inspect parentChain and repair the first repeated packageId',
-          { packageId: currentId, parentChain: [...path, currentId] },
-        ),
+  const instances: PackParameterInstanceSubject[] = [];
+  let current = subject;
+  let currentId = PackageId.format(current.packageId);
+  for (;;) {
+    if (visited.has(currentId)) {
+      return authoringFailure(
+        'pack-parent-cycle',
+        'a finite acyclic Pack parent chain',
+        'inspect parentChain and repair the first repeated packageId',
+        { packageId: currentId, parentChain: [...visited, currentId] },
       );
     }
     visited.add(currentId);
-    const nextPath = [...path, currentId];
     if (current.format === 'direct') {
-      return failure(
-        authoringError(
-          'pack-parent-has-no-parameters',
-          'a ScriptablePack source with parameters as the parent',
-          'direct packs cannot be instance parents; point the instance at a ScriptablePack source with parameters',
-          { packageId: currentId },
-        ),
+      return authoringFailure(
+        'pack-parent-has-no-parameters',
+        'a ScriptablePack source with parameters as the parent',
+        'direct packs cannot be instance parents; point the instance at a ScriptablePack source with parameters',
+        { packageId: currentId },
       );
     }
-    if (current.format === 'source') {
-      const descriptors = validateParameterDefinitions(current.parameters, '$.parameters');
-      if (!descriptors.ok) return descriptors;
-      if (descriptors.value.length === 0) {
-        return failure(
-          authoringError(
-            'pack-parent-has-no-parameters',
-            'the parent source to declare a non-empty parameter list',
-            'use clone for an independent zero-parameter Pack instead of creating an empty instance',
-            { packageId: currentId },
-          ),
-        );
-      }
-      const definition = {
-        schemaVersion: '2.0.0',
-        packageId: current.packageId,
-        parameters: descriptors.value as NonEmptyParameters,
-        build: () => ok({}),
-      } as ScriptablePackDefinition<NonEmptyParameters>;
-      const values = resolvePackParameterValues(definition);
-      if (!values.ok) return values;
-      return ok({
-        packageId: current.packageId,
-        rootPackageId: current.packageId,
-        values: values.value,
-        parentChain: [],
-        parameters: descriptors.value,
-      });
-    }
+    if (current.format === 'source') break;
     const parent = await readParent(current.parent);
     if (parent === undefined) {
-      return failure(
-        authoringError(
-          'pack-parent-not-found',
-          'the parent packageId to resolve in the source index',
-          'inspect the parent locator or recreate the instance from a live ScriptablePack with parameters',
-          { packageId: currentId, parent: PackageId.format(current.parent) },
-        ),
+      return authoringFailure(
+        'pack-parent-not-found',
+        'the parent packageId to resolve in the source index',
+        'inspect the parent locator or recreate the instance from a live ScriptablePack with parameters',
+        { packageId: currentId, parent: PackageId.format(current.parent) },
       );
     }
-    if (
-      PackageId.format(parent.packageId).toLowerCase() !==
-      PackageId.format(current.parent).toLowerCase()
-    ) {
-      return failure(
-        authoringError(
-          'pack-parent-not-found',
-          'the parent reader to return the requested packageId',
-          'repair the Source Index locator and retry inheritance resolution',
-          {
-            packageId: currentId,
-            requestedParent: PackageId.format(current.parent),
-            observedParent: PackageId.format(parent.packageId),
-          },
-        ),
+    const observedId = PackageId.format(parent.packageId);
+    if (parent.packageId !== current.parent && observedId !== PackageId.format(current.parent)) {
+      return authoringFailure(
+        'pack-parent-not-found',
+        'the parent reader to return the requested packageId',
+        'repair the Source Index locator and retry inheritance resolution',
+        {
+          packageId: currentId,
+          requestedParent: PackageId.format(current.parent),
+          observedParent: observedId,
+        },
       );
     }
-    const resolvedParent = await visit(parent, nextPath);
-    if (!resolvedParent.ok) return resolvedParent;
-    const descriptors = resolvedParent.value.parameters;
-    const definition = {
-      schemaVersion: '2.0.0',
-      packageId: resolvedParent.value.rootPackageId,
-      parameters: descriptors as NonEmptyParameters,
-      build: () => ok({}),
-    } as ScriptablePackDefinition<NonEmptyParameters>;
-    const values = resolvePackParameterValues(
-      definition,
-      current.values,
-      resolvedParent.value.values,
-    );
-    if (!values.ok) return values;
-    return ok({
-      packageId: current.packageId,
-      rootPackageId: resolvedParent.value.rootPackageId,
-      values: values.value,
-      parentChain: [PackageId.format(current.parent), ...resolvedParent.value.parentChain],
-      parameters: descriptors,
-    });
+    instances.push(current);
+    current = parent;
+    currentId = observedId;
   }
-
-  return visit(subject, []);
+  const descriptors = validateParameterDefinitions(current.parameters, '$.parameters');
+  if (!descriptors.ok) return descriptors;
+  if (descriptors.value.length === 0) {
+    return authoringFailure(
+      'pack-parent-has-no-parameters',
+      'the parent source to declare a non-empty parameter list',
+      'use clone for an independent zero-parameter Pack instead of creating an empty instance',
+      { packageId: currentId },
+    );
+  }
+  const parameters = descriptors.value;
+  const names = new Set(parameters.map((parameter) => parameter.name));
+  let values = resolveParameterValues(parameters, {}, undefined, names);
+  if (!values.ok) return values;
+  const parentChain = new Array<string>(instances.length);
+  for (let instance = instances.pop(); instance; instance = instances.pop()) {
+    values = resolveParameterValues(parameters, instance.values, values.value, names);
+    if (!values.ok) return values;
+    parentChain[instances.length] = PackageId.format(instance.parent);
+  }
+  return ok({
+    packageId: subject.packageId,
+    rootPackageId: current.packageId,
+    values: values.value,
+    parameters,
+    parentChain,
+  });
 }
 
 /** Operation semantics are owned here; adapters derive discovery from these facts. */
@@ -1636,7 +1531,7 @@ export interface PackAuthoringOperationResult {
   readonly draft?: PackDraftSnapshot | PackDraftUpdate | { readonly closed: string };
   readonly operation: PackAuthoringOperationId;
   readonly requestId: string;
-  readonly schemaVersion?: 'asset-verification-v1';
+  readonly schemaVersion?: AssetVerificationReport['schemaVersion'];
   readonly sourcePath?: string;
   readonly targetPath?: string;
   readonly revision?: string;
@@ -1668,30 +1563,8 @@ export interface PackAuthoringOperationResult {
     readonly assetCount: number;
   };
   /** Bounded source/output facts for read-only verification consumers. */
-  readonly scope?: {
-    readonly sourceCount: number;
-    readonly assetCount: number;
-    readonly sourcePaths: readonly string[];
-    readonly omittedSourceCount: number;
-    readonly assetLimit: number;
-    readonly truncated: boolean;
-    readonly scriptablePackSourceCount: number;
-    readonly scriptablePackSources: readonly {
-      readonly sourcePath: string;
-      readonly packageId: string;
-      readonly output: 'unproduced';
-      readonly reason: 'producer-not-run';
-    }[];
-    readonly omittedScriptablePackSourceCount: number;
-  };
-  readonly summary?: {
-    readonly assetCount: number;
-    readonly emittedAssetCount: number;
-    readonly materialCount: number;
-    readonly unproducedAssetCount: number;
-    readonly unknownAssetCount: number;
-    readonly unmaterializedScriptablePackCount: number;
-  };
+  readonly scope?: AssetVerificationReport['scope'];
+  readonly summary?: AssetVerificationReport['summary'];
 }
 
 export interface PackAuthoringGatewayPort<TResult = unknown> {
@@ -1711,13 +1584,11 @@ export function createPackAuthoringGateway<TResult = unknown>(
     execute(operation) {
       if (typeof operation.requestId !== 'string' || operation.requestId.trim().length === 0) {
         return Promise.resolve(
-          failure(
-            authoringError(
-              'pack-source-revision-conflict',
-              'a non-empty caller-minted requestId',
-              'mint a new requestId and retry',
-              { requestId: operation.requestId },
-            ),
+          authoringFailure(
+            'pack-source-revision-conflict',
+            'a non-empty caller-minted requestId',
+            'mint a new requestId and retry',
+            { requestId: operation.requestId },
           ),
         );
       }
@@ -1726,16 +1597,14 @@ export function createPackAuthoringGateway<TResult = unknown>(
         fingerprint = JSON.stringify(operation);
       } catch (cause) {
         return Promise.resolve(
-          failure(
-            authoringError(
-              'pack-parameter-invalid',
-              'a JSON-serialisable authoring operation',
-              'remove non-serialisable operation fields and retry with a new requestId',
-              {
-                requestId: operation.requestId,
-                cause: cause instanceof Error ? cause.message : String(cause),
-              },
-            ),
+          authoringFailure(
+            'pack-parameter-invalid',
+            'a JSON-serialisable authoring operation',
+            'remove non-serialisable operation fields and retry with a new requestId',
+            {
+              requestId: operation.requestId,
+              cause: cause instanceof Error ? cause.message : String(cause),
+            },
           ),
         );
       }
@@ -1743,13 +1612,11 @@ export function createPackAuthoringGateway<TResult = unknown>(
       if (previous !== undefined) {
         if (previous.fingerprint === fingerprint) return previous.result;
         return Promise.resolve(
-          failure(
-            authoringError(
-              'pack-source-revision-conflict',
-              'one immutable operation per requestId',
-              'read the original result or mint a new requestId',
-              { requestId: operation.requestId },
-            ),
+          authoringFailure(
+            'pack-source-revision-conflict',
+            'one immutable operation per requestId',
+            'read the original result or mint a new requestId',
+            { requestId: operation.requestId },
           ),
         );
       }
@@ -1757,16 +1624,14 @@ export function createPackAuthoringGateway<TResult = unknown>(
         .then(() => port.execute(operation))
         .catch(
           (cause): Result<TResult, PackAuthoringError> =>
-            failure(
-              authoringError(
-                'pack-parameter-invalid',
-                'the Pack authoring port to return a structured Result',
-                'repair the gateway port failure, then retry with a new requestId',
-                {
-                  requestId: operation.requestId,
-                  cause: cause instanceof Error ? cause.message : String(cause),
-                },
-              ),
+            authoringFailure(
+              'pack-parameter-invalid',
+              'the Pack authoring port to return a structured Result',
+              'repair the gateway port failure, then retry with a new requestId',
+              {
+                requestId: operation.requestId,
+                cause: cause instanceof Error ? cause.message : String(cause),
+              },
             ),
         );
       requests.set(operation.requestId, { fingerprint, result });

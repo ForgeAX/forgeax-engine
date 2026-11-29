@@ -1,12 +1,5 @@
 import { type Mat4Like, mat4, vec3 } from '@forgeax/engine-math';
-import {
-  ASSET_ERROR_HINTS,
-  AssetError,
-  err,
-  type MeshAsset,
-  ok,
-  type Result,
-} from '@forgeax/engine-types';
+import { AssetError, err, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
 import { meshFromInterleaved } from './box';
 
 export interface DecalGeometryOptions {
@@ -28,7 +21,6 @@ function invalid(field: string, reason: string): Result<never, AssetError> {
     new AssetError({
       code: 'asset-parse-failed',
       expected: `valid decal geometry ${field}: ${reason}`,
-      hint: ASSET_ERROR_HINTS['asset-parse-failed'],
       detail: { field, value: reason, reason },
     }),
   );

@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runnerResources, shaderCompileWorkers } from '../lib/runner-resources.mjs';
+import { hydrateRapierPayload } from './rapier-release-payload.mjs';
 import { runBrowserCommand } from './run-browser-gate-with-retry.mjs';
 import { selectDawnGroups } from './run-dawn-gate.mjs';
 import {
@@ -73,6 +74,10 @@ const sourceOnlyNodeFiles = new Set([
   'scripts/ci/__tests__/browser-tail-ownership.test.mjs',
   'scripts/ci/__tests__/browser-work.test.mjs',
   'scripts/ci/__tests__/ci-focus.test.mjs',
+  'scripts/ci/__tests__/check-pr-ci-repair.test.mjs',
+  'scripts/ci/__tests__/ci-repair-qualification.test.mjs',
+  'scripts/ci/__tests__/daily-job-deadlines.test.mjs',
+  'scripts/ci/__tests__/delete-workflow-artifacts.test.mjs',
   'scripts/ci/__tests__/core-validation.test.mjs',
   'scripts/ci/__tests__/coverage-baseline.test.mjs',
   'scripts/ci/__tests__/native-validation-scope.test.mjs',
@@ -83,6 +88,7 @@ const sourceOnlyNodeFiles = new Set([
   'scripts/ci/__tests__/run-split-vitest-browser.test.mjs',
   'scripts/ci/__tests__/run-with-runner-cpu-affinity.test.mjs',
   'scripts/ci/__tests__/sdk-shader-artifacts.test.mjs',
+  'scripts/ci/__tests__/setup-node-pnpm.test.mjs',
   'scripts/ci/__tests__/source-budget-progress.test.mjs',
   'scripts/ci/__tests__/view-diagnostic-workload.test.mjs',
   'scripts/forgeax/__tests__/sdk-candidate-native-inputs.test.mjs',
@@ -156,12 +162,14 @@ function performanceFocusPlan(selector) {
   if (selector === 'ecs-ratios' || selector === 'render-ratios')
     return {
       packagesOnly: true,
+      ...(selector === 'ecs-ratios' ? { packageTarget: '@forgeax/engine-ecs' } : {}),
       args: [
         'scripts/ci/run-with-runner-cpu-affinity.mjs',
         '--',
         process.execPath,
         vitest,
         'run',
+        '--config=config/vitest-performance.ts',
         '--maxWorkers=1',
         `--project=${selector === 'ecs-ratios' ? 'ecs-perf' : 'render-perf'}`,
         '--coverage.enabled=false',
@@ -225,12 +233,18 @@ function coverageFocusEnvironment(group, resources, maxWorkers) {
 export function focusPlan(
   kind,
   selector,
-  { frames = 60, shardIndex = 0, shardCount = 1, resources = runnerResources() } = {},
+  {
+    frames = 60,
+    shardIndex = 0,
+    shardCount = 1,
+    resources = runnerResources(),
+    environment = process.env,
+  } = {},
 ) {
   if (typeof selector !== 'string' || !selector || selector.startsWith('-'))
     throw new Error('an exact selector is required');
   if (kind === 'coverage') {
-    const groups = coverageGroups(allProjectNames(), 8, { isolateFiles: true });
+    const groups = coverageGroups(allProjectNames(), 8, { isolateFiles: true, environment });
     const selected = groups.filter(
       (group) => group.label === selector || group.files.includes(selector),
     );
@@ -332,6 +346,7 @@ export function focusPlan(
 /** Use the semantic build for owners that consume generated outputs. */
 export function focusBuildArgs(plan, assetsSourceRoot) {
   if (plan.sourceOnly) return undefined;
+  if (plan.packageTarget) return ['scripts/build-packages.mjs', `--target=${plan.packageTarget}`];
   return [
     'scripts/build.mjs',
     plan.packagesOnly ? '--packages-only' : '--engine',
@@ -342,9 +357,23 @@ export function focusBuildArgs(plan, assetsSourceRoot) {
 async function prepareFocus(plan, assetsSourceRoot, run) {
   const buildArgs = focusBuildArgs(plan, assetsSourceRoot);
   if (buildArgs === undefined) return;
+  // Pack depends on Codec, whose native build consumes the pinned Basis payload.
+  if (plan.packageTarget) {
+    await run(['packages/codec/scripts/ensure-wasm.mjs']);
+    return run(buildArgs);
+  }
   // Semantic receipts validate current inputs and every generated output.
   for (const owner of ['wgpu-wasm', 'fbx', 'codec'])
     await run([`packages/${owner}/scripts/ensure-wasm.mjs`]);
+  for (const dimension of ['2d', '3d']) {
+    try {
+      await hydrateRapierPayload(dimension);
+    } catch {
+      console.warn(
+        `[ci-focus] Rapier ${dimension} release unavailable; using the pinned source producer`,
+      );
+    }
+  }
   await run(buildArgs);
 }
 

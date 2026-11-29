@@ -20,10 +20,7 @@ export {
 export type { ReplicationVisibility } from './replication/authority';
 export { AuthorityCoordinator, createAuthorityCoordinator } from './replication/authority';
 export { decodeReplicationPacket, encodeReplicationPacket } from './replication/codec';
-export {
-  REPLICATION_PROTOCOL_PREFIX,
-  REPLICATION_PROTOCOL_VERSION,
-} from './replication/constants';
+export * from './replication/constants';
 export {
   NetError,
   type NetErrorCode,
@@ -38,28 +35,8 @@ export type {
   ReplicationProfile,
 } from './replication/profile';
 export { DEFAULT_REPLICATION_LIMITS, defineReplication } from './replication/profile';
-export type {
-  ReplicationAckPacket,
-  ReplicationApplicationPacket,
-  ReplicationBaselinePacket,
-  ReplicationComponentRecord,
-  ReplicationDataPacket,
-  ReplicationDataPacketBase,
-  ReplicationDeltaPacket,
-  ReplicationEntityKind,
-  ReplicationEntityRecord,
-  ReplicationPacket,
-  ReplicationPacketKind,
-  ReplicationRejectionPacket,
-  ReplicationSessionPacket,
-} from './replication/protocol';
-export {
-  applyReplicationPacket,
-  createReplicaCoordinator,
-  decodeAndApplyReplicationPacket,
-  ReplicaCoordinator,
-  type ReplicaPacketOutcome,
-} from './replication/replica';
+export type * from './replication/protocol';
+export * from './replication/replica';
 export type {
   NetSessionConfig,
   PeerSnapshot,

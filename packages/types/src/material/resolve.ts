@@ -1,4 +1,6 @@
+import type { Asset } from '../asset-union-contracts.js';
 import { err, ok, type Result } from '../result.js';
+import { type SubsurfaceProfileAsset, subsurfaceProfileShape } from '../subsurface-profile.js';
 import {
   type MaterialAsset,
   type MaterialParameter,
@@ -12,7 +14,9 @@ import { STANDARD_DISPLACEMENT_MODES } from './standard-schema.js';
 
 const DISPLACEMENT_MODE_VALUES: readonly unknown[] = Object.values(STANDARD_DISPLACEMENT_MODES);
 
-export type MaterialTable = Readonly<Record<string, MaterialAsset>>;
+export type MaterialTable = Readonly<Record<string, MaterialAsset | SubsurfaceProfileAsset>>;
+
+type MaterialSource = MaterialTable | ((id: string) => Asset | undefined);
 
 export interface ResolvedMaterial {
   readonly leaf: string;
@@ -210,6 +214,9 @@ function mergeMaterial(parent: MaterialAsset, child: MaterialAsset): MaterialAss
   const staticSwitches = { ...parent.staticSwitches, ...child.staticSwitches };
   return {
     kind: 'material',
+    ...((child.subsurfaceProfile ?? parent.subsurfaceProfile) === undefined
+      ? {}
+      : { subsurfaceProfile: child.subsurfaceProfile ?? parent.subsurfaceProfile }),
     ...(parent.colorSpace !== undefined ? { colorSpace: parent.colorSpace } : {}),
     ...(parent.passes !== undefined && parent.passes.length > 0 ? { passes: parent.passes } : {}),
     ...(parent.parameters !== undefined ? { parameters: parent.parameters } : {}),
@@ -243,10 +250,15 @@ function validateChildParameters(
   );
 }
 
+function materialAt(table: MaterialSource, id: string): MaterialAsset | undefined {
+  const asset = typeof table === 'function' ? table(id) : table[id];
+  return asset?.kind === 'material' ? asset : undefined;
+}
+
 function resolveChain(
   id: string,
   leaf: string,
-  table: MaterialTable,
+  table: MaterialSource,
   stack: readonly string[],
 ): Result<ResolvedMaterial, MaterialError> {
   if (stack.includes(id)) {
@@ -258,7 +270,7 @@ function resolveChain(
       }),
     );
   }
-  const current = table[id];
+  const current = materialAt(table, id);
   if (current === undefined) {
     return err(
       createMaterialError('material-parent-not-found', {
@@ -342,7 +354,30 @@ function resolveChain(
 
 export function resolveMaterialAsset(
   leaf: string,
-  table: MaterialTable,
+  table: MaterialSource,
 ): Result<ResolvedMaterial, MaterialError> {
-  return resolveChain(leaf, leaf, table, []);
+  const result = resolveChain(leaf, leaf, table, []);
+  if (!result.ok) return result;
+  const asset = result.value.asset;
+  if (asset.subsurfaceProfile === undefined) return result;
+  const profile =
+    typeof table === 'function' ? table(asset.subsurfaceProfile) : table[asset.subsurfaceProfile];
+  const shape =
+    profile?.kind === 'subsurface-profile' ? subsurfaceProfileShape(profile) : undefined;
+  if (!shape || asset.staticSwitches?.subsurfaceDiffusion !== true)
+    return err(
+      createMaterialError('material-value-type-mismatch', {
+        code: 'material-value-type-mismatch',
+        material: leaf,
+        parameter: 'subsurfaceProfile',
+        expectedType: 'valid subsurface-profile asset on a Subsurface Profile material',
+        actualType: profile?.kind ?? 'missing',
+      }),
+    );
+  // A resolved shader input must be usable without the author's asset table.
+  const { subsurfaceProfile: _source, ...material } = asset;
+  return ok({
+    ...result.value,
+    asset: { ...material, values: { ...asset.values, profileShapeMm: shape } },
+  });
 }

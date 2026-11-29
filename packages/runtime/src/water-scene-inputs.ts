@@ -715,30 +715,22 @@ export function transformedXZBounds(
     minZ > maxZ
   )
     return undefined;
-  const corners: readonly (readonly [number, number])[] = [
-    [minX, minZ],
-    [minX, maxZ],
-    [maxX, minZ],
-    [maxX, maxZ],
-  ];
-  const points = corners.map(
-    ([x, z]) =>
-      [
-        matrix[0] * x + matrix[8] * z + matrix[12],
-        matrix[2] * x + matrix[10] * z + matrix[14],
-      ] as const,
-  );
-  if (points.some((point) => !point.every(Number.isFinite))) return undefined;
-  return {
-    minM: [
-      Math.min(...points.map((point) => point[0])),
-      Math.min(...points.map((point) => point[1])),
-    ],
-    maxM: [
-      Math.max(...points.map((point) => point[0])),
-      Math.max(...points.map((point) => point[1])),
-    ],
-  };
+  let lowX = Infinity,
+    lowZ = Infinity,
+    highX = -Infinity,
+    highZ = -Infinity;
+  for (let corner = 0; corner < 4; corner++) {
+    const x = corner < 2 ? minX : maxX;
+    const z = corner % 2 === 0 ? minZ : maxZ;
+    const worldX = matrix[0] * x + matrix[8] * z + matrix[12];
+    const worldZ = matrix[2] * x + matrix[10] * z + matrix[14];
+    if (!Number.isFinite(worldX) || !Number.isFinite(worldZ)) return undefined;
+    lowX = Math.min(lowX, worldX);
+    lowZ = Math.min(lowZ, worldZ);
+    highX = Math.max(highX, worldX);
+    highZ = Math.max(highZ, worldZ);
+  }
+  return { minM: [lowX, lowZ], maxM: [highX, highZ] };
 }
 
 export type SceneWaterBodyTarget = {

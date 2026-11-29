@@ -2,8 +2,10 @@
 //! it never owns a second tree or a layout implementation.
 use anyrender::{ImageRenderer, PaintScene};
 use anyrender_vello_cpu::VelloCpuImageRenderer;
+use blitz_dom::node::{ImageData, RasterImageData, SpecialElementData};
 use blitz_dom::{DocumentConfig, Node, NodeData, NodeId, QualName, StyleThreading};
 use std::sync::Arc;
+pub mod canvas2d;
 #[cfg(test)]
 mod control_tests;
 #[cfg(test)]
@@ -22,8 +24,12 @@ use blitz_html::HtmlDocument;
 use blitz_paint::paint_scene;
 use blitz_traits::shell::{ColorScheme, Viewport};
 use resources::Resources;
+#[cfg(feature = "wasm")]
 use serde::Serialize;
+#[cfg(feature = "wasm")]
 use wasm_bindgen::prelude::*;
+
+pub use canvas2d::{Canvas2D, register_canvas_font};
 
 fn name(local: &str, element: bool) -> QualName {
     QualName::new(
@@ -52,16 +58,36 @@ fn viewport(width: u32, height: u32, scale: f32) -> Result<Viewport, String> {
 
 enum Painter {
     Cpu(VelloCpuImageRenderer),
+    #[cfg(any(feature = "wasm", test))]
     Gpu(gpu::GpuPainter),
 }
 
-#[wasm_bindgen]
+#[cfg(feature = "multithreading")]
+static STYLO_PARALLEL_RESOLVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(feature = "gpu-wgpu")]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct UiPaintProfile {
+    pub resolve_us: u64,
+    pub paint_scene_us: u64,
+    pub uploaded_image_bytes: u64,
+    pub image_count: u32,
+    pub dirty_paints: u64,
+}
+
+#[cfg_attr(feature = "wasm", wasm_bindgen)]
 pub struct UiDocument {
     document: HtmlDocument,
     resources: Arc<Resources>,
     painter: Option<Painter>,
+    #[cfg(feature = "gpu-wgpu")]
+    gpu_image_cache: gpu::DirectGpuImageCache,
+    #[cfg(feature = "gpu-wgpu")]
+    paint_profile: UiPaintProfile,
     time_ms: f64,
     dirty: bool,
+    layout_resolved: bool,
+    has_detached_candidates: bool,
 }
 
 impl UiDocument {
@@ -102,6 +128,12 @@ impl UiDocument {
 
     fn resolve(&mut self) {
         // Stylo takes seconds. The public host clock and binding take milliseconds.
+        // Serialize parallel Stylo traversal across multiple documents to avoid Stylo's
+        // global rayon pool RefCell contention (blitz#430) while keeping multi-core speedup.
+        #[cfg(feature = "multithreading")]
+        let _stylo_guard = STYLO_PARALLEL_RESOLVE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.document.resolve(self.time_ms / 1000.0);
         if self
             .document
@@ -113,9 +145,9 @@ impl UiDocument {
     }
 }
 
-#[wasm_bindgen]
+#[cfg_attr(feature = "wasm", wasm_bindgen)]
 impl UiDocument {
-    #[wasm_bindgen(constructor)]
+    #[cfg_attr(feature = "wasm", wasm_bindgen(constructor))]
     pub fn new(
         html: &str,
         width: u32,
@@ -144,13 +176,17 @@ impl UiDocument {
         let font_ctx = blitz_dom::build_single_font_ctx_with_family(&font, font_family.as_deref())
             .map_err(|error| format!("ui-invalid-font: {error}"))?;
         let resources = Arc::new(Resources::default());
+        #[cfg(feature = "multithreading")]
+        let style_threading = StyleThreading::Parallel;
+        #[cfg(not(feature = "multithreading"))]
+        let style_threading = StyleThreading::Sequential;
         Ok(Self {
             document: HtmlDocument::from_html(
                 html,
                 DocumentConfig {
                     scripting_enabled: true,
                     viewport: Some(viewport),
-                    style_threading: StyleThreading::Sequential,
+                    style_threading,
                     font_ctx: Some(font_ctx),
                     base_url,
                     net_provider: Some(resources.clone()),
@@ -160,13 +196,21 @@ impl UiDocument {
             ),
             resources,
             painter: None,
+            #[cfg(feature = "gpu-wgpu")]
+            gpu_image_cache: gpu::DirectGpuImageCache::new(),
+            #[cfg(feature = "gpu-wgpu")]
+            paint_profile: UiPaintProfile::default(),
             time_ms: 0.0,
             dirty: true,
+            layout_resolved: false,
+            has_detached_candidates: false,
         })
     }
 
     pub fn resource_requests(&mut self) -> Vec<u32> {
-        self.resolve();
+        if self.dirty || !self.layout_resolved {
+            self.resolve();
+        }
         self.resources.take_requests()
     }
 
@@ -218,6 +262,7 @@ impl UiDocument {
         if node.shadow_host_id().is_some() || self.node_type(id)? == 9 {
             return Err("NotSupportedError: cannot clone document or shadow root".into());
         }
+        self.has_detached_candidates = true;
         Ok(self
             .document
             .clone_node(NodeId::from_u64(id), deep)
@@ -274,6 +319,7 @@ impl UiDocument {
         {
             return Err("InvalidCharacterError: invalid element name".into());
         }
+        self.has_detached_candidates = true;
         Ok(self
             .document
             .mutate()
@@ -281,9 +327,11 @@ impl UiDocument {
             .as_u64())
     }
     pub fn create_text(&mut self, text: &str) -> u64 {
+        self.has_detached_candidates = true;
         self.document.mutate().create_text_node(text).as_u64()
     }
     pub fn create_fragment(&mut self) -> u64 {
+        self.has_detached_candidates = true;
         self.document.mutate().create_document_fragment().as_u64()
     }
     pub fn attach_shadow(&mut self, id: u64) -> Result<u64, String> {
@@ -366,6 +414,7 @@ impl UiDocument {
             return Err("HierarchyRequestError: cannot remove document".into());
         }
         self.document.mutate().remove_node(NodeId::from_u64(id));
+        self.has_detached_candidates = true;
         self.dirty = true;
         Ok(())
     }
@@ -374,18 +423,44 @@ impl UiDocument {
     }
     pub fn set_text_content(&mut self, id: u64, text: &str) -> Result<(), String> {
         let node_type = self.node_type(id)?;
+        if !matches!(node_type, 1 | 3 | 11) {
+            return Err("ui-unsupported-operation: textContent setter on this node".into());
+        }
+        if self.text_content(id)? == text {
+            return Ok(());
+        }
+        // Fast path: mutate an existing single text child in place rather than tearing down
+        // and recreating the child node via `replace_children`, which forces heavier Stylo/box
+        // invalidation on high-frequency HUD counters and labels.
+        let single_text_child = if node_type == 1 && !text.is_empty() {
+            self.node(id).ok().and_then(|node| {
+                if node.children.len() == 1 {
+                    let child_id = node.children[0];
+                    self.document
+                        .get_node(child_id)
+                        .filter(|c| matches!(c.data, NodeData::Text(_)))
+                        .map(|_| child_id)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         let mut mutation = self.document.mutate();
         if node_type == 3 {
             mutation.set_node_text(NodeId::from_u64(id), text);
-        } else if matches!(node_type, 1 | 11) {
+        } else if let Some(child_id) = single_text_child {
+            mutation.set_node_text(child_id, text);
+        } else {
             let children = if text.is_empty() {
                 vec![]
             } else {
                 vec![mutation.create_text_node(text)]
             };
             mutation.replace_children(NodeId::from_u64(id), &children);
-        } else {
-            return Err("ui-unsupported-operation: textContent setter on this node".into());
+            drop(mutation);
+            self.has_detached_candidates = true;
         }
         self.dirty = true;
         Ok(())
@@ -410,9 +485,13 @@ impl UiDocument {
         if !matches!(self.node_type(id)?, 1 | 11) {
             return Err("ui-invalid-node: innerHTML requires element or fragment".into());
         }
+        if self.inner_html(id)? == html {
+            return Ok(());
+        }
         self.document
             .mutate()
             .set_inner_html(NodeId::from_u64(id), html);
+        self.has_detached_candidates = true;
         self.dirty = true;
         Ok(())
     }
@@ -765,7 +844,9 @@ impl UiDocument {
             .collect())
     }
     pub fn set_input_value(&mut self, id: u64, value: &str) -> Result<(), String> {
-        self.input_value(id)?;
+        if self.input_value(id)? == value {
+            return Ok(());
+        }
         self.document.set_input_value(NodeId::from_u64(id), value);
         self.dirty = true;
         Ok(())
@@ -953,48 +1034,66 @@ impl UiDocument {
         self.input_value(id)?;
         Ok(self.document.input_bad_input(NodeId::from_u64(id)))
     }
+    pub fn has_detached_candidates(&self) -> bool {
+        self.has_detached_candidates
+    }
     /// Collect only detached subtrees with no reachable JS node wrappers. A
     /// retained descendant also retains its parents and siblings, as in DOM.
     pub fn collect_detached(&mut self, retained: &[u64]) -> Result<usize, String> {
-        let mut roots = std::collections::HashSet::new();
-        roots.insert(self.document.root_node().id);
+        if !self.has_detached_candidates {
+            return Ok(0);
+        }
+        let doc_root = self.document.root_node().id;
+        let mut template_roots = std::collections::HashSet::new();
+        template_roots.insert(doc_root);
         for (_, node) in self.document.tree().iter() {
             if let Some(contents) = node
                 .element_data()
                 .and_then(|element| element.template_contents)
             {
-                roots.insert(contents);
+                template_roots.insert(contents);
             }
         }
+        let mut roots = template_roots.clone();
         for &raw in retained {
-            let mut node = self.node(raw)?;
+            let Ok(mut node) = self.node(raw) else {
+                // JS WeakRefs to nodes replaced by innerHTML/textContent may stay alive until GC.
+                continue;
+            };
             while let Some(parent) = node.parent.or(node.shadow_host_id()) {
-                node = self.document.get_node(parent).unwrap();
+                let Some(next) = self.document.get_node(parent) else {
+                    break;
+                };
+                node = next;
             }
             roots.insert(node.id);
         }
-        let garbage: Vec<_> = self
-            .document
-            .tree()
-            .iter()
-            .filter(|(id, node)| {
-                node.parent.is_none()
-                    && !roots.contains(id)
-                    && matches!(
-                        node.data,
-                        NodeData::Element(_)
-                            | NodeData::Text(_)
-                            | NodeData::Comment { .. }
-                            | NodeData::DocumentFragment(_)
-                    )
-                    && node.shadow_host_id().is_none()
-            })
-            .map(|(id, _)| id)
-            .collect();
+        let mut still_detached = false;
+        let mut garbage = Vec::new();
+        for (id, node) in self.document.tree().iter() {
+            if node.parent.is_none()
+                && !template_roots.contains(&id)
+                && matches!(
+                    node.data,
+                    NodeData::Element(_)
+                        | NodeData::Text(_)
+                        | NodeData::Comment { .. }
+                        | NodeData::DocumentFragment(_)
+                )
+                && node.shadow_host_id().is_none()
+            {
+                if roots.contains(&id) {
+                    still_detached = true;
+                } else {
+                    garbage.push(id);
+                }
+            }
+        }
         let before = self.document.tree().len();
         for id in garbage {
             self.document.mutate().remove_and_drop_node(id);
         }
+        self.has_detached_candidates = still_detached;
         Ok(before - self.document.tree().len())
     }
     /// Empty means unchanged. Otherwise wasm-bindgen copies the complete RGBA
@@ -1053,10 +1152,12 @@ impl UiDocument {
             &mut bytes,
         );
         self.dirty = false;
+        self.layout_resolved = true;
         Ok(bytes)
     }
 
     /// Owns only CPU preparation bytes. The Renderer owns device, textures and submission.
+    #[cfg(feature = "wasm")]
     pub fn paint_gpu(&mut self) -> Result<JsValue, String> {
         if !self.dirty {
             return Ok(JsValue::NULL);
@@ -1066,10 +1167,209 @@ impl UiDocument {
             .serialize(&serde_wasm_bindgen::Serializer::new().serialize_missing_as_null(true))
             .map_err(|error| format!("ui-gpu-serialization: {error}"))?;
         self.dirty = false;
+        self.layout_resolved = true;
         Ok(value)
+    }
+
+    pub fn add_font(&mut self, font: Vec<u8>, family_name: Option<String>) -> Result<(), String> {
+        if font.is_empty() {
+            return Ok(());
+        }
+        canvas2d::register_canvas_font(font.clone());
+        let decoded = blitz_dom::decode_font_bytes(&font).into_owned();
+        let _ = self.document.take_resource_errors();
+        self.document
+            .load_resource(blitz_dom::net::ResourceLoadResponse {
+                request_id: 0,
+                node_id: None,
+                resolved_url: None,
+                result: Ok(blitz_dom::net::Resource::Font(
+                    decoded.into(),
+                    blitz_dom::net::FontFaceOverrides {
+                        family_name,
+                        ..Default::default()
+                    },
+                )),
+            });
+        if let Some((_, msg)) = self.document.take_resource_errors().into_iter().next() {
+            return Err(format!("ui-invalid-font: {msg}"));
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Directly binds straight RGBA8 pixel data to a `<canvas>` (or image) DOM element without
+    /// PNG encoding, base64 data URLs, or CSS stylesheet re-parsing.
+    pub fn set_canvas_image(
+        &mut self,
+        id: u64,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) -> Result<(), String> {
+        self.set_canvas_image_arc(id, width, height, Arc::new(rgba))
+    }
+
+    pub fn viewport_width(&self) -> u32 {
+        self.document.get_viewport().window_size.0
+    }
+
+    pub fn viewport_height(&self) -> u32 {
+        self.document.get_viewport().window_size.1
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Marks a `<canvas>` element as an independently composited GPU layer.
+    /// Clears any inline `SpecialElementData::Image` once so Blitz keeps its CSS layout box
+    /// transparent without dirtying or triggering full-document Stylo/Taffy/`vello_gpu` repaints.
+    pub fn set_canvas_layer_promoted(&mut self, id: u64, promoted: bool) -> Result<(), String> {
+        let node_id = NodeId::from_u64(id);
+        let node = self
+            .document
+            .get_node_mut(node_id)
+            .ok_or_else(|| "ui-stale-node: node identity is no longer live".to_owned())?;
+        let element = node
+            .element_data_mut()
+            .ok_or_else(|| "ui-invalid-node: expected an element".to_owned())?;
+        if promoted && matches!(element.special_data, SpecialElementData::Image(_)) {
+            element.special_data = SpecialElementData::None;
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Returns `[x, y, width, height, borderRadius]` in physical viewport pixels for a
+    /// promoted layer element. Reads Taffy's cached layout box directly without forcing a
+    /// full Stylo CSS resolve on every frame (resolves only if the element has no box yet).
+    pub fn element_layer_rect(&mut self, id: u64) -> Result<Vec<f64>, String> {
+        self.element(id)?;
+        let scale = f64::from(self.document.get_viewport().scale());
+        let node_id = NodeId::from_u64(id);
+        let rect_opt = match self.document.get_client_bounding_rect(node_id) {
+            Some(r) => Some(r),
+            None if self.dirty => {
+                self.resolve();
+                self.document.get_client_bounding_rect(node_id)
+            }
+            None => None,
+        };
+        let Some(rect) = rect_opt else {
+            return Ok(vec![0.0, 0.0, 0.0, 0.0, 0.0]);
+        };
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return Ok(vec![0.0, 0.0, 0.0, 0.0, 0.0]);
+        }
+        // Parse resolved border-top-left-radius if present (px).
+        let br_str = self
+            .document
+            .resolved_style_value(node_id, "border-top-left-radius");
+        let br_css: f64 = br_str
+            .split_whitespace()
+            .next()
+            .and_then(|tok| tok.strip_suffix("px").unwrap_or(tok).parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        Ok(vec![
+            rect.x * scale,
+            rect.y * scale,
+            rect.width * scale,
+            rect.height * scale,
+            br_css * scale,
+        ])
     }
 }
 
+impl UiDocument {
+    /// Zero-copy Rust-to-Rust bitmap handoff from `Canvas2D` into a Blitz DOM element.
+    pub fn set_canvas_image_arc(
+        &mut self,
+        id: u64,
+        width: u32,
+        height: u32,
+        rgba: Arc<Vec<u8>>,
+    ) -> Result<(), String> {
+        let expected = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if width == 0 || height == 0 || rgba.len() != expected {
+            return Err("ui-invalid-canvas-image: invalid dimensions or RGBA buffer length".into());
+        }
+        let node_id = NodeId::from_u64(id);
+        let node = self
+            .document
+            .get_node_mut(node_id)
+            .ok_or_else(|| "ui-stale-node: node identity is no longer live".to_owned())?;
+        let element = node
+            .element_data_mut()
+            .ok_or_else(|| "ui-invalid-node: expected an element".to_owned())?;
+        element.special_data =
+            SpecialElementData::Image(Box::new(ImageData::Raster(RasterImageData::new(
+                width, height, rgba,
+            ))));
+        self.dirty = true;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "gpu-wgpu")]
+pub use gpu::DirectGpuImage;
+#[cfg(feature = "gpu-wgpu")]
+pub use vello_gpu;
+
+#[cfg(feature = "gpu-wgpu")]
+impl UiDocument {
+    /// Returns the most recent paint phase timing profile (`resolve_us`, `paint_scene_us`,
+    /// `uploaded_image_bytes`, `image_count`, `dirty_paints`).
+    pub fn last_paint_profile(&self) -> UiPaintProfile {
+        self.paint_profile
+    }
+
+    #[cfg(feature = "gpu-wgpu")]
+    pub fn reset_gpu_image_cache(&mut self) {
+        self.gpu_image_cache.clear();
+    }
+
+    /// Resolve layout and encode the UI scene directly into `vello_gpu::Scene` for hardware GPU
+    /// rasterization via `vello_gpu::Renderer` (zero CPU pixel rasterization).
+    #[cfg(feature = "gpu-wgpu")]
+    pub fn paint_vello_gpu(
+        &mut self,
+        scene: &mut vello_gpu::Scene,
+        resources: &mut vello_gpu::Resources,
+    ) -> Result<Option<Vec<gpu::DirectGpuImage>>, String> {
+        if !self.dirty {
+            return Ok(None);
+        }
+        let t0 = std::time::Instant::now();
+        self.resolve();
+        let resolve_us = t0.elapsed().as_micros() as u64;
+        let t1 = std::time::Instant::now();
+        let viewport = self.document.get_viewport();
+        let (width, height) = viewport.window_size;
+        let scale = f64::from(viewport.scale());
+        let mut painter =
+            gpu::DirectGpuPainter::new(scene, resources, &mut self.gpu_image_cache, width, height);
+        paint_scene(&mut painter, &mut self.document, scale, width, height, 0, 0);
+        let images = painter.finish();
+        let paint_scene_us = t1.elapsed().as_micros() as u64;
+        let uploaded_image_bytes: u64 = images.iter().map(|im| im.rgba.len() as u64).sum();
+        self.paint_profile = UiPaintProfile {
+            resolve_us,
+            paint_scene_us,
+            uploaded_image_bytes,
+            image_count: images.len() as u32,
+            dirty_paints: self.paint_profile.dirty_paints.saturating_add(1),
+        };
+        self.dirty = false;
+        self.layout_resolved = true;
+        Ok(Some(images))
+    }
+}
+
+#[cfg(any(feature = "wasm", test))]
 impl UiDocument {
     fn prepare_gpu(&mut self) -> Result<vello_gpu::portable::Frame, String> {
         self.resolve();
@@ -2693,5 +2993,126 @@ mod resource_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dom_write_dedup_keeps_clean_document_clean() {
+        let mut doc = UiDocument::new(
+            "<div id='label'>HP 100</div><div id='box'><span>ok</span></div><input id='inp' value='abc'>",
+            160,
+            80,
+            1.0,
+            vec![],
+        )
+        .unwrap();
+        let label = doc.query(doc.root(), "#label").unwrap()[0];
+        let box_el = doc.query(doc.root(), "#box").unwrap()[0];
+        let inp = doc.query(doc.root(), "#inp").unwrap()[0];
+        let _ = doc.paint().unwrap();
+        assert!(!doc.is_dirty());
+
+        // Identical writes must not mark the document dirty.
+        doc.set_text_content(label, "HP 100").unwrap();
+        assert!(!doc.is_dirty());
+        doc.set_input_value(inp, "abc").unwrap();
+        assert!(!doc.is_dirty());
+        doc.set_inner_html(box_el, "<span>ok</span>").unwrap();
+        let _ = doc.paint().unwrap();
+        assert!(!doc.is_dirty());
+        doc.set_inner_html(box_el, "<span>ok</span>").unwrap();
+        assert!(!doc.is_dirty());
+
+        // Real changes still dirty the document.
+        doc.set_text_content(label, "HP 99").unwrap();
+        assert!(doc.is_dirty());
+    }
+
+    #[test]
+    fn promoted_canvas_layer_clears_inline_image_and_reads_cached_rect() {
+        let mut doc = UiDocument::new(
+            "<style>body{margin:0}#mini{width:120px;height:80px;border-radius:12px}</style><canvas id='mini'></canvas>",
+            200,
+            120,
+            2.0,
+            vec![],
+        )
+        .unwrap();
+        let mini = doc.query(doc.root(), "#mini").unwrap()[0];
+        doc.set_canvas_image(mini, 2, 2, vec![255; 16]).unwrap();
+        let _ = doc.paint().unwrap();
+        assert!(!doc.is_dirty());
+
+        doc.set_canvas_layer_promoted(mini, true).unwrap();
+        assert!(doc.is_dirty());
+        let _ = doc.paint().unwrap();
+        assert!(!doc.is_dirty());
+
+        // Promoting again is a no-op and keeps document clean.
+        doc.set_canvas_layer_promoted(mini, true).unwrap();
+        assert!(!doc.is_dirty());
+
+        let rect = doc.element_layer_rect(mini).unwrap();
+        assert_eq!(rect.len(), 5);
+        assert!((rect[2] - 240.0).abs() < 1.0, "scaled width={}", rect[2]);
+        assert!((rect[3] - 160.0).abs() < 1.0, "scaled height={}", rect[3]);
+        assert!((rect[4] - 24.0).abs() < 1.0, "scaled radius={}", rect[4]);
+    }
+
+    #[test]
+    fn add_font_registers_bytes_and_rejects_invalid_font() {
+        let mut doc = UiDocument::new("<p>Hello</p>", 120, 40, 1.0, vec![]).unwrap();
+        let ttf = include_bytes!(
+            "../../../third_party/blitz/packages/blitz-dom/tests/fonts/dejavu-sans-ascii.ttf"
+        )
+        .to_vec();
+        doc.add_font(ttf, Some("DejaVuTest".into())).unwrap();
+        assert!(doc.is_dirty());
+        let err = doc.add_font(vec![0, 1, 2, 3], None).unwrap_err();
+        assert!(err.contains("ui-invalid-font"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn set_text_content_mutates_single_text_child_in_place() {
+        let mut doc = UiDocument::new("<span id='hud'>HP 100</span>", 120, 40, 1.0, vec![]).unwrap();
+        let hud = doc.query(doc.root(), "#hud").unwrap()[0];
+        let _ = doc.paint().unwrap();
+        let children_before = doc.children(hud).unwrap();
+        assert_eq!(children_before.len(), 1);
+        let text_child_id = children_before[0];
+
+        doc.set_text_content(hud, "HP 88").unwrap();
+        assert!(doc.is_dirty());
+        assert_eq!(doc.text_content(hud).unwrap(), "HP 88");
+        let children_after = doc.children(hud).unwrap();
+        assert_eq!(
+            children_after,
+            vec![text_child_id],
+            "single text child should be mutated in place without recreating nodes"
+        );
+        assert!(
+            !doc.has_detached_candidates(),
+            "in-place text mutation should not mark detached GC candidates"
+        );
+    }
+
+    #[test]
+    fn detached_candidate_tracking_reclaims_orphans_and_clears_when_clean() {
+        let mut doc = UiDocument::new("<div id='host'></div>", 64, 64, 1.0, vec![]).unwrap();
+        assert!(!doc.has_detached_candidates());
+        let host = doc.query(doc.root(), "#host").unwrap()[0];
+        let orphan = doc.create_element("span").unwrap();
+        assert!(doc.has_detached_candidates());
+        // While JS retains `orphan`, collect_detached must keep it alive and keep tracking.
+        assert_eq!(doc.collect_detached(&[orphan]).unwrap(), 0);
+        assert!(doc.has_detached_candidates());
+        // Attaching `orphan` into the live tree leaves zero detached roots after collection.
+        doc.insert(host, orphan, 0).unwrap();
+        assert_eq!(doc.collect_detached(&[]).unwrap(), 0);
+        assert!(!doc.has_detached_candidates());
+        // Removing it without retaining lets collect_detached reclaim it and clear the flag.
+        doc.remove(orphan).unwrap();
+        assert!(doc.has_detached_candidates());
+        assert_eq!(doc.collect_detached(&[]).unwrap(), 1);
+        assert!(!doc.has_detached_candidates());
     }
 }

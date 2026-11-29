@@ -1,0 +1,117 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { planMobileNativePackage, stageMobileNativeBundle } from '../native-package-mobile.js';
+import type { PackageOptions, ProjectFacts } from '../types.js';
+
+const sampleFacts: Pick<ProjectFacts, 'root' | 'id' | 'name' | 'packageJson'> = {
+  root: '/tmp/sample-mobile-game',
+  id: 'sample-game',
+  name: 'Sample Game',
+  packageJson: { name: 'sample-game', version: '1.2.3' },
+};
+
+describe('mobile native package planning & Zero-WASM staging', () => {
+  it('plans valid Android and iOS arm64 mobile packages', () => {
+    const androidPlan = planMobileNativePackage(sampleFacts, {
+      format: 'native',
+      platform: 'android',
+      arch: 'arm64',
+      bundleId: 'com.forgeax.sample',
+    });
+    expect(androidPlan.ok).toBe(true);
+    if (androidPlan.ok) {
+      expect(androidPlan.value.platform).toBe('android');
+      expect(androidPlan.value.zeroWasm).toBe(true);
+      expect(androidPlan.value.textureCompression).toBe('astc');
+      expect(androidPlan.value.addonFileName).toBe('libforgeax_render_kernel_napi.so');
+    }
+
+    const iosPlan = planMobileNativePackage(sampleFacts, {
+      format: 'native',
+      platform: 'ios',
+      bundleId: 'com.forgeax.sample',
+      version: '2.0.0',
+    });
+    expect(iosPlan.ok).toBe(true);
+    if (iosPlan.ok) {
+      expect(iosPlan.value.platform).toBe('ios');
+      expect(iosPlan.value.arch).toBe('arm64');
+      expect(iosPlan.value.addonFileName).toBe('ForgeaxKernelNative.framework/ForgeaxKernelNative');
+    }
+  });
+
+  it('rejects invalid arch, bundle ID, version, desktop-only options, and dist/ output', () => {
+    const cases: readonly [Partial<PackageOptions>, string][] = [
+      [{ arch: 'x64' }, 'native-package-target-invalid'],
+      [{ vcRuntime: 'redist' }, 'native-package-target-invalid'],
+      [{ bundleId: 'invalid_id' }, 'native-package-identity-invalid'],
+      [{ version: '1.2.3-beta' }, 'native-package-identity-invalid'],
+      [{ output: 'dist/android-out' }, 'native-package-output-invalid'],
+    ];
+    for (const [override, expectedCode] of cases) {
+      const res = planMobileNativePackage(sampleFacts, {
+        format: 'native',
+        platform: 'android',
+        bundleId: 'com.forgeax.sample',
+        ...override,
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.error.code).toBe(expectedCode);
+    }
+  });
+
+  it('stages a Zero-WASM bundle, strips .wasm files, and writes verified SHA-256 manifest', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'forgeax-mobile-pkg-'));
+    try {
+      const gameDist = join(root, 'dist');
+      const addonSrc = join(root, 'forgeax-render-kernel.android-arm64.node');
+      await mkdir(join(gameDist, 'assets'), { recursive: true });
+      await writeFile(join(gameDist, 'game.mjs'), 'console.log("hello mobile");\n', 'utf8');
+      await writeFile(
+        join(gameDist, 'assets', 'hero.ktx2'),
+        new Uint8Array([0xab, 0x4b, 0x54, 0x58]),
+      );
+      await writeFile(join(gameDist, 'assets', 'legacy.wasm'), new Uint8Array([0, 97, 115, 109]));
+      await writeFile(addonSrc, new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]));
+
+      const planned = planMobileNativePackage(
+        { ...sampleFacts, root },
+        {
+          format: 'native',
+          platform: 'android',
+          bundleId: 'com.forgeax.redname',
+          output: 'release/redname-android',
+        },
+      );
+      expect(planned.ok).toBe(true);
+      if (!planned.ok) return;
+
+      const staged = await stageMobileNativeBundle({
+        plan: planned.value,
+        gameDistDir: gameDist,
+        nativeAddonSource: addonSrc,
+      });
+      expect(staged.ok).toBe(true);
+      if (!staged.ok) return;
+
+      expect(staged.value.zeroWasm).toBe(true);
+      expect(staged.value.strippedWasmFiles).toEqual(['assets/legacy.wasm']);
+      expect(staged.value.nativeAddon.path).toBe('native/libforgeax_render_kernel_napi.so');
+      expect(staged.value.nativeAddon.sha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(staged.value.files.map((f) => f.path)).toEqual([
+        'game/assets/hero.ktx2',
+        'game/game.mjs',
+        'game/mobile-preload.cjs',
+      ]);
+
+      const onDisk = JSON.parse(
+        await readFile(join(planned.value.outputDir, 'mobile-package-manifest.json'), 'utf8'),
+      );
+      expect(onDisk.bundleId).toBe('com.forgeax.redname');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});

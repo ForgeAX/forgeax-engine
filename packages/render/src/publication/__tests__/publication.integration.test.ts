@@ -599,8 +599,8 @@ describe('native render publication', () => {
     const guid = 'c4444444-4444-4444-8444-444444444444';
     const material = Materials.standard({
       baseColor: [1, 0.4, 0.2, 1],
-      subsurfaceRadius: [9, 6, 3],
-      subsurfaceWeight: 1,
+      profileShapeMm: [9, 6, 3],
+      scatterMask: 1,
     });
     const publication = createRuntimePackPublication({
       sourceKeys: new Map([[guid, 'surface']]),
@@ -637,14 +637,14 @@ describe('native render publication', () => {
     expect(snapshots).not.toHaveBeenCalled();
     const activeMaterial = active.frame.renderables.find((row) => row.entityKey === f.first)
       ?.materials[0]?.snapshot;
-    expect(activeMaterial?.paramSnapshot?.subsurfaceRadius).toEqual([9, 6, 3]);
+    expect(activeMaterial?.paramSnapshot?.profileShapeMm).toEqual([9, 6, 3]);
     expect(
       subsurfaceDemand(
         subsurfaceSelection(activeMaterial === undefined ? [] : [activeMaterial]).demand,
       ),
     ).toBe(true);
 
-    f.assets.update(handle, { values: { subsurfaceRadius: [0, 0, 0] } }).unwrap();
+    f.assets.update(handle, { values: { profileShapeMm: [0, 0, 0] } }).unwrap();
     f.world.update(0).unwrap();
     const disabled = f.publish();
     expect(disabled.resources.sourceForAsset(handle)).toEqual({ guid, sourceKey: 'surface' });
@@ -652,7 +652,7 @@ describe('native render publication', () => {
     const disabledMaterial = disabled.frame.renderables.find((row) => row.entityKey === f.first)
       ?.materials[0]?.snapshot;
     expect(disabled.packet.assetPatches.map((row) => row.handle)).toContain(handle);
-    expect(disabledMaterial?.paramSnapshot?.subsurfaceRadius).toEqual([0, 0, 0]);
+    expect(disabledMaterial?.paramSnapshot?.profileShapeMm).toEqual([0, 0, 0]);
     expect(
       subsurfaceDemand(
         subsurfaceSelection(disabledMaterial === undefined ? [] : [disabledMaterial]).demand,
@@ -660,7 +660,7 @@ describe('native render publication', () => {
     ).toBe(false);
     expect(
       f.scene.shadowCasterProjection()?.renderables.find((row) => row.entityKey === f.first)
-        ?.materials[0]?.snapshot.paramSnapshot?.subsurfaceRadius,
+        ?.materials[0]?.snapshot.paramSnapshot?.profileShapeMm,
     ).toEqual([0, 0, 0]);
     f.publisher.dispose();
     f.scene.dispose();

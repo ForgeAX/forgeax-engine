@@ -27,9 +27,13 @@ it('keeps receiver ray samples stable across adaptive allocation order and advan
     readFileSync(new URL(`../../../../shader/src/${name}.wgsl`, import.meta.url), 'utf8');
   const source = read('ray-screen-probe');
   const compiled = (
+    await compileShader(source, { id: 'screen-probe-order', imports: await rayShaderTestImports() })
+  ).unwrap();
+  const uniformModule = (
     await compileShader(source, {
-      id: 'screen-probe-order',
+      id: 'screen-probe-order-uniform',
       imports: await rayShaderTestImports(),
+      defines: { IRRADIANCE_FIELD_PROBE_VISIBILITY_CACHE: true },
     })
   ).unwrap();
   const adapter = await navigator.gpu.requestAdapter();
@@ -76,13 +80,42 @@ it('keeps receiver ray samples stable across adaptive allocation order and advan
       compute: { module, entryPoint: 'generateProbeRays' },
     });
     const inputs = { frame, probesIn: probes, adaptiveCountIn: count, rays };
-    const group = device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(0),
-      entries: SCREEN_PROBE_STAGES.generateProbeRays.slots.map((slot) => ({
-        binding: SCREEN_PROBE_BINDINGS[slot][0],
-        resource: { buffer: inputs[slot] },
-      })),
+    const uniformPipeline = device.createComputePipeline({
+      layout: 'auto',
+      compute: {
+        module: device.createShaderModule({ code: uniformModule.wgsl }),
+        entryPoint: 'generateUniformProbeRays',
+      },
     });
+    const inputGroup = (selected: GPUComputePipeline) =>
+      device.createBindGroup({
+        layout: selected.getBindGroupLayout(0),
+        entries: SCREEN_PROBE_STAGES.generateProbeRays.slots.map((slot) => ({
+          binding: SCREEN_PROBE_BINDINGS[slot][0],
+          resource: { buffer: inputs[slot] },
+        })),
+      });
+    const group = inputGroup(pipeline);
+    const uniformGroup = inputGroup(uniformPipeline);
+    const readRays = async (
+      selected: GPUComputePipeline,
+      inputs: GPUBindGroup,
+      field?: GPUBindGroup,
+    ) => {
+      const encoder = device.createCommandEncoder();
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(selected);
+      pass.setBindGroup(0, inputs);
+      if (field) pass.setBindGroup(1, field);
+      pass.dispatchWorkgroups(7);
+      pass.end();
+      encoder.copyBufferToBuffer(rays, 0, staging, 0, rays.size);
+      device.queue.submit([encoder.finish()]);
+      await staging.mapAsync(1);
+      const bytes = new Uint8Array(staging.getMappedRange()).slice();
+      staging.unmap();
+      return bytes;
+    };
     // The production stage reads the shared field even when it has no traced
     // lighting. Keep this ordering control on that same four-buffer contract.
     const field = buffer(
@@ -149,18 +182,12 @@ it('keeps receiver ray samples stable across adaptive allocation order and advan
             words[slot * (SCREEN_PROBE_RECORD_BYTES / 4) + 7] = pixel;
           });
           device.queue.writeBuffer(probes, 0, bytes);
-          const encoder = device.createCommandEncoder(),
-            pass = encoder.beginComputePass();
-          pass.setPipeline(pipeline);
-          pass.setBindGroup(0, group);
-          pass.setBindGroup(1, sample);
-          pass.dispatchWorkgroups(7);
-          pass.end();
-          encoder.copyBufferToBuffer(rays, 0, staging, 0, rays.size);
-          device.queue.submit([encoder.finish()]);
-          await staging.mapAsync(1);
-          const actual = new Uint8Array(staging.getMappedRange()).slice();
-          staging.unmap();
+          const actual = await readRays(pipeline, group, sample);
+          if (importance === 'uniform') {
+            device.queue.writeBuffer(rays, 0, new Uint8Array(rays.size).fill(0xff));
+            const uniform = await readRays(uniformPipeline, uniformGroup);
+            expect(equalBytes(uniform, actual), 'every active and culled ray word').toBe(true);
+          }
           const output = new DataView(actual.buffer);
           // Slot 3 has no receiver. Slot 6 looks live but lies past the
           // admitted adaptive count. Neither can hand a stale ray to tracing.

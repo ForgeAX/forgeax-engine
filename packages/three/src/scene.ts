@@ -86,12 +86,13 @@ import {
   Mesh,
   MeshBasicMaterial,
   type MeshStandardMaterial,
-  Object3D,
+  type Object3D,
   PointLight,
   Points,
   Quaternion,
   RectAreaLight,
   Scene,
+  type ShaderMaterial,
   type Skeleton,
   SkinnedMesh,
   SpotLight,
@@ -118,6 +119,9 @@ import {
   restoreRigidVertexEdits,
   rigidVertexEdits,
 } from './geometry';
+import { shaderMaterialState } from './glsl-material';
+import { isGlslMaterial } from './glsl-materials';
+import type { HookedMaterial } from './glsl-stock';
 import { InstanceTints, instanceGeometryValues, tintInstanceGeometry } from './instance-geometry';
 import {
   type materialTextures,
@@ -149,8 +153,9 @@ import {
   stockCameraView,
   writePose,
 } from './pose';
-import type { RenderTargets } from './render-targets';
+import { isTargetTexture, type RenderTargets } from './render-targets';
 import { expandScalarTexture } from './scalar-texture';
+import { type LightComponents, writeLightComponents } from './scene-light-components';
 import {
   hasLightingEnvironment,
   NO_EQUIRECT,
@@ -159,7 +164,7 @@ import {
   type SceneLighting,
   sameAmbientLighting,
   sceneAmbientLighting,
-  validateLight,
+  validateSpotProjectorMap,
 } from './scene-lighting';
 import {
   type AssetTexturePlan,
@@ -173,6 +178,7 @@ import {
   flatMatcapSlots,
   type GeometryShape,
   type GeometrySourceData,
+  GLSL_INSTANCED,
   geometryCacheValues,
   geometryVariant,
   instanceSourceValues,
@@ -212,8 +218,10 @@ import {
   recordUpload,
   registerOrdinaryMeshPlan,
   rejectOrderedOpaque,
+  requireSampledShape,
   resolveMaterialBindings,
   reuseOrdinaryMaterial,
+  SPOT_PROJECTOR_TEXTURE,
   sameBindingValues,
   sameMaterialCoordinates,
   sameTextureSlots,
@@ -231,12 +239,15 @@ import {
   uvTextures,
   watchDrawMaterials,
 } from './scene-mesh-planning';
+import { validateSceneObject } from './scene-object-validation';
 import {
   createScenePreparation,
   EMPTY_SOURCE_TRANSFORM,
   type NodeRecord,
   type PoseRecord,
+  releaseMeshCache,
   type SceneBuffers,
+  type SceneCameraInput,
   type ScenePreparation,
   ScenePreparationLists,
   type SourceTransform,
@@ -329,6 +340,11 @@ export class SceneProjection {
     private readonly options: SceneProjectionOptions = {},
   ) {
     this.world = options.world ?? new World({ assets });
+    this.lightComponents = {
+      world: this.world,
+      write: (entity, component, data) => this.write(entity, component, data),
+      shadow: (frame, light) => this.projectLightShadow(frame, light),
+    };
     this.writePoseColumns = createLocalPoseWriter(this.world);
     this.presentationReader = createPresentationMatrixReader(this.world);
     this.nativeOwners = options.world ? new Map() : undefined;
@@ -355,11 +371,15 @@ export class SceneProjection {
   readonly world: World;
   private readonly resourceStores: readonly Pick<
     SharedAssets<BufferGeometry, MeshAsset>,
-    'begin' | 'commit' | 'abort' | 'dispose'
+    'begin' | 'commit' | 'abort' | 'dispose' | 'sweepDeferred'
   >[];
   private readonly canvasTextures: CanvasTextures | undefined;
   readonly shadowUpdates = new ShadowUpdates();
   private readonly textureUpdates = new Set<Texture>();
+  sweepDeferred(): void {
+    for (const store of this.resourceStores) store.sweepDeferred();
+    this.canvasTextures?.sweepDeferred();
+  }
 
   submitted(): void {
     this.shadowUpdates.submitted();
@@ -410,8 +430,7 @@ export class SceneProjection {
     return undefined;
   };
 
-  private readonly lightDirection = new Vector3();
-  private readonly lightOrigin = new Vector3();
+  private readonly lightComponents: LightComponents;
   private readonly meshUvs = new WeakMap<Renderable, MeshUvs>();
   private readonly instanceTints = new InstanceTints();
   private readonly cameraRows = new SourceCameraRows();
@@ -420,14 +439,7 @@ export class SceneProjection {
   syncCamera(
     scene: Object3D,
     camera: Camera,
-    input: {
-      readonly toneMapping: number;
-      readonly exposure: number;
-      readonly clearColor: Color;
-      readonly clearAlpha: number;
-      readonly antialias?: number;
-      readonly bloom?: import('./post-processing').ThreePostProcessing['bloom'];
-    },
+    input: SceneCameraInput,
     buffers: SceneBuffers,
   ): EntityHandle {
     const nested = this.projectingCamera;
@@ -445,6 +457,8 @@ export class SceneProjection {
       data.bloomRadius = input.bloom?.radius ?? (fields.bloomRadius.default as number);
       data.bloomThreshold = input.bloom?.threshold ?? (fields.bloomThreshold.default as number);
       data.antialias = input.antialias ?? (fields.antialias.default as number);
+      data.temperature = input.temperature ?? (fields.temperature.default as number);
+      data.tint = input.tint ?? (fields.tint.default as number);
       writeSceneClearColor(data.clearColor, scene, input.clearColor, input.clearAlpha);
       return this.sync(scene, camera, data, buffers);
     } finally {
@@ -1140,7 +1154,7 @@ export class SceneProjection {
         (light) => {
           frame.nodes.add(light);
           if (light.layers.test(camera.layers)) {
-            this.validateObject(light);
+            validateSceneObject(light);
             frame.visible.add(light);
           }
         },
@@ -1354,8 +1368,7 @@ export class SceneProjection {
     );
     // New resource leases stay provisional until all material preparation succeeds.
     rankOpaqueMeshes(frame);
-    if (frame.lists.usedMaterials[0].size || frame.lists.usedMaterials[1].size)
-      this.publishMaterials(frame, this.publishTextures(frame));
+    this.publishMaterialsAndTextures(frame);
     if (changes?.materialEdits.size) this.publishMaterialEdits(changes);
     if (frame.meshes.size || frame.pointRevisions?.length) this.publishGeometry(frame);
     if (buffers.nativeTransparentOrder) {
@@ -1531,13 +1544,18 @@ export class SceneProjection {
         'Scene.backgroundBlurriness requires native sky roughness/LOD controls',
         scene.uuid,
       ).unwrap();
-    const targetEnvironment = scene.environment?.isRenderTargetTexture
-      ? (this.options.targets?.environment(scene.environment) ??
-        unsupported(
-          'GPU environment requires the renderer target owner',
-          scene.environment.uuid,
-        ).unwrap())
-      : undefined;
+    const gpuEnvironment = scene.environment?.isRenderTargetTexture ? scene.environment : null;
+    // A filtered environment still being produced lights nothing yet.
+    const targetEnvironment =
+      gpuEnvironment === null
+        ? undefined
+        : (
+            this.options.targets ??
+            unsupported(
+              'GPU environment requires the renderer target owner',
+              gpuEnvironment.uuid,
+            ).unwrap()
+          ).environment(gpuEnvironment);
     if (
       scene.background !== null &&
       !(scene.background instanceof Color) &&
@@ -1548,7 +1566,7 @@ export class SceneProjection {
         scene.uuid,
       ).unwrap();
     const lighting =
-      targetEnvironment === undefined
+      gpuEnvironment === null
         ? this.environmentHandle(scene.environment, 1, uploadedTextures)
         : NO_EQUIRECT;
     const background =
@@ -1780,12 +1798,12 @@ export class SceneProjection {
       frame.shadowMask |= frame.changes.shadowCasterMask(frame.camera.layers.mask);
     for (const caster of frame.lists.pendingCasters) {
       if ((caster.layers.mask & frame.shadowMask) === 0) continue;
-      this.validateObject(caster);
+      validateSceneObject(caster);
       frame.visible.add(caster);
     }
     // Scene owns ambient state even when its own layer does not match the camera.
     frame.nodes.add(frame.scene);
-    this.validateObject(frame.camera);
+    validateSceneObject(frame.camera);
     if (!frame.nodes.has(frame.camera)) {
       if (this.options.validateSource !== undefined) this.validateMountedNode(frame, frame.camera);
       frame.nodes.add(frame.camera);
@@ -1835,7 +1853,8 @@ export class SceneProjection {
         if (update) update(frame.camera);
         else object.update(frame.camera);
       }
-      this.validateObject(object);
+      validateSceneObject(object);
+      this.planLightProjector(frame, object);
       if (
         frame.buffers.shadowMap?.enabled &&
         object.castShadow &&
@@ -1855,7 +1874,7 @@ export class SceneProjection {
         planes === undefined ? ordinaryMeshMaterial(frame, object, undefined) : undefined,
       )
     ) {
-      this.validateObject(object);
+      validateSceneObject(object);
       frame.visible.add(object);
     } else if (
       active &&
@@ -2801,7 +2820,8 @@ export class SceneProjection {
           frame.buffers.externalDemand.add(texture);
         continue;
       }
-      if (texture.isRenderTargetTexture) continue;
+      requireSampledShape(texture, source);
+      if (isTargetTexture(texture)) continue;
       let plans = frame.lists.texturePlans[projection];
       if (plans === undefined) {
         plans = new Map();
@@ -2869,10 +2889,16 @@ export class SceneProjection {
     };
   }
 
-  private planTexture(texture: Texture, projection: TextureProjection): AssetTexturePlan {
+  /** `projector`: a spot map, which r187 samples without the texture's UV transform. */
+  private planTexture(
+    texture: Texture,
+    projection: TextureProjection,
+    projector = false,
+  ): AssetTexturePlan {
     const [orientation, variant] = textureProjectionSlots[projection];
     validateTexture(texture).unwrap();
     if (
+      !projector &&
       orientation === 1 &&
       texture.matrix.elements.some((value, index) => value !== (index % 4 === 0 ? 1 : 0))
     )
@@ -2945,12 +2971,14 @@ export class SceneProjection {
         const source = use.effective;
         const observation = use.observation;
         const textures = useTextures(use);
+        if (frame.buffers.glsl !== undefined && isGlslMaterial(source)) {
+          this.publishGlslMaterial(frame, use, source, textures, textureBindings);
+          continue;
+        }
         const key = `${shading}:${use.variant}`;
         const shareable =
           observation !== undefined &&
-          textures.every(
-            ([, texture]) => !texture.isRenderTargetTexture && !isExternalTexture(texture),
-          );
+          textures.every(([, texture]) => !isTargetTexture(texture) && !isExternalTexture(texture));
         const priorUse = shareable ? observation.published?.get(key) : undefined;
         if (priorUse !== undefined && sameMaterialCoordinates(priorUse.use, use)) {
           frame.lists.materialPublications.set(use, priorUse.asset);
@@ -2988,6 +3016,71 @@ export class SceneProjection {
         frame.lists.materialPublications.set(use, asset);
       }
     }
+  }
+
+  /**
+   * A GLSL-authored material: one native material per program and render state,
+   * whose parameters are rewritten from its uniforms for each view that draws it.
+   */
+  private publishGlslMaterial(
+    frame: ScenePreparation,
+    use: MaterialUse,
+    source: ShaderMaterial | HookedMaterial,
+    textures: ReturnType<typeof materialTextures>,
+    textureBindings: TextureBindings,
+  ): void {
+    const glsl = frame.buffers.glsl;
+    const ready = glsl?.program(source, use.variant === GLSL_INSTANCED);
+    if (glsl === undefined || ready === undefined)
+      throw new Error('admitted GLSL material lost its program');
+    const { program } = ready;
+    const renderHeight = frame.buffers.renderHeight ?? 0;
+    const bindings: MaterialTextureValue[] = [];
+    const signature: unknown[] = [];
+    for (const [parameter, texture] of textures) {
+      const binding = this.textureBinding(use, parameter, texture, textureBindings);
+      bindings.push(binding);
+      appendBindingValues(signature, parameter, binding, undefined);
+    }
+    const base = [source.version, program.key, ...shaderMaterialState(source)];
+    const cache = this.materials[0];
+    let published:
+      | { handle: AssetHandle<'material'>; sourceData: MaterialDependencies | undefined }
+      | undefined = cache.read(use.source, base, use.variant, signature);
+    const written = published === undefined;
+    if (published === undefined) {
+      const payload = ready.asset({
+        ...glsl.values(ready, source, use.variant, undefined, frame.camera, renderHeight),
+        ...resolveMaterialBindings(use, textures, bindings),
+      });
+      published = cache.write(use.source, [...base, ...signature], payload, use.variant, {
+        address: { source: use.source, variant: use.variant, shading: use.shading },
+        surfaceInputs: surfaceParameterSlots(undefined, base.length),
+        textures: textures.map(([parameter, texture], index) => ({
+          parameter,
+          source: texture,
+          projection: typeof bindings[index]?.texture === 'number' ? (0 as const) : undefined,
+          canvas: canvasBindingSource(bindings[index]),
+        })),
+      });
+    }
+    if (published?.sourceData === undefined) throw new Error('material has no source lease');
+    const patch = glsl.values(
+      ready,
+      source,
+      use.variant,
+      published.handle,
+      frame.camera,
+      renderHeight,
+    );
+    // A material written this frame already carries these values; an asset
+    // takes one write per adoption.
+    if (patch !== undefined && !written)
+      this.assets.update<'material', MaterialAsset>(published.handle, { values: patch }).unwrap();
+    frame.lists.materialPublications.set(use, {
+      handle: published.handle,
+      address: published.sourceData.address,
+    });
   }
 
   private publishMaterialChange(
@@ -3179,9 +3272,9 @@ export class SceneProjection {
     textureBindings: TextureBindings,
   ): MaterialTextureValue {
     const binding =
-      isExternalTexture(texture) || texture.isRenderTargetTexture
+      isExternalTexture(texture) || isTargetTexture(texture)
         ? ({
-            ...((texture.isRenderTargetTexture
+            ...((isTargetTexture(texture)
               ? this.options.targets?.binding(texture)
               : this.external?.binding(texture)) ??
               unsupported(
@@ -3596,7 +3689,7 @@ export class SceneProjection {
       return;
     }
     if (!isRenderable(object)) {
-      this.writeLight(frame, object, record.entity);
+      writeLightComponents(this.lightComponents, frame, object, record.entity);
       return;
     }
     if (cached) {
@@ -3640,77 +3733,40 @@ export class SceneProjection {
     if (this.world.componentsOf(record.entity).ok) this.world.despawn(record.entity).unwrap();
   }
 
-  private writeLight(frame: ScenePreparation, object: Object3D, entity: EntityHandle): void {
-    if (!frame.visible.has(object)) {
-      this.darkenLight(object, entity);
-      return;
+  /**
+   * r187 `SpotLight.map`: the native projector, sampled through the light's
+   * own projection as Three's SpotLightNode does. The renderer binds one
+   * projector, so a second mapped spot light in a frame is rejected.
+   */
+  private planLightProjector(frame: ScenePreparation, object: Object3D): void {
+    if (object instanceof SpotLight && object.map !== null)
+      this.planSpotProjector(frame, object, object.map);
+  }
+
+  /** This frame's material and texture publication; a spot projector is a texture without a material. */
+  private publishMaterialsAndTextures(frame: ScenePreparation): void {
+    if (frame.lists.usedMaterials[0].size || frame.lists.usedMaterials[1].size)
+      this.publishMaterials(frame, this.publishTextures(frame));
+    else if (frame.spotProjector !== undefined) this.publishTextures(frame);
+  }
+
+  private planSpotProjector(frame: ScenePreparation, light: SpotLight, texture: Texture): void {
+    if (frame.spotProjector !== undefined && frame.spotProjector !== light)
+      unsupported(
+        'A second SpotLight.map in one frame: the renderer binds one projector',
+        light.uuid,
+      ).unwrap();
+    frame.spotProjector = light;
+    validateSpotProjectorMap(texture);
+    // r187 reads the map's first row at the bottom of the light's view: the
+    // native projector reads its first row at the top, so it takes the flipped upload.
+    let plans = frame.lists.texturePlans[SPOT_PROJECTOR_TEXTURE];
+    if (plans === undefined) {
+      plans = new Map();
+      frame.lists.texturePlans[SPOT_PROJECTOR_TEXTURE] = plans;
     }
-    if (object instanceof DirectionalLight || object instanceof SpotLight)
-      this.writeAimedLight(frame, object, entity);
-    if (object instanceof RectAreaLight)
-      this.write(entity, NativeRectAreaLight, {
-        color: object.color.toArray(),
-        intensity: object.intensity,
-        width: object.width,
-        height: object.height,
-      });
-    if (object instanceof PointLight) this.writePointLight(frame, object, entity);
-  }
-
-  private darkenLight(object: Object3D, entity: EntityHandle): void {
-    if (object instanceof DirectionalLight)
-      this.write(entity, NativeDirectionalLight, { intensity: 0 });
-    if (object instanceof SpotLight) this.write(entity, NativeSpotLight, { intensity: 0 });
-    if (object instanceof PointLight) this.write(entity, NativePointLight, { intensity: 0 });
-    if (object instanceof RectAreaLight) this.write(entity, NativeRectAreaLight, { intensity: 0 });
-  }
-
-  private writeAimedLight(
-    frame: ScenePreparation,
-    object: DirectionalLight | SpotLight,
-    entity: EntityHandle,
-  ): void {
-    const direction = this.lightDirection
-      .setFromMatrixPosition(object.target.matrixWorld)
-      .sub(this.lightOrigin.setFromMatrixPosition(object.matrixWorld))
-      .normalize();
-    const hasDirection = direction.lengthSq() > 0;
-    if (!hasDirection) direction.set(0, -1, 0);
-    const light = {
-      direction: direction.toArray(),
-      color: object.color.toArray(),
-      intensity: hasDirection ? object.intensity : 0,
-    };
-    const shadow = this.projectLightShadow(frame, object) ?? {
-      castShadow: false,
-    };
-    if (object instanceof SpotLight)
-      this.write(entity, NativeSpotLight, {
-        ...light,
-        ...shadow,
-        range: object.distance === 0 ? Infinity : object.distance,
-        decay: object.decay,
-        outerConeDeg: (object.angle * 180) / Math.PI,
-        innerConeDeg: (object.angle * (1 - object.penumbra) * 180) / Math.PI,
-      });
-    else this.write(entity, NativeDirectionalLight, { ...light, ...shadow });
-  }
-
-  private writePointLight(frame: ScenePreparation, object: PointLight, entity: EntityHandle): void {
-    const shadow = this.projectLightShadow(frame, object);
-    if (shadow !== undefined) {
-      if (!this.world.hasComponent(entity, NativePointLightShadow))
-        this.world
-          .addComponent(entity, { component: NativePointLightShadow, data: shadow })
-          .unwrap();
-      else this.write(entity, NativePointLightShadow, shadow);
-    } else this.removeIfPresent(entity, NativePointLightShadow);
-    this.write(entity, NativePointLight, {
-      color: object.color.toArray(),
-      intensity: object.intensity,
-      range: object.distance === 0 ? Infinity : object.distance,
-      decay: object.decay,
-    });
+    if (!plans.has(texture))
+      plans.set(texture, this.planTexture(texture, SPOT_PROJECTOR_TEXTURE, true));
   }
 
   private projectLightShadow(frame: ScenePreparation, light: ShadowLight) {
@@ -4033,62 +4089,4 @@ export class SceneProjection {
     this.canvasTextures?.dispose();
     for (const store of this.resourceStores) store.dispose();
   }
-
-  private validateObject(object: Object3D): void {
-    if (!Number.isFinite(object.renderOrder)) invalid('Object3D.renderOrder', object.uuid).unwrap();
-    if (
-      ![
-        'Scene',
-        'Object3D',
-        'AnimationPathHelper',
-        'Group',
-        'BundleGroup',
-        'LOD',
-        'Mesh',
-        'MorphAnimMesh',
-        'InstancedMesh',
-        'BatchedMesh',
-        'SkinnedMesh',
-        'Bone',
-        'Line',
-        'LineSegments',
-        'Points',
-        'Sprite',
-        'CubeCamera',
-        'PerspectiveCamera',
-        'OrthographicCamera',
-        'AmbientLight',
-        'HemisphereLight',
-        'DirectionalLight',
-        'PointLight',
-        'RectAreaLight',
-        'SpotLight',
-      ].includes(object.type)
-    )
-      unsupported(object.type, object.uuid).unwrap();
-    if (
-      isRenderable(object) &&
-      (object.onBeforeRender !==
-        (object instanceof BatchedMesh
-          ? BatchedMesh.prototype.onBeforeRender
-          : Object3D.prototype.onBeforeRender) ||
-        object.onAfterRender !== Object3D.prototype.onAfterRender)
-    )
-      unsupported('Object3D renderOrder/shadows/render callbacks', object.uuid).unwrap();
-    if (
-      object instanceof RectAreaLight ||
-      object instanceof AmbientLight ||
-      object instanceof DirectionalLight ||
-      object instanceof PointLight ||
-      object instanceof SpotLight
-    ) {
-      validateLight(object);
-    }
-  }
-}
-
-function releaseMeshCache(record: NodeRecord): void {
-  if (record.meshCachePins === undefined) return;
-  for (const release of record.meshCachePins) release();
-  record.meshCachePins = undefined;
 }

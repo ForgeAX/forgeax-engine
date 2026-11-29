@@ -3,7 +3,6 @@ import { ok, type Result } from '@forgeax/engine-types';
 import type { RhiDebugError } from '../errors';
 import type { RhiCallEvent } from '../protocol/types';
 import { eventFailure, type ReplayExecutionContext } from './execute';
-import { requireResource } from './execute-support';
 
 /**
  * Isolated timing splits every encoder around each timed pass and submits the
@@ -38,7 +37,7 @@ export function splitEncoder(
   event: RhiCallEvent,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const encoder = requireResource(context, cmdHandleId, 'command', eventIndex, event.kind);
+  const encoder = context.table.require(cmdHandleId, 'command', eventIndex, event.kind);
   if (!encoder.ok) return encoder;
   const finished = encoder.value.finish();
   if (!finished.ok) return eventFailure(eventIndex, event, 'finish', finished.error);
@@ -59,7 +58,7 @@ export async function submitIsolated(
   eventIndex: number,
 ): Promise<Result<void, RhiDebugError>> {
   for (const id of event.cmdHandleIds) {
-    const last = requireResource(context, id, 'command-buffer', eventIndex, event.kind);
+    const last = context.table.require(id, 'command-buffer', eventIndex, event.kind);
     if (!last.ok) return last;
     const buffers = [...(isolation.segments.get(id) ?? []), last.value];
     isolation.segments.delete(id);

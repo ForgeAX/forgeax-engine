@@ -50,6 +50,15 @@ export {
   ktx2NativeTexture,
   parseKtx2,
 } from './ktx2.js';
+export type {
+  NativeBasisTranscoderBackend,
+  NativeKtx2TranscodeResult,
+} from './native-transcoder.js';
+export {
+  getNativeBasisTranscoder,
+  hasNativeBasisTranscoder,
+  registerNativeBasisTranscoder,
+} from './native-transcoder.js';
 export type { TextureTranscodeRequest } from './texture-transcode-task.js';
 export { textureTranscodeTask, transcodeTexturePacked } from './texture-transcode-task.js';
 export type {

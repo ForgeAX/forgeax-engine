@@ -582,6 +582,20 @@ export class TsRenderKernel implements RenderKernel {
   private worldMax = new Float32Array(256 * 3);
   private readonly objectToRow = new Map<number, number>();
   private readonly lights: TsLightRecord[] = [];
+  // Incremental GPU sync tracking (mirrors Native kernel-wgpu Scene4BglState)
+  private readonly dirtyRows: number[] = [];
+  private lightsDirty = false;
+  private lastSyncedEpoch = -1;
+  private lastSyncedObjectCount = -1;
+  private sceneObjectsGpuInitialized = false;
+  private stagingObjF32 = new Float32Array(256 * 24);
+  private stagingObjBytes = new Uint8Array(this.stagingObjF32.buffer);
+  private stagingLgtBuf = new ArrayBuffer(16 * 64);
+  private stagingLgtF32 = new Float32Array(this.stagingLgtBuf);
+  private stagingLgtU32 = new Uint32Array(this.stagingLgtBuf);
+  private stagingLgtBytes = new Uint8Array(this.stagingLgtBuf);
+  private instanceRowsBuf = new Uint32Array(1024);
+  private readonly drawItemsScratch: DrawRendererItem[] = [];
 
   // Per-frame bump state & RT pool
   private activeFrameId: number | undefined;
@@ -630,6 +644,11 @@ export class TsRenderKernel implements RenderKernel {
           return r;
         }
         return ok(id as MeshId);
+      },
+      updateMeshVertices: (id: MeshId, vertexBytes: Uint8Array) => {
+        if (this.disposed)
+          return kernelErr('kernel-disposed', 'TsRenderKernel', 'live kernel', 'kernel disposed');
+        return this.executor.updateMeshVertices(id, vertexBytes);
       },
       destroyMesh: (id: MeshId) => {
         const rem = this.meshes.remove(id);
@@ -814,6 +833,15 @@ export class TsRenderKernel implements RenderKernel {
         width: number,
         height: number,
       ) => this.executor.registerExternalSurface(texture, view, width, height) as SurfaceId,
+      updateExternalSurface: (
+        id: SurfaceId,
+        texture: Texture,
+        view: TextureView,
+        width: number,
+        height: number,
+      ) => {
+        this.executor.updateExternalSurface(id, texture, view, width, height);
+      },
       registerExternalPipeline: (pipeline) =>
         this.executor.registerExternalPipeline(pipeline) as PipelineId,
     };
@@ -941,6 +969,9 @@ export class TsRenderKernel implements RenderKernel {
       this.objectCount = 0;
       this.objectToRow.clear();
       this.lights.length = 0;
+      this.dirtyRows.length = 0;
+      this.lightsDirty = true;
+      this.sceneObjectsGpuInitialized = false;
     }
     this.epoch = epoch;
     this.revision = revision;
@@ -1061,6 +1092,7 @@ export class TsRenderKernel implements RenderKernel {
         this.worldMax,
         r3,
       );
+      this.dirtyRows.push(row);
     }
     return ok(cursor + needed);
   }
@@ -1114,6 +1146,7 @@ export class TsRenderKernel implements RenderKernel {
           this.transforms[r16 + k] = this.transforms[l16 + k] as number;
         }
         this.objectToRow.set(movedId, row);
+        this.dirtyRows.push(row);
       }
     }
     return ok(cursor + needed);
@@ -1154,6 +1187,7 @@ export class TsRenderKernel implements RenderKernel {
         this.worldMax,
         r3,
       );
+      this.dirtyRows.push(row);
     }
     return ok(cursor + idBytes + matBytes);
   }
@@ -1235,6 +1269,7 @@ export class TsRenderKernel implements RenderKernel {
         colorB: dv.getFloat32(b + 56, true),
       });
     }
+    this.lightsDirty = true;
     return ok(cursor + needed);
   }
 
@@ -1433,47 +1468,131 @@ export class TsRenderKernel implements RenderKernel {
     return this.executor.supportsScene4Bgl;
   }
 
+  private ensureStagingObjCapacity(rowCount: number): void {
+    if (rowCount * 24 <= this.stagingObjF32.length) return;
+    let capRows = Math.max(256, this.stagingObjF32.length / 24);
+    while (capRows < rowCount) capRows *= 2;
+    this.stagingObjF32 = new Float32Array(capRows * 24);
+    this.stagingObjBytes = new Uint8Array(this.stagingObjF32.buffer);
+  }
+
+  private packObjectRangeIntoStaging(startRow: number, endRow: number): Uint8Array {
+    const count = endRow - startRow;
+    this.ensureStagingObjCapacity(count);
+    const dstF32 = this.stagingObjF32;
+    for (let i = 0; i < count; i++) {
+      const row = startRow + i;
+      const dst = i * 24;
+      const tBase = row * 16;
+      for (let k = 0; k < 16; k++) dstF32[dst + k] = this.transforms[tBase + k] as number;
+      dstF32[dst + 16] = 0;
+      dstF32[dst + 17] = 0;
+      dstF32[dst + 18] = 0;
+      dstF32[dst + 19] = 0;
+      dstF32[dst + 20] = 0;
+      dstF32[dst + 21] = 0;
+      dstF32[dst + 22] = 0;
+      dstF32[dst + 23] = this.skinSlots[row] as number;
+    }
+    return this.stagingObjBytes.subarray(0, count * 96);
+  }
+
+  private sync4BglSceneObjectsToExecutor(): void {
+    const objCount = this.objectCount;
+    if (objCount === 0) {
+      this.dirtyRows.length = 0;
+      this.lastSyncedEpoch = this.epoch;
+      this.lastSyncedObjectCount = 0;
+      return;
+    }
+    const reallocated = this.executor.ensureSceneObjectsCapacity(objCount * 96);
+    const needFull =
+      reallocated ||
+      !this.sceneObjectsGpuInitialized ||
+      this.lastSyncedEpoch !== this.epoch ||
+      objCount < this.lastSyncedObjectCount;
+    if (needFull) {
+      this.executor.uploadSceneObjectsRange(0, this.packObjectRangeIntoStaging(0, objCount));
+      this.dirtyRows.length = 0;
+      this.sceneObjectsGpuInitialized = true;
+      this.lastSyncedEpoch = this.epoch;
+      this.lastSyncedObjectCount = objCount;
+      return;
+    }
+    if (this.dirtyRows.length === 0) return;
+    this.dirtyRows.sort((a, b) => a - b);
+    let i = 0;
+    const n = this.dirtyRows.length;
+    while (i < n) {
+      const start = this.dirtyRows[i] as number;
+      i += 1;
+      if (start >= objCount) continue;
+      let end = start + 1;
+      while (i < n) {
+        const next = this.dirtyRows[i] as number;
+        if (next < end) {
+          i += 1;
+        } else if (next === end && next < objCount) {
+          end += 1;
+          i += 1;
+        } else {
+          break;
+        }
+      }
+      this.executor.uploadSceneObjectsRange(
+        start * 96,
+        this.packObjectRangeIntoStaging(start, end),
+      );
+    }
+    this.dirtyRows.length = 0;
+    this.lastSyncedEpoch = this.epoch;
+    this.lastSyncedObjectCount = objCount;
+  }
+
+  private sync4BglSceneLightsToExecutor(): void {
+    if (!this.lightsDirty) return;
+    this.lightsDirty = false;
+    const count = this.lights.length;
+    if (count === 0) return;
+    const neededBytes = count * 64;
+    if (neededBytes > this.stagingLgtBuf.byteLength) {
+      let cap = Math.max(16, this.stagingLgtBuf.byteLength / 64);
+      while (cap < count) cap *= 2;
+      this.stagingLgtBuf = new ArrayBuffer(cap * 64);
+      this.stagingLgtF32 = new Float32Array(this.stagingLgtBuf);
+      this.stagingLgtU32 = new Uint32Array(this.stagingLgtBuf);
+      this.stagingLgtBytes = new Uint8Array(this.stagingLgtBuf);
+    }
+    const lgtF32 = this.stagingLgtF32;
+    const lgtU32 = this.stagingLgtU32;
+    for (let i = 0; i < count; i++) {
+      const l = this.lights[i];
+      if (l === undefined) continue;
+      const b = i * 16;
+      lgtF32[b] = l.px;
+      lgtF32[b + 1] = l.py;
+      lgtF32[b + 2] = l.pz;
+      lgtF32[b + 3] = l.range;
+      lgtF32[b + 4] = l.dirX;
+      lgtF32[b + 5] = l.dirY;
+      lgtF32[b + 6] = l.dirZ;
+      lgtF32[b + 7] = l.intensity;
+      lgtF32[b + 8] = l.colorR;
+      lgtF32[b + 9] = l.colorG;
+      lgtF32[b + 10] = l.colorB;
+      lgtF32[b + 11] = l.outerConeCos;
+      lgtU32[b + 12] = l.kind >>> 0;
+      lgtU32[b + 13] = l.castShadow ? 1 : 0;
+      lgtU32[b + 14] = l.cascadeCount >>> 0;
+      lgtU32[b + 15] = l.layerMask >>> 0;
+    }
+    this.executor.uploadSceneLights(this.stagingLgtBytes.subarray(0, neededBytes));
+  }
+
   private sync4BglSceneBuffersToExecutor(): void {
     if (!this.executor.supportsScene4Bgl) return;
-    if (this.objectCount > 0) {
-      const objBuf = new ArrayBuffer(this.objectCount * 96);
-      const objF32 = new Float32Array(objBuf);
-      for (let row = 0; row < this.objectCount; row++) {
-        const dst = row * 24;
-        const tBase = row * 16;
-        for (let k = 0; k < 16; k++) objF32[dst + k] = this.transforms[tBase + k] as number;
-        const skinSlot = this.skinSlots[row] as number;
-        objF32[dst + 23] = skinSlot;
-      }
-      this.executor.uploadSceneObjects(new Uint8Array(objBuf));
-    }
-    if (this.lights.length > 0) {
-      const lgtBuf = new ArrayBuffer(this.lights.length * 64);
-      const lgtF32 = new Float32Array(lgtBuf);
-      const lgtU32 = new Uint32Array(lgtBuf);
-      for (let i = 0; i < this.lights.length; i++) {
-        const l = this.lights[i];
-        if (l === undefined) continue;
-        const b = i * 16;
-        lgtF32[b] = l.px;
-        lgtF32[b + 1] = l.py;
-        lgtF32[b + 2] = l.pz;
-        lgtF32[b + 3] = l.range;
-        lgtF32[b + 4] = l.dirX;
-        lgtF32[b + 5] = l.dirY;
-        lgtF32[b + 6] = l.dirZ;
-        lgtF32[b + 7] = l.intensity;
-        lgtF32[b + 8] = l.colorR;
-        lgtF32[b + 9] = l.colorG;
-        lgtF32[b + 10] = l.colorB;
-        lgtF32[b + 11] = l.outerConeCos;
-        lgtU32[b + 12] = l.kind >>> 0;
-        lgtU32[b + 13] = l.castShadow ? 1 : 0;
-        lgtU32[b + 14] = l.cascadeCount >>> 0;
-        lgtU32[b + 15] = l.layerMask >>> 0;
-      }
-      this.executor.uploadSceneLights(new Uint8Array(lgtBuf));
-    }
+    this.sync4BglSceneObjectsToExecutor();
+    this.sync4BglSceneLightsToExecutor();
   }
 
   submitFrame(recorder: FrameRecorder): Result<FrameSubmitReceipt, KernelError> {
@@ -1514,8 +1633,17 @@ export class TsRenderKernel implements RenderKernel {
 
     if (this.executor.supportsScene4Bgl) {
       this.sync4BglSceneBuffersToExecutor();
-      if (this.drawInstanceRows.length > 0) {
-        this.executor.uploadInstanceRows(Uint32Array.from(this.drawInstanceRows));
+      const instLen = this.drawInstanceRows.length;
+      if (instLen > 0) {
+        if (instLen > this.instanceRowsBuf.length) {
+          let cap = this.instanceRowsBuf.length;
+          while (cap < instLen) cap *= 2;
+          this.instanceRowsBuf = new Uint32Array(cap);
+        }
+        for (let k = 0; k < instLen; k++) {
+          this.instanceRowsBuf[k] = this.drawInstanceRows[k] as number;
+        }
+        this.executor.uploadInstanceRows(this.instanceRowsBuf.subarray(0, instLen));
       }
     }
 
@@ -2184,7 +2312,8 @@ export class TsRenderKernel implements RenderKernel {
   ): DrawRendererItem[] {
     const { cull, passTag, sortMode, drawFlags, queueMin, queueMax, layerMask } = batch;
     const shadowOnly = (drawFlags & DRAW_FLAG_SHADOW_CASTER_ONLY) !== 0;
-    const items: DrawRendererItem[] = [];
+    const items = this.drawItemsScratch;
+    items.length = 0;
     const rowsEnd = cull.rowsStart + cull.rowsLen;
     for (let idx = cull.rowsStart; idx < rowsEnd; idx++) {
       const row = this.cullRowsArena[idx] as number;
@@ -2469,6 +2598,22 @@ export class TsRenderKernel implements RenderKernel {
     ticketId: number,
   ): Promise<Result<import('./contract.js').KernelReadbackResult, KernelError>> {
     return this.executor.readbackTicket(ticketId);
+  }
+
+  executeDirectCustomDraw(
+    desc: import('./contract.js').KernelDirectCustomDrawDesc,
+  ): Result<void, KernelError> {
+    return this.executor.executeDirectCustomDraw(desc);
+  }
+
+  executeDirectClear(
+    desc: import('./contract.js').KernelDirectClearDesc,
+  ): Result<void, KernelError> {
+    return this.executor.executeDirectClear(desc);
+  }
+
+  flushDeferredCommands(): Result<void, KernelError> {
+    return this.executor.flushDeferredCommands();
   }
 
   dispose(): void {

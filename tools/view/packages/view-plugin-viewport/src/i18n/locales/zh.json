@@ -17,6 +17,22 @@
     "close": "关闭",
     "dismissError": "关闭错误横幅",
     "copied": "已复制",
-    "copyFailed": "复制失败"
+    "copyFailed": "复制失败",
+    "outputMode": "视口输出模式",
+    "outputGroupLighting": "光照",
+    "outputGroupBuffers": "缓冲区可视化",
+    "outputLit": "最终光照",
+    "outputLightingOnly": "仅光照",
+    "outputOverview": "九宫格总览",
+    "outputBaseColor": "基础色",
+    "outputWorldNormal": "世界法线",
+    "outputGeometricNormal": "几何法线",
+    "outputMetallic": "金属度",
+    "outputRoughness": "粗糙度",
+    "outputMaterialAo": "材质 AO",
+    "outputScreenAo": "屏幕 AO",
+    "outputEmissive": "自发光",
+    "outputDepth": "深度",
+    "outputUnavailable": "当前后端不支持 GBuffer 可视化"
   }
 }

@@ -65,6 +65,15 @@ export const planExecutionProjections = new WeakMap<
 >();
 
 export interface RenderFeaturePlanExecutionPass {
+  readonly deformationTexture?: {
+    readonly bindings: import('./prepared-gpu-work').RenderFeatureResolvedGpuBuffer;
+    readonly width: number;
+    readonly height: number;
+    readonly volume: boolean;
+    readonly pose: Float32Array | undefined;
+    readonly destination: import('./prepared-gpu-work').RenderFeatureResolvedGpuBuffer;
+    readonly vertexCount: number;
+  };
   readonly temporal?: import('./temporal-stage').RenderFeatureTemporalStage | undefined;
   readonly enabled?: boolean | undefined;
   readonly shadowCaster?: true;

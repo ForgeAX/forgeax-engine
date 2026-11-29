@@ -38,6 +38,8 @@ fn traceWorldRayQuery(ray: Ray, maxSteps: u32, opaqueOccluderIsEnough: bool) -> 
  let opaqueFlags=select(RAY_FLAG_FORCE_OPAQUE,RAY_FLAG_FORCE_OPAQUE|RAY_FLAG_TERMINATE_ON_FIRST_HIT,opaqueOccluderIsEnough);
  rayQueryInitialize(&query,tlas,RayDesc(select(0u,opaqueFlags,forceOpaque),ray.mask.x&0xffu,first,last,ray.origin,ray.direction));
  var steps=0u;
+ var sawUnknown=false;
+ var minUnknownT=last;
  loop {
   if(steps>=maxSteps){result.state.x=4u;return result;}
   steps++;
@@ -54,9 +56,14 @@ fn traceWorldRayQuery(ray: Ray, maxSteps: u32, opaqueOccluderIsEnough: bool) -> 
    break;
   }
   let candidate=rayQueryGetCandidateIntersection(&query);
-  if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=ray.tMax && candidate.geometry_index==0u && worldRayQueryOpaque(candidate.instance_custom_data,candidate.primitive_index)){
-   rayQueryConfirmIntersection(&query);
-   if(opaqueOccluderIsEnough){rayQueryTerminate(&query);}
+  if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=ray.tMax){
+   if(candidate.geometry_index==0u && worldRayQueryOpaque(candidate.instance_custom_data,candidate.primitive_index)){
+    rayQueryConfirmIntersection(&query);
+    if(opaqueOccluderIsEnough){rayQueryTerminate(&query);}
+   }else{
+    sawUnknown=true;
+    minUnknownT=min(minUnknownT,candidate.t);
+   }
   }
  }
  let c=rayQueryGetCommittedIntersection(&query);
@@ -64,21 +71,34 @@ fn traceWorldRayQuery(ray: Ray, maxSteps: u32, opaqueOccluderIsEnough: bool) -> 
  // A shadow needs existence, not the closest hit. A qualified opaque hit
  // already proves zero visibility, even if a nearer MASK candidate is unknown.
  if(!allOpaque && !(opaqueOccluderIsEnough && c.kind==RAY_QUERY_INTERSECTION_TRIANGLE)){
-  // A second non-committing closed-prefix query prevents an opaque closest-hit
-  // tie from hiding an unknown candidate. Both queries share the original budget.
-  var prefix=ray.tMax;
-  if(c.kind==RAY_QUERY_INTERSECTION_TRIANGLE){prefix=min(prefix,c.t);}
-  var unresolved: ray_query;
-  rayQueryInitialize(&unresolved,tlas,RayDesc(0u,ray.mask.x&0xffu,first,bitcast<f32>(bitcast<u32>(prefix)+1u),ray.origin,ray.direction));
-  loop {
-   if(steps>=maxSteps){result.state.x=4u;return result;}
-   steps++;
-   if(!rayQueryProceed(&unresolved)){break;}
-   let candidate=rayQueryGetCandidateIntersection(&unresolved);
-   if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=prefix && (candidate.geometry_index!=0u || !worldRayQueryOpaque(candidate.instance_custom_data,candidate.primitive_index))){
+  // Query 1 visited every non-opaque candidate strictly nearer than any
+  // committed opaque hit (and every candidate in [tMin, tMax] on a miss).
+  // Only an exact closest-hit tie at c.t can be culled after confirming c.t.
+  if(c.kind!=RAY_QUERY_INTERSECTION_TRIANGLE){
+   if(sawUnknown){
     result.state.x=4u;
-    result.metrics.x=candidate.t;
+    result.metrics.x=minUnknownT;
     return result;
+   }
+  }else if(sawUnknown && minUnknownT<=c.t){
+   result.state.x=4u;
+   result.metrics.x=minUnknownT;
+   return result;
+  }else{
+   let tieMin=select(first,max(first,bitcast<f32>(bitcast<u32>(c.t)-1u)),c.t>0.0);
+   let tieMax=bitcast<f32>(bitcast<u32>(c.t)+1u);
+   var unresolved: ray_query;
+   rayQueryInitialize(&unresolved,tlas,RayDesc(0u,ray.mask.x&0xffu,tieMin,tieMax,ray.origin,ray.direction));
+   loop {
+    if(steps>=maxSteps){result.state.x=4u;return result;}
+    steps++;
+    if(!rayQueryProceed(&unresolved)){break;}
+    let candidate=rayQueryGetCandidateIntersection(&unresolved);
+    if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=c.t && (candidate.geometry_index!=0u || !worldRayQueryOpaque(candidate.instance_custom_data,candidate.primitive_index))){
+     result.state.x=4u;
+     result.metrics.x=candidate.t;
+     return result;
+    }
    }
   }
  }
@@ -296,10 +316,16 @@ fn probeEscape(p: vec3f) -> vec3f { return vec3f(0); }
 fn probeSurface(p: vec3f) -> vec4f { return vec4f(0); }
 fn probeVoxel() -> f32 { return 0.0; }
 fn hash(x: u32) -> u32 { var v=x*747796405u+2891336453u; v=((v>>((v>>28u)+4u))^v)*277803737u; return (v>>22u)^v; }
-fn radicalInverse(index: u32, base: u32) -> f32 {
- var digits=index;var value=0.0;var place=1.0/f32(base);
- loop {if(digits==0u){break;}value+=f32(digits%base)*place;digits/=base;place/=f32(base);}
- return min(value,0.99999994);
+// Digital shifts decorrelate the height and azimuth phases across probe updates.
+fn rayCellSample(updates: u32, seed: u32) -> vec2f {
+ var second=updates;
+ second ^= (second >> 1u) & 0x55555555u;
+ second ^= (second >> 2u) & 0x33333333u;
+ second ^= (second >> 4u) & 0x0f0f0f0fu;
+ second ^= (second >> 8u) & 0x00ff00ffu;
+ second ^= (second >> 16u) & 0x0000ffffu;
+ let bits=vec2u(reverseBits(updates)^seed,reverseBits(second)^hash(seed^0x9e3779b9u));
+ return vec2f(bits>>vec2u(8u))*(1.0/16777216.0);
 }
 fn rotation(probe: u32) -> mat3x3f {
  let sample=vec3f(f32(hash(probe)>>8u),f32(hash(probe^0x9e3779b9u)>>8u),f32(hash(probe^0x85ebca6bu)>>8u))/16777216.0;
@@ -310,18 +336,22 @@ fn rotation(probe: u32) -> mat3x3f {
  return (h*r)*-1.0;
 }
 fn probeDirection(probe: u32, updates: u32, ray: u32, rays: u32) -> vec3f {
- // Longitude/height rectangles have equal solid angle. Variable band counts
- // retain exactly rays equal-area strata for every accepted integer budget.
- let bands=max(1u,u32(sqrt(f32(rays)*0.5)));let count=rays/bands;let extra=rays%bands;
- var first=0u;var columns=count;
- for(var band=0u;band<bands;band++){
-  columns=count+u32(band<extra);if(ray<first+columns){break;}first+=columns;
- }
- let seed=hash(probe^hash(ray));
- let phase=vec2f(f32(seed>>8u),f32(hash(seed^0x9e3779b9u)>>8u))/16777216.0;
- let jitter=fract(vec2f(radicalInverse(updates,2u),radicalInverse(updates,3u))+phase);
- let z=1.0-2.0*(f32(first)+jitter.x*f32(columns))/f32(rays);
- let phi=6.28318530718*(f32(ray-first)+jitter.y)/f32(columns);
+ // A spherical Fibonacci lattice spans the entire sphere at every ray budget.
+ // Each ray owns an equal-area height interval. The irrational turn avoids
+ // aligned meridians and the probe rotation decorrelates adjacent origins.
+ // Adjacent SIMD lanes visit nearby longitudes within each height band.
+ // Consecutive Fibonacci numbers are coprime, so the permutation covers
+ // exactly the same samples. A partial final band retains its natural order.
+ let width=select(8u,55u,rays>=128u);let stride=select(5u,34u,rays>=128u);
+ let base=ray-ray%width;
+ let index=select(ray,base+((ray-base)*stride)%width,base+width<=rays);
+ // At one ray per directional texel or less, neighboring probes must
+ // decorrelate their sparse updates. Denser lattices retain the ordered Sobol
+ // sequence so short temporal windows balance the angular integral.
+ let temporalStride=select(1u,hash(probe^0x9e3779b9u)|1u,rays<=64u);
+ let phase=rayCellSample(updates*temporalStride,hash(probe));
+ let z=1.0-2.0*(f32(index)+phase.x)/f32(rays);
+ let phi=6.28318530718*fract(f32(index)*0.61803398875+phase.y);
  let radius=sqrt(max(0.0,1.0-z*z));
  return normalize(rotation(probe)*vec3f(radius*cos(phi),radius*sin(phi),z));
 }

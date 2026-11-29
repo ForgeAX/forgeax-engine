@@ -6,13 +6,7 @@ import type { AssetGuid } from './image-pack-contracts.js';
 import type { VertexAttributeMap } from './media-contracts.js';
 import type { MeshDistanceField } from './mesh-distance-field.js';
 
-export type {
-  DistanceFieldPolicy,
-  FieldBounds,
-  FieldVec3,
-  MeshDistanceField,
-  MeshDistanceFieldSurface,
-} from './mesh-distance-field.js';
+export type * from './mesh-distance-field.js';
 
 import type { MeshLodLevel } from './mesh.js';
 import type { PrimitiveTopology } from './primitive-topology.js';

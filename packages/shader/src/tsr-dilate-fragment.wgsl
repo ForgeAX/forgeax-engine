@@ -5,6 +5,9 @@
 fn tsrDilateSample(p: vec2<i32>, origin: vec2<i32>) -> vec4<f32> {
   return loadSceneTemporal(clamp(p, vec2<i32>(0), vec2<i32>(textureDimensions(sceneTemporal)) - 1));
 }
+fn tsrDilateZSample(p: vec2<i32>, origin: vec2<i32>) -> f32 {
+  return tsrDeviceZ(tsrDilateSample(p, origin));
+}
 
 @fragment
 fn tsr_dilate_fragment(@builtin(position) position: vec4<f32>) -> TsrDilateResult {

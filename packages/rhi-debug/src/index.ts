@@ -5,14 +5,7 @@
 // browser, Node, and backend ownership at their host boundaries.
 
 export type { BindingAccess } from './binding-access';
-export {
-  type BufferFieldType,
-  type BufferRecordLayout,
-  type BufferRecords,
-  type BufferScalar,
-  decodeBufferRecords,
-  inspectBufferRecords,
-} from './buffer-records';
+export * from './buffer-records';
 export {
   createRhiDebugError,
   type RhiDebugError,
@@ -40,20 +33,7 @@ export {
   type ResourceLifecycleSummary,
 } from './frame-model';
 export { type FrameSummary, summarizeFrame } from './frame-summary';
-export {
-  type AtlasTile,
-  type DepthProjection,
-  type DisplayOptions,
-  decodeImage,
-  depthImage,
-  extractTile,
-  type FloatImage,
-  type ImageLayout,
-  type ImageStats,
-  imageStats,
-  readbackImage,
-  toRgba8,
-} from './image';
+export * from './image';
 export type { UnseededResource } from './initial-contents';
 export {
   type PassPipelineCount,
@@ -105,13 +85,7 @@ export {
   TAPE_FORMAT_VERSION as V7_TAPE_FORMAT_VERSION,
   TAPE_MAGIC,
 } from './protocol/types';
-export {
-  CHUNK_DIGEST_HEADER,
-  RAW_TAPE_ROUTE,
-  type RawTapeArtifactRef,
-  RHITAPE_MIME,
-  type TapeChunk,
-} from './protocol/upload';
+export * from './protocol/upload';
 export { readbackTexturePixels } from './readback';
 export {
   attachRecorder,

@@ -1,4 +1,4 @@
-import { err, gltfErr, ok, type Result } from '../errors.js';
+import { type gltfErr, gltfFailure, ok, type Result } from '../errors.js';
 
 export interface GltfLodRelation {
   readonly rootNode: number;
@@ -42,17 +42,17 @@ export function parseGltfLodExtension(
     if (nodes[rootNode]?.extensions?.MSFT_lod === undefined) continue;
     const idsRaw = nodes[rootNode]?.extensions?.MSFT_lod?.ids;
     if (!Array.isArray(idsRaw)) {
-      return err(gltfErr('gltf-lod-invalid', { rootNode, ids: [], reason: 'not-integer' }));
+      return gltfFailure('gltf-lod-invalid', { rootNode, ids: [], reason: 'not-integer' });
     }
     const ids = idsRaw.filter((value): value is number => typeof value === 'number');
     if (
       ids.length !== idsRaw.length ||
       ids.some((id) => !Number.isInteger(id) || id < 0 || id >= nodes.length)
     ) {
-      return err(gltfErr('gltf-lod-invalid', { rootNode, ids, reason: 'missing-node' }));
+      return gltfFailure('gltf-lod-invalid', { rootNode, ids, reason: 'missing-node' });
     }
     if (new Set(ids).size !== ids.length || ids.includes(rootNode)) {
-      return err(gltfErr('gltf-lod-invalid', { rootNode, ids, reason: 'duplicate-node' }));
+      return gltfFailure('gltf-lod-invalid', { rootNode, ids, reason: 'duplicate-node' });
     }
     const hasMesh = (node: RawNode | undefined): boolean => {
       if (typeof node?.mesh !== 'number' || !Number.isInteger(node.mesh) || node.mesh < 0) {
@@ -67,7 +67,7 @@ export function parseGltfLodExtension(
       return mesh !== undefined && Array.isArray(mesh.primitives) && mesh.primitives.length > 0;
     };
     if (!hasMesh(nodes[rootNode]) || ids.some((id) => !hasMesh(nodes[id]))) {
-      return err(gltfErr('gltf-lod-invalid', { rootNode, ids, reason: 'missing-node' }));
+      return gltfFailure('gltf-lod-invalid', { rootNode, ids, reason: 'missing-node' });
     }
     const nodeCoverage = nodes[rootNode]?.extras?.MSFT_screencoverage;
     const coverage = normalizeScreenCoverages(
@@ -76,7 +76,7 @@ export function parseGltfLodExtension(
       nodeCoverage !== undefined,
     );
     if (coverage === 'invalid') {
-      return err(gltfErr('gltf-lod-invalid', { rootNode, ids, reason: 'coverage' }));
+      return gltfFailure('gltf-lod-invalid', { rootNode, ids, reason: 'coverage' });
     }
     groups.push({
       rootNode,
@@ -87,7 +87,7 @@ export function parseGltfLodExtension(
   const first = groups[0];
   if (first === undefined) {
     if (doc.extensionsRequired?.some((extension) => extension === 'MSFT_lod')) {
-      return err(gltfErr('gltf-lod-invalid', { rootNode: 0, ids: [], reason: 'missing-node' }));
+      return gltfFailure('gltf-lod-invalid', { rootNode: 0, ids: [], reason: 'missing-node' });
     }
     return ok({ rootNode: 0, lodNodeIds: [], screenCoverages: [], groups: [] });
   }

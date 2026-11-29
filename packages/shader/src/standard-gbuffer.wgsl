@@ -148,16 +148,18 @@ fn projectDeferredReceiverChannels(raw : u32, mapping : u32) -> u32 {
 // UE 5.8.1 desktop legacy Default Lit with dynamic lighting and no velocity MRT.
 // R32Uint retains the logical channel widths without increasing WebGPU MRT cost.
 const COMPACT_DEFAULT_LIT : u32 = 1u;
+const COMPACT_SUBSURFACE : u32 = 2u;
+const STANDARD_GBUFFER_SUBSURFACE_BIT : u32 = 1u << 18u;
+const COMPACT_PREINTEGRATED_SKIN : u32 = 3u;
+const STANDARD_GBUFFER_PREINTEGRATED_SKIN_BIT : u32 = 1u << 19u;
 const COMPACT_SUBSURFACE_PROFILE : u32 = 5u;
 const COMPACT_TWO_SIDED_FOLIAGE : u32 = 6u;
 const COMPACT_SKIP_PRECOMPUTED_SHADOW : u32 = 32u;
 const COMPACT_SKIP_VELOCITY : u32 = 128u;
 
 fn encodeCompactGBuffer(normal : vec3<f32>, metallic : f32, dielectricF0 : f32,
-  roughness : f32, baseColor : vec3<f32>, ao : f32, hasCustomData : bool, hasBackfaceDiffuse : bool, objectFlags : u32) -> vec3<u32> {
+  roughness : f32, baseColor : vec3<f32>, ao : f32, model : u32, objectFlags : u32) -> vec3<u32> {
   let a = (encodeStandardGBufferNormal(normal, 0.0, 0.0, false).x & 0x3fffffffu) | (objectFlags << 30u);
-  let litModel = select(COMPACT_DEFAULT_LIT, COMPACT_TWO_SIDED_FOLIAGE, hasBackfaceDiffuse);
-  let model = select(litModel, COMPACT_SUBSURFACE_PROFILE, hasCustomData);
   let modelAndMask = model | COMPACT_SKIP_PRECOMPUTED_SHADOW | COMPACT_SKIP_VELOCITY;
   let b = pack4x8unorm(vec4<f32>(metallic, dielectricF0 / 0.08, roughness, f32(modelAndMask) / 255.0));
   return vec3<u32>(a, b, encodeCompactBaseColor(baseColor, ao));
@@ -172,10 +174,22 @@ fn encodeCompactBaseColor(baseColor : vec3<f32>, ao : f32) -> u32 {
 
 fn compactGBufferLit(word : u32) -> bool {
   let model = (word >> 24u) & 15u;
-  return model == COMPACT_DEFAULT_LIT || model == COMPACT_SUBSURFACE_PROFILE || model == COMPACT_TWO_SIDED_FOLIAGE;
+  return model == COMPACT_DEFAULT_LIT || model == COMPACT_SUBSURFACE || model == COMPACT_PREINTEGRATED_SKIN || model == COMPACT_SUBSURFACE_PROFILE || model == COMPACT_TWO_SIDED_FOLIAGE;
 }
 
-fn compactGBufferSubsurface(word : u32) -> bool {
+fn compactGBufferPreintegratedSkin(word : u32) -> bool {
+  return ((word >> 24u) & 15u) == COMPACT_PREINTEGRATED_SKIN;
+}
+
+fn compactGBufferColoredSubsurface(word : u32) -> bool {
+  return ((word >> 24u) & 15u) == COMPACT_SUBSURFACE || compactGBufferPreintegratedSkin(word);
+}
+
+fn encodeSubsurfaceMaterial(color : vec3<f32>, opacity : f32) -> u32 {
+  return pack4x8unorm(vec4f(sqrt(saturate(color)), saturate(opacity)));
+}
+
+fn compactGBufferSubsurfaceProfile(word : u32) -> bool {
   return ((word >> 24u) & 15u) == COMPACT_SUBSURFACE_PROFILE;
 }
 

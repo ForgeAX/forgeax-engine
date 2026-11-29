@@ -6,20 +6,7 @@ import type { VfxReflectedField, VfxReflectedStruct, VfxValueType } from './effe
  * Keep its fields in one ordered schema so WGSL, host-side allocation and
  * renderer projections all consume the same offsets.
  */
-export type VfxParticleCoreAttribute =
-  | 'position'
-  | 'age'
-  | 'velocity'
-  | 'lifetime'
-  | 'color'
-  | 'sprite_size'
-  | 'sprite_rotation'
-  | 'sub_image'
-  | 'mesh_orientation'
-  | 'mesh_scale'
-  | 'material_random'
-  | 'id'
-  | 'alive';
+export type VfxParticleCoreAttribute = (typeof CORE_FIELDS)[number]['name'];
 
 export interface VfxParticleCoreField {
   readonly name: VfxParticleCoreAttribute;
@@ -38,7 +25,7 @@ export interface VfxParticleCoreLayout {
   readonly fingerprint: string;
 }
 
-const CORE_FIELDS: readonly VfxParticleCoreField[] = Object.freeze([
+const CORE_FIELDS = Object.freeze([
   { name: 'position', type: 'vec3<f32>', offset: 0, ...WGSL_NUMERIC_LAYOUT['vec3<f32>'] },
   { name: 'age', type: 'f32', offset: 12, ...WGSL_NUMERIC_LAYOUT.f32 },
   { name: 'velocity', type: 'vec3<f32>', offset: 16, ...WGSL_NUMERIC_LAYOUT['vec3<f32>'] },
@@ -52,7 +39,7 @@ const CORE_FIELDS: readonly VfxParticleCoreField[] = Object.freeze([
   { name: 'material_random', type: 'f32', offset: 92, ...WGSL_NUMERIC_LAYOUT.f32 },
   { name: 'id', type: 'u32', offset: 96, ...WGSL_NUMERIC_LAYOUT.u32 },
   { name: 'alive', type: 'u32', offset: 100, ...WGSL_NUMERIC_LAYOUT.u32 },
-]);
+] as const);
 
 /** Program v3 core layout. The 112-byte stride includes WGSL's final 16-byte alignment. */
 export const VFX_PARTICLE_CORE_LAYOUT: VfxParticleCoreLayout = Object.freeze({
@@ -66,7 +53,13 @@ export const VFX_PARTICLE_CORE_LAYOUT: VfxParticleCoreLayout = Object.freeze({
 
 export const VFX_PARTICLE_CORE_STRIDE = VFX_PARTICLE_CORE_LAYOUT.stride;
 
-const CORE_FIELD_BY_NAME = new Map(CORE_FIELDS.map((field) => [field.name, field]));
+const CORE_FIELD_BY_NAME = new Map<string, VfxParticleCoreField>(
+  CORE_FIELDS.map((field) => [field.name, field]),
+);
+
+export function isParticleCoreAttribute(name: string): name is VfxParticleCoreAttribute {
+  return CORE_FIELD_BY_NAME.has(name);
+}
 
 export function vfxParticleCoreField(name: VfxParticleCoreAttribute): VfxParticleCoreField {
   // The table is closed above; this branch makes an accidental edit fail loudly in development.

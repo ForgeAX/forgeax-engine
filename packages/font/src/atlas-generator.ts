@@ -25,10 +25,7 @@ export function resolveFontAtlasOptions(
   if (
     typeof charset !== 'string' ||
     charset.length === 0 ||
-    [...charset].some((character) => {
-      const codepoint = character.codePointAt(0) ?? -1;
-      return codepoint >= 0xd800 && codepoint <= 0xdfff;
-    }) ||
+    /[\uD800-\uDFFF]/u.test(charset) ||
     typeof fieldRange !== 'number' ||
     !Number.isFinite(fieldRange) ||
     fieldRange <= 0
@@ -40,7 +37,7 @@ export function resolveFontAtlasOptions(
       detail: { cause: 'invalid font atlas import settings' },
     });
   }
-  return { charset: [...new Set([...charset])].join(''), fieldRange };
+  return { charset: [...new Set(charset)].join(''), fieldRange };
 }
 
 /** Both producers acquire, use and release one generator through this owner. */

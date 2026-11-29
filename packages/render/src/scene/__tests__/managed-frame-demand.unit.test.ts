@@ -17,8 +17,8 @@ it('recovers from more than seventeen profiles and preserves shared profile refe
         surfaceModel: 'standard',
         deferredPass: true,
         paramSnapshot: {
-          subsurfaceRadius: [index === 32 ? 0.1 : 0.1 + index / 3, 2, 1],
-          subsurfaceWeight: 1,
+          profileShapeMm: [index === 32 ? 0.1 : 0.1 + index / 3, 2, 1],
+          scatterMask: 1,
         },
       }),
   );
@@ -35,7 +35,7 @@ it('recovers from more than seventeen profiles and preserves shared profile refe
     assertResource(resource);
     resource.adopt({
       ...resource.snapshot,
-      paramSnapshot: { ...resource.snapshot.paramSnapshot, subsurfaceWeight: 0 },
+      paramSnapshot: { ...resource.snapshot.paramSnapshot, scatterMask: 0 },
     });
     frame = frame.with(resource);
   }
@@ -47,7 +47,7 @@ it('recovers from more than seventeen profiles and preserves shared profile refe
   assertResource(duplicate);
   duplicate.adopt({
     ...duplicate.snapshot,
-    paramSnapshot: { ...duplicate.snapshot.paramSnapshot, subsurfaceWeight: 0 },
+    paramSnapshot: { ...duplicate.snapshot.paramSnapshot, scatterMask: 0 },
   });
   selected.adopt(frame.with(duplicate));
   expect(selected.demand).toHaveLength(15);
@@ -63,7 +63,7 @@ it('derives shared material demand from the accepted frame after live values adv
     ...base.material.snapshot,
     deferredPass: true,
     surfaceModel: 'standard',
-    paramSnapshot: { subsurfaceRadius: [6, 3, 1], subsurfaceWeight: 1 },
+    paramSnapshot: { profileShapeMm: [6, 3, 1], scatterMask: 1 },
   });
   const accepted = new MaterialFrame(undefined).with(resource);
   const sources = Array.from({ length: 128 }, () => ({
@@ -77,7 +77,7 @@ it('derives shared material demand from the accepted frame after live values adv
   const oldDemand = selection.demand;
   resource.adopt({
     ...resource.snapshot,
-    paramSnapshot: { subsurfaceRadius: [0, 0, 0], subsurfaceWeight: 0 },
+    paramSnapshot: { profileShapeMm: [0, 0, 0], scatterMask: 0 },
   });
   const next = accepted.with(resource);
   const current = vi.spyOn(resource, 'snapshot', 'get').mockImplementation(() => {

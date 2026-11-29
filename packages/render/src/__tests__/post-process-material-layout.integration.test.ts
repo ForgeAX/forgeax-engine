@@ -27,7 +27,7 @@ import { ANTIALIAS_NONE, ANTIALIAS_TAA, Camera, MeshFilter, MeshRenderer } from 
 import type { RenderFeature } from '../features/types';
 import { Materials } from '../materials';
 import { POST_PROCESS_VIEW_UNIFORM_OFFSET } from '../record/view-ubo';
-import { renderLifecycleManifestUrl } from './shader-manifest-fixture';
+import { renderLifecycleManifestJson } from './shader-manifest-fixture';
 
 it.each([
   { copyShader: 'supporting-copy' },
@@ -230,8 +230,7 @@ it.each([
         })),
       }),
   };
-  const base = renderLifecycleManifestUrl();
-  const manifest = JSON.parse(decodeURIComponent(base.slice(base.indexOf(',') + 1)));
+  const manifest = JSON.parse(renderLifecycleManifestJson());
   const schema = [{ name: 'tint', type: 'color' as const }];
   manifest.materialShaders.push({
     identifier: shader,

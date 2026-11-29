@@ -246,6 +246,12 @@ function directDisplayView(
   views: RenderViews,
 ): EntityHandle | undefined {
   if (host.context == null) return undefined;
+  // A display composition keeps the display between frames: only the compositor can.
+  if (
+    world.hasResource(RenderViewInput) &&
+    world.getResource(RenderViewInput).opts.displayComposition !== undefined
+  )
+    return undefined;
   let selected: EntityHandle | undefined;
   for (const entity of views.ordered) {
     const facts = world.get(entity, RenderView).unwrap();

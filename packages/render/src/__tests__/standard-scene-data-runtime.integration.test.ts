@@ -46,7 +46,7 @@ import {
 import type { SceneDataCatalog } from '../temporal/scene-data-catalog';
 import * as surfaceAdmission from '../temporal/standard-scene-data-admission';
 import { STANDARD_CLUSTER_TEST_REFLECTION } from './cluster-test-abi';
-import { renderLifecycleManifestUrl } from './shader-manifest-fixture';
+import { renderLifecycleManifestJson } from './shader-manifest-fixture';
 
 const fullscreenRaster = `
 struct CandidateVertex { @location(0) position: vec3<f32> }
@@ -1500,8 +1500,7 @@ async function cookMaterialIntoRegistry(
 }
 
 function sceneDataManifestUrl(clusterTextureConsumer = false): string {
-  const source = renderLifecycleManifestUrl();
-  const manifest = JSON.parse(decodeURIComponent(source.slice(source.indexOf(',') + 1)));
+  const manifest = JSON.parse(renderLifecycleManifestJson());
   for (const entry of manifest.materialShaders) {
     if (entry.identifier === 'forgeax::default-unlit') {
       entry.composedWgsl += fullscreenRaster;

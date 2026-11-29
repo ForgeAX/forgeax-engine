@@ -18,7 +18,22 @@ export interface AnimatedBoundsMesh {
   readonly weights: ArrayLike<number>;
   readonly weightDenominator?: 1 | 255 | 65535;
   /** Absolute position-delta envelope across the imported morph weight closure. */
-  readonly morphExtent?: ArrayLike<number>;
+  readonly morphExtent?: ArrayLike<number> | undefined;
+}
+/** Absolute displacement per component, rounded once after summing the targets. */
+export function morphPositionExtent(
+  components: number,
+  targets: readonly { readonly position?: ArrayLike<number> }[] | undefined,
+  maxWeight: number,
+): Float32Array | undefined {
+  if (!targets?.length) return undefined;
+  const extent = new Float32Array(components);
+  for (let i = 0; i < components; i++) {
+    let sum = 0;
+    for (const target of targets) sum += Math.abs(target.position?.[i] ?? 0) * maxWeight;
+    extent[i] = sum;
+  }
+  return extent;
 }
 type Box = [number, number, number, number, number, number];
 type Range = readonly [number, number];
@@ -30,25 +45,32 @@ function union(out: Box, box: Box): void {
   }
 }
 function multiply(a: Range, b: Range): Range {
-  const values = [a[0] * b[0], a[0] * b[1], a[1] * b[0], a[1] * b[1]];
-  return [Math.min(...values), Math.max(...values)];
+  const ll = a[0] * b[0],
+    lh = a[0] * b[1],
+    hl = a[1] * b[0],
+    hh = a[1] * b[1];
+  return [Math.min(ll, lh, hl, hh), Math.max(ll, lh, hl, hh)];
 }
-function linear(box: Box, matrix: ArrayLike<number>, translation: ArrayLike<number>): Box {
-  const out = empty();
+/** Expand by the transformed box. Bind matrices are packed 4x4; rotations are 3x3. */
+function unionLinear(
+  out: Box,
+  box: Box,
+  matrix: ArrayLike<number>,
+  offset: number,
+  stride: 3 | 4,
+): Box {
   for (let axis = 0; axis < 3; axis++) {
-    let lo = translation[axis] ?? NaN,
+    let lo = stride === 4 ? (matrix[offset + 12 + axis] ?? NaN) : 0,
       hi = lo;
     for (let column = 0; column < 3; column++) {
-      const coefficient = matrix[column * 3 + axis] ?? NaN;
-      const range = multiply(
-        [box[column] ?? NaN, box[column + 3] ?? NaN],
-        [coefficient, coefficient],
-      );
-      lo += range[0];
-      hi += range[1];
+      const coefficient = matrix[offset + column * stride + axis] ?? NaN;
+      const lower = (box[column] ?? NaN) * coefficient;
+      const upper = (box[column + 3] ?? NaN) * coefficient;
+      lo += Math.min(lower, upper);
+      hi += Math.max(lower, upper);
     }
-    out[axis] = lo;
-    out[axis + 3] = hi;
+    out[axis] = Math.min(out[axis] ?? NaN, lo);
+    out[axis + 3] = Math.max(out[axis + 3] ?? NaN, hi);
   }
   return out;
 }
@@ -125,7 +147,7 @@ function transform(bound: BoundedBox, node: NodeEnvelope, inverse: boolean): Bou
       // the complete orbit avoids the missed extrema of frame/key sampling.
       radius = Math.min(radius, boxRadius(out));
       out = [-radius, -radius, -radius, radius, radius, radius];
-    } else out = linear(out, rotationMatrix(node.rotation, inverse), [0, 0, 0]);
+    } else out = unionLinear(empty(), out, rotationMatrix(node.rotation, inverse), 0, 3);
   };
   if (inverse) {
     translate(true);
@@ -239,13 +261,16 @@ export function deriveConservativeAnimatedBounds(input: {
     const { weightDenominator: denominator = 1 } = mesh;
     let minWeightSum = Infinity,
       maxWeightSum = 0;
+    const local = empty();
     for (let vertex = 0; vertex < count; vertex++) {
-      const p = [
-        mesh.positions[vertex * 3] ?? NaN,
-        mesh.positions[vertex * 3 + 1] ?? NaN,
-        mesh.positions[vertex * 3 + 2] ?? NaN,
-      ];
-      if (!p.every(Number.isFinite)) return undefined;
+      for (let axis = 0; axis < 3; axis++) {
+        const lane = vertex * 3 + axis;
+        const position = mesh.positions[lane] ?? NaN;
+        const extent = mesh.morphExtent?.[lane] ?? 0;
+        if (!Number.isFinite(position) || !Number.isFinite(extent) || extent < 0) return undefined;
+        local[axis] = position - extent;
+        local[axis + 3] = position + extent;
+      }
       let sum = 0;
       for (let lane = 0; lane < 4; lane++) {
         const weight = readInfluenceWeight(mesh.weights[vertex * 4 + lane], denominator);
@@ -255,24 +280,7 @@ export function deriveConservativeAnimatedBounds(input: {
         const joint = mesh.joints[vertex * 4 + lane] ?? NaN;
         const box = jointBoxes[joint];
         if (!Number.isInteger(joint) || box === undefined) return undefined;
-        const offset = joint * 16;
-        const extent = [0, 1, 2].map((axis) => mesh.morphExtent?.[vertex * 3 + axis] ?? 0);
-        if (!extent.every((value) => Number.isFinite(value) && value >= 0)) return undefined;
-        const local = [
-          ...p.map((value, axis) => value - (extent[axis] ?? NaN)),
-          ...p.map((value, axis) => value + (extent[axis] ?? NaN)),
-        ] as Box;
-        const matrix = [0, 1, 2, 4, 5, 6, 8, 9, 10].map(
-          (index) => inverseBindMatrices[offset + index] ?? NaN,
-        );
-        union(
-          box,
-          linear(local, matrix, [
-            inverseBindMatrices[offset + 12] ?? NaN,
-            inverseBindMatrices[offset + 13] ?? NaN,
-            inverseBindMatrices[offset + 14] ?? NaN,
-          ]),
-        );
+        unionLinear(box, local, inverseBindMatrices, joint * 16, 4);
       }
       if (!(sum > 0)) return undefined;
       minWeightSum = Math.min(minWeightSum, sum);

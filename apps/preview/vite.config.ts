@@ -58,7 +58,11 @@ const previewUiAuthoringMetaPath = resolve(
   'preview-hud.ui.html.meta.json',
 );
 const surfaceEvidencePackRoot = resolve(here, 'assets', 'surface-standard-evidence.pack.ts');
-const surfaceOnly = process.env.FORGEAX_SURFACE_ONLY === '1';
+const studioOnly = process.env.FORGEAX_SHADING_MODEL_STUDIO === '1';
+const studioPack = resolve(here, 'assets', 'shading-model-studio.pack.ts');
+const headStudyPack = resolve(here, 'assets', 'head-study.pack.ts');
+const headStudyMesh = resolve(here, '../../forgeax-engine-assets/threejs/lee-perry-smith/LeePerrySmith.glb');
+const surfaceOnly = studioOnly || process.env.FORGEAX_SURFACE_ONLY === '1';
 const waterRecipePackRoots = [
   resolve(here, 'assets', 'water-r0-recipes.pack.ts'),
   resolve(here, 'assets', 'water-r0-base-terrain.pack.ts'),
@@ -195,13 +199,19 @@ const templatePackRoots = selectTemplateAssetRoots(
   ],
   selectedTemplateSlugs,
 );
-const packRoots = surfaceOnly
+const studioPacks = existsSync(headStudyMesh) ? [studioPack, headStudyPack] : [studioPack];
+const eyeStudy = studioOnly && existsSync(resolve(here, 'research-eye/generated/eye.glb'));
+if (eyeStudy) studioPacks.push(resolve(here, 'research-eye/eye-study.pack.ts'));
+const wavyStudy = studioOnly && existsSync(resolve(here, 'research-hair/generated/hair.glb'));
+if (wavyStudy)
+  studioPacks.push(resolve(here, 'research-hair/wavy-study.pack.ts'));
+const packRoots = studioOnly ? studioPacks : surfaceOnly
   ? [...surfacePackRoots, ...(process.env.FORGEAX_WATER_DEMO === '1' ? [skyMetaPath] : [])]
   : [
       ...templatePackRoots,
       ...(selectedTemplateSlugs.length > 0 || process.env.FORGEAX_TEMPLATE_SMOKE === '1'
         ? []
-        : [surfaceEvidencePackRoot, ...waterRecipePackRoots, previewUiAuthoringMetaPath]),
+        : [surfaceEvidencePackRoot, ...studioPacks, ...waterRecipePackRoots, previewUiAuthoringMetaPath]),
     ];
 const particleSourceRoots = surfaceOnly ? [resolve(here, 'assets')] : selectTemplateAssetRoots(
   [
@@ -293,14 +303,16 @@ export default defineConfig(async ({ command }) => {
       const { packs } = await prepareAuthoredRuntimePacks(root, declarations, sourceSnapshot);
       runtimePacks.set(namespace, packs);
     }
-    const inventory = selected ? await discoverPluginAssets({ root: projectRoot, assetRoots: ['assets'] }) : { assets: new Map(), sourceInputs: new Map(), deferred: [] };
+    const inventory = await discoverPluginAssets({ root: projectRoot, assetRoots: selected ? ['assets'] : [] });
     return pluginProgramsBuild({ namespace, projectRoot, roots: selected ? manifest.roots : {}, tools: [],
       inventory: () => publishedPluginInventory(projectRoot, inventory, pack), binding: runtimeBinding, pack });
   }));
   return ({
-  ...(command === 'build'
-    ? { define: { 'import.meta.env.FORGEAX_ENGINE_RHI_DEBUG': JSON.stringify('0') } }
-    : {}),
+  define: {
+    'import.meta.env.FORGEAX_EYE_STUDY': JSON.stringify(eyeStudy),
+    'import.meta.env.FORGEAX_WAVY_STUDY': JSON.stringify(wavyStudy),
+    ...(command === 'build' ? { 'import.meta.env.FORGEAX_ENGINE_RHI_DEBUG': JSON.stringify('0') } : {}),
+  },
   // Template smoke exercises the real browser module graph, but Vite's
   // automatic dependency discovery eagerly crawls every Preview template and
   // can spend more than the CI startup budget in shader/WASM transforms before

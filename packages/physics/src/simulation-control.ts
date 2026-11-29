@@ -14,15 +14,14 @@ export function physicsSimulationRunning(world: World): boolean {
   if (!world.hasResource(PhysicsSimulationControl)) return true;
   const control = world.getResource<PhysicsSimulationControl>(PhysicsSimulationControl);
   if (typeof control?.paused !== 'boolean')
-    throw new PhysicsError({
-      code: 'invalid-body-config',
-      expected: 'PhysicsSimulationControl.paused is a boolean',
-      hint: 'provide a valid application-owned physics simulation policy',
-      detail: {
+    throw PhysicsError.fromDetail(
+      'PhysicsSimulationControl.paused is a boolean',
+      {
         code: 'invalid-body-config',
         field: 'PhysicsSimulationControl.paused',
         value: control?.paused,
       },
-    });
+      'provide a valid application-owned physics simulation policy',
+    );
   return !control.paused;
 }

@@ -2,7 +2,7 @@ import { canEncodeMipmapLevel } from '@forgeax/engine-assets-runtime';
 import type { RhiDevice } from '@forgeax/engine-rhi';
 import type { RenderTargetHost } from '../assembly/render-target-host';
 import { PlanarReflectionInvalidError } from '../components/planar-reflection';
-import type { CameraSnapshot } from '../render-contract';
+import type { CameraSnapshot, RenderTargetWrite } from '../render-contract';
 import {
   type RenderTarget,
   type RenderTargetDescriptor,
@@ -54,6 +54,19 @@ export function planarReflectionLevelCount(
 const warnedDevices = new WeakSet<RhiDevice>();
 
 /**
+ * The mip demand of one capture face: an explicit target write that asked for
+ * its chain, else the face camera's planar mirror.
+ */
+export function captureFaceMipConfig(face: {
+  readonly write?: Pick<RenderTargetWrite, 'generateMipmaps'>;
+  readonly faceCamera: Pick<CameraSnapshot, 'planarReflection'>;
+}): Pick<PlanarTargetConfig, 'generateMipmaps'> | undefined {
+  return face.write?.generateMipmaps === true
+    ? { generateMipmaps: true }
+    : face.faceCamera.planarReflection;
+}
+
+/**
  * Mip levels the capture graph fills and receivers sample. A device without
  * a prepared pipeline or native compiler keeps mip 0 and warns once.
  */
@@ -67,8 +80,8 @@ export function planarReflectionLevels(
   if (!warnedDevices.has(device)) {
     warnedDevices.add(device);
     console.warn(
-      '[forgeax] PlanarReflection.generateMipmaps: the mipmap pipeline is not prewarmed on ' +
-        'this device; the mirror samples mip 0 only.',
+      '[forgeax] Target mip generation: the mipmap pipeline is not prewarmed on ' +
+        'this device; receivers sample mip 0 only.',
     );
   }
   return 1;

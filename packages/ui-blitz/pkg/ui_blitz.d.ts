@@ -4,6 +4,7 @@
 export class UiDocument {
     free(): void;
     [Symbol.dispose](): void;
+    add_font(font: Uint8Array, family_name?: string | null): void;
     attach_shadow(id: bigint): bigint;
     attribute(id: bigint, attr: string): string | undefined;
     attribute_names(id: bigint): string[];
@@ -20,9 +21,16 @@ export class UiDocument {
     create_fragment(): bigint;
     create_text(text: string): bigint;
     document_element(): bigint;
+    /**
+     * Returns `[x, y, width, height, borderRadius]` in physical viewport pixels for a
+     * promoted layer element. Reads Taffy's cached layout box directly without forcing a
+     * full Stylo CSS resolve on every frame (resolves only if the element has no box yet).
+     */
+    element_layer_rect(id: bigint): Float64Array;
     focus(id: bigint, by_pointer: boolean): void;
     focused(): bigint;
     form_owner(id: bigint): bigint;
+    has_detached_candidates(): boolean;
     hit(x: number, y: number): bigint;
     inner_html(id: bigint): string;
     input_bad_input(id: bigint): boolean;
@@ -35,6 +43,7 @@ export class UiDocument {
     input_text(id: bigint): string;
     input_value(id: bigint): string;
     insert(parent: bigint, child: bigint, before: bigint): void;
+    is_dirty(): boolean;
     keyboard_focus(): void;
     matches(id: bigint, selector: string): boolean;
     constructor(html: string, width: number, height: number, scale: number, font: Uint8Array);
@@ -94,6 +103,17 @@ export class UiDocument {
     sequential_focus_target(reverse: boolean): bigint;
     set_active(id: bigint): void;
     set_attribute(id: bigint, attr: string, value?: string | null): void;
+    /**
+     * Directly binds straight RGBA8 pixel data to a `<canvas>` (or image) DOM element without
+     * PNG encoding, base64 data URLs, or CSS stylesheet re-parsing.
+     */
+    set_canvas_image(id: bigint, width: number, height: number, rgba: Uint8Array): void;
+    /**
+     * Marks a `<canvas>` element as an independently composited GPU layer.
+     * Clears any inline `SpecialElementData::Image` once so Blitz keeps its CSS layout box
+     * transparent without dirtying or triggering full-document Stylo/Taffy/`vello_gpu` repaints.
+     */
+    set_canvas_layer_promoted(id: bigint, promoted: boolean): void;
     set_hover(id: bigint): void;
     set_inner_html(id: bigint, html: string): void;
     set_input_checked(id: bigint, checked: boolean): void;
@@ -119,6 +139,8 @@ export class UiDocument {
      * bit 1 is Y. Wheel/programmatic scrolling has independent semantics.
      */
     touch_pan_axes(id: bigint): number;
+    viewport_height(): number;
+    viewport_width(): number;
     static with_resources(html: string, width: number, height: number, scale: number, font: Uint8Array, font_family?: string | null, base_url?: string | null): UiDocument;
 }
 
@@ -127,6 +149,7 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_uidocument_free: (a: number, b: number) => void;
+    readonly uidocument_add_font: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly uidocument_attach_shadow: (a: number, b: bigint) => [bigint, number, number];
     readonly uidocument_attribute: (a: number, b: bigint, c: number, d: number) => [number, number, number, number];
     readonly uidocument_attribute_names: (a: number, b: bigint) => [number, number, number, number];
@@ -139,9 +162,11 @@ export interface InitOutput {
     readonly uidocument_create_fragment: (a: number) => bigint;
     readonly uidocument_create_text: (a: number, b: number, c: number) => bigint;
     readonly uidocument_document_element: (a: number) => bigint;
+    readonly uidocument_element_layer_rect: (a: number, b: bigint) => [number, number, number, number];
     readonly uidocument_focus: (a: number, b: bigint, c: number) => [number, number];
     readonly uidocument_focused: (a: number) => bigint;
     readonly uidocument_form_owner: (a: number, b: bigint) => [bigint, number, number];
+    readonly uidocument_has_detached_candidates: (a: number) => number;
     readonly uidocument_hit: (a: number, b: number, c: number) => [bigint, number, number];
     readonly uidocument_inner_html: (a: number, b: bigint) => [number, number, number, number];
     readonly uidocument_input_bad_input: (a: number, b: bigint) => [number, number, number];
@@ -151,6 +176,7 @@ export interface InitOutput {
     readonly uidocument_input_text: (a: number, b: bigint) => [number, number, number, number];
     readonly uidocument_input_value: (a: number, b: bigint) => [number, number, number, number];
     readonly uidocument_insert: (a: number, b: bigint, c: bigint, d: bigint) => [number, number];
+    readonly uidocument_is_dirty: (a: number) => number;
     readonly uidocument_keyboard_focus: (a: number) => void;
     readonly uidocument_matches: (a: number, b: bigint, c: number, d: number) => [number, number, number];
     readonly uidocument_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
@@ -187,6 +213,8 @@ export interface InitOutput {
     readonly uidocument_sequential_focus_target: (a: number, b: number) => bigint;
     readonly uidocument_set_active: (a: number, b: bigint) => [number, number];
     readonly uidocument_set_attribute: (a: number, b: bigint, c: number, d: number, e: number, f: number) => [number, number];
+    readonly uidocument_set_canvas_image: (a: number, b: bigint, c: number, d: number, e: number, f: number) => [number, number];
+    readonly uidocument_set_canvas_layer_promoted: (a: number, b: bigint, c: number) => [number, number];
     readonly uidocument_set_hover: (a: number, b: bigint) => [number, number];
     readonly uidocument_set_inner_html: (a: number, b: bigint, c: number, d: number) => [number, number];
     readonly uidocument_set_input_checked: (a: number, b: bigint, c: number) => [number, number];
@@ -208,6 +236,8 @@ export interface InitOutput {
     readonly uidocument_template_content: (a: number, b: bigint) => [bigint, number, number];
     readonly uidocument_text_content: (a: number, b: bigint) => [number, number, number, number];
     readonly uidocument_touch_pan_axes: (a: number, b: bigint) => [number, number, number];
+    readonly uidocument_viewport_height: (a: number) => number;
+    readonly uidocument_viewport_width: (a: number) => number;
     readonly uidocument_with_resources: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number];
     readonly Servo_NumericType_MatchesAngle: (a: number) => number;
     readonly Servo_NumericType_MatchesLength: (a: number) => number;

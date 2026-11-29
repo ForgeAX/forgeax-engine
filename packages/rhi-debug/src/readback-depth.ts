@@ -1,11 +1,11 @@
 import type { BindGroup, RenderPipeline, RhiDevice, Texture } from '@forgeax/engine-rhi';
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugError } from './errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { debugFailure, type RhiDebugError } from './errors';
 import { readbackTexturePixelsBatch } from './readback';
 import type { CreateShaderModuleFn } from './recorder/core';
 
 function readbackFailure(cause: string): Result<never, RhiDebugError> {
-  return err(createRhiDebugError('readback-failed', { stage: 'readback', cause }));
+  return debugFailure('readback-failed', { stage: 'readback', cause });
 }
 
 export function isDepth32FloatCopySource(

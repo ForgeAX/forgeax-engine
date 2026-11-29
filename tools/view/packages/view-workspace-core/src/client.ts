@@ -307,6 +307,14 @@ export class ViewWorkspaceClient {
     return this.call<WorkspacePreviewDisplay>('preview.display.set', { targetId, targetGeneration, tabId, ...display }, options);
   }
 
+  getViewportOutput({ targetId, targetGeneration, tabId, ...options }: WorkspaceTargetOptions) {
+    return this.call<import('./contract.ts').ViewportOutputInspection>('viewport.output.get', { targetId, targetGeneration, tabId }, options);
+  }
+
+  setViewportOutput(mode: import('./contract.ts').ViewportOutputMode, { targetId, targetGeneration, tabId, ...options }: WorkspaceTargetOptions) {
+    return this.call<import('./contract.ts').ViewportOutputInspection>('viewport.output.set', { targetId, targetGeneration, tabId, mode }, options);
+  }
+
   beginCamera({ targetId, targetGeneration, baseVersion, interactionId, tabId, ...options }: WorkspaceOptions = {}) {
     return this.call<EngineWorkspaceCameraResult>(
       'camera.begin',

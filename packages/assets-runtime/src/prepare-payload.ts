@@ -13,6 +13,7 @@ import {
   materialGuidText,
   ok,
   type Result,
+  subsurfaceProfileShape,
 } from '@forgeax/engine-types';
 import { validateWaterRuntimeAsset } from '@forgeax/engine-water';
 import { prepareRuntimeIesProfile } from './loaders/ies-profile';
@@ -184,6 +185,14 @@ export function prepareAssetPayload(asset: Asset): Result<Asset, AssetError> {
       );
     asset = valid.value;
   }
+  if (asset.kind === 'subsurface-profile' && !subsurfaceProfileShape(asset))
+    return err(
+      new AssetError({
+        code: 'asset-invalid-value',
+        expected: 'valid RGB albedo and representable positive Burley distances',
+        hint: 'check the profile in millimetres',
+      }),
+    );
   if (asset.kind === 'ies-profile') return prepareRuntimeIesProfile(asset);
   if (asset.kind === 'video' && !isBrowserResolvableVideoUrl(asset.url))
     return err(

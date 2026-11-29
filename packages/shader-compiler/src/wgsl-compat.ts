@@ -24,7 +24,11 @@ const EXACT_F32_MAX = '3.4028234663852885981170418348451692544e38f';
  * other numeric token families remain byte-identical.
  */
 export function canonicalizePortableWgsl(source: string): string {
-  if (!source.includes('f')) return source;
+  // A long decimal has at least 20 integer digits. A rounded finite maximum
+  // starts with the significant digits 3402823, with at most one decimal point.
+  // The token scanner still owns comments, boundaries and exact rounding.
+  if (!/[0-9]{20}f|3\.?4\.?0\.?2\.?8\.?2\.?3/.test(source)) return source;
+  let unchangedFrom = 0;
   let result = '';
   let index = 0;
 
@@ -35,21 +39,18 @@ export function canonicalizePortableWgsl(source: string): string {
     if (current === '/' && next === '/') {
       const end = source.indexOf('\n', index + 2);
       const commentEnd = end < 0 ? source.length : end;
-      result += source.slice(index, commentEnd);
       index = commentEnd;
       continue;
     }
 
     if (current === '/' && next === '*') {
       const commentEnd = scanBlockComment(source, index);
-      result += source.slice(index, commentEnd);
       index = commentEnd;
       continue;
     }
 
     if (isIdentifierStart(current)) {
       const end = scanIdentifier(source, index);
-      result += source.slice(index, end);
       index = end;
       continue;
     }
@@ -57,16 +58,19 @@ export function canonicalizePortableWgsl(source: string): string {
     if (isDecimalDigit(current) || (current === '.' && isDecimalDigit(next))) {
       const end = scanNumericToken(source, index);
       const token = source.slice(index, end);
-      result += rewriteNumericToken(source, end, token);
+      const replacement = rewriteNumericToken(source, end, token);
+      if (replacement !== token) {
+        result += source.slice(unchangedFrom, index) + replacement;
+        unchangedFrom = end;
+      }
       index = end;
       continue;
     }
 
-    result += current;
     index++;
   }
 
-  return result;
+  return unchangedFrom === 0 ? source : result + source.slice(unchangedFrom);
 }
 
 function rewriteNumericToken(source: string, end: number, token: string): string {

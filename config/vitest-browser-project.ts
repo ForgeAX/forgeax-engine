@@ -30,6 +30,7 @@ import {
   createTextureGeneratorPackCooker,
 } from '../packages/shader-compiler/src/index';
 import { threeNodeInputCommands } from '../packages/three/src/__tests__/node-inputs.commands';
+import { originalStartupDocument } from '../packages/ui-blitz/src/__tests__/startup-document.commands';
 import { fixedFieldCommands } from '../packages/vfx-render/src/__tests__/force-fields-fixed-ticks.server';
 import { nativeBindingCommands } from '../packages/wgpu-wasm/scripts/__tests__/native-binding.commands.mjs';
 import { productionCspCommands } from '../packages/wgpu-wasm/scripts/__tests__/production-csp.commands.mjs';
@@ -326,8 +327,12 @@ export function createBrowserProject() {
           : []),
         // The complete guide loads its ordinary controller through a runtime URL.
         // Discover its dependencies before that import can reload a running test.
+        // The startup overlay tests import DevKit's startup source the same way.
         ...(include.some((file) => file.includes('*') || file.startsWith('packages/ui-blitz/'))
-          ? ['packages/ui/test-fixtures/game-guide/guide-controller.ts']
+          ? [
+              'packages/ui/test-fixtures/game-guide/guide-controller.ts',
+              'packages/devkit/src/host/startup-source.ts',
+            ]
           : []),
       ],
     },
@@ -419,6 +424,7 @@ export function createBrowserProject() {
         // the test iframe to fit Vitest's preview panel.
         ui: false,
         commands: {
+          originalStartupDocument,
           ...nativeBindingCommands,
           ...threeNodeInputCommands,
           ...textureGeneratorCommands,

@@ -1,7 +1,6 @@
 import { createTerrainGrids, prepareMeshData } from '@forgeax/engine-geometry';
 import type {
   Asset,
-  MaterialAsset,
   MeshAsset,
   TerrainAsset,
   TerrainSource,
@@ -38,21 +37,26 @@ export function terrainWeightTexel(
     iz = Math.min(Math.floor(v), source.rows - 2);
   const a = u - ix,
     b = v - iz;
-  const values = activeLayers.map((l) => {
+  let largest = -1;
+  let largestValue = -Infinity;
+  let sum = 0;
+  const values = activeLayers.map((l, i) => {
     const at = (x: number, z: number) =>
       source.weights[((iz + z) * source.columns + ix + x) * source.layers.length + l] ?? 0;
-    return Math.round(
+    const value = Math.round(
       ((at(0, 0) * (1 - a) + at(1, 0) * a) * (1 - b) + (at(0, 1) * (1 - a) + at(1, 1) * a) * b) *
         255,
     );
+    if (source.layers[l]?.blend !== 'alpha') {
+      sum += value;
+      if (value > largestValue) {
+        largestValue = value;
+        largest = i;
+      }
+    }
+    return value;
   });
-  const group = activeLayers.flatMap((l, i) => (source.layers[l]?.blend === 'alpha' ? [] : [i]));
-  const sum = group.reduce((s, l) => s + (values[l] ?? 0), 0);
-  if (sum > 0 && group.length) {
-    let largest = group[0] ?? 0;
-    for (const l of group) if ((values[l] ?? 0) > (values[largest] ?? 0)) largest = l;
-    values[largest] = (values[largest] ?? 0) + 255 - sum;
-  }
+  if (sum > 0) values[largest] = largestValue + 255 - sum;
   return values;
 }
 
@@ -83,11 +87,9 @@ function sectionMaterialsBindSectionTextures(
   root: TerrainAsset,
   closure: ReadonlyMap<string, Asset>,
 ): boolean {
-  const materialTable = Object.fromEntries(
-    [...closure].filter((row): row is [string, MaterialAsset] => row[1].kind === 'material'),
-  );
+  const assetAt = (id: string) => closure.get(id);
   for (const section of root.sections) {
-    const material = resolveMaterialAsset(String(section.material), materialTable);
+    const material = resolveMaterialAsset(String(section.material), assetAt);
     if (!material.ok) return false;
     const height = material.value.asset.values?.terrainHeightTexture,
       control = material.value.asset.values?.terrainWeightTexture;

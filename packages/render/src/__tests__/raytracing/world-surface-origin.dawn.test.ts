@@ -3,6 +3,7 @@ import { buildVisibilityDistanceField, createSphereGeometry } from '@forgeax/eng
 import { expect, it } from 'vitest';
 import { packSdfScene } from '../../raytracing/sdf-query';
 import { packWorldBoundsPool, WORLD_BOUNDS_HEADER_BYTES } from '../../raytracing/world-bounds-pool';
+import { WORLD_SDF_CLEARANCE_WGSL } from '../../raytracing/world-clearance';
 import { worldTraversalWgsl } from '../../raytracing/world-traversal';
 import recorded from './fixtures/world-precision-origins.json' with { type: 'json' };
 import { observeSurfaceOriginIntervals } from './world-surface-origin-interval.fixture';
@@ -112,6 +113,7 @@ it('retains software field clearance at recorded grazing receivers despite posit
     const result = buffer(new Uint8Array(recorded.cases.length * 16), 128 | 8 | 4);
     const code =
       worldTraversalWgsl('global-sdf') +
+      WORLD_SDF_CLEARANCE_WGSL +
       `
 struct TestReceiver { position: vec4f, normal: vec4f }
 // The receiver diagnostic does not invoke the software World trace.

@@ -29,16 +29,59 @@ pub enum LexerResultKind {
 
 pub struct Lexer<'a> {
     pp: Preprocessor<'a>,
+    /// The stage of a WebGL-dialect shader, whose `attribute` and `varying`
+    /// keywords name stage inputs and outputs.
+    webgl: Option<crate::ShaderStage>,
 }
 
 impl<'a> Lexer<'a> {
-    pub fn new(input: &'a str, defines: &'a FastHashMap<String, String>) -> Self {
+    pub fn new(
+        input: &'a str,
+        defines: &'a FastHashMap<String, String>,
+        webgl: Option<crate::ShaderStage>,
+    ) -> Self {
         let mut pp = Preprocessor::new(input);
         for (define, value) in defines {
             pp.add_define(define, value).unwrap(); //TODO: handle error
         }
-        Lexer { pp }
+        Lexer { pp, webgl }
     }
+}
+
+/// Words whose meaning differs in the WebGL dialect.
+///
+/// A combined sampler such as `sampler2D` is the type of the texture it reads;
+/// the frontend pairs it with a sampler when it is declared. `texture2D` and
+/// its siblings are GLSL ES 1.00 functions there, not texture types.
+///
+/// Returns `None` for a word the dialect does not change.
+fn webgl_word(word: &str) -> Option<Option<crate::Type>> {
+    if word.starts_with("texture") {
+        return Some(None);
+    }
+    let (kind, rest) = ["sampler", "isampler", "usampler"]
+        .into_iter()
+        .find_map(|prefix| Some((&prefix[..prefix.len() - 7], word.strip_prefix(prefix)?)))?;
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some(shape) = rest.strip_suffix("Shadow") {
+        let (dim, arrayed) = match shape {
+            "2D" => (crate::ImageDimension::D2, false),
+            "2DArray" => (crate::ImageDimension::D2, true),
+            "Cube" => (crate::ImageDimension::Cube, false),
+            _ => return None,
+        };
+        return Some(Some(crate::Type {
+            name: None,
+            inner: crate::TypeInner::Image {
+                dim,
+                arrayed,
+                class: crate::ImageClass::Depth { multi: false },
+            },
+        }));
+    }
+    Some(parse_type(&alloc::format!("{kind}texture{rest}")))
 }
 
 impl Iterator for Lexer<'_> {
@@ -72,6 +115,9 @@ impl Iterator for Lexer<'_> {
                     "layout" => TokenValue::Layout,
                     "in" => TokenValue::In,
                     "out" => TokenValue::Out,
+                    "attribute" if self.webgl.is_some() => TokenValue::In,
+                    "varying" if self.webgl == Some(crate::ShaderStage::Vertex) => TokenValue::Out,
+                    "varying" if self.webgl.is_some() => TokenValue::In,
                     "uniform" => TokenValue::Uniform,
                     "buffer" => TokenValue::Buffer,
                     "shared" => TokenValue::Shared,
@@ -80,7 +126,10 @@ impl Iterator for Lexer<'_> {
                     "noperspective" => TokenValue::Interpolation(crate::Interpolation::Linear),
                     "smooth" => TokenValue::Interpolation(crate::Interpolation::Perspective),
                     "centroid" => TokenValue::Sampling(crate::Sampling::Centroid),
-                    "sample" => TokenValue::Sampling(crate::Sampling::Sample),
+                    // `sample` became a keyword in GLSL 4.00; GLSL ES leaves it a name.
+                    "sample" if self.webgl.is_none() => {
+                        TokenValue::Sampling(crate::Sampling::Sample)
+                    }
                     "const" => TokenValue::Const,
                     "inout" => TokenValue::InOut,
                     "precision" => TokenValue::Precision,
@@ -111,7 +160,11 @@ impl Iterator for Lexer<'_> {
                     // types
                     "void" => TokenValue::Void,
                     "struct" => TokenValue::Struct,
-                    word => match parse_type(word) {
+                    word => match self
+                        .webgl
+                        .and_then(|_| webgl_word(word))
+                        .unwrap_or_else(|| parse_type(word))
+                    {
                         Some(t) => TokenValue::TypeName(t),
                         None => TokenValue::Identifier(String::from(word)),
                     },
@@ -218,7 +271,7 @@ mod tests {
         let defines = crate::FastHashMap::default();
 
         // line comments
-        let mut lex = Lexer::new("#version 450\nvoid main () {}", &defines);
+        let mut lex = Lexer::new("#version 450\nvoid main () {}", &defines, None);
         let mut location = Location::default();
         location.start = 9;
         location.end = 12;

@@ -20,7 +20,7 @@ import {
   type RenderRecordInputState,
   renderFrameEncoder,
 } from './record-systems';
-import { ViewRecorder } from './render-views';
+import { RenderViewInput, ViewRecorder } from './render-views';
 import { publishRenderSubmission, RenderRecord, renderSubmission } from './render-world';
 import { surfaceUi } from './surface-ui';
 import { encodeSurfaceUi, RENDER_SURFACE_UI_ENCODE_SYSTEM } from './surface-ui-systems';
@@ -108,7 +108,10 @@ function encodeComposite(
   }
   if (internals.context === null) return false;
   const output = internals.presentationOutput ?? internals.context.getCurrentTexture().unwrap();
-  if (!owner.compositor.encode(encoder, plan.pictures, output)) return false;
+  const display = world.hasResource(RenderViewInput)
+    ? world.getResource(RenderViewInput).opts.displayComposition
+    : undefined;
+  if (!owner.compositor.encode(encoder, plan.pictures, output, undefined, display)) return false;
   recordContext(internals).encodeRenderTargetReadbacks?.(encoder);
   return true;
 }

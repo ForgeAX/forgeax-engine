@@ -525,20 +525,42 @@ const IN_PLANE = 1e-12;
  * concave face, in that face's plane, read as inside.
  */
 export function windingNumber(mesh: EditMesh, faces: readonly number[], p: Tuple3): number {
+  const { fHalf, hNext, hVert, pos } = mesh;
+  const [px, py, pz] = p;
   let total = 0;
-  for (const f of faces) {
-    const points = mesh.faceVertices(f).map((v) => sub(mesh.position(v), p));
-    for (let i = 1; i + 1 < points.length; i++) {
-      const a = points[0] as Tuple3;
-      const b = points[i] as Tuple3;
-      const c = points[i + 1] as Tuple3;
-      const la = length(a);
-      const lb = length(b);
-      const lc = length(c);
-      const num = dot(a, cross(b, c));
-      if (Math.abs(num) <= IN_PLANE * la * lb * lc) continue;
-      const den = la * lb * lc + dot(a, b) * lc + dot(a, c) * lb + dot(b, c) * la;
-      total += 2 * atan2(num, den);
+  for (const face of faces) {
+    const first = fHalf[face] as number;
+    const anchor = (hVert[first] as number) * 3;
+    const ax = (pos[anchor] as number) - px;
+    const ay = (pos[anchor + 1] as number) - py;
+    const az = (pos[anchor + 2] as number) - pz;
+    const la = hypot3(ax, ay, az);
+
+    const second = hNext[first] as number;
+    const next = (hVert[second] as number) * 3;
+    let bx = (pos[next] as number) - px;
+    let by = (pos[next + 1] as number) - py;
+    let bz = (pos[next + 2] as number) - pz;
+    let lb = hypot3(bx, by, bz);
+    for (let half = hNext[second] as number; half !== first; half = hNext[half] as number) {
+      const corner = (hVert[half] as number) * 3;
+      const cx = (pos[corner] as number) - px;
+      const cy = (pos[corner + 1] as number) - py;
+      const cz = (pos[corner + 2] as number) - pz;
+      const lc = hypot3(cx, cy, cz);
+      const num = ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+      if (!(Math.abs(num) <= IN_PLANE * la * lb * lc)) {
+        const den =
+          la * lb * lc +
+          (ax * bx + ay * by + az * bz) * lc +
+          (ax * cx + ay * cy + az * cz) * lb +
+          (bx * cx + by * cy + bz * cz) * la;
+        total += 2 * atan2(num, den);
+      }
+      bx = cx;
+      by = cy;
+      bz = cz;
+      lb = lc;
     }
   }
   return total / (4 * Math.PI);

@@ -26,7 +26,6 @@ import type {
   AssetPublicationEnvelope,
   AssetPublicationExternalEvidence,
   ImportedAsset,
-  MaterialAsset,
   MaterialTable,
   Result,
 } from '@forgeax/engine-types';
@@ -89,18 +88,15 @@ export interface ScriptablePackBuildProduct extends PackBuildProduct {
   readonly publication?: AssetPublicationEnvelope;
 }
 
-export type ScriptablePackBuildResult = Result<
-  ScriptablePackBuildProduct,
+type ScriptablePackBuildFailure =
   | PackAuthoringError
   | ScriptablePackDomainError
   | AssetError
-  | ImportError
-  | {
-      readonly code: string;
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail?: unknown;
-    }
+  | ImportError;
+
+export type ScriptablePackBuildResult = Result<
+  ScriptablePackBuildProduct,
+  ScriptablePackBuildFailure
 >;
 
 interface ObservedRead {
@@ -401,11 +397,6 @@ function errorCode(value: unknown): string | undefined {
 function normalizedGuidSet(value: ReadonlySet<string> | undefined): Set<string> | undefined {
   return value === undefined ? undefined : new Set([...value].map((guid) => guid.toLowerCase()));
 }
-type ScriptablePackBuildFailure = Extract<
-  ScriptablePackBuildResult,
-  { readonly ok: false }
->['error'];
-
 /** One authored output projected to its imported form and optional native cook fingerprint. */
 interface ProducedOutput {
   readonly imported: ImportedAsset<unknown>;
@@ -480,14 +471,13 @@ function thrownBuildFailure(cause: unknown, sourcePath: string): ScriptablePackB
     }
     return cause as unknown as ScriptablePackDomainError;
   }
-  return new ImportError({
-    code: 'import-internal-error',
-    expected: 'Pack build to return a structured Result without throwing',
-    hint: 'repair the authoring function and return err(...) for expected failures',
-    detail: {
+  return ImportError.internal(
+    'Pack build to return a structured Result without throwing',
+    {
       reason: `${sourcePath}: ${cause instanceof Error ? cause.message : String(cause)}`,
     },
-  });
+    'repair the authoring function and return err(...) for expected failures',
+  );
 }
 
 async function runPackBuild(
@@ -505,23 +495,21 @@ async function runPackBuild(
   }
   if (!record(built) || typeof built.ok !== 'boolean') {
     return err(
-      new ImportError({
-        code: 'import-internal-error',
-        expected: 'Pack build to return a Result object',
-        hint: 'return ok(sourceKeyToAsset) or err(structuredError) from the authoring function',
-        detail: { reason: `${options.sourcePath}: malformed build result` },
-      }),
+      ImportError.internal(
+        'Pack build to return a Result object',
+        { reason: `${options.sourcePath}: malformed build result` },
+        'return ok(sourceKeyToAsset) or err(structuredError) from the authoring function',
+      ),
     );
   }
   if (!built.ok) {
     if (errorCode(built.error) !== undefined) return err(built.error as never);
     return err(
-      new ImportError({
-        code: 'import-internal-error',
-        expected: 'a structured Pack build error',
-        hint: 'return an error carrying code, expected, hint and detail',
-        detail: { reason: `${options.sourcePath}: ${String(built.error)}` },
-      }),
+      ImportError.internal(
+        'a structured Pack build error',
+        { reason: `${options.sourcePath}: ${String(built.error)}` },
+        'return an error carrying code, expected, hint and detail',
+      ),
     );
   }
   if (!record(built.value)) {
@@ -666,14 +654,13 @@ async function invokeOutputProducer(
     });
   } catch (cause) {
     return err(
-      new ImportError({
-        code: 'import-internal-error',
-        expected: `producer ${producer.kind} to return a structured Result without throwing`,
-        hint: 'repair the output producer and return err(...) for expected failures',
-        detail: {
+      ImportError.internal(
+        `producer ${producer.kind} to return a structured Result without throwing`,
+        {
           reason: `${options.sourcePath}:${sourceKey}: ${cause instanceof Error ? cause.message : String(cause)}`,
         },
-      }),
+        'repair the output producer and return err(...) for expected failures',
+      ),
     );
   }
   if (!record(produced) || typeof produced.ok !== 'boolean') {
@@ -689,12 +676,11 @@ async function invokeOutputProducer(
   if (!produced.ok) {
     if (errorCode(produced.error) !== undefined) return err(produced.error as never);
     return err(
-      new ImportError({
-        code: 'import-internal-error',
-        expected: `producer ${producer.kind} to return a structured error`,
-        hint: 'return an error carrying code, expected, hint and detail',
-        detail: { reason: `${options.sourcePath}:${sourceKey}: ${String(produced.error)}` },
-      }),
+      ImportError.internal(
+        `producer ${producer.kind} to return a structured error`,
+        { reason: `${options.sourcePath}:${sourceKey}: ${String(produced.error)}` },
+        'return an error carrying code, expected, hint and detail',
+      ),
     );
   }
   const invalidProduct = productError(options.sourcePath, sourceKey, producer, produced.value);
@@ -811,33 +797,37 @@ async function collectMaterialCookTable(
   outputs: PackOutputMap,
   reader: ReturnType<typeof observedReader>['reader'],
 ): Promise<Result<MaterialTable, ScriptablePackBuildFailure>> {
-  const table: Record<string, MaterialAsset> = {};
+  const table: Record<string, MaterialTable[string]> = {};
   if (options.cookers?.get('material') === undefined) return ok(table);
   for (const [sourceKey, asset] of Object.entries(outputs)) {
-    if (isAsset(asset) && asset.kind === 'material')
+    if (isAsset(asset) && (asset.kind === 'material' || asset.kind === 'subsurface-profile'))
       table[AssetGuid.format(AssetGuid.derive(packageId, sourceKey))] = asset;
   }
   const pending = Object.values(table);
-  for (let index = 0; index < pending.length; index++) {
-    const parent = pending[index]?.parent;
-    if (parent === undefined) continue;
-    const key = materialGuidText(parent);
-    if (table[key] !== undefined) continue;
-    const parsed = AssetGuid.parse(key);
-    if (!parsed.ok) return err(parsed.error);
-    const canonical = AssetGuid.format(parsed.value);
-    const local = table[canonical];
-    if (local !== undefined) {
-      table[key] = local;
-      continue;
+  for (const entry of pending) {
+    if (entry.kind !== 'material') continue;
+    for (const [reference, kind] of [
+      [entry.parent, 'material'],
+      [entry.subsurfaceProfile, 'subsurface-profile'],
+    ] as const) {
+      if (reference === undefined) continue;
+      const key = materialGuidText(reference);
+      if (table[key]?.kind === kind) continue;
+      const parsed = AssetGuid.parse(key);
+      if (!parsed.ok) return err(parsed.error);
+      const canonical = AssetGuid.format(parsed.value);
+      let asset = table[canonical];
+      if (!asset) {
+        const read = await reader.readByGuid(parsed.value);
+        if (!read.ok) return err(thrownBuildFailure(read.error, options.sourcePath));
+        if (!isAsset(read.value) || read.value.kind !== kind)
+          return err(outputValueError(options.sourcePath, key, kind, read.value));
+        asset = read.value;
+        pending.push(asset);
+      }
+      if (asset.kind !== kind) return err(outputValueError(options.sourcePath, key, kind, asset));
+      table[key] = table[canonical] = asset;
     }
-    const read = await reader.readByGuid(parsed.value);
-    if (!read.ok) return err(thrownBuildFailure(read.error, options.sourcePath));
-    if (!isAsset(read.value) || read.value.kind !== 'material')
-      return err(outputValueError(options.sourcePath, key, 'a MaterialAsset parent', read.value));
-    table[key] = read.value;
-    table[canonical] = read.value;
-    pending.push(read.value);
   }
   return ok(table);
 }
@@ -1429,21 +1419,7 @@ function removedWorklistReferenceFailure(
 /** Build subjects in stable passes; content reads may wait for a later subject. */
 export async function buildScriptablePackWorklist(
   options: ScriptablePackBuildWorklistOptions,
-): Promise<
-  Result<
-    ScriptablePackBuildWorklistProduct,
-    | PackAuthoringError
-    | ScriptablePackDomainError
-    | AssetError
-    | ImportError
-    | {
-        readonly code: string;
-        readonly expected: string;
-        readonly hint: string;
-        readonly detail?: unknown;
-      }
-  >
-> {
+): Promise<Result<ScriptablePackBuildWorklistProduct, ScriptablePackBuildFailure>> {
   const contentReads = new Map<ScriptablePackBuildWorkItem, readonly string[]>();
   const orderedSubjects = await orderSubjectsByCachedDependencies(
     options.subjects,

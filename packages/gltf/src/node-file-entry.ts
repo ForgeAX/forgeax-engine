@@ -18,7 +18,7 @@
 // proposition 5 consistent abstraction). Callers with an ArrayBuffer /
 // parsed JSON should keep using `parseGltf` / `parseGlb` directly.
 
-import { err, gltfErr, type Result } from './errors.js';
+import { gltfFailure, malformedHeader, type Result } from './errors.js';
 import {
   type ExternalLoader,
   type GltfDoc,
@@ -72,14 +72,14 @@ export async function parseGltfFromFile(
   const path = await loadPathModule();
   const expectedMetaPath = metaPathFor(filePath);
   if (!(await statExists(fs, expectedMetaPath))) {
-    return err(gltfErr('gltf-meta-missing', { filePath, expectedMetaPath }));
+    return gltfFailure('gltf-meta-missing', { filePath, expectedMetaPath });
   }
   const text = (await fs.readFile(filePath)).toString('utf-8');
   let json: unknown;
   try {
     json = JSON.parse(text);
   } catch (_e) {
-    return err(gltfErr('gltf-malformed-header', { filePath, byteOffset: 0 }));
+    return malformedHeader(filePath, 0);
   }
   const baseDir = path.dirname(filePath);
   const externalLoader: ExternalLoader = async (uri: string) => {
@@ -98,7 +98,7 @@ export async function parseGlbFromFile(filePath: string): Promise<Result<GltfDoc
   const fs = await loadFsModule();
   const expectedMetaPath = metaPathFor(filePath);
   if (!(await statExists(fs, expectedMetaPath))) {
-    return err(gltfErr('gltf-meta-missing', { filePath, expectedMetaPath }));
+    return gltfFailure('gltf-meta-missing', { filePath, expectedMetaPath });
   }
   const buf = await fs.readFile(filePath);
   const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;

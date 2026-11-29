@@ -53,7 +53,93 @@ struct KernelRuntime {
     last_bake_bvh: Option<GpuBakeBvhPack>,
 }
 
+// Convert fallible operations to the C ABI once. Each operation retains its own
+// success value and decides whether to clear an earlier diagnostic on entry.
+#[inline]
+fn attribution(label: i32, material: i32, tag: i32) -> Attribution {
+    Attribution {
+        label,
+        material,
+        tag,
+    }
+}
+
+fn with_mesh_selection(
+    handle: u64,
+    ptr: u32,
+    count: u32,
+    operation: impl FnOnce(&mut EditMesh, &[i32]) -> Result<i32, KernelError>,
+) -> i32 {
+    kernel_status(|rt| {
+        // Copy the caller's index span before the edit can invalidate its storage.
+        let selection = unsafe { read_i32_slice(ptr, count) }.to_vec();
+        operation(rt.mesh_mut(handle)?, &selection)
+    })
+}
+
+fn kernel_status(operation: impl FnOnce(&mut KernelRuntime) -> Result<i32, KernelError>) -> i32 {
+    RT.with(|rt| {
+        let mut rt = rt.borrow_mut();
+        match operation(&mut rt) {
+            Ok(value) => value,
+            Err(error) => {
+                rt.set_error(error);
+                -1
+            }
+        }
+    })
+}
+
+// Every image producer commits its new arena handle only after construction succeeds.
+fn create_image(build: impl FnOnce(&KernelRuntime) -> Result<ImageBuffer, KernelError>) -> u64 {
+    RT.with(|rt| {
+        let mut rt = rt.borrow_mut();
+        rt.clear_error();
+        match build(&rt) {
+            Ok(image) => rt.images.insert(image).0,
+            Err(error) => {
+                rt.set_error(error);
+                0
+            }
+        }
+    })
+}
+
+fn corner_channel(id: u8) -> Result<CornerChannelKind, KernelError> {
+    CornerChannelKind::from_id(id)
+        .ok_or_else(|| KernelError::invalid_value("channel", "invalid corner channel id"))
+}
+
+fn region_mode_from_id(id: u8) -> Result<RegionMode, KernelError> {
+    RegionMode::from_u8(id)
+        .ok_or_else(|| KernelError::invalid_value("region", "invalid region mode"))
+}
+
 impl KernelRuntime {
+    fn image(&self, handle: u64) -> Result<&ImageBuffer, KernelError> {
+        self.images
+            .get(Handle(handle))
+            .ok_or_else(KernelError::invalid_handle)
+    }
+
+    fn mesh(&self, handle: u64) -> Result<&EditMesh, KernelError> {
+        self.meshes
+            .get(Handle(handle))
+            .ok_or_else(KernelError::invalid_handle)
+    }
+
+    fn mesh_mut(&mut self, handle: u64) -> Result<&mut EditMesh, KernelError> {
+        self.meshes
+            .get_mut(Handle(handle))
+            .ok_or_else(KernelError::invalid_handle)
+    }
+
+    fn builder_mut(&mut self, handle: u64) -> Result<&mut MeshBuilderState, KernelError> {
+        self.builders
+            .get_mut(Handle(handle))
+            .ok_or_else(KernelError::invalid_handle)
+    }
+
     fn new() -> Self {
         Self {
             builders: Arena::new(),
@@ -75,6 +161,8 @@ impl KernelRuntime {
         self.last_error_reason.clear();
     }
 
+    #[cold]
+    #[inline(never)]
     fn set_error(&mut self, err: KernelError) {
         self.last_error_code = err.code as u16;
         self.last_error_field.clear();
@@ -247,26 +335,18 @@ pub extern "C" fn mk_builder_rebase_section(
     local_vertex_count: u32,
     section_idx: u32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
-        let Some(builder) = rt.builders.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match builder.rebase_section_indices(
-            index_offset,
-            index_count,
-            base_vertex,
-            local_vertex_count,
-            section_idx,
-        ) {
-            Ok(()) => 0,
-            Err(err) => {
-                rt.set_error(err);
-                -1
-            }
-        }
+        let builder = rt.builder_mut(handle)?;
+        builder
+            .rebase_section_indices(
+                index_offset,
+                index_count,
+                base_vertex,
+                local_vertex_count,
+                section_idx,
+            )
+            .map(|_| 0)
     })
 }
 
@@ -281,20 +361,15 @@ pub extern "C" fn mk_builder_add_submesh(
     topology: u8,
     material_slot: u32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let Some(topo) = PrimitiveTopology::from_u8(topology) else {
-            rt.set_error(KernelError::invalid_value(
+            return Err(KernelError::invalid_value(
                 "submeshes.topology",
                 "must be a WebGPU primitive topology",
             ));
-            return -1;
         };
-        let Some(builder) = rt.builders.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
+        let builder = rt.builder_mut(handle)?;
         builder.add_submesh(SubmeshInput {
             index_offset: if (flags & 1) != 0 {
                 Some(index_offset)
@@ -318,35 +393,24 @@ pub extern "C" fn mk_builder_add_submesh(
                 None
             },
         });
-        0
+        Ok(0)
     })
 }
 
 /// Finalize the staged mesh in `output_mode` (0=Separate, 1=Interleaved, 2=InterleavedWithChannels).
 #[no_mangle]
 pub extern "C" fn mk_builder_build(handle: u64, output_mode: u8) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let Some(mode) = OutputMode::from_u8(output_mode) else {
-            rt.set_error(KernelError::new(
+            return Err(KernelError::new(
                 KernelErrorCode::InvalidArgument,
                 "outputMode",
                 "expected 0 (separate), 1 (interleaved), or 2 (interleaved-with-channels)",
             ));
-            return -1;
         };
-        let Some(builder) = rt.builders.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match builder.build(mode) {
-            Ok(_) => 0,
-            Err(err) => {
-                rt.set_error(err);
-                -1
-            }
-        }
+        let builder = rt.builder_mut(handle)?;
+        builder.build(mode).map(|_| 0)
     })
 }
 
@@ -356,127 +420,30 @@ pub extern "C" fn mk_builder_build(handle: u64, output_mode: u8) -> i32 {
 /// [8]=channelCount, [9]=submeshCount, [10..16]=aabb (6 f32 bits).
 #[no_mangle]
 pub extern "C" fn mk_builder_built_meta(handle: u64, out_meta_ptr: u32) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        let Some(builder) = rt.builders.get(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        let Some(built) = builder.last_built.as_ref() else {
-            rt.set_error(KernelError::new(
-                KernelErrorCode::Precondition,
-                "build",
-                "builder has not been built yet",
-            ));
-            return -1;
-        };
-        let (idx_kind, idx_ptr, idx_count) = match &built.indices {
-            IndexOutput::None => (0u32, 0u32, 0u32),
-            IndexOutput::U16(v) => (1u32, v.as_ptr() as u32, v.len() as u32),
-            IndexOutput::U32(v) => (2u32, v.as_ptr() as u32, v.len() as u32),
-        };
-        let out = unsafe { std::slice::from_raw_parts_mut(out_meta_ptr as *mut u32, 16) };
-        out[0] = built.vertex_count;
-        out[1] = built.layout.array_stride as u32;
-        out[2] = built.layout.mask;
-        out[3] = built.interleaved.as_ptr() as u32;
-        out[4] = built.interleaved.len() as u32;
-        out[5] = idx_kind;
-        out[6] = idx_ptr;
-        out[7] = idx_count;
-        out[8] = built.channels.len() as u32;
-        out[9] = built.submeshes.len() as u32;
-        for i in 0..6 {
-            out[10 + i] = built.aabb[i].to_bits();
-        }
-        0
-    })
+    BuiltMeshOwner::Builder.write_meta(handle, out_meta_ptr)
 }
 
 /// Write 4 u32 words for built channel `index`: [kind, format, ptr, byteLen].
 #[no_mangle]
 pub extern "C" fn mk_builder_built_channel_meta(handle: u64, index: u32, out_meta_ptr: u32) -> i32 {
-    RT.with(|rt| {
-        let rt = rt.borrow();
-        let Some(built) = rt
-            .builders
-            .get(Handle(handle))
-            .and_then(|b| b.last_built.as_ref())
-        else {
-            return -1;
-        };
-        let Some(ch) = built.channels.get(index as usize) else {
-            return -1;
-        };
-        let out = unsafe { std::slice::from_raw_parts_mut(out_meta_ptr as *mut u32, 4) };
-        out[0] = ch.kind as u32;
-        out[1] = ch.format as u32;
-        out[2] = ch.bytes.as_ptr() as u32;
-        out[3] = ch.bytes.len() as u32;
-        0
-    })
+    BuiltMeshOwner::Builder.channel_meta(handle, index, out_meta_ptr)
 }
 
 /// Write 5 u32 words for built submesh `index`: [indexOffset, indexCount, vertexCount, topology, materialSlot].
 #[no_mangle]
 pub extern "C" fn mk_builder_built_submesh_meta(handle: u64, index: u32, out_meta_ptr: u32) -> i32 {
-    RT.with(|rt| {
-        let rt = rt.borrow();
-        let Some(built) = rt
-            .builders
-            .get(Handle(handle))
-            .and_then(|b| b.last_built.as_ref())
-        else {
-            return -1;
-        };
-        let Some(sub) = built.submeshes.get(index as usize) else {
-            return -1;
-        };
-        let out = unsafe { std::slice::from_raw_parts_mut(out_meta_ptr as *mut u32, 5) };
-        out[0] = sub.index_offset;
-        out[1] = sub.index_count;
-        out[2] = sub.vertex_count;
-        out[3] = sub.topology as u32;
-        out[4] = sub.material_slot;
-        0
-    })
+    BuiltMeshOwner::Builder.submesh_meta(handle, index, out_meta_ptr)
 }
 
 /// Write 2 u32 words for built layout entry `index`: [kind, format].
 #[no_mangle]
 pub extern "C" fn mk_builder_built_layout_entry(handle: u64, index: u32, out_meta_ptr: u32) -> i32 {
-    RT.with(|rt| {
-        let rt = rt.borrow();
-        let Some(built) = rt
-            .builders
-            .get(Handle(handle))
-            .and_then(|b| b.last_built.as_ref())
-        else {
-            return -1;
-        };
-        let Some(entry) = built.layout.entries.get(index as usize) else {
-            return -1;
-        };
-        let out = unsafe { std::slice::from_raw_parts_mut(out_meta_ptr as *mut u32, 2) };
-        out[0] = entry.kind as u32;
-        out[1] = entry.format as u32;
-        0
-    })
+    BuiltMeshOwner::Builder.layout_entry(handle, index, out_meta_ptr)
 }
 
 #[no_mangle]
 pub extern "C" fn mk_builder_built_layout_len(handle: u64) -> i32 {
-    RT.with(|rt| {
-        let rt = rt.borrow();
-        let Some(built) = rt
-            .builders
-            .get(Handle(handle))
-            .and_then(|b| b.last_built.as_ref())
-        else {
-            return -1;
-        };
-        built.layout.entries.len() as i32
-    })
+    BuiltMeshOwner::Builder.inspect(handle, |built| Some(built.layout.entries.len() as i32))
 }
 
 #[no_mangle]
@@ -502,21 +469,13 @@ pub extern "C" fn mk_encode_tangent_frame32(
     handedness: f32,
     out_word_ptr: u32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
-        match encode_tangent_frame32(nx, ny, nz, tx, ty, tz, handedness) {
-            Ok(word) => {
-                unsafe {
-                    *(out_word_ptr as *mut u32) = word;
-                }
-                0
-            }
-            Err(err) => {
-                rt.set_error(err);
-                -1
-            }
+        let word = encode_tangent_frame32(nx, ny, nz, tx, ty, tz, handedness)?;
+        unsafe {
+            *(out_word_ptr as *mut u32) = word;
         }
+        Ok(0)
     })
 }
 
@@ -528,6 +487,97 @@ pub extern "C" fn mk_decode_tangent_frame32(word: u32, out_f32_ptr: u32) {
 }
 
 // ---- Phase 2: EditMesh, FXSL v1 VM, and Modeling Ops C-ABI --------------------------------
+
+#[derive(Clone, Copy)]
+enum BuiltMeshOwner {
+    Builder,
+    Mesh,
+}
+
+impl BuiltMeshOwner {
+    fn output(self, rt: &KernelRuntime, handle: u64) -> Result<&BuiltMesh, KernelError> {
+        let handle = Handle(handle);
+        match self {
+            Self::Builder => rt
+                .builders
+                .get(handle)
+                .ok_or_else(KernelError::invalid_handle)?
+                .last_built
+                .as_ref()
+                .ok_or_else(|| {
+                    KernelError::precondition("build", "builder has not been built yet")
+                }),
+            Self::Mesh => rt
+                .meshes
+                .get(handle)
+                .ok_or_else(KernelError::invalid_handle)?
+                .last_built
+                .as_ref()
+                .ok_or_else(|| KernelError::precondition("build", "mesh has not been built yet")),
+        }
+    }
+
+    fn write_meta(self, handle: u64, out: u32) -> i32 {
+        kernel_status(|rt| {
+            write_built_meta(self.output(rt, handle)?, out);
+            Ok(0)
+        })
+    }
+
+    // Indexed queries return -1 on a miss without changing the last error.
+    fn inspect(self, handle: u64, read: impl FnOnce(&BuiltMesh) -> Option<i32>) -> i32 {
+        RT.with(|rt| {
+            let rt = rt.borrow();
+            let handle = Handle(handle);
+            let built = match self {
+                Self::Builder => rt.builders.get(handle).and_then(|b| b.last_built.as_ref()),
+                Self::Mesh => rt.meshes.get(handle).and_then(|m| m.last_built.as_ref()),
+            };
+            built.and_then(read).unwrap_or(-1)
+        })
+    }
+
+    fn channel_meta(self, handle: u64, index: u32, out: u32) -> i32 {
+        self.inspect(handle, |built| {
+            let item = built.channels.get(index as usize)?;
+            unsafe {
+                (out as *mut [u32; 4]).write([
+                    item.kind as u32,
+                    item.format as u32,
+                    item.bytes.as_ptr() as u32,
+                    item.bytes.len() as u32,
+                ]);
+            }
+            Some(0)
+        })
+    }
+
+    fn submesh_meta(self, handle: u64, index: u32, out: u32) -> i32 {
+        self.inspect(handle, |built| {
+            let item = built.submeshes.get(index as usize)?;
+            unsafe {
+                (out as *mut [u32; 5]).write([
+                    item.index_offset,
+                    item.index_count,
+                    item.vertex_count,
+                    item.topology as u32,
+                    item.material_slot,
+                ]);
+            }
+            Some(0)
+        })
+    }
+
+    fn layout_entry(self, handle: u64, index: u32, out: u32) -> i32 {
+        self.inspect(handle, |built| {
+            let item = built.layout.entries.get(index as usize)?;
+            unsafe {
+                (out as *mut [u32; 2]).write([item.kind as u32, item.format as u32]);
+            }
+            Some(0)
+        })
+    }
+}
 
 fn write_built_meta(built: &BuiltMesh, out_meta_ptr: u32) {
     let (idx_kind, idx_ptr, idx_count) = match &built.indices {
@@ -602,31 +652,24 @@ pub extern "C" fn mk_mesh_clone(handle: u64) -> u64 {
 
 #[no_mangle]
 pub extern "C" fn mk_mesh_assign(dst_handle: u64, src_handle: u64) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let Some(src_clone) = rt.meshes.get(Handle(src_handle)).cloned() else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
+            return Err(KernelError::invalid_handle());
         };
         let Some(dst) = rt.meshes.get_mut(Handle(dst_handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
+            return Err(KernelError::invalid_handle());
         };
         *dst = src_clone;
-        0
+        Ok(0)
     })
 }
 
 /// Write 8 u32 words: [vertexCount, faceCount, edgeCount, vertexHW, halfHW, faceHW, topoStamp, shapeStamp].
 #[no_mangle]
 pub extern "C" fn mk_mesh_counts(handle: u64, out_u32_ptr: u32) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        let Some(mesh) = rt.meshes.get(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
+    kernel_status(|rt| {
+        let mesh = rt.mesh(handle)?;
         let out = unsafe { std::slice::from_raw_parts_mut(out_u32_ptr as *mut u32, 8) };
         out[0] = mesh.vertex_count() as u32;
         out[1] = mesh.face_count() as u32;
@@ -636,7 +679,7 @@ pub extern "C" fn mk_mesh_counts(handle: u64, out_u32_ptr: u32) -> i32 {
         out[5] = mesh.face_high_water as u32;
         out[6] = mesh.topology_stamp;
         out[7] = mesh.shape_stamp;
-        0
+        Ok(0)
     })
 }
 
@@ -646,12 +689,8 @@ pub extern "C" fn mk_mesh_counts(handle: u64, out_u32_ptr: u32) -> i32 {
 /// [14]=fTags, [15]=tagWords.
 #[no_mangle]
 pub extern "C" fn mk_mesh_soa_ptrs(handle: u64, out_u32_ptr: u32) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        let Some(m) = rt.meshes.get(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
+    kernel_status(|rt| {
+        let m = rt.mesh(handle)?;
         let out = unsafe { std::slice::from_raw_parts_mut(out_u32_ptr as *mut u32, 16) };
         out[0] = m.pos.as_ptr() as u32;
         out[1] = m.v_gen.as_ptr() as u32;
@@ -669,52 +708,34 @@ pub extern "C" fn mk_mesh_soa_ptrs(handle: u64, out_u32_ptr: u32) -> i32 {
         out[13] = m.f_flags.as_ptr() as u32;
         out[14] = m.f_tags.as_ptr() as u32;
         out[15] = m.tag_words as u32;
-        0
+        Ok(0)
     })
 }
 
 #[no_mangle]
 pub extern "C" fn mk_mesh_add_vertex(handle: u64, x: f64, y: f64, z: f64) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match m.add_vertex(x, y, z) {
-            Ok(v) => v,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        let m = rt.mesh_mut(handle)?;
+        m.add_vertex(x, y, z)
     })
 }
 
 #[no_mangle]
 pub extern "C" fn mk_mesh_remove_vertex(handle: u64, v: i32) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
+    kernel_status(|rt| {
+        let m = rt.mesh_mut(handle)?;
         m.remove_vertex(v);
-        0
+        Ok(0)
     })
 }
 
 #[no_mangle]
 pub extern "C" fn mk_mesh_set_position(handle: u64, v: i32, x: f64, y: f64, z: f64) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
+    kernel_status(|rt| {
+        let m = rt.mesh_mut(handle)?;
         m.set_position(v, x, y, z);
-        0
+        Ok(0)
     })
 }
 
@@ -725,34 +746,20 @@ pub extern "C" fn mk_mesh_add_face(
     vert_count: u32,
     material: i32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let verts = unsafe { read_i32_slice(verts_ptr, vert_count) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match m.add_face(&verts, material) {
-            Ok(f) => f,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        let m = rt.mesh_mut(handle)?;
+        m.add_face(&verts, material)
     })
 }
 
 #[no_mangle]
 pub extern "C" fn mk_mesh_remove_face(handle: u64, f: i32) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
+    kernel_status(|rt| {
+        let m = rt.mesh_mut(handle)?;
         m.remove_face(f);
-        0
+        Ok(0)
     })
 }
 
@@ -893,30 +900,17 @@ pub extern "C" fn mk_mesh_box(
     material: i32,
     tag: i32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match append_box(
+        let m = rt.mesh_mut(handle)?;
+        Ok(append_box(
             m,
             [sx, sy, sz],
             [nx, ny, nz],
             [cx, cy, cz],
-            Attribution {
-                label,
-                material,
-                tag,
-            },
-        ) {
-            Ok(faces) => faces.len() as i32,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+            attribution(label, material, tag),
+        )?
+        .len() as i32)
     })
 }
 
@@ -934,32 +928,19 @@ pub extern "C" fn mk_mesh_plane(
     material: i32,
     tag: i32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match append_plane(
+        let m = rt.mesh_mut(handle)?;
+        Ok(append_plane(
             m,
             w,
             h,
             nx,
             ny,
             [cx, cy, cz],
-            Attribution {
-                label,
-                material,
-                tag,
-            },
-        ) {
-            Ok(faces) => faces.len() as i32,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+            attribution(label, material, tag),
+        )?
+        .len() as i32)
     })
 }
 
@@ -972,34 +953,23 @@ pub extern "C" fn mk_mesh_eval_fxsl(
     check_cardinality: u32,
     out_meta_ptr: u32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let bytes =
             unsafe { std::slice::from_raw_parts(bytes_ptr as *const u8, byte_len as usize) }
                 .to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
+        let m = rt.mesh_mut(handle)?;
         let res = if check_cardinality != 0 {
             resolve_fxsl(m, &bytes)
         } else {
             decode_fxsl(&bytes).and_then(|d| eval_node(m, &d.root))
         };
-        match res {
-            Ok(ids) => {
-                m.last_selection = ids;
-                let out = unsafe { std::slice::from_raw_parts_mut(out_meta_ptr as *mut u32, 2) };
-                out[0] = m.last_selection.as_ptr() as u32;
-                out[1] = m.last_selection.len() as u32;
-                0
-            }
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        let ids = res?;
+        m.last_selection = ids;
+        let out = unsafe { std::slice::from_raw_parts_mut(out_meta_ptr as *mut u32, 2) };
+        out[0] = m.last_selection.as_ptr() as u32;
+        out[1] = m.last_selection.len() as u32;
+        Ok(0)
     })
 }
 
@@ -1012,21 +982,11 @@ pub extern "C" fn mk_mesh_translate(
     dy: f64,
     dz: f64,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match translate_faces(m, &faces, [dx, dy, dz]) {
-            Ok(()) => 0,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        let m = rt.mesh_mut(handle)?;
+        translate_faces(m, &faces, [dx, dy, dz]).map(|_| 0)
     })
 }
 
@@ -1043,26 +1003,16 @@ pub extern "C" fn mk_mesh_scale(
     py: f64,
     pz: f64,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
+        let m = rt.mesh_mut(handle)?;
         let pivot = if has_pivot != 0 {
             Some([px, py, pz])
         } else {
             None
         };
-        match scale_faces(m, &faces, [sx, sy, sz], pivot) {
-            Ok(()) => 0,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        scale_faces(m, &faces, [sx, sy, sz], pivot).map(|_| 0)
     })
 }
 
@@ -1078,26 +1028,16 @@ pub extern "C" fn mk_mesh_rotate(
     py: f64,
     pz: f64,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
+        let m = rt.mesh_mut(handle)?;
         let pivot = if has_pivot != 0 {
             Some([px, py, pz])
         } else {
             None
         };
-        match rotate_faces(m, &faces, axis, degrees, pivot) {
-            Ok(()) => 0,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        rotate_faces(m, &faces, axis, degrees, pivot).map(|_| 0)
     })
 }
 
@@ -1175,15 +1115,9 @@ pub extern "C" fn mk_mesh_mark_edges(
     flag: u8,
     enable: u32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        let edges = unsafe { read_i32_slice(edges_ptr, edge_count) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        mark_edge_flags(m, &edges, flag, enable != 0);
-        0
+    with_mesh_selection(handle, edges_ptr, edge_count, |m, edges| {
+        mark_edge_flags(m, edges, flag, enable != 0);
+        Ok(0)
     })
 }
 
@@ -1197,30 +1131,16 @@ pub extern "C" fn mk_mesh_extrude(
     label: i32,
     out_counts_ptr: u32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
-        let Some(mode) = RegionMode::from_u8(region_mode) else {
-            rt.set_error(KernelError::invalid_value("region", "invalid region mode"));
-            return -1;
-        };
+        let mode = region_mode_from_id(region_mode)?;
         let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match extrude(m, &faces, distance, mode, label) {
-            Ok((top, side)) => {
-                let out = unsafe { std::slice::from_raw_parts_mut(out_counts_ptr as *mut u32, 2) };
-                out[0] = top as u32;
-                out[1] = side as u32;
-                0
-            }
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        let m = rt.mesh_mut(handle)?;
+        let (top, side) = extrude(m, &faces, distance, mode, label)?;
+        let out = unsafe { std::slice::from_raw_parts_mut(out_counts_ptr as *mut u32, 2) };
+        out[0] = top as u32;
+        out[1] = side as u32;
+        Ok(0)
     })
 }
 
@@ -1234,30 +1154,16 @@ pub extern "C" fn mk_mesh_inset(
     label: i32,
     out_counts_ptr: u32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
-        let Some(mode) = RegionMode::from_u8(region_mode) else {
-            rt.set_error(KernelError::invalid_value("region", "invalid region mode"));
-            return -1;
-        };
+        let mode = region_mode_from_id(region_mode)?;
         let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match inset(m, &faces, thickness, mode, label) {
-            Ok((inner, rim)) => {
-                let out = unsafe { std::slice::from_raw_parts_mut(out_counts_ptr as *mut u32, 2) };
-                out[0] = inner as u32;
-                out[1] = rim as u32;
-                0
-            }
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        let m = rt.mesh_mut(handle)?;
+        let (inner, rim) = inset(m, &faces, thickness, mode, label)?;
+        let out = unsafe { std::slice::from_raw_parts_mut(out_counts_ptr as *mut u32, 2) };
+        out[0] = inner as u32;
+        out[1] = rim as u32;
+        Ok(0)
     })
 }
 
@@ -1272,29 +1178,23 @@ pub extern "C" fn mk_mesh_subdivide(
     crease_sharpness: f64,
     face_budget: u32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let Some(s) = SubdivisionScheme::from_u8(scheme) else {
-            rt.set_error(KernelError::invalid_value(
+            return Err(KernelError::invalid_value(
                 "scheme",
                 "invalid subdivision scheme",
             ));
-            return -1;
         };
         let Some(b) = SubdivisionBoundary::from_u8(boundary) else {
-            rt.set_error(KernelError::invalid_value(
+            return Err(KernelError::invalid_value(
                 "boundary",
                 "invalid subdivision boundary",
             ));
-            return -1;
         };
         let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match subdivide(
+        let m = rt.mesh_mut(handle)?;
+        Ok(subdivide(
             m,
             &faces,
             levels,
@@ -1302,134 +1202,48 @@ pub extern "C" fn mk_mesh_subdivide(
             b,
             crease_sharpness,
             face_budget as usize,
-        ) {
-            Ok(out_faces) => out_faces as i32,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        )? as i32)
     })
 }
 
 #[no_mangle]
 pub extern "C" fn mk_mesh_build_render(handle: u64, output_mode: u8) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let Some(mode) = OutputMode::from_u8(output_mode) else {
-            rt.set_error(KernelError::invalid_value(
+            return Err(KernelError::invalid_value(
                 "outputMode",
                 "invalid output mode",
             ));
-            return -1;
         };
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match m.build_render_mesh(mode) {
-            Ok(_) => 0,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        let m = rt.mesh_mut(handle)?;
+        m.build_render_mesh(mode).map(|_| 0)
     })
 }
 
 #[no_mangle]
 pub extern "C" fn mk_mesh_built_meta(handle: u64, out_meta_ptr: u32) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        let Some(m) = rt.meshes.get(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        let Some(built) = m.last_built.as_ref() else {
-            rt.set_error(KernelError::precondition(
-                "build",
-                "mesh has not been built yet",
-            ));
-            return -1;
-        };
-        write_built_meta(built, out_meta_ptr);
-        0
-    })
+    BuiltMeshOwner::Mesh.write_meta(handle, out_meta_ptr)
 }
 
 #[no_mangle]
 pub extern "C" fn mk_mesh_built_channel_meta(handle: u64, index: u32, out_meta_ptr: u32) -> i32 {
-    RT.with(|rt| {
-        let rt = rt.borrow();
-        let Some(ch) = rt
-            .meshes
-            .get(Handle(handle))
-            .and_then(|m| m.last_built.as_ref())
-            .and_then(|b| b.channels.get(index as usize))
-        else {
-            return -1;
-        };
-        let out = unsafe { std::slice::from_raw_parts_mut(out_meta_ptr as *mut u32, 4) };
-        out[0] = ch.kind as u32;
-        out[1] = ch.format as u32;
-        out[2] = ch.bytes.as_ptr() as u32;
-        out[3] = ch.bytes.len() as u32;
-        0
-    })
+    BuiltMeshOwner::Mesh.channel_meta(handle, index, out_meta_ptr)
 }
 
 #[no_mangle]
 pub extern "C" fn mk_mesh_built_submesh_meta(handle: u64, index: u32, out_meta_ptr: u32) -> i32 {
-    RT.with(|rt| {
-        let rt = rt.borrow();
-        let Some(sub) = rt
-            .meshes
-            .get(Handle(handle))
-            .and_then(|m| m.last_built.as_ref())
-            .and_then(|b| b.submeshes.get(index as usize))
-        else {
-            return -1;
-        };
-        let out = unsafe { std::slice::from_raw_parts_mut(out_meta_ptr as *mut u32, 5) };
-        out[0] = sub.index_offset;
-        out[1] = sub.index_count;
-        out[2] = sub.vertex_count;
-        out[3] = sub.topology as u32;
-        out[4] = sub.material_slot;
-        0
-    })
+    BuiltMeshOwner::Mesh.submesh_meta(handle, index, out_meta_ptr)
 }
 
 #[no_mangle]
 pub extern "C" fn mk_mesh_built_layout_len(handle: u64) -> i32 {
-    RT.with(|rt| {
-        rt.borrow()
-            .meshes
-            .get(Handle(handle))
-            .and_then(|m| m.last_built.as_ref())
-            .map(|b| b.layout.entries.len() as i32)
-            .unwrap_or(-1)
-    })
+    BuiltMeshOwner::Mesh.inspect(handle, |built| Some(built.layout.entries.len() as i32))
 }
 
 #[no_mangle]
 pub extern "C" fn mk_mesh_built_layout_entry(handle: u64, index: u32, out_meta_ptr: u32) -> i32 {
-    RT.with(|rt| {
-        let rt = rt.borrow();
-        let Some(entry) = rt
-            .meshes
-            .get(Handle(handle))
-            .and_then(|m| m.last_built.as_ref())
-            .and_then(|b| b.layout.entries.get(index as usize))
-        else {
-            return -1;
-        };
-        let out = unsafe { std::slice::from_raw_parts_mut(out_meta_ptr as *mut u32, 2) };
-        out[0] = entry.kind as u32;
-        out[1] = entry.format as u32;
-        0
-    })
+    BuiltMeshOwner::Mesh.layout_entry(handle, index, out_meta_ptr)
 }
 
 // ---- Phase 3: Wave 2 Ops & UV Pipeline C-ABI ----------------------------------------------
@@ -1444,113 +1258,58 @@ pub extern "C" fn mk_mesh_offset(
     label: i32,
     out_counts_ptr: u32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
-        let Some(mode) = RegionMode::from_u8(region_mode) else {
-            rt.set_error(KernelError::invalid_value("region", "invalid region mode"));
-            return -1;
-        };
+        let mode = region_mode_from_id(region_mode)?;
         let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match offset(m, &faces, distance, mode, label) {
-            Ok((top, side)) => {
-                let out = unsafe { std::slice::from_raw_parts_mut(out_counts_ptr as *mut u32, 2) };
-                out[0] = top as u32;
-                out[1] = side as u32;
-                0
-            }
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        let m = rt.mesh_mut(handle)?;
+        let (top, side) = offset(m, &faces, distance, mode, label)?;
+        let out = unsafe { std::slice::from_raw_parts_mut(out_counts_ptr as *mut u32, 2) };
+        out[0] = top as u32;
+        out[1] = side as u32;
+        Ok(0)
     })
 }
 
 #[no_mangle]
 pub extern "C" fn mk_mesh_mirror(handle: u64, axis: u8, weld_distance: f64) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match mirror(m, axis, weld_distance) {
-            Ok(copies) => copies as i32,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        let m = rt.mesh_mut(handle)?;
+        Ok(mirror(m, axis, weld_distance)? as i32)
     })
 }
 
 #[no_mangle]
 pub extern "C" fn mk_mesh_weld(handle: u64, distance: f64, out_counts_ptr: u32) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match weld(m, distance) {
-            Ok((merged, collapsed)) => {
-                let out = unsafe { std::slice::from_raw_parts_mut(out_counts_ptr as *mut u32, 2) };
-                out[0] = merged as u32;
-                out[1] = collapsed as u32;
-                0
-            }
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        let m = rt.mesh_mut(handle)?;
+        let (merged, collapsed) = weld(m, distance)?;
+        let out = unsafe { std::slice::from_raw_parts_mut(out_counts_ptr as *mut u32, 2) };
+        out[0] = merged as u32;
+        out[1] = collapsed as u32;
+        Ok(0)
     })
 }
 
 #[no_mangle]
 pub extern "C" fn mk_mesh_flip(handle: u64, faces_ptr: u32, face_count: u32) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match flip_faces(m, &faces) {
-            Ok(n) => n as i32,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        let m = rt.mesh_mut(handle)?;
+        Ok(flip_faces(m, &faces)? as i32)
     })
 }
 
 #[no_mangle]
 pub extern "C" fn mk_mesh_delete(handle: u64, faces_ptr: u32, face_count: u32) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match delete_faces(m, &faces) {
-            Ok(n) => n as i32,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        let m = rt.mesh_mut(handle)?;
+        Ok(delete_faces(m, &faces)? as i32)
     })
 }
 
@@ -1564,35 +1323,18 @@ pub extern "C" fn mk_mesh_uv_project(
     scale: f64,
     channel_id: u8,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let Some(proj_mode) = ProjectionMode::from_u8(mode) else {
-            rt.set_error(KernelError::invalid_value(
+            return Err(KernelError::invalid_value(
                 "mode",
                 "invalid UV projection mode",
             ));
-            return -1;
         };
-        let Some(ch) = CornerChannelKind::from_id(channel_id) else {
-            rt.set_error(KernelError::invalid_value(
-                "channel",
-                "invalid corner channel id",
-            ));
-            return -1;
-        };
+        let ch = corner_channel(channel_id)?;
         let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match project_uv(m, &faces, proj_mode, axis, scale, ch) {
-            Ok(n) => n as i32,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        let m = rt.mesh_mut(handle)?;
+        Ok(project_uv(m, &faces, proj_mode, axis, scale, ch)? as i32)
     })
 }
 
@@ -1604,32 +1346,15 @@ pub extern "C" fn mk_mesh_uv_unwrap(
     seam_mode: u8,
     channel_id: u8,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let Some(seams) = SeamSource::from_u8(seam_mode) else {
-            rt.set_error(KernelError::invalid_value("seams", "invalid seam mode"));
-            return -1;
+            return Err(KernelError::invalid_value("seams", "invalid seam mode"));
         };
-        let Some(ch) = CornerChannelKind::from_id(channel_id) else {
-            rt.set_error(KernelError::invalid_value(
-                "channel",
-                "invalid corner channel id",
-            ));
-            return -1;
-        };
+        let ch = corner_channel(channel_id)?;
         let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match unwrap_uv_lscm(m, &faces, seams, ch) {
-            Ok(islands) => islands as i32,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        let m = rt.mesh_mut(handle)?;
+        Ok(unwrap_uv_lscm(m, &faces, seams, ch)? as i32)
     })
 }
 
@@ -1644,22 +1369,12 @@ pub extern "C" fn mk_mesh_uv_pack(
     allow_rotate: u32,
     channel_id: u8,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
-        let Some(ch) = CornerChannelKind::from_id(channel_id) else {
-            rt.set_error(KernelError::invalid_value(
-                "channel",
-                "invalid corner channel id",
-            ));
-            return -1;
-        };
+        let ch = corner_channel(channel_id)?;
         let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match pack_uv_skyline(
+        let m = rt.mesh_mut(handle)?;
+        Ok(pack_uv_skyline(
             m,
             &faces,
             resolution,
@@ -1667,13 +1382,7 @@ pub extern "C" fn mk_mesh_uv_pack(
             normalize_density != 0,
             allow_rotate != 0,
             ch,
-        ) {
-            Ok(islands) => islands as i32,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        )? as i32)
     })
 }
 
@@ -1705,17 +1414,7 @@ pub extern "C" fn mk_img_dispose(handle: u64) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn mk_img_create(width: u32, height: u32, channels: u8, fill: f32) -> u64 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        rt.clear_error();
-        match ImageBuffer::new(width, height, channels, fill) {
-            Ok(img) => rt.images.insert(img).0,
-            Err(e) => {
-                rt.set_error(e);
-                0
-            }
-        }
-    })
+    create_image(|_| ImageBuffer::new(width, height, channels, fill))
 }
 
 /// Write 5 u32 words: [width, height, channels, dataF32Ptr, dataF32Len].
@@ -1746,17 +1445,7 @@ pub extern "C" fn mk_img_perlin_fbm(
     persistence: f32,
     seed: u32,
 ) -> u64 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        rt.clear_error();
-        match gen_perlin_fbm(width, height, scale_x, scale_y, octaves, persistence, seed) {
-            Ok(img) => rt.images.insert(img).0,
-            Err(e) => {
-                rt.set_error(e);
-                0
-            }
-        }
-    })
+    create_image(|_| gen_perlin_fbm(width, height, scale_x, scale_y, octaves, persistence, seed))
 }
 
 #[no_mangle]
@@ -1769,20 +1458,11 @@ pub extern "C" fn mk_img_worley(
     mode: u8,
     seed: u32,
 ) -> u64 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        rt.clear_error();
+    create_image(|_| {
         let Some(wm) = WorleyMode::from_u8(mode) else {
-            rt.set_error(KernelError::invalid_value("mode", "invalid worley mode"));
-            return 0;
+            return Err(KernelError::invalid_value("mode", "invalid worley mode"));
         };
-        match gen_worley(width, height, cells_x, cells_y, jitter, wm, seed) {
-            Ok(img) => rt.images.insert(img).0,
-            Err(e) => {
-                rt.set_error(e);
-                0
-            }
-        }
+        gen_worley(width, height, cells_x, cells_y, jitter, wm, seed)
     })
 }
 
@@ -1797,17 +1477,7 @@ pub extern "C" fn mk_img_brick(
     stagger: f32,
     seed: u32,
 ) -> u64 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        rt.clear_error();
-        match gen_brick(width, height, cols, rows, mortar, bevel, stagger, seed) {
-            Ok(img) => rt.images.insert(img).0,
-            Err(e) => {
-                rt.set_error(e);
-                0
-            }
-        }
-    })
+    create_image(|_| gen_brick(width, height, cols, rows, mortar, bevel, stagger, seed))
 }
 
 #[no_mangle]
@@ -1818,32 +1488,12 @@ pub extern "C" fn mk_img_brushed(
     scale_v: u32,
     seed: u32,
 ) -> u64 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        rt.clear_error();
-        match gen_brushed(width, height, scale_u, scale_v, seed) {
-            Ok(img) => rt.images.insert(img).0,
-            Err(e) => {
-                rt.set_error(e);
-                0
-            }
-        }
-    })
+    create_image(|_| gen_brushed(width, height, scale_u, scale_v, seed))
 }
 
 #[no_mangle]
 pub extern "C" fn mk_img_wood(width: u32, height: u32, rings: f32, warp: f32, seed: u32) -> u64 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        rt.clear_error();
-        match gen_wood(width, height, rings, warp, seed) {
-            Ok(img) => rt.images.insert(img).0,
-            Err(e) => {
-                rt.set_error(e);
-                0
-            }
-        }
-    })
+    create_image(|_| gen_wood(width, height, rings, warp, seed))
 }
 
 #[no_mangle]
@@ -1855,62 +1505,33 @@ pub extern "C" fn mk_img_levels(
     out_min: f32,
     out_max: f32,
 ) -> u64 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        rt.clear_error();
-        let Some(src) = rt.images.get(Handle(src_handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return 0;
-        };
-        let out = levels(src, in_min, in_max, gamma, out_min, out_max);
-        rt.images.insert(out).0
+    create_image(|rt| {
+        let src = rt.image(src_handle)?;
+        Ok(levels(src, in_min, in_max, gamma, out_min, out_max))
     })
 }
 
 #[no_mangle]
 pub extern "C" fn mk_img_invert(src_handle: u64) -> u64 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        rt.clear_error();
-        let Some(src) = rt.images.get(Handle(src_handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return 0;
-        };
-        let out = invert(src);
-        rt.images.insert(out).0
+    create_image(|rt| {
+        let src = rt.image(src_handle)?;
+        Ok(invert(src))
     })
 }
 
 #[no_mangle]
 pub extern "C" fn mk_img_blur(src_handle: u64, radius: u32) -> u64 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        rt.clear_error();
-        let Some(src) = rt.images.get(Handle(src_handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return 0;
-        };
-        let out = blur_gaussian(src, radius);
-        rt.images.insert(out).0
+    create_image(|rt| {
+        let src = rt.image(src_handle)?;
+        Ok(blur_gaussian(src, radius))
     })
 }
 
 #[no_mangle]
 pub extern "C" fn mk_img_height_to_normal(src_handle: u64, strength: f32) -> u64 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        rt.clear_error();
-        let Some(src) = rt.images.get(Handle(src_handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return 0;
-        };
-        match height_to_normal(src, strength) {
-            Ok(out) => rt.images.insert(out).0,
-            Err(e) => {
-                rt.set_error(e);
-                0
-            }
-        }
+    create_image(|rt| {
+        let src = rt.image(src_handle)?;
+        height_to_normal(src, strength)
     })
 }
 
@@ -1922,39 +1543,18 @@ pub extern "C" fn mk_img_blend(
     mode: u8,
     opacity: f32,
 ) -> u64 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        rt.clear_error();
+    create_image(|rt| {
         let Some(bm) = BlendMode::from_u8(mode) else {
-            rt.set_error(KernelError::invalid_value("mode", "invalid blend mode"));
-            return 0;
+            return Err(KernelError::invalid_value("mode", "invalid blend mode"));
         };
-        let Some(base) = rt.images.get(Handle(base_handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return 0;
-        };
-        let Some(top) = rt.images.get(Handle(top_handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return 0;
-        };
-        let mask = if mask_handle != 0 {
-            match rt.images.get(Handle(mask_handle)) {
-                Some(m) => Some(m),
-                None => {
-                    rt.set_error(KernelError::invalid_handle());
-                    return 0;
-                }
-            }
-        } else {
+        let base = rt.image(base_handle)?;
+        let top = rt.image(top_handle)?;
+        let mask = if mask_handle == 0 {
             None
+        } else {
+            Some(rt.image(mask_handle)?)
         };
-        match blend(base, top, mask, bm, opacity) {
-            Ok(out) => rt.images.insert(out).0,
-            Err(e) => {
-                rt.set_error(e);
-                0
-            }
-        }
+        blend(base, top, mask, bm, opacity)
     })
 }
 
@@ -2003,23 +1603,20 @@ pub extern "C" fn mk_surface_add_layer(
     roughness_handle: u64,
     opacity: f32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         // Borrow disjoint arenas cleanly via struct field destructuring
         let KernelRuntime {
             surfaces, images, ..
         } = &mut *rt;
         let Some(surf) = surfaces.get_mut(Handle(surface_handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
+            return Err(KernelError::invalid_handle());
         };
         let mask = if mask_handle != 0 {
             match images.get(Handle(mask_handle)) {
                 Some(m) => Some(m),
                 None => {
-                    rt.set_error(KernelError::invalid_handle());
-                    return -1;
+                    return Err(KernelError::invalid_handle());
                 }
             }
         } else {
@@ -2029,8 +1626,7 @@ pub extern "C" fn mk_surface_add_layer(
             match images.get(Handle(height_handle)) {
                 Some(h) => Some(h),
                 None => {
-                    rt.set_error(KernelError::invalid_handle());
-                    return -1;
+                    return Err(KernelError::invalid_handle());
                 }
             }
         } else {
@@ -2040,14 +1636,13 @@ pub extern "C" fn mk_surface_add_layer(
             match images.get(Handle(roughness_handle)) {
                 Some(rs) => Some(rs),
                 None => {
-                    rt.set_error(KernelError::invalid_handle());
-                    return -1;
+                    return Err(KernelError::invalid_handle());
                 }
             }
         } else {
             None
         };
-        match surf.add_layer(
+        surf.add_layer(
             [r, g, b],
             roughness,
             metallic,
@@ -2057,84 +1652,53 @@ pub extern "C" fn mk_surface_add_layer(
             height_src,
             roughness_src,
             opacity,
-        ) {
-            Ok(()) => 0,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        )
+        .map(|_| 0)
     })
 }
 
 #[no_mangle]
 pub extern "C" fn mk_surface_apply_ao(surface_handle: u64, ao_handle: u64, strength: f32) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let KernelRuntime {
             surfaces, images, ..
         } = &mut *rt;
         let Some(surf) = surfaces.get_mut(Handle(surface_handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
+            return Err(KernelError::invalid_handle());
         };
         let Some(ao_map) = images.get(Handle(ao_handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
+            return Err(KernelError::invalid_handle());
         };
-        match surf.apply_ao(ao_map, strength) {
-            Ok(()) => 0,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        surf.apply_ao(ao_map, strength).map(|_| 0)
     })
 }
 
 #[no_mangle]
 pub extern "C" fn mk_surface_apply_base_normal(surface_handle: u64, normal_handle: u64) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let KernelRuntime {
             surfaces, images, ..
         } = &mut *rt;
         let Some(surf) = surfaces.get_mut(Handle(surface_handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
+            return Err(KernelError::invalid_handle());
         };
         let Some(norm_map) = images.get(Handle(normal_handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
+            return Err(KernelError::invalid_handle());
         };
-        match surf.apply_base_normal(norm_map) {
-            Ok(()) => 0,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        surf.apply_base_normal(norm_map).map(|_| 0)
     })
 }
 
 #[no_mangle]
 pub extern "C" fn mk_surface_export_pbr(surface_handle: u64, height_normal_strength: f32) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let Some(surf) = rt.surfaces.get_mut(Handle(surface_handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
+            return Err(KernelError::invalid_handle());
         };
-        match surf.export_standard_pbr(height_normal_strength) {
-            Ok(_) => 0,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        surf.export_standard_pbr(height_normal_strength).map(|_| 0)
     })
 }
 
@@ -2190,14 +1754,10 @@ pub extern "C" fn mk_mesh_cylinder(
     material: i32,
     tag: i32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match append_cylinder(
+        let m = rt.mesh_mut(handle)?;
+        Ok(append_cylinder(
             m,
             radius_top,
             radius_bottom,
@@ -2206,18 +1766,9 @@ pub extern "C" fn mk_mesh_cylinder(
             height_segments,
             open_ended != 0,
             [cx, cy, cz],
-            Attribution {
-                label,
-                material,
-                tag,
-            },
-        ) {
-            Ok(f) => f.len() as i32,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+            attribution(label, material, tag),
+        )?
+        .len() as i32)
     })
 }
 
@@ -2235,31 +1786,18 @@ pub extern "C" fn mk_mesh_sphere(
     material: i32,
     tag: i32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match append_sphere(
+        let m = rt.mesh_mut(handle)?;
+        Ok(append_sphere(
             m,
             radius,
             width_segments,
             height_segments,
             [cx, cy, cz],
-            Attribution {
-                label,
-                material,
-                tag,
-            },
-        ) {
-            Ok(f) => f.len() as i32,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+            attribution(label, material, tag),
+        )?
+        .len() as i32)
     })
 }
 
@@ -2279,14 +1817,10 @@ pub extern "C" fn mk_mesh_torus(
     material: i32,
     tag: i32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match append_torus(
+        let m = rt.mesh_mut(handle)?;
+        Ok(append_torus(
             m,
             radius,
             tube,
@@ -2294,18 +1828,9 @@ pub extern "C" fn mk_mesh_torus(
             tubular_segments,
             angle_deg,
             [cx, cy, cz],
-            Attribution {
-                label,
-                material,
-                tag,
-            },
-        ) {
-            Ok(f) => f.len() as i32,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+            attribution(label, material, tag),
+        )?
+        .len() as i32)
     })
 }
 
@@ -2321,34 +1846,21 @@ pub extern "C" fn mk_mesh_revolve(
     material: i32,
     tag: i32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let raw = unsafe {
             std::slice::from_raw_parts(pts_f64_ptr as *const f64, (pt_count as usize) * 2)
         };
         let pts: Vec<[f64; 2]> = raw.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match append_revolve(
+        let m = rt.mesh_mut(handle)?;
+        Ok(append_revolve(
             m,
             &pts,
             segments,
             angle_deg,
-            Attribution {
-                label,
-                material,
-                tag,
-            },
-        ) {
-            Ok(f) => f.len() as i32,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+            attribution(label, material, tag),
+        )?
+        .len() as i32)
     })
 }
 
@@ -2362,25 +1874,21 @@ pub extern "C" fn mk_mesh_append(
     label: i32,
     tag: i32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         if dst_handle == src_handle {
-            rt.set_error(KernelError::invalid_value(
+            return Err(KernelError::invalid_value(
                 "source",
                 "cannot append mesh onto itself",
             ));
-            return -1;
         }
         let Some(src_clone) = rt.meshes.get(Handle(src_handle)).cloned() else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
+            return Err(KernelError::invalid_handle());
         };
         let Some(dst) = rt.meshes.get_mut(Handle(dst_handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
+            return Err(KernelError::invalid_handle());
         };
-        match append_mesh(
+        Ok(append_mesh(
             dst,
             &src_clone,
             [tx, ty, tz],
@@ -2389,13 +1897,7 @@ pub extern "C" fn mk_mesh_append(
                 material: 0,
                 tag,
             },
-        ) {
-            Ok(n) => n as i32,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        )? as i32)
     })
 }
 
@@ -2476,16 +1978,12 @@ pub extern "C" fn mk_mesh_fill_holes(
     label: i32,
     tag: i32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let edges = unsafe { read_i32_slice(edges_ptr, edge_count) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
+        let m = rt.mesh_mut(handle)?;
         let mat_opt = if material < 0 { None } else { Some(material) };
-        match fill_holes(
+        Ok(fill_holes(
             m,
             &edges,
             mat_opt,
@@ -2494,13 +1992,7 @@ pub extern "C" fn mk_mesh_fill_holes(
                 material: 0,
                 tag,
             },
-        ) {
-            Ok(n) => n as i32,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        )? as i32)
     })
 }
 
@@ -2521,27 +2013,17 @@ pub extern "C" fn mk_mesh_taper(
     oy: f64,
     oz: f64,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
+        let m = rt.mesh_mut(handle)?;
         let range = if has_range != 0 { Some([r0, r1]) } else { None };
         let origin = if has_origin != 0 {
             Some([ox, oy, oz])
         } else {
             None
         };
-        match taper_faces(m, &faces, axis, factor, axes_mask, range, origin) {
-            Ok(n) => n as i32,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        Ok(taper_faces(m, &faces, axis, factor, axes_mask, range, origin)? as i32)
     })
 }
 
@@ -2562,8 +2044,7 @@ pub extern "C" fn mk_mesh_sweep_polyline(
     material: i32,
     tag: i32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let prof_raw = unsafe {
             std::slice::from_raw_parts(profile_f64_ptr as *const f64, (profile_count as usize) * 2)
@@ -2576,29 +2057,16 @@ pub extern "C" fn mk_mesh_sweep_polyline(
             .chunks_exact(3)
             .map(|c| [c[0], c[1], c[2]])
             .collect();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match sweep_polyline(
+        let m = rt.mesh_mut(handle)?;
+        Ok(sweep_polyline(
             m,
             &profile,
             &path,
             caps != 0,
             sharp_angle_deg,
             [ux, uy, uz],
-            Attribution {
-                label,
-                material,
-                tag,
-            },
-        ) {
-            Ok(n) => n as i32,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+            attribution(label, material, tag),
+        )? as i32)
     })
 }
 
@@ -2621,16 +2089,12 @@ pub extern "C" fn mk_mesh_panel_line_plane(
     tag: i32,
     tolerance: f64,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
+        let m = rt.mesh_mut(handle)?;
         let mat_opt = if material < 0 { None } else { Some(material) };
-        match panel_line_plane(
+        Ok(panel_line_plane(
             m,
             &faces,
             [px, py, pz],
@@ -2644,13 +2108,7 @@ pub extern "C" fn mk_mesh_panel_line_plane(
                 tag,
             },
             tolerance,
-        ) {
-            Ok(n) => n as i32,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        )? as i32)
     })
 }
 
@@ -2667,16 +2125,12 @@ pub extern "C" fn mk_mesh_bevel(
     tag: i32,
     out_counts_ptr: u32,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let edges = unsafe { read_i32_slice(edges_ptr, edge_count) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
+        let m = rt.mesh_mut(handle)?;
         let mat_opt = if material < 0 { None } else { Some(material) };
-        match bevel_edges(
+        let (bevels, corners) = bevel_edges(
             m,
             &edges,
             width,
@@ -2687,18 +2141,11 @@ pub extern "C" fn mk_mesh_bevel(
                 material: 0,
                 tag,
             },
-        ) {
-            Ok((bevels, corners)) => {
-                let out = unsafe { std::slice::from_raw_parts_mut(out_counts_ptr as *mut u32, 2) };
-                out[0] = bevels as u32;
-                out[1] = corners as u32;
-                0
-            }
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        )?;
+        let out = unsafe { std::slice::from_raw_parts_mut(out_counts_ptr as *mut u32, 2) };
+        out[0] = bevels as u32;
+        out[1] = corners as u32;
+        Ok(0)
     })
 }
 
@@ -2709,28 +2156,18 @@ pub extern "C" fn mk_mesh_boolean(
     op_id: u8,
     eps: f64,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
         let Some(op) = BooleanOp::from_u8(op_id) else {
-            rt.set_error(KernelError::invalid_value("op", "invalid boolean op id"));
-            return -1;
+            return Err(KernelError::invalid_value("op", "invalid boolean op id"));
         };
         let Some(tool_clone) = rt.meshes.get(Handle(tool_handle)).cloned() else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
+            return Err(KernelError::invalid_handle());
         };
         let Some(target) = rt.meshes.get_mut(Handle(target_handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
+            return Err(KernelError::invalid_handle());
         };
-        match boolean_op(target, &tool_clone, op, eps) {
-            Ok(n) => n as i32,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        Ok(boolean_op(target, &tool_clone, op, eps)? as i32)
     })
 }
 
@@ -2747,22 +2184,12 @@ pub extern "C" fn mk_mesh_uv_auto(
     allow_rotate: u32,
     channel_id: u8,
 ) -> i32 {
-    RT.with(|rt| {
-        let mut rt = rt.borrow_mut();
+    kernel_status(|rt| {
         rt.clear_error();
-        let Some(ch) = CornerChannelKind::from_id(channel_id) else {
-            rt.set_error(KernelError::invalid_value(
-                "channel",
-                "invalid corner channel id",
-            ));
-            return -1;
-        };
+        let ch = corner_channel(channel_id)?;
         let faces = unsafe { read_i32_slice(faces_ptr, face_count) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
-            rt.set_error(KernelError::invalid_handle());
-            return -1;
-        };
-        match auto_uv(
+        let m = rt.mesh_mut(handle)?;
+        Ok(auto_uv(
             m,
             &faces,
             max_normal_dev_deg,
@@ -2771,13 +2198,7 @@ pub extern "C" fn mk_mesh_uv_auto(
             padding_texels,
             allow_rotate != 0,
             ch,
-        ) {
-            Ok(charts) => charts as i32,
-            Err(e) => {
-                rt.set_error(e);
-                -1
-            }
-        }
+        )? as i32)
     })
 }
 

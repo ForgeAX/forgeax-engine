@@ -50,17 +50,20 @@ export async function verifyCanvasTarget(
     const last = await check('replacement', 128);
     await verifyReplay(last, 'r187-canvas-replacement');
     const receipt = renderer.inspect().receipt;
-    replacement.setViewport(1, 0, 127, 128);
-    expect(() => renderer.render(scene, camera)).toThrow('Partial viewport');
-    expect(() => renderer.clear()).toThrow('Partial viewport');
+    // A viewport outside the canvas and a depth range are rejected before submission.
+    replacement.setViewport(1, 0, 128, 128);
+    expect(() => renderer.render(scene, camera)).toThrow('within the canvas');
+    expect(() => renderer.clear()).toThrow('within the canvas');
     replacement.setViewport(0, 0, 128, 128, 0.2, 0.8);
     expect(() => renderer.render(scene, camera)).toThrow('depth ranges');
-    replacement.setViewport(0, 0, 128, 128);
-    replacement.setScissor(0, 0, 64, 64);
-    replacement.setScissorTest(true);
-    expect(() => renderer.render(scene, camera)).toThrow('Partial scissor');
-    replacement.setScissorTest(false);
     expect(renderer.inspect().receipt).toBe(receipt);
+    // A partial viewport with a scissor box inside it draws.
+    replacement.setViewport(1, 0, 127, 128);
+    replacement.setScissor(1, 0, 64, 64);
+    replacement.setScissorTest(true);
+    await renderer.renderAsync(scene, camera);
+    replacement.setScissorTest(false);
+    replacement.setViewport(0, 0, 128, 128);
     material.map = replacement.colorTexture;
     expect(() => renderer.render(scene, camera)).toThrow('Texture shape/source kind');
     material.map = null;

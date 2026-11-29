@@ -31,31 +31,34 @@ export interface SurfaceContract {
   readonly module: string;
   readonly sourcePath: string;
   readonly exportName: typeof SURFACE_EXPORT;
+  /** The module also declares `finish_surface`, the post-lighting color hook. */
+  readonly finish: boolean;
+  /** The module also declares `deform_vertex`, the vertex hook. */
+  readonly vertex: boolean;
 }
 
 type SurfaceContractError =
   | MaterialErrorFor<'material-surface-abi-mismatch'>
   | MaterialErrorFor<'material-surface-forbidden-interface'>;
 
-function abiMismatch(
-  request: SurfaceContractRequest,
-  actual: string,
-): MaterialErrorFor<'material-surface-abi-mismatch'> {
-  return createMaterialError('material-surface-abi-mismatch', {
-    code: 'material-surface-abi-mismatch',
-    material: request.material,
-    pass: request.pass,
-    source: request.sourcePath,
-    slot: SURFACE_SLOT,
-    expected:
-      request.model === 'single-layer-water'
-        ? SINGLE_LAYER_WATER_SURFACE_ABI
-        : request.model === 'single-layer-medium'
-          ? SINGLE_LAYER_MEDIUM_SURFACE_ABI
-          : SURFACE_ABI,
-    actual,
-    action: 'repair-surface-export',
-  });
+function abiMismatch(request: SurfaceContractRequest, actual: string) {
+  return err<MaterialErrorFor<'material-surface-abi-mismatch'>>(
+    createMaterialError('material-surface-abi-mismatch', {
+      code: 'material-surface-abi-mismatch',
+      material: request.material,
+      pass: request.pass,
+      source: request.sourcePath,
+      slot: SURFACE_SLOT,
+      expected:
+        request.model === 'single-layer-water'
+          ? SINGLE_LAYER_WATER_SURFACE_ABI
+          : request.model === 'single-layer-medium'
+            ? SINGLE_LAYER_MEDIUM_SURFACE_ABI
+            : SURFACE_ABI,
+      actual,
+      action: 'repair-surface-export',
+    }),
+  );
 }
 
 function forbiddenInterface(
@@ -82,7 +85,6 @@ function moduleName(source: string): string {
 
 const FORBIDDEN_INTERFACES: readonly [RegExp, Parameters<typeof forbiddenInterface>[1]][] = [
   [/\bfn\s+(?:vs_main|fs_main|vertex_main|fragment_main)\s*\(/, 'engine-entry'],
-  [/\bposition(?:OS|WS)\s*=\s*/, 'vertex-position-mutation'],
 ];
 
 function forbiddenAttribute(source: string): Parameters<typeof forbiddenInterface>[1] | undefined {
@@ -138,7 +140,7 @@ export function validateSurfaceSource(
   const source = request.source;
   const exportMatches = [...source.matchAll(/\bfn\s+evaluate_surface\s*\(/g)];
   if (exportMatches.length !== 1) {
-    return err(abiMismatch(request, `evaluate_surface declarations: ${exportMatches.length}`));
+    return abiMismatch(request, `evaluate_surface declarations: ${exportMatches.length}`);
   }
   const exportPattern =
     request.model === 'single-layer-water'
@@ -146,13 +148,43 @@ export function validateSurfaceSource(
       : request.model === 'single-layer-medium'
         ? /fn\s+evaluate_surface\s*\(\s*input\s*:\s*SingleLayerMediumSurfaceInput\s*\)\s*->\s*SingleLayerMediumSurfaceData\s*\{/u
         : /fn\s+evaluate_surface\s*\(\s*input\s*:\s*SurfaceInput\s*\)\s*->\s*SurfaceData\s*\{/u;
-  if (!exportPattern.test(source)) return err(abiMismatch(request, 'evaluate_surface signature'));
+  if (!exportPattern.test(source)) return abiMismatch(request, 'evaluate_surface signature');
 
   const interfaces = validateForbiddenInterfaces(request, source);
   if (!interfaces.ok) return interfaces;
+  // An optional second export: the Surface's last word on the lit color.
+  const withoutComments = stripWgslComments(source);
+  const finish = /\bfn\s+finish_surface\s*\(/u.test(withoutComments);
+  if (finish) {
+    if (request.model !== undefined && request.model !== 'standard')
+      return abiMismatch(request, `finish_surface on a ${request.model} Surface`);
+    if (
+      !/fn\s+finish_surface\s*\(\s*input\s*:\s*SurfaceInput\s*,\s*surface\s*:\s*SurfaceData\s*,\s*lighting\s*:\s*SurfaceLighting\s*,?\s*\)\s*->\s*vec3<f32>\s*\{/u.test(
+        withoutComments,
+      )
+    )
+      return abiMismatch(request, 'finish_surface signature');
+    // A deferred resolve lights every material with one program; it has no per-material step.
+    if (request.pass === 'deferred')
+      return abiMismatch(request, 'finish_surface in a deferred pass');
+  }
+  // An optional third export: the Surface moves its own vertices, in every pass.
+  const vertex = /\bfn\s+deform_vertex\s*\(/u.test(withoutComments);
+  if (vertex) {
+    if (request.model !== undefined && request.model !== 'standard')
+      return abiMismatch(request, `deform_vertex on a ${request.model} Surface`);
+    if (
+      !/fn\s+deform_vertex\s*\(\s*input\s*:\s*SurfaceVertexInput\s*,?\s*\)\s*->\s*SurfaceVertex\s*\{/u.test(
+        withoutComments,
+      )
+    )
+      return abiMismatch(request, 'deform_vertex signature');
+  }
   return ok({
     module: moduleName(source),
     sourcePath: request.sourcePath,
     exportName: SURFACE_EXPORT,
+    finish,
+    vertex,
   });
 }

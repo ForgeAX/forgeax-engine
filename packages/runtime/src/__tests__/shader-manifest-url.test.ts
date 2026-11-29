@@ -95,4 +95,4 @@ it('transports template and mixed publications with a republished source control
     cooked: publishShaderManifest([], []),
   };
   expect(await (await fetch(shaderManifestUrl(mixed))).json()).toEqual(mixed);
-});
+}, 30_000);

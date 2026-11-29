@@ -10,6 +10,12 @@ export const MATERIAL_STATIC_SWITCH_NAMES = [
   'anisotropy',
   'iridescence',
   'diffuseTransmission',
+  'twoSidedFoliage',
+  'cloth',
+  'hair',
+  'eye',
+  'subsurface',
+  'preintegratedSkin',
   'transmission',
   'subsurfaceDiffusion',
   'alphaClipping',
@@ -116,10 +122,7 @@ export function standardMaterialParameterEnabled(
   )
     return false;
   if (switches.displacement === false && name.startsWith('displacement')) return false;
-  if (
-    switches.subsurfaceDiffusion === false &&
-    ['subsurfaceRadius', 'subsurfaceWeight'].includes(name)
-  )
+  if (switches.subsurfaceDiffusion === false && ['profileShapeMm', 'scatterMask'].includes(name))
     return false;
   if (switches.alphaClipping === false && name === 'alphaCutoff') return false;
   if (switches.alphaHash === false && name === 'alphaHash') return false;

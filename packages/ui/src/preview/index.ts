@@ -10,16 +10,4 @@ export {
   type UiPreviewViewport,
 } from './capture.js';
 export { createDomPartScenario, type DomPartScenarioOptions } from './scenario.js';
-export {
-  createUiPreviewSession,
-  type UiPreviewAssetChanged,
-  type UiPreviewAssetChangeSubscription,
-  type UiPreviewAssetReadResult,
-  type UiPreviewRect,
-  type UiPreviewScenario,
-  type UiPreviewScenarioContext,
-  type UiPreviewScenarioReady,
-  type UiPreviewSession,
-  type UiPreviewSessionOptions,
-  type UiPreviewState,
-} from './session.js';
+export * from './session.js';

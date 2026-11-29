@@ -47,6 +47,7 @@ live inside the Engine workspace; a Pack anywhere else imports the same exports 
 | [body-panels](body-panels/) | 422 | NURBS `surface` panels with trims, `loft`, `mirror`, `shell`, `proceduralMaterials`, `textRegion` |
 | [hood-linkage](hood-linkage/) | 543 | Closed four-bar: `recipes.pinJoint`, `rig.solve` loop closure, `sweep`, mobility `scan` |
 | [quality-body](quality-body/) | 559 | Feature-line network, `loft` panels and rolling-ball blends versus a traced dense patch |
+| [orchid-station](orchid-station/orchid.pack.ts) | 556 | Greenhouse cabinet and orchids with seven shading models, WGSL petal pigment and brass patina, woven cloth and matched stock controls |
 
 ## Not a first read
 

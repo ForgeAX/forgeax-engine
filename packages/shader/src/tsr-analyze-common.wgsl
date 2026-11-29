@@ -25,19 +25,22 @@ fn tsrLoadDilated(p: vec2<i32>) -> vec4<f32> {
 // ComputeReprojectionEdge over the dilated pixel-velocity neighbourhood (TSRDepthVelocityAnalysis.ush:
 // 560-607, CONFIG_VELOCITY_SAMPLES 9): four opposite pairs, each penalising a velocity step along
 // its own offset direction.
+fn tsrEdgePair(center: vec2<f32>, pixel: vec2<i32>, offset: vec2<i32>, dilatedOrigin: vec2<i32>) -> f32 {
+  let offF = vec2<f32>(offset);
+  let a = center - tsrAnalyzeDilatedMotion(pixel + offset, dilatedOrigin) * params.inputSize;
+  let b = center - tsrAnalyzeDilatedMotion(pixel - offset, dilatedOrigin) * params.inputSize;
+  let overlapA = 1.0 - dot(saturate(abs(a * offF)), vec2<f32>(1.0));
+  let overlapB = 1.0 - dot(saturate(abs(b * (-offF))), vec2<f32>(1.0));
+  return min(overlapA, overlapB);
+}
+
 fn tsrNeighbourhoodEdge(pixel: vec2<i32>, dilatedOrigin: vec2<i32>) -> f32 {
   let center = tsrAnalyzeDilatedMotion(pixel, dilatedOrigin) * params.inputSize;
-  var edge = 1.0;
-  for (var i = 0; i < 4; i++) {
-    let offset = select(select(vec2<i32>(-1, 0), vec2<i32>(1, -1), i == 2),
-      select(vec2<i32>(-1, -1), vec2<i32>(0, -1), i == 1), i < 2);
-    let a = center - tsrAnalyzeDilatedMotion(pixel + offset, dilatedOrigin) * params.inputSize;
-    let b = center - tsrAnalyzeDilatedMotion(pixel - offset, dilatedOrigin) * params.inputSize;
-    let overlapA = 1.0 - dot(saturate(abs(a * vec2<f32>(offset))), vec2<f32>(1.0));
-    let overlapB = 1.0 - dot(saturate(abs(b * vec2<f32>(-offset))), vec2<f32>(1.0));
-    edge = min(edge, min(overlapA, overlapB));
-  }
-  return saturate(edge * 1.1);
+  let e0 = tsrEdgePair(center, pixel, vec2<i32>(-1, -1), dilatedOrigin);
+  let e1 = tsrEdgePair(center, pixel, vec2<i32>(0, -1), dilatedOrigin);
+  let e2 = tsrEdgePair(center, pixel, vec2<i32>(1, -1), dilatedOrigin);
+  let e3 = tsrEdgePair(center, pixel, vec2<i32>(-1, 0), dilatedOrigin);
+  return saturate(min(min(e0, e1), min(e2, e3)) * 1.1);
 }
 // Reprojected history guide fetch: UE five-tap optimised Catmull-Rom (TSRKernels.ush:355-395, Stubbe)
 // over bilinear taps, clamped to the previous viewport (TSRDecimateHistory.usf:171-199, 384-401).
@@ -90,41 +93,57 @@ fn tsrAnalyze(pixel: vec2<i32>, tileOrigin: vec2<i32>, dilatedOrigin: vec2<i32>)
   let previousGuideUv = previousUv * params.previousInputSize /
     vec2<f32>(textureDimensions(previousGuide));
   let valid = params.historyValid != 0u && params.analysisValid != 0u && reprojection.matches;
-  var meanGcs = vec3<f32>(0.0);
-  // A phase-correct three-texel box integrates encoded current samples onto
-  // the unjittered input lattice. Its fractional boundary covers four texels;
-  // Guide history and rejection are never stored on the jittered raster grid.
+  let maxIn = vec2<i32>(params.inputSize) - vec2<i32>(1);
+  // Separable, unrolled 4x4 phase-correct 3-texel box integration onto the unjittered input lattice.
   let position = currentUv * params.inputSize;
-  let base = vec2<i32>(floor(position-1.5));
-  for (var y = 0; y < 4; y++) {
-    for (var x = 0; x < 4; x++) {
-      let rawPixel = base + vec2<i32>(x,y);
-      let axis = clamp(vec2<f32>(2.0)-abs(vec2<f32>(rawPixel)+0.5-position),vec2<f32>(0.0),vec2<f32>(1.0));
-      let weight = axis.x*axis.y;
-      let p = clamp(rawPixel,vec2<i32>(0),vec2<i32>(params.inputSize)-1);
-      meanGcs += tsrAnalyzeGcs(p, tileOrigin) * (weight/9.0);
-    }
+  let base = vec2<i32>(floor(position - 1.5));
+  let baseF = vec2<f32>(base) + 0.5 - position;
+  let wx0 = clamp(2.0 - abs(baseF.x), 0.0, 1.0);
+  let wx1 = clamp(2.0 - abs(baseF.x + 1.0), 0.0, 1.0);
+  let wx2 = clamp(2.0 - abs(baseF.x + 2.0), 0.0, 1.0);
+  let wx3 = clamp(2.0 - abs(baseF.x + 3.0), 0.0, 1.0);
+  let wy0 = clamp(2.0 - abs(baseF.y), 0.0, 1.0);
+  let wy1 = clamp(2.0 - abs(baseF.y + 1.0), 0.0, 1.0);
+  let wy2 = clamp(2.0 - abs(baseF.y + 2.0), 0.0, 1.0);
+  let wy3 = clamp(2.0 - abs(baseF.y + 3.0), 0.0, 1.0);
+  let x0 = clamp(base.x, 0, maxIn.x);
+  let x1 = clamp(base.x + 1, 0, maxIn.x);
+  let x2 = clamp(base.x + 2, 0, maxIn.x);
+  let x3 = clamp(base.x + 3, 0, maxIn.x);
+  let y0 = clamp(base.y, 0, maxIn.y);
+  let y1 = clamp(base.y + 1, 0, maxIn.y);
+  let y2 = clamp(base.y + 2, 0, maxIn.y);
+  let y3 = clamp(base.y + 3, 0, maxIn.y);
+  let row0 = tsrAnalyzeGcs(vec2<i32>(x0, y0), tileOrigin) * wx0 + tsrAnalyzeGcs(vec2<i32>(x1, y0), tileOrigin) * wx1 +
+    tsrAnalyzeGcs(vec2<i32>(x2, y0), tileOrigin) * wx2 + tsrAnalyzeGcs(vec2<i32>(x3, y0), tileOrigin) * wx3;
+  let row1 = tsrAnalyzeGcs(vec2<i32>(x0, y1), tileOrigin) * wx0 + tsrAnalyzeGcs(vec2<i32>(x1, y1), tileOrigin) * wx1 +
+    tsrAnalyzeGcs(vec2<i32>(x2, y1), tileOrigin) * wx2 + tsrAnalyzeGcs(vec2<i32>(x3, y1), tileOrigin) * wx3;
+  let row2 = tsrAnalyzeGcs(vec2<i32>(x0, y2), tileOrigin) * wx0 + tsrAnalyzeGcs(vec2<i32>(x1, y2), tileOrigin) * wx1 +
+    tsrAnalyzeGcs(vec2<i32>(x2, y2), tileOrigin) * wx2 + tsrAnalyzeGcs(vec2<i32>(x3, y2), tileOrigin) * wx3;
+  let row3 = tsrAnalyzeGcs(vec2<i32>(x0, y3), tileOrigin) * wx0 + tsrAnalyzeGcs(vec2<i32>(x1, y3), tileOrigin) * wx1 +
+    tsrAnalyzeGcs(vec2<i32>(x2, y3), tileOrigin) * wx2 + tsrAnalyzeGcs(vec2<i32>(x3, y3), tileOrigin) * wx3;
+  let meanGcs = (row0 * wy0 + row1 * wy1 + row2 * wy2 + row3 * wy3) * (1.0 / 9.0);
+  var reprojectedGuide = vec4<f32>(0.0);
+  if (params.analysisValid != 0u) {
+    reprojectedGuide = tsrCatmullGuide(previousGuideUv);
   }
-  let reprojectedGuide = tsrCatmullGuide(previousGuideUv);
   let oldGuide = reprojectedGuide.rgb;
   // ReprojectPrevHistoryMoire (TSRDecimateHistory.usf:102-108): one point read of the previous moire
   // history at the motion-reprojected texel, jittered by a per-pixel PCG16 offset that varies with
   // the 8-frame state index so the nearest-neighbour fetch does not alias.
-  let moireSize = vec2<f32>(textureDimensions(previousMoire));
-  let random = vec2<f32>(tsrRand3dPcg16(vec3<i32>(pixel, i32(params.frameIndex % 8u))).xy) * (1.0 / 65536.0);
-  let moireUv = previousUv * params.previousInputSize / moireSize + (random - 0.5) / moireSize;
-  let reprojectedMoire = select(vec4<f32>(0.0),
-    textureLoad(previousMoire, tsrPixel(moireUv, textureDimensions(previousMoire)), 0),
-    params.analysisValid != 0u);
-  // DecimateHistory velocity edge (usf:316-333): the refined neighbourhood edge unless the dilate
-  // stage already found a strong one; a pixel that borrowed no neighbour is fully certain. The guide
-  // alpha carries last frame's InputUncertainty as this frame's HistoryUncertainty. UE writes it for
-  // disoccluded pixels too (usf:498-501): the reject stage zeroes their own clamp relief, and the
-  // Min3x3 of their neighbours must not see a fabricated certain edge.
+  var reprojectedMoire = vec4<f32>(0.0);
+  if (params.analysisValid != 0u) {
+    let moireSize = vec2<f32>(textureDimensions(previousMoire));
+    let random = vec2<f32>(tsrRand3dPcg16(vec3<i32>(pixel, i32(params.frameIndex % 8u))).xy) * (1.0 / 65536.0);
+    let moireUv = previousUv * params.previousInputSize / moireSize + (random - 0.5) / moireSize;
+    reprojectedMoire = textureLoad(previousMoire, tsrPixel(moireUv, textureDimensions(previousMoire)), 0);
+  }
+  // Skip neighbourhood velocity-edge walk for ~95% of pixels (no borrowed neighbor or strong preliminary edge).
   let preliminary = dilatedEdge.r;
-  var velocityEdge = tsrNeighbourhoodEdge(pixel, dilatedOrigin);
-  velocityEdge = select(velocityEdge, preliminary, preliminary > 0.9);
-  velocityEdge = select(1.0, velocityEdge, dilatedEdge.g > 0.5);
+  var velocityEdge = 1.0;
+  if (dilatedEdge.g > 0.5) {
+    velocityEdge = select(tsrNeighbourhoodEdge(pixel, dilatedOrigin), preliminary, preliminary > 0.9);
+  }
   let historyUncertainty = select(0.0, reprojectedGuide.a, params.historyValid != 0u && params.analysisValid != 0u);
   return TsrAnalysisResult(vec4<f32>(meanGcs, 1.0),
     vec4<f32>(oldGuide, select(0.0, 1.0, valid)),

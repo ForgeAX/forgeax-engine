@@ -20,9 +20,20 @@ it('reprojects only geometrically supported Screen Probe history taps', async ()
     readFileSync(new URL(`../../../../shader/src/${name}.wgsl`, import.meta.url), 'utf8');
   const source = read('ray-screen-probe');
   const coordinate = 'uv * vec2f(extent) - vec2f(0.5)';
-  expect(source.split(coordinate)).toHaveLength(2);
+  // The tiled temporal path also computes texel coordinates. Change only the
+  // helper reached by the temporalScreenProbes entry used in this test.
+  const temporalStart = source.indexOf('fn temporalScreenProbeAt(');
+  const temporalEnd = source.indexOf('\n}', temporalStart);
+  expect(temporalStart).toBeGreaterThanOrEqual(0);
+  expect(temporalEnd).toBeGreaterThan(temporalStart);
+  const temporal = source.slice(temporalStart, temporalEnd);
+  expect(temporal.split(coordinate)).toHaveLength(2);
+  const nearest =
+    source.slice(0, temporalStart) +
+    temporal.replace(coordinate, 'floor(uv * vec2f(extent))') +
+    source.slice(temporalEnd);
   const modules = await Promise.all(
-    [source, source.replace(coordinate, 'floor(uv * vec2f(extent))')].map(async (wgsl) =>
+    [source, nearest].map(async (wgsl) =>
       (
         await compileShader(wgsl, {
           id: 'screen-probe-history-taps',
@@ -219,6 +230,7 @@ it('reprojects only geometrically supported Screen Probe history taps', async ()
       'pixel-owned-confidence',
       'pixel-owned-weak-footprint',
       'pixel-owned-valid-footprint',
+      'pixel-owned-flat-footprint',
       'pixel-owned-invalid-history',
       'pixel-owned-missing-current',
       'pixel-owned-missing-current-weighted',
@@ -227,8 +239,7 @@ it('reprojects only geometrically supported Screen Probe history taps', async ()
       const material = materialCases.get(mode);
       if (material !== undefined) writeReceiverMaterial(material.receiver);
       const pixelOwned = mode.startsWith('pixel-owned-');
-      const isolatedFootprint =
-        mode === 'pixel-owned-weak-footprint' || mode === 'pixel-owned-valid-footprint';
+      const isolatedFootprint = mode.endsWith('-footprint');
       const missingCurrent = mode.startsWith('pixel-owned-missing-current');
       const weighted =
         mode === 'weighted-young-tap' ||
@@ -243,6 +254,8 @@ it('reprojects only geometrically supported Screen Probe history taps', async ()
           const currentSample = missingCurrent
             ? [0, 0, 0, 0]
             : [2, 2, 2, pixelOwned ? 2.9 : Number(mode !== 'invalid-current')];
+          // A bright neighbor supports the surviving donor only in this control.
+          if (mode === 'pixel-owned-valid-footprint' && p === 3) currentSample.fill(12, 0, 3);
           current.set(currentSample, p * 4);
           const value = mode === 'black' ? 0 : mode === 'constant' ? 2 : p * 4;
           const confidence =
@@ -296,7 +309,7 @@ it('reprojects only geometrically supported Screen Probe history taps', async ()
           ? 0.4
           : mode === 'pixel-owned-weak-footprint'
             ? 0.01
-            : mode === 'pixel-owned-valid-footprint'
+            : isolatedFootprint
               ? 0.04
               : mode === 'edge'
                 ? -0.5
@@ -340,8 +353,11 @@ it('reprojects only geometrically supported Screen Probe history taps', async ()
     expect(red('pixel-owned-confidence')).toBeCloseTo(5.2, 5);
     expect(red('pixel-owned-weak-footprint')).toBe(2);
     expect(controls['pixel-owned-weak-footprint']?.[0]?.meta[2]).toBe(1);
-    expect(red('pixel-owned-valid-footprint')).toBeCloseTo(10, 5);
-    expect(controls['pixel-owned-valid-footprint']?.[0]?.meta[2]).toBe(5);
+    // At 2% support a cap of 15 admits 0.3 frames. Flat current radiance
+    // still clips the bright donor; a matching neighbor exposes the age cap.
+    expect(red('pixel-owned-valid-footprint')).toBeCloseTo(12 - 10 / (1 + 0.02 * 15), 5);
+    expect(controls['pixel-owned-valid-footprint']?.[0]?.meta[2]).toBe(1);
+    expect(red('pixel-owned-flat-footprint')).toBe(2);
     expect(red('pixel-owned-invalid-history')).toBeCloseTo(3.6, 5);
     expect(red('pixel-owned-missing-current')).toBeCloseTo(6 * (1 - 1 / 17), 5);
     expect(controls['pixel-owned-missing-current']?.[0]?.output[3]).toBe(2.4375);
@@ -368,13 +384,17 @@ it('reprojects only geometrically supported Screen Probe history taps', async ()
     viewFloats.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 8, 0, -0.5, 1], 44);
     viewFloats.set([1, 3, 1, 0], 228);
     device.queue.writeBuffer(view, 0, viewData);
-    device.queue.writeBuffer(
-      integrated,
-      0,
-      new Float32Array([2, 2, 2, 3, 2, 2, 2, 3, 2, 2, 2, 3, 2, 2, 2, 3]),
-    );
-    const donor = new Float32Array(16);
-    donor.set([12, 12, 12, 3]);
+    // Depth, lens and motion controls vary one property at full reprojection
+    // support. A current neighbor brackets the donor for the Fast Update clamp.
+    const currentNeighborhood = Float32Array.of(2, 2, 2, 3, 12, 12, 12, 3, 2, 2, 2, 3, 2, 2, 2, 3);
+    device.queue.writeBuffer(integrated, 0, currentNeighborhood);
+    const repeatTap = (tap: readonly number[]) => [...tap, ...tap, ...tap, ...tap];
+    const surfaceHistory = (depth: number, age: number, flags: number) => {
+      const tap = Uint32Array.of(0, 0, age, flags);
+      new Float32Array(tap.buffer)[0] = depth;
+      return Uint32Array.from(repeatTap([...tap]));
+    };
+    const donor = Float32Array.from(repeatTap([12, 12, 12, 3]));
     device.queue.writeBuffer(historyIn, 0, donor);
     const projections = {
       'orthographic-range-change': [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0.25, 0, -7.5, -0.5, 0.625, 1],
@@ -389,10 +409,7 @@ it('reprojects only geometrically supported Screen Probe history taps', async ()
         [2, 10, 5],
         [3, 2, 1],
       ] as const) {
-        const metadata = new Uint32Array(16);
-        new Float32Array(metadata.buffer)[0] = donorDepth;
-        metadata.set([0, 4, 2], 1);
-        device.queue.writeBuffer(metaIn, 0, metadata);
+        device.queue.writeBuffer(metaIn, 0, surfaceHistory(donorDepth, 4, 2));
         const result = await sample(production);
         controls[`${lens}:${donorDepth}`] = [result];
         expect(result.output[0]).toBe(expectedValue);
@@ -436,16 +453,13 @@ it('reprojects only geometrically supported Screen Probe history taps', async ()
         device.queue.writeBuffer(view, 0, viewData);
         const previousDeviceZ = lens === 'off-axis-perspective' ? 0.1 / 3 : 0.375;
         const word = new Uint32Array(Float32Array.of(previousDeviceZ).buffer)[0] ?? 0;
-        const donorMetadata = new Uint32Array(16);
-        donorMetadata.set([0, 4, 2], 1);
         for (const [depthWord, donorDepth, expectedValue, expectedAge] of [
           [word + 1, 3, 10, 5],
           [0, 3, 2, 1],
           [0, 2, 10, 5],
           [0xffffffff, 2, 2, 1],
         ] as const) {
-          new Float32Array(donorMetadata.buffer)[0] = donorDepth;
-          device.queue.writeBuffer(metaIn, 0, donorMetadata);
+          device.queue.writeBuffer(metaIn, 0, surfaceHistory(donorDepth, 4, 2));
           const old = await sample(production);
           expect(old.output[0]).toBe(donorDepth === 2 ? 10 : 2);
           device.queue.writeTexture(
@@ -503,10 +517,7 @@ it('reprojects only geometrically supported Screen Probe history taps', async ()
         ['disocclusion', 255, 9, 3, 1, 14],
         ['rejected-motion-tap', 0, 14, 3, 1, 0],
       ] as const) {
-        const metadata = new Uint32Array(16);
-        new Float32Array(metadata.buffer)[0] = donorDepth;
-        metadata.set([0, 8, 2 | (previousFast << 5)], 1);
-        device.queue.writeBuffer(metaIn, 0, metadata);
+        device.queue.writeBuffer(metaIn, 0, surfaceHistory(donorDepth, 8, 2 | (previousFast << 5)));
         device.queue.writeBuffer(moving, 0, Uint32Array.of(pixelMotion, 0, 0, 0));
         const result = await sample(motionPipeline, motionGroup);
         expect(result.output[0]).toBeCloseTo(12 - 10 / retainedCount, 5);
@@ -520,6 +531,7 @@ it('reprojects only geometrically supported Screen Probe history taps', async ()
       // full retained frame. Fast Update can leave a younger fractional age.
       const sampleMissingCurrent = async () => {
         device.queue.writeBuffer(integrated, 0, new Float32Array(16));
+        device.queue.writeBuffer(historyIn, 0, Float32Array.from(repeatTap([12, 12, 12, 2.25])));
         for (const [name, budget, fast, expected] of [
           ['fractional-fast-age', 4, 14, 12 * (0.4 / 1.4)],
           ['full-frame-fast-age', 10, 14, 12 * (4 / 5)],
@@ -527,24 +539,28 @@ it('reprojects only geometrically supported Screen Probe history taps', async ()
         ] as const) {
           frameWords[11] = budget;
           device.queue.writeBuffer(frame, 0, frameData);
-          const metadata = new Uint32Array(16);
-          new Float32Array(metadata.buffer)[0] = 2;
-          metadata.set([0, 16, 2 | (fast << 5)], 1);
-          device.queue.writeBuffer(metaIn, 0, metadata);
+          device.queue.writeBuffer(metaIn, 0, surfaceHistory(2, 16, 2 | (fast << 5)));
           device.queue.writeBuffer(moving, 0, new Uint32Array(4));
           const result = await sample(motionPipeline, motionGroup);
           controls[`missing-current:${name}`] = [result];
           expect(result.output[0], name).toBeCloseTo(expected, 5);
-          // Only one bilinear donor contributes one quarter of the footprint.
+          // Each valid donor carries one-quarter radiance confidence.
           expect(result.output[3], name).toBe(2.25);
         }
+        // A single fully confident donor covers one quarter of this footprint.
+        // With ten historical frames allowed, partial support admits 2.5.
+        const singleDonor = new Float32Array(16);
+        singleDonor.set([12, 12, 12, 3]);
+        device.queue.writeBuffer(historyIn, 0, singleDonor);
+        frameWords[11] = 10;
+        device.queue.writeBuffer(frame, 0, frameData);
+        const sparse = await sample(motionPipeline, motionGroup);
+        expect(sparse.output[0]).toBeCloseTo(12 * (10 / 11), 5);
+        expect(sparse.output[3]).toBe(2.25);
+        controls['missing-current:partial-support'] = [sparse];
         frameWords[11] = 15;
         device.queue.writeBuffer(frame, 0, frameData);
-        device.queue.writeBuffer(
-          integrated,
-          0,
-          Float32Array.of(2, 2, 2, 3, 2, 2, 2, 3, 2, 2, 2, 3, 2, 2, 2, 3),
-        );
+        device.queue.writeBuffer(integrated, 0, currentNeighborhood);
       };
       await sampleMissingCurrent();
     } finally {
@@ -556,17 +572,14 @@ it('reprojects only geometrically supported Screen Probe history taps', async ()
     frameFloats.set(projections['orthographic-range-change'], 24);
     device.queue.writeBuffer(frame, 0, frameData);
     device.queue.writeBuffer(historyIn, 0, donor);
-    const fractionalDonor = new Uint32Array(16);
-    new Float32Array(fractionalDonor.buffer)[0] = 2;
-    fractionalDonor.set([0, 6, 2], 1);
-    device.queue.writeBuffer(metaIn, 0, fractionalDonor);
+    device.queue.writeBuffer(metaIn, 0, surfaceHistory(2, 6, 2));
     const fractional = await sample(production);
     const expectedFirst = 12 - 10 / (2 + 8 / 3);
     expect(fractional.output[0]).toBeCloseTo(expectedFirst, 5);
     expect(fractional.meta[2]).toBe(8);
 
-    device.queue.writeBuffer(historyIn, 0, Float32Array.from(fractional.output));
-    device.queue.writeBuffer(metaIn, 0, Uint32Array.from(fractional.meta));
+    device.queue.writeBuffer(historyIn, 0, Float32Array.from(repeatTap(fractional.output)));
+    device.queue.writeBuffer(metaIn, 0, Uint32Array.from(repeatTap(fractional.meta)));
     const next = await sample(production);
     expect(next.output[0]).toBeCloseTo(expectedFirst + (2 - expectedFirst) / (2 + 56 / 15), 5);
     expect(next.meta[2]).toBe(10);
@@ -604,11 +617,8 @@ it('reprojects only geometrically supported Screen Probe history taps', async ()
       [2, 10, 0.625 + (0.5 - 0.625) / 10],
       [3, 2, 0.5],
     ] as const) {
-      const metadata = new Uint32Array(16);
-      new Float32Array(metadata.buffer)[0] = donorDepth;
       // History age 3, valid AO metadata, and AO 0.625 packed as binary16.
-      metadata.set([0, 4, 2 | 4 | (0x3900 << 16)], 1);
-      device.queue.writeBuffer(metaIn, 0, metadata);
+      device.queue.writeBuffer(metaIn, 0, surfaceHistory(donorDepth, 4, 2 | 4 | (0x3900 << 16)));
       const result = await sample(aoPipeline, aoGroup);
       const aoFlags = result.meta[3] ?? 0;
       const aoWord = aoFlags >>> 16;

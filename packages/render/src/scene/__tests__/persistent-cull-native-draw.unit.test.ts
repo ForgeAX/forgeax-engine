@@ -258,7 +258,7 @@ it('selects active subsurface profiles through material edits with fixed and cha
       ...source.material.snapshot,
       surfaceModel: 'standard',
       deferredPass: true,
-      paramSnapshot: { subsurfaceWeight: 0, subsurfaceRadius: [2, 1, 1] },
+      paramSnapshot: { scatterMask: 0, profileShapeMm: [2, 1, 1] },
     });
   const near = material(),
     far = material();
@@ -282,7 +282,7 @@ it('selects active subsurface profiles through material edits with fixed and cha
   const edit = (resource: MaterialResource, weight: number) => {
     resource.adopt({
       ...resource.snapshot,
-      paramSnapshot: { ...resource.snapshot.paramSnapshot, subsurfaceWeight: weight },
+      paramSnapshot: { ...resource.snapshot.paramSnapshot, scatterMask: weight },
     });
     materials = materials.with(resource);
   };

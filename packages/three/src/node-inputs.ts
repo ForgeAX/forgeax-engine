@@ -357,6 +357,9 @@ export function surfaceColor(
 
 /** Constant-time slot lookup, including the build-only Physical recipe path. */
 export function replacesTexture(material: Material, map: string): boolean {
+  if (map === 'aoMap' && boundSurfaceRoot(material, 'aoNode')) return true;
+  if ((map === 'normalMap' || map === 'bumpMap') && boundSurfaceRoot(material, 'normalNode'))
+    return true;
   const field = mapInputs[map];
   return field !== undefined && surfaceInput(material, field) !== null;
 }

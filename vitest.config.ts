@@ -4,6 +4,7 @@ import { defineConfig } from 'vitest/config';
 import { createBrowserProject } from './config/vitest-browser-project';
 import { playwrightWithBackgroundPages } from './config/vitest-browser-provider';
 import { dawnProject } from './config/vitest-dawn-project';
+import { performanceProjects } from './config/vitest-performance';
 import { REPOSITORY_ROOT, sharedVitestConfig } from './config/vitest-shared';
 import { prepareWaterImpulseNoise } from './packages/render/src/__tests__/texture-generators.commands';
 import { selectBrowserExecutable } from './scripts/ci/browser-executable.mjs';
@@ -54,6 +55,7 @@ import { selectBrowserExecutable } from './scripts/ci/browser-executable.mjs';
 // `afterAll` teardown that drops the gpu reference, easing chromium issue
 // 387965810 (globalThis.navigator.gpu global pollution preventing node
 // process exit).
+// Exact package Coverage children load this same shared config with the selected package directories.
 export default defineConfig({
   ...sharedVitestConfig,
   test: {
@@ -123,39 +125,7 @@ export default defineConfig({
           passWithNoTests: true,
         },
       },
-      // -- ecs-perf: named performance project (D-1) --
-      //
-      // Sole owner of the tracked ECS performance workloads. The project name
-      // deliberately sits outside the @forgeax/* wildcard
-      // so wildcard scripts (test, test:unit, test:type) never select it.
-      // No passWithNoTests — an empty population must fail loudly rather
-      // than pass silently, so the validator can catch a missing include.
-      {
-        test: {
-          name: 'ecs-perf',
-          environment: 'node',
-          // The benchmark deliberately samples 31 rounds of 50k updates.
-          // Keep runner contention from turning a passing ratio into a
-          // default-5s timeout red while retaining a bounded CI budget.
-          testTimeout: 30000,
-          include: ['packages/ecs/src/**/*.perf.test.ts'],
-        },
-      },
-      // -- render-perf: named render performance project --
-      //
-      // Keep render wall-clock benchmarks out of the V8 coverage project.
-      // Coverage instrumentation changes hot-loop timing, while this project
-      // preserves the uninstrumented performance signal alongside ecs-perf.
-      {
-        test: {
-          name: 'render-perf',
-          environment: 'node',
-          include: [
-            'packages/render/src/**/*.perf.test.ts',
-            'packages/render/src/**/render-perf/*.bench.test.ts',
-          ],
-        },
-      },
+      ...performanceProjects,
       createBrowserProject(),
       // -- browser-no-webgpu layer: chromium WITHOUT WebGPU flags --
       //

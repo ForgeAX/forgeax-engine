@@ -3,7 +3,6 @@
 import {
   type AcousticEnvironment,
   type AcousticRoutes,
-  AUDIO_ERROR_HINTS,
   type AudioBus,
   AudioError,
   type AudioListenerPose,
@@ -60,12 +59,11 @@ interface OutputContext extends BaseAudioContext {
 
 function outputError(reason: string) {
   return err(
-    new AudioError({
-      code: 'control-failed',
-      expected: 'an available Host audio output device',
-      hint: 'refresh the device list and select an available output',
-      detail: { code: 'control-failed', reason },
-    }),
+    AudioError.fromDetail(
+      'an available Host audio output device',
+      { code: 'control-failed', reason },
+      'refresh the device list and select an available output',
+    ),
   );
 }
 
@@ -268,15 +266,14 @@ export class WebAudioEngine {
       // Create synchronously inside the trusted gesture, before any decode or Worker reply.
       ctx = this.ensureContext();
     } catch (cause) {
-      this.lastError = new AudioError({
-        code: 'control-failed',
-        expected: 'Host AudioContext creation during a gesture',
-        hint: 'Inspect native audio availability and retry a user gesture.',
-        detail: {
+      this.lastError = AudioError.fromDetail(
+        'Host AudioContext creation during a gesture',
+        {
           code: 'control-failed',
           reason: cause instanceof Error ? cause.message : String(cause),
         },
-      });
+        'Inspect native audio availability and retry a user gesture.',
+      );
       this.removeGestureListener();
       this.registerGestureListener();
       return;
@@ -315,25 +312,21 @@ export class WebAudioEngine {
   }
 
   private recordResumeFailure(): void {
-    this.lastError = new AudioError({
-      code: 'context-suspended',
-      expected: 'AudioContext.resume() to make the existing context running',
-      hint: AUDIO_ERROR_HINTS['context-suspended'],
-      detail: { code: 'context-suspended' },
-    });
+    this.lastError = AudioError.fromDetail(
+      'AudioContext.resume() to make the existing context running',
+      { code: 'context-suspended' },
+    );
   }
 
   private recordDecodeFailure(sourceKey: string, cause: unknown): void {
     this.decodeErrorKey = sourceKey;
-    this.lastError = new AudioError({
-      code: 'decode-failed',
-      expected: `browser-decodable audio bytes for sourceKey ${sourceKey}`,
-      hint: AUDIO_ERROR_HINTS['decode-failed'],
-      detail: {
+    this.lastError = AudioError.fromDetail(
+      `browser-decodable audio bytes for sourceKey ${sourceKey}`,
+      {
         code: 'decode-failed',
         reason: cause instanceof Error ? cause.message : String(cause),
       },
-    });
+    );
   }
 
   private rearmGestureListener(ctx: BaseAudioContext): void {
@@ -362,12 +355,11 @@ export class WebAudioEngine {
   decode(bytes: Uint8Array): Promise<AudioBuffer> {
     if (this.retireClosedContext())
       return Promise.reject(
-        new AudioError({
-          code: 'decode-failed',
-          expected: 'a live existing AudioContext',
-          hint: 'create a fresh Host consumer after closing its Context',
-          detail: { code: 'decode-failed', reason: 'audio context is closed' },
-        }),
+        AudioError.fromDetail(
+          'a live existing AudioContext',
+          { code: 'decode-failed', reason: 'audio context is closed' },
+          'create a fresh Host consumer after closing its Context',
+        ),
       );
     const context = this.ensureContext();
     return context
@@ -401,16 +393,15 @@ export class WebAudioEngine {
       streamClip &&
       (!validAudioStream(streamClip.stream) || !/^https?:\/\//.test(streamClip.stream.url))
     ) {
-      this.lastError = new AudioError({
-        code: 'stream-failed',
-        expected: 'a bounded PCM16 manifest with an HTTP locator',
-        hint: 'recook the source through the audio importer',
-        detail: {
+      this.lastError = AudioError.fromDetail(
+        'a bounded PCM16 manifest with an HTTP locator',
+        {
           code: 'stream-failed',
           reason: 'unsupported-format',
           message: 'invalid audio stream declaration',
         },
-      });
+        'recook the source through the audio importer',
+      );
       return;
     }
     const clipBuffer = 'kind' in clip ? undefined : clip;
@@ -442,12 +433,11 @@ export class WebAudioEngine {
     // Route to the appropriate bus (gain nodes guaranteed by ensureContext above)
     const busGain = this.graph.input(opts.bus);
     if (!busGain) {
-      this.lastError = new AudioError({
-        code: 'bus-not-found',
-        expected: 'an accepted bus ID',
-        hint: 'configure the bus before playback',
-        detail: { code: 'bus-not-found', attemptedBus: opts.bus },
-      });
+      this.lastError = AudioError.fromDetail(
+        'an accepted bus ID',
+        { code: 'bus-not-found', attemptedBus: opts.bus },
+        'configure the bus before playback',
+      );
       return;
     }
 
@@ -790,11 +780,9 @@ export class WebAudioEngine {
 
   private controlFailure<T>(reason: string): Result<T, AudioError> {
     return err(
-      new AudioError({
+      AudioError.fromDetail('a retained source and valid Host audio graph controls', {
         code: 'control-failed',
-        expected: 'a retained source and valid Host audio graph controls',
-        hint: AUDIO_ERROR_HINTS['control-failed'],
-        detail: { code: 'control-failed', reason },
+        reason,
       }),
     );
   }
@@ -824,13 +812,10 @@ export class WebAudioEngine {
   }
 
   private recordSpatialFailure(): void {
-    this.lastError = new AudioError({
-      code: 'control-failed',
-      expected:
-        'finite source position, nonzero forward, cone angles in 0..360 and outer gain in 0..1',
-      hint: AUDIO_ERROR_HINTS['control-failed'],
-      detail: { code: 'control-failed', reason: 'invalid spatial source pose or cone' },
-    });
+    this.lastError = AudioError.fromDetail(
+      'finite source position, nonzero forward, cone angles in 0..360 and outer gain in 0..1',
+      { code: 'control-failed', reason: 'invalid spatial source pose or cone' },
+    );
   }
 
   private writeSourcePose(panner: PannerNode, pose: AudioSourcePose): void {
@@ -914,12 +899,11 @@ export class WebAudioEngine {
 
   setBus(entityId: number, bus: string): void {
     if (!this.graph.has(bus)) {
-      this.lastError = new AudioError({
-        code: 'bus-not-found',
-        expected: 'an accepted bus ID',
-        hint: 'configure the target bus before rerouting',
-        detail: { code: 'bus-not-found', attemptedBus: bus },
-      });
+      this.lastError = AudioError.fromDetail(
+        'an accepted bus ID',
+        { code: 'bus-not-found', attemptedBus: bus },
+        'configure the target bus before rerouting',
+      );
       return;
     }
     this.patchPending(entityId, { bus });
@@ -933,12 +917,11 @@ export class WebAudioEngine {
     }
     const next = this.graph.input(bus);
     if (!next) {
-      this.lastError = new AudioError({
-        code: 'bus-not-found',
-        expected: 'an accepted bus ID',
-        hint: 'configure the target bus before rerouting',
-        detail: { code: 'bus-not-found', attemptedBus: bus },
-      });
+      this.lastError = AudioError.fromDetail(
+        'an accepted bus ID',
+        { code: 'bus-not-found', attemptedBus: bus },
+        'configure the target bus before rerouting',
+      );
       return;
     }
     const output = source.panner ?? source.sourceGain;

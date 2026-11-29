@@ -107,11 +107,10 @@ export async function requestAdapter(
     return err(
       cause instanceof RhiError
         ? cause
-        : new RhiError({
-            code: 'rhi-not-available',
-            expected: 'the initialized wgpu WASM namespace',
-            hint: `wgpu initialization failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-          }),
+        : RhiError.unavailable(
+            'the initialized wgpu WASM namespace',
+            `wgpu initialization failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+          ),
     );
   }
   const wasmModule = namespace as {
@@ -233,12 +232,10 @@ export function acquireCanvasContext(
   // RhiWgpuInstance handle (plan-strategy D-3).
   if (typeof instance.createSurface !== 'function') {
     return err(
-      new RhiError({
-        code: 'rhi-not-available',
-        expected:
-          'RhiWgpuInstance with a createSurface method — obtained from requestAdapter wasm fallback path',
-        hint: 'call requestAdapter() first to obtain a wasm instance, then pass it to acquireCanvasContext()',
-      }),
+      RhiError.unavailable(
+        'RhiWgpuInstance with a createSurface method — obtained from requestAdapter wasm fallback path',
+        'call requestAdapter() first to obtain a wasm instance, then pass it to acquireCanvasContext()',
+      ),
     );
   }
 
@@ -256,11 +253,10 @@ export function acquireCanvasContext(
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     return err(
-      new RhiError({
-        code: 'rhi-not-available',
-        expected: 'instance.createSurface(canvas) to succeed',
-        hint: `wasm surface creation failed: ${message}`,
-      }),
+      RhiError.unavailable(
+        'instance.createSurface(canvas) to succeed',
+        `wasm surface creation failed: ${message}`,
+      ),
     );
   }
 }

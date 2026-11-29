@@ -6,8 +6,8 @@ import type {
   Texture,
 } from '@forgeax/engine-rhi';
 import { textureReadbackLayout } from '@forgeax/engine-rhi';
-import { err, isCompressedFormat, mipDimension, ok, type Result } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugError, type RhiDebugErrorFor } from '../errors';
+import { isCompressedFormat, mipDimension, ok, type Result } from '@forgeax/engine-types';
+import { debugFailure, type RhiDebugError, type RhiDebugErrorFor } from '../errors';
 import { readbackTexturePixelsBatch, type TextureReadbackBatchRequest } from '../readback';
 import { isDepth32FloatCopySource, readbackDepthTexture } from '../readback-depth';
 import type { CreateShaderModuleFn } from '../recorder';
@@ -415,14 +415,12 @@ function readbackUnsupported(
   format: string,
   reason: string,
 ): Result<never, RhiDebugError> {
-  return err(
-    createRhiDebugError('readback-unsupported', {
-      stage: 'readback',
-      resourceId,
-      format,
-      reason,
-    }),
-  );
+  return debugFailure('readback-unsupported', {
+    stage: 'readback',
+    resourceId,
+    format,
+    reason,
+  });
 }
 
 /** Own the staging lifetime through encoding, submission, mapping and detached output. */
@@ -535,7 +533,7 @@ function copyTextureBytes(
 }
 
 function readbackFailure(cause: string): Result<never, RhiDebugErrorFor<'readback-failed'>> {
-  return err(createRhiDebugError('readback-failed', { stage: 'readback', cause }));
+  return debugFailure('readback-failed', { stage: 'readback', cause });
 }
 
 function recordField(

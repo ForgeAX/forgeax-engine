@@ -6,15 +6,78 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
 import modelingDeferred from '../core-coverage-modeling-deferred.json' with { type: 'json' };
-import { coreValidationFiles } from '../core-validation.mjs';
+import {
+  coreDeferredCoverageFiles,
+  coreValidationFiles,
+  dailyModelingStressFiles,
+} from '../core-validation.mjs';
 import deferred from '../core-validation-deferred.json' with { type: 'json' };
 import { dawnAuthoringCapturesOutsideCi } from '../dawn-gate-roster.mjs';
 import modelingTimings from '../modeling-coverage-file-seconds.json' with { type: 'json' };
 import { dawnExecutionGroups, selectDawnGroups } from '../run-dawn-gate.mjs';
 import { browserFileWeight, browserTestFiles } from '../run-split-vitest-browser.mjs';
-import { coverageGroups } from '../run-split-vitest-coverage.mjs';
+import { coverageGroupEnvironment, coverageGroups } from '../run-split-vitest-coverage.mjs';
 
 const core = { FORGEAX_CI_CORE_VALIDATION: '1' };
+
+test('required source gates execute once after install and compiled checks stay with the build', () => {
+  const { jobs } = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
+  const lane = jobs['app-shard-2'].steps;
+  const install = lane.findIndex(
+    (step) => step.run === 'node scripts/ci/prepare-pnpm-workspace.mjs --install',
+  );
+  assert.ok(install > lane.findIndex((step) => step.uses === 'actions/checkout@v5'));
+  for (const name of [
+    'Performance skill tool contracts',
+    'Runtime source and host boundary contracts',
+    'Biome ci',
+    'Function complexity gate',
+    'Public API gate',
+  ]) {
+    assert.ok(lane.findIndex((step) => step.name === name) > install);
+    assert.deepEqual(
+      Object.values(jobs)
+        .flatMap(({ steps }) => steps ?? [])
+        .filter((step) => step.name === name),
+      [lane.find((step) => step.name === name)],
+    );
+  }
+  for (const name of [
+    'Enforce mandatory PR CI repair workflow',
+    'Check published runtime boundaries',
+  ]) {
+    assert.ok(jobs['core-build'].steps.some((step) => step.name === name));
+  }
+});
+
+test('Dawn and native-ray jobs resolve the Lavapipe cache only for source recovery', () => {
+  const read = (path) => parse(readFileSync(path, 'utf8'));
+  const dawn = read('.github/workflows/ci.yml').jobs['vitest-dawn'];
+  const native = read('.github/workflows/native-ray-query.yml').jobs;
+  const owner = './.github/actions/cache-lavapipe-source';
+  const prepare = './.github/actions/prepare-locked-lavapipe';
+  assert.ok(dawn.steps.some((step) => step.uses === prepare));
+  const gates = [read(`${prepare}/action.yml`).runs, ...Object.values(native)]
+    .flatMap(({ steps }) => steps ?? [])
+    .filter((step) => step.uses === owner);
+  assert.equal(gates.length, 3);
+  assert.ok(
+    gates.every(
+      (step) =>
+        step.if.includes("producer == 'source'") && step.with.host.endsWith('.outputs.host }}'),
+    ),
+  );
+  assert.deepEqual(
+    dawn.steps.map((step) => step.uses).filter((uses) => uses && !uses.startsWith('./')),
+    ['actions/checkout@v5'],
+  );
+  const action = read(`${owner}/action.yml`);
+  assert.equal(action.outputs['cache-hit'].value, `\${{ steps.cache.outputs.cache-hit }}`);
+  assert.equal(
+    action.runs.steps[0].with.key,
+    `lavapipe-source-\${{ hashFiles('scripts/ci/local-graphics.lock.json') }}-\${{ inputs.host }}`,
+  );
+});
 
 test('Dawn core execution omits empty groups and explicit diagnosis always runs the full owner', () => {
   const groups = dawnExecutionGroups(undefined, undefined, core);
@@ -36,13 +99,66 @@ test('Engine Dawn keeps full example captures out of both automated profiles', (
   };
   assert.deepEqual(dawnAuthoringCapturesOutsideCi({ GITHUB_ACTIONS: 'true' }), []);
   const authoring = dawnAuthoringCapturesOutsideCi(hosted);
-  assert.equal(authoring.length, 2);
+  assert.ok(
+    authoring.includes(
+      'packages/modeling/examples/c4carrier/__tests__/turret-asset.case.dawn.test.ts',
+    ),
+  );
+  assert.ok(
+    authoring.includes(
+      'packages/modeling/examples/c4carrier/__tests__/uv-workflows.case.dawn.test.ts',
+    ),
+  );
   for (const env of [hosted, { ...hosted, ...core }]) {
     const groups = dawnExecutionGroups(undefined, undefined, env);
     for (const path of authoring) assert.ok(!groups.some(({ files }) => files.includes(path)));
     assert.ok(groups.some(({ id }) => id === 'modeling-show'));
   }
   assert.ok(dawnExecutionGroups('modeling-s6', undefined, hosted)[0].files.includes(authoring[0]));
+});
+
+test('the automated Dawn matrix leaves the complete transmission partitions with Smoke', () => {
+  const { jobs } = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
+  const env = jobs['vitest-dawn'].env;
+  const roster = JSON.parse(readFileSync('scripts/ci/dawn-smoke-roster.json', 'utf8'));
+  const entry = roster.entries.find(
+    ({ package: name }) => name === '@forgeax/app-learn-render-6-pbr-4-transmission-refraction',
+  );
+  assert.equal(entry.classification, 'run');
+  assert.deepEqual(entry.gates.map(({ script }) => script).sort(), [
+    'smoke:features-a',
+    'smoke:features-b',
+    'smoke:frames',
+  ]);
+  for (const profile of ['0', '1']) {
+    const groups = dawnExecutionGroups(undefined, undefined, {
+      ...env,
+      FORGEAX_CI_CORE_VALIDATION: profile,
+    });
+    assert.ok(!groups.some(({ id }) => id === 'transmission'));
+  }
+  assert.deepEqual(
+    dawnExecutionGroups('transmission', undefined, env),
+    selectDawnGroups('transmission'),
+  );
+});
+
+test('Engine Coverage retains geometry publication and leaves internal kernel matrices with Modeling', () => {
+  const excluded = new Set(coreDeferredCoverageFiles(core));
+  for (const file of [
+    'packages/modeling/src/brep/__tests__/ssi/ssi-nurbs-analytic.unit.test.ts',
+    'packages/modeling/src/quad/__tests__/integer-flow.unit.test.ts',
+  ]) {
+    assert.ok(excluded.has(file), file);
+    assert.ok(!coreDeferredCoverageFiles({}).includes(file), file);
+  }
+  for (const file of [
+    'packages/modeling/src/brep/__tests__/tessellate.unit.test.ts',
+    'packages/modeling/src/quad/__tests__/quad-subpath-api.unit.test.ts',
+    ...dailyModelingStressFiles,
+    ...modelingDeferred.map(({ retained }) => retained),
+  ])
+    assert.ok(!excluded.has(file), file);
 });
 
 test('core selection is explicit, preserves new owners and leaves full validation intact', () => {
@@ -215,10 +331,29 @@ test('coverage core compacts only reviewed Modeling showcases and uses fresh par
     );
     assert.ok(full.some((group) => group.files.includes(file)) || !fullExcluded.has(file), file);
   }
-  assert.deepEqual(
-    [...selected].filter((file) => file.startsWith('packages/modeling/src/')).sort(),
-    [...previousExcluded].filter((file) => file.startsWith('packages/modeling/src/')).sort(),
-  );
+  for (const file of [
+    'src/__tests__/bevel-spike.unit.test.ts',
+    'src/__tests__/pin-joint.unit.test.ts',
+    'src/__tests__/highlight-joints.unit.test.ts',
+    'examples/patch-network/__tests__/patch-network.unit.test.ts',
+  ]) {
+    assert.ok(selected.has(`packages/modeling/${file}`), file);
+    assert.ok(!fullExcluded.has(`packages/modeling/${file}`), file);
+  }
+  for (const file of [
+    'src/__tests__/bevel.unit.test.ts',
+    'src/__tests__/highlight-lines.unit.test.ts',
+    'src/__tests__/mesh-job.unit.test.ts',
+    'src/__tests__/uv-tiles.unit.test.ts',
+    'src/__tests__/export-topology.unit.test.ts',
+    'src/__tests__/rig-clearance.unit.test.ts',
+    'src/__tests__/remesh.unit.test.ts',
+    'src/__tests__/golden.integration.test.ts',
+    'src/__tests__/bake-parallel.integration.test.ts',
+  ]) {
+    assert.ok(existsSync(`packages/modeling/${file}`), file);
+    assert.ok(!selected.has(`packages/modeling/${file}`), file);
+  }
   const oldLabels = new Set(previous.map((group) => group.label));
   const partitions = coreGroups.filter((group) => group.shard);
   assert.equal(full.filter((group) => group.shard).length, 16);
@@ -226,10 +361,54 @@ test('coverage core compacts only reviewed Modeling showcases and uses fresh par
   assert.ok(partitions.every((group) => !oldLabels.has(group.label)));
 });
 
+test('core performance owns the slow geometry suites with their original cases except the housing contact sheet', () => {
+  const job = parse(readFileSync('.github/workflows/ci.yml', 'utf8')).jobs['coverage-perf'];
+  const step = job.steps.find(
+    (candidate) =>
+      candidate.name === 'Modeling intersection, NURBS and motion stress gates (uninstrumented)',
+  );
+  assert.ok(step.run.includes('--coverage.enabled=false'));
+  assert.ok(step.run.includes('--passWithNoTests=false'));
+  assert.ok(step.if.includes('!inputs.nightly_full_profile'));
+  const pattern = new RegExp(step.run.match(/--testNamePattern='([^']+)'/)[1]);
+  const example = 'packages/modeling/examples/brep-query/__tests__/query.unit.test.ts';
+  const cases = [...readFileSync(example, 'utf8').matchAll(/\bit\('([^']+)'/g)].map(
+    (match) => `housing exact queries ${match[1]}`,
+  );
+  assert.equal(cases.length, 4);
+  assert.deepEqual(
+    cases.filter((name) => !pattern.test(name)),
+    ['housing exact queries renders the three query views with the expected counts'],
+  );
+  const modeling = ['@forgeax/engine-modeling'];
+  const coreGroups = coverageGroups(modeling, 8, { environment: core }).filter(
+    (group) => group.shard,
+  );
+  const fullGroups = coverageGroups(modeling, 8, { environment: {} });
+  const fullPartitions = fullGroups.filter((group) => group.shard);
+  assert.ok(coreGroups.length > 0 && fullPartitions.length > 0);
+  for (const file of dailyModelingStressFiles) {
+    assert.ok(step.run.includes(file));
+    assert.ok(coreGroups.every((group) => group.excludes.includes(file)));
+    const explicitOwners = fullGroups.filter((group) => group.files.includes(file));
+    assert.ok(explicitOwners.length <= 1, file);
+    for (const partition of fullPartitions) {
+      assert.equal(partition.excludes.includes(file), explicitOwners.length === 1, file);
+    }
+  }
+});
+
 test('authored Modeling showcases stay outside daily and expanded instrumented rosters', () => {
   const files = [
     'packages/modeling/examples/maid-whale/__tests__/g7-charts.integration.test.ts',
     'packages/modeling/examples/limb-choreography/__tests__/choreo.unit.test.ts',
+    'packages/modeling/examples/c4carrier/__tests__/turret-uv.unit.test.ts',
+    'packages/modeling/examples/c4carrier/__tests__/turret-seams.unit.test.ts',
+    'packages/modeling/examples/brep-offset-solids/__tests__/render.unit.test.ts',
+    'packages/modeling/examples/ssi-nurbs-plane/__tests__/render.test.ts',
+    'packages/modeling/examples/ssi-nurbs-quadrics/__tests__/render.test.ts',
+    'packages/modeling/examples/ssi-nurbs-nurbs/__tests__/render.test.ts',
+    'packages/modeling/examples/trimmed-faces/__tests__/render.unit.test.ts',
   ];
   for (const environment of [{}, core]) {
     const groups = coverageGroups(['@forgeax/engine-modeling'], 8, { environment });
@@ -237,6 +416,53 @@ test('authored Modeling showcases stay outside daily and expanded instrumented r
       assert.ok(!groups.some((group) => group.files.includes(file)));
       assert.ok(
         groups.filter((group) => group.shard).every((group) => group.excludes.includes(file)),
+      );
+    }
+  }
+});
+
+test('Engine Coverage retains operator and publication checks for the local Modeling examples', () => {
+  const examples = [
+    ['mechanism-kit/__tests__/mechanism-kit.unit.test.ts', 'src/__tests__/sprocket.unit.test.ts'],
+    [
+      'wheel-rim/__tests__/wheel-rim.unit.test.ts',
+      'examples/wheel-rim/__tests__/wheel-rim.tools.integration.test.ts',
+    ],
+    [
+      'ssi-nurbs-quadrics/__tests__/chain-closure.test.ts',
+      'src/brep/query/__tests__/clearance.unit.test.ts',
+    ],
+    [
+      'planar-boolean/__tests__/bracket.render.test.ts',
+      'src/__tests__/boolean-identity.unit.test.ts',
+    ],
+    ['c4carrier/__tests__/heavy-turret.unit.test.ts', 'src/__tests__/rig-clearance.unit.test.ts'],
+    [
+      'transforming-limb/__tests__/limb.unit.test.ts',
+      'examples/transforming-limb/__tests__/limb.engine.integration.test.ts',
+    ],
+    [
+      'brep-clearance/__tests__/clearance.unit.test.ts',
+      'src/brep/query/__tests__/clearance.unit.test.ts',
+    ],
+    ['hole-catalogue/__tests__/hole-catalogue.unit.test.ts', 'src/__tests__/hole.unit.test.ts'],
+    ['loft/__tests__/showcase.unit.test.ts', 'src/brep/__tests__/loft.unit.test.ts'],
+    [
+      'plate-holes/__tests__/plate-holes-render.unit.test.ts',
+      'src/brep/__tests__/e1e-plate-holes.unit.test.ts',
+    ],
+  ];
+  for (const environment of [{}, core]) {
+    const groups = coverageGroups(['@forgeax/engine-modeling'], 8, { environment });
+    const excluded = new Set(groups.find((group) => group.shard).excludes);
+    for (const [example, operator] of examples) {
+      const file = `packages/modeling/examples/${example}`;
+      const retained = `packages/modeling/${operator}`;
+      assert.ok(existsSync(file) && existsSync(retained), file);
+      assert.ok(excluded.has(file) && groups.every((group) => !group.files.includes(file)), file);
+      assert.ok(
+        !excluded.has(retained) || groups.some((group) => group.files.includes(retained)),
+        retained,
       );
     }
   }
@@ -254,6 +480,14 @@ test('daily native journeys stay complete and uninstrumented on the existing pri
     (entry) => entry.name === 'DevKit native browser journeys (uninstrumented)',
   );
   assert.ok(step);
+  const helloIcd = workflow.jobs['primary-pnpm'].steps.find((entry) => entry.id === 'hello-m4-icd');
+  const hello = workflow.jobs['primary-pnpm'].steps.find(
+    (entry) => entry.name === 'Hello M4 interactive simulation smoke',
+  );
+  assert.ok(helloIcd.run.includes('$GITHUB_OUTPUT'));
+  assert.ok(!helloIcd.run.includes('$GITHUB_ENV'));
+  assert.match(hello.env.VK_DRIVER_FILES, /steps\.hello-m4-icd\.outputs\.path/);
+  assert.equal(hello.env.VK_ICD_FILENAMES, hello.env.VK_DRIVER_FILES);
   assert.ok(step.run.includes(files[0]));
   assert.ok(!step.run.includes(files[1]), 'the worker and live edit journeys own native startup');
   assert.ok(step.run.includes(liveJourney));
@@ -263,6 +497,21 @@ test('daily native journeys stay complete and uninstrumented on the existing pri
   assert.equal(step.env.FORGEAX_CI_CORE_VALIDATION, '0');
   const full = coverageGroups(['@forgeax/engine-devkit'], 8, { environment: {} });
   const daily = coverageGroups(['@forgeax/engine-devkit'], 8, { environment: core });
+  assert.equal(step.env.FORGEAX_BROWSER_HEADLESS, '0');
+  assert.match(step.run, /xvfb-run -a/);
+  const coverageStep = workflow.jobs['coverage-pnpm-shard'].steps.find(
+    (entry) => entry.name === 'Vitest coverage (v8) (bounded runtime children)',
+  );
+  assert.match(coverageStep.run, /inputs\.nightly_full_profile && 'xvfb-run -a'/);
+  const display = { GITHUB_ACTIONS: 'true', DISPLAY: ':93' };
+  const workerGroup = full.find((group) => group.files.includes(files[0]));
+  const mode = (group, environment) =>
+    coverageGroupEnvironment(group, {}, 1, environment).FORGEAX_BROWSER_HEADLESS;
+  assert.equal(mode(workerGroup, display), '0');
+  assert.equal(mode(workerGroup, { ...display, FORGEAX_BROWSER_HEADLESS: '1' }), '1');
+  assert.equal(mode(workerGroup, { GITHUB_ACTIONS: 'true' }), undefined);
+  assert.equal(mode(workerGroup, { DISPLAY: ':93' }), undefined);
+  assert.equal(mode({ files: [liveJourney] }, display), undefined);
   for (const file of files) {
     assert.equal(
       full.filter((group) => group.files.includes(file)).length,

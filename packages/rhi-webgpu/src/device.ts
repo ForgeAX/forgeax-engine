@@ -87,13 +87,12 @@ import {
   validateRayQueryBindGroupLayout,
   validateRayQueryBufferUsage,
 } from '@forgeax/engine-rhi';
-
-import { WebGpuBuffer } from './buffer';
-import { COMMAND_COUNTS } from './command-counts';
 import {
   UNVERIFIED_FLOAT_TEXTURE_CAPABILITIES,
   type VerifiedFloatTextureCapabilities,
-} from './internal/float-texture-capabilities';
+} from '@forgeax/engine-rhi/float-texture-capabilities';
+import { WebGpuBuffer } from './buffer';
+import { COMMAND_COUNTS } from './command-counts';
 import { probeR32FloatCapability } from './internal/r32float-capability';
 import {
   hasExternalTextureCapability,
@@ -385,18 +384,21 @@ function deriveCaps(
 /** Command-count fields of one recording lane (see ./command-counts). */
 interface RenderCommandLane {
   readonly draws: 'draws' | 'bundleDraws';
+  readonly drawVertices: 'drawVertices' | 'bundleDrawVertices';
   readonly pipelineSets: 'pipelineSets' | 'bundlePipelineSets';
   readonly bindGroupSets: 'bindGroupSets' | 'bundleBindGroupSets';
   readonly vertexBufferSets: 'vertexBufferSets' | 'bundleVertexBufferSets';
 }
 const PASS_LANE: RenderCommandLane = {
   draws: 'draws',
+  drawVertices: 'drawVertices',
   pipelineSets: 'pipelineSets',
   bindGroupSets: 'bindGroupSets',
   vertexBufferSets: 'vertexBufferSets',
 };
 const BUNDLE_LANE: RenderCommandLane = {
   draws: 'bundleDraws',
+  drawVertices: 'bundleDrawVertices',
   pipelineSets: 'bundlePipelineSets',
   bindGroupSets: 'bundleBindGroupSets',
   vertexBufferSets: 'bundleVertexBufferSets',
@@ -504,6 +506,7 @@ class WebGpuRenderCommands implements RhiRenderCommands {
     firstInstance?: number | undefined,
   ): void {
     COMMAND_COUNTS[this.lane.draws]++;
+    COMMAND_COUNTS[this.lane.drawVertices] += vertexCount * (instanceCount ?? 1);
     this.rawPass.draw(vertexCount, instanceCount, firstVertex, firstInstance);
   }
 
@@ -515,6 +518,7 @@ class WebGpuRenderCommands implements RhiRenderCommands {
     firstInstance?: number | undefined,
   ): void {
     COMMAND_COUNTS[this.lane.draws]++;
+    COMMAND_COUNTS[this.lane.drawVertices] += indexCount * (instanceCount ?? 1);
     this.rawPass.drawIndexed(indexCount, instanceCount, firstIndex, baseVertex, firstInstance);
   }
 
@@ -607,11 +611,10 @@ class WebGpuRenderPassEncoder extends WebGpuRenderCommands implements RhiRenderP
       return ok(undefined);
     } catch (cause) {
       return err(
-        new RhiErrorClass({
-          code: 'webgpu-runtime-error',
-          expected: 'compatible render bundles from this device in an open render pass',
-          hint: String(cause),
-        }),
+        RhiErrorClass.runtimeFailure(
+          'compatible render bundles from this device in an open render pass',
+          String(cause),
+        ),
       );
     } finally {
       // Keep only bounded recording storage and release every native handle.
@@ -627,23 +630,20 @@ class WebGpuRenderPassEncoder extends WebGpuRenderCommands implements RhiRenderP
     // Step 1 (research §2.1): [[occlusion_query_set]] != null.
     if (this.occlusionQuerySet === null) {
       return err(
-        new RhiErrorClass({
-          code: 'webgpu-runtime-error',
-          expected: 'GPURenderPassDescriptor.occlusionQuerySet must be set',
-          hint: 'pass occlusionQuerySet in RenderPassDescriptor before beginOcclusionQuery',
-        }),
+        RhiErrorClass.runtimeFailure(
+          'GPURenderPassDescriptor.occlusionQuerySet must be set',
+          'pass occlusionQuerySet in RenderPassDescriptor before beginOcclusionQuery',
+        ),
       );
     }
     // Step 4 (research §2.1): [[occlusion_query_active]] == false (no nesting).
     // K-2: nested begin maps to webgpu-runtime-error (NOT a new code).
     if (this.occlusionQueryActive) {
       return err(
-        new RhiErrorClass({
-          code: 'webgpu-runtime-error',
-          expected:
-            '[[occlusion_query_active]] == false; pair beginOcclusionQuery / endOcclusionQuery',
-          hint: 'call endOcclusionQuery() before beginOcclusionQuery() again; occlusion queries cannot nest (spec §render-passes)',
-        }),
+        RhiErrorClass.runtimeFailure(
+          '[[occlusion_query_active]] == false; pair beginOcclusionQuery / endOcclusionQuery',
+          'call endOcclusionQuery() before beginOcclusionQuery() again; occlusion queries cannot nest (spec §render-passes)',
+        ),
       );
     }
     // Step 2 (research §2.1): queryIndex < querySet.count.
@@ -654,22 +654,20 @@ class WebGpuRenderPassEncoder extends WebGpuRenderCommands implements RhiRenderP
         : Number.MAX_SAFE_INTEGER;
     if (queryIndex < 0 || queryIndex >= qsCount) {
       return err(
-        new RhiErrorClass({
-          code: 'webgpu-runtime-error',
-          expected: 'queryIndex < querySet.count',
-          hint: `got queryIndex=${queryIndex}; querySet.count=${qsCount}`,
-        }),
+        RhiErrorClass.runtimeFailure(
+          'queryIndex < querySet.count',
+          `got queryIndex=${queryIndex}; querySet.count=${qsCount}`,
+        ),
       );
     }
     // Step 3 (research §2.1): queryIndex not yet written in this pass.
     // Cross-pass reuse on the same querySet is legal (dawn `Rewrite` mode).
     if (this.occlusionQueryWritten?.has(queryIndex) === true) {
       return err(
-        new RhiErrorClass({
-          code: 'webgpu-runtime-error',
-          expected: 'queryIndex must not have been written in this pass',
-          hint: `queryIndex=${queryIndex} was already written; cross-pass reuse on the same querySet is legal but in-pass reuse is not (spec §queries)`,
-        }),
+        RhiErrorClass.runtimeFailure(
+          'queryIndex must not have been written in this pass',
+          `queryIndex=${queryIndex} was already written; cross-pass reuse on the same querySet is legal but in-pass reuse is not (spec §queries)`,
+        ),
       );
     }
     try {
@@ -681,11 +679,10 @@ class WebGpuRenderPassEncoder extends WebGpuRenderCommands implements RhiRenderP
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       return err(
-        new RhiErrorClass({
-          code: 'webgpu-runtime-error',
-          expected: 'underlying GPURenderPassEncoder.beginOcclusionQuery to succeed',
-          hint: `beginOcclusionQuery raised: ${message}`,
-        }),
+        RhiErrorClass.runtimeFailure(
+          'underlying GPURenderPassEncoder.beginOcclusionQuery to succeed',
+          `beginOcclusionQuery raised: ${message}`,
+        ),
       );
     }
   }
@@ -704,11 +701,10 @@ class WebGpuRenderPassEncoder extends WebGpuRenderCommands implements RhiRenderP
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       return err(
-        new RhiErrorClass({
-          code: 'webgpu-runtime-error',
-          expected: 'underlying GPURenderPassEncoder.endOcclusionQuery to succeed',
-          hint: `endOcclusionQuery raised: ${message}`,
-        }),
+        RhiErrorClass.runtimeFailure(
+          'underlying GPURenderPassEncoder.endOcclusionQuery to succeed',
+          `endOcclusionQuery raised: ${message}`,
+        ),
       );
     }
   }
@@ -738,11 +734,7 @@ class WebGpuRenderBundleEncoder extends WebGpuRenderCommands implements RhiRende
       return ok(bundle as unknown as RenderBundle);
     } catch (cause) {
       return err(
-        new RhiErrorClass({
-          code: 'webgpu-runtime-error',
-          expected: 'a valid render bundle command sequence',
-          hint: String(cause),
-        }),
+        RhiErrorClass.runtimeFailure('a valid render bundle command sequence', String(cause)),
       );
     }
   }
@@ -1064,22 +1056,20 @@ class WebGpuCommandEncoder extends RecordingDependencies implements RhiCommandEn
     // K-2: alignment violation maps to webgpu-runtime-error.
     if (destinationOffset % QUERY_RESOLVE_ALIGNMENT !== 0) {
       return err(
-        new RhiErrorClass({
-          code: 'webgpu-runtime-error',
-          expected: 'destinationOffset % 256 == 0 (spec normative)',
-          hint: `got destinationOffset=${destinationOffset}; align to a multiple of 256 bytes (kQueryResolveAlignment)`,
-        }),
+        RhiErrorClass.runtimeFailure(
+          'destinationOffset % 256 == 0 (spec normative)',
+          `got destinationOffset=${destinationOffset}; align to a multiple of 256 bytes (kQueryResolveAlignment)`,
+        ),
       );
     }
     // Step 3 (research §2.3): destination.usage contains QUERY_RESOLVE.
     const usage = WebGpuBuffer.usage(destination);
     if (usage !== undefined && (usage & BUFFER_USAGE_QUERY_RESOLVE) === 0) {
       return err(
-        new RhiErrorClass({
-          code: 'webgpu-runtime-error',
-          expected: 'destination.usage must contain QUERY_RESOLVE',
-          hint: `got destination.usage=0x${usage.toString(16)}; create the buffer with GPUBufferUsage.QUERY_RESOLVE (0x200)`,
-        }),
+        RhiErrorClass.runtimeFailure(
+          'destination.usage must contain QUERY_RESOLVE',
+          `got destination.usage=0x${usage.toString(16)}; create the buffer with GPUBufferUsage.QUERY_RESOLVE (0x200)`,
+        ),
       );
     }
     // Steps 4 + 5 (research §2.3): firstQuery + queryCount <= querySet.count
@@ -1091,11 +1081,10 @@ class WebGpuCommandEncoder extends RecordingDependencies implements RhiCommandEn
         : Number.MAX_SAFE_INTEGER;
     if (firstQuery < 0 || firstQuery + queryCount > qsCount) {
       return err(
-        new RhiErrorClass({
-          code: 'webgpu-runtime-error',
-          expected: 'firstQuery + queryCount <= querySet.count',
-          hint: `got firstQuery=${firstQuery}, queryCount=${queryCount}; querySet.count=${qsCount}`,
-        }),
+        RhiErrorClass.runtimeFailure(
+          'firstQuery + queryCount <= querySet.count',
+          `got firstQuery=${firstQuery}, queryCount=${queryCount}; querySet.count=${qsCount}`,
+        ),
       );
     }
     // Step 7 (research §2.3): destinationOffset + 8 * queryCount <= dst.size.
@@ -1104,11 +1093,10 @@ class WebGpuCommandEncoder extends RecordingDependencies implements RhiCommandEn
       const requiredBytes = destinationOffset + 8 * queryCount;
       if (requiredBytes > size) {
         return err(
-          new RhiErrorClass({
-            code: 'webgpu-runtime-error',
-            expected: 'destinationOffset + 8 * queryCount <= destination.size',
-            hint: `got destinationOffset=${destinationOffset}, queryCount=${queryCount} (8 * queryCount = ${8 * queryCount}); destination.size=${size}`,
-          }),
+          RhiErrorClass.runtimeFailure(
+            'destinationOffset + 8 * queryCount <= destination.size',
+            `got destinationOffset=${destinationOffset}, queryCount=${queryCount} (8 * queryCount = ${8 * queryCount}); destination.size=${size}`,
+          ),
         );
       }
     }
@@ -1321,11 +1309,10 @@ function makeQueue(rawQueue: GPUQueue): RhiQueue {
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
         return err(
-          new RhiErrorClass({
-            code: 'webgpu-runtime-error',
-            expected: 'underlying GPUQueue.writeTexture to succeed',
-            hint: `writeTexture raised: ${message}`,
-          }),
+          RhiErrorClass.runtimeFailure(
+            'underlying GPUQueue.writeTexture to succeed',
+            `writeTexture raised: ${message}`,
+          ),
         );
       }
     },
@@ -1354,11 +1341,10 @@ function makeQueue(rawQueue: GPUQueue): RhiQueue {
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
         return err(
-          new RhiErrorClass({
-            code: 'webgpu-runtime-error',
-            expected: 'underlying GPUQueue.copyExternalImageToTexture to succeed',
-            hint: `copyExternalImageToTexture raised: ${message}`,
-          }),
+          RhiErrorClass.runtimeFailure(
+            'underlying GPUQueue.copyExternalImageToTexture to succeed',
+            `copyExternalImageToTexture raised: ${message}`,
+          ),
         );
       }
     },
@@ -1436,11 +1422,10 @@ export function makeRhiDevice(
       const existing = TEXTURE_META_MAP.get(handle);
       if (existing !== undefined && !existing.destroyed) {
         return err(
-          new RhiErrorClass({
-            code: 'rhi-descriptor-invalid',
-            expected: 'a texture not already registered with this RHI device',
-            hint: 'reuse the Texture handle from the earlier import, or destroyTexture it first',
-          }),
+          RhiErrorClass.invalidDescriptor(
+            'a texture not already registered with this RHI device',
+            'reuse the Texture handle from the earlier import, or destroyTexture it first',
+          ),
         );
       }
       const validated = await validateImportedTexture(rawDevice, texture);
@@ -1527,11 +1512,10 @@ export function makeRhiDevice(
       const meta = TEXTURE_META_MAP.get(tex);
       if (meta?.destroyed) {
         return err(
-          new RhiErrorClass({
-            code: 'destroy-after-destroy',
-            expected: 'GPU texture handle has not been destroyed yet',
-            hint: 'object already destroyed; track lifecycle in caller or check isDestroyed before re-destroy',
-          }),
+          RhiErrorClass.alreadyDestroyed(
+            'GPU texture handle has not been destroyed yet',
+            'object already destroyed; track lifecycle in caller or check isDestroyed before re-destroy',
+          ),
         );
       }
       const rawTex = tex as unknown as { destroy?: () => void };
@@ -1542,11 +1526,10 @@ export function makeRhiDevice(
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
         return err(
-          new RhiErrorClass({
-            code: 'webgpu-runtime-error',
-            expected: 'underlying GPUTexture.destroy() to succeed',
-            hint: `destroy raised: ${message}`,
-          }),
+          RhiErrorClass.runtimeFailure(
+            'underlying GPUTexture.destroy() to succeed',
+            `destroy raised: ${message}`,
+          ),
         );
       }
       if (meta !== undefined) meta.destroyed = true;
@@ -1565,22 +1548,19 @@ export function makeRhiDevice(
         const fmt = desc.format as GPUTextureFormat | undefined;
         if (fmt !== undefined && fmt !== meta.format && !meta.viewFormats.includes(fmt)) {
           return err(
-            new RhiErrorClass({
-              code: 'webgpu-runtime-error',
-              expected:
-                'createTextureView format must be the source texture format or one of source.viewFormats',
-              hint: `got format='${fmt}'; source.format='${meta.format}'; source.viewFormats=[${meta.viewFormats.join(', ')}]`,
-            }),
+            RhiErrorClass.runtimeFailure(
+              'createTextureView format must be the source texture format or one of source.viewFormats',
+              `got format='${fmt}'; source.format='${meta.format}'; source.viewFormats=[${meta.viewFormats.join(', ')}]`,
+            ),
           );
         }
         const reqUsage = desc.usage as GPUTextureUsageFlags | undefined;
         if (reqUsage !== undefined && reqUsage !== 0 && (reqUsage & ~meta.usage) !== 0) {
           return err(
-            new RhiErrorClass({
-              code: 'webgpu-runtime-error',
-              expected: 'createTextureView usage must be a subset of source.usage',
-              hint: `got usage=0x${reqUsage.toString(16)}; source.usage=0x${meta.usage.toString(16)}`,
-            }),
+            RhiErrorClass.runtimeFailure(
+              'createTextureView usage must be a subset of source.usage',
+              `got usage=0x${reqUsage.toString(16)}; source.usage=0x${meta.usage.toString(16)}`,
+            ),
           );
         }
       }
@@ -1593,11 +1573,10 @@ export function makeRhiDevice(
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
         return err(
-          new RhiErrorClass({
-            code: 'webgpu-runtime-error',
-            expected: 'underlying GPUTexture.createView to succeed',
-            hint: `createView raised: ${message}`,
-          }),
+          RhiErrorClass.runtimeFailure(
+            'underlying GPUTexture.createView to succeed',
+            `createView raised: ${message}`,
+          ),
         );
       }
     },
@@ -1678,11 +1657,10 @@ export function makeRhiDevice(
             }
             if (!accelerationStructures.isBuiltTlas(resource.value)) {
               return err(
-                new RhiErrorClass({
-                  code: 'rhi-descriptor-invalid',
-                  expected: 'a live TLAS built by encoder.buildAccelerationStructures',
-                  hint: `bind group entry ${entry.binding} binds a TLAS that is destroyed or was never built`,
-                }),
+                RhiErrorClass.invalidDescriptor(
+                  'a live TLAS built by encoder.buildAccelerationStructures',
+                  `bind group entry ${entry.binding} binds a TLAS that is destroyed or was never built`,
+                ),
               );
             }
             mirrored.entries.push({
@@ -1713,11 +1691,10 @@ export function makeRhiDevice(
         return err(
           cause instanceof RhiErrorClass
             ? cause
-            : new RhiErrorClass({
-                code: 'webgpu-runtime-error',
-                expected: 'underlying GPUDevice.createPipelineLayout to succeed',
-                hint: cause instanceof Error ? cause.message : String(cause),
-              }),
+            : RhiErrorClass.runtimeFailure(
+                'underlying GPUDevice.createPipelineLayout to succeed',
+                cause instanceof Error ? cause.message : String(cause),
+              ),
         );
       }
     },
@@ -1740,11 +1717,10 @@ export function makeRhiDevice(
           );
         }
         return err(
-          new RhiErrorClass({
-            code: 'webgpu-runtime-error',
-            expected: 'underlying GPUDevice.createRenderPipeline to succeed',
-            hint: `createRenderPipeline raised: ${message}`,
-          }),
+          RhiErrorClass.runtimeFailure(
+            'underlying GPUDevice.createRenderPipeline to succeed',
+            `createRenderPipeline raised: ${message}`,
+          ),
         );
       }
     },
@@ -1795,11 +1771,10 @@ export function makeRhiDevice(
           ): Result<ComputePipeline, RhiError> | Promise<Result<ComputePipeline, RhiError>> {
             if (caps.compute === false)
               return err(
-                new RhiErrorClass({
-                  code: 'feature-not-enabled',
-                  expected: 'caps.compute === true',
-                  hint: 'check compute capability before preparing a compute pipeline',
-                }),
+                RhiErrorClass.featureNotEnabled(
+                  'caps.compute === true',
+                  'check compute capability before preparing a compute pipeline',
+                ),
               );
             const failed = (cause: unknown): Result<ComputePipeline, RhiError> => {
               const reason =
@@ -1840,11 +1815,10 @@ export function makeRhiDevice(
       // exists for potential future backends that lack compute.
       if (caps.compute === false) {
         return err(
-          new RhiErrorClass({
-            code: 'feature-not-enabled',
-            expected: 'caps.compute === true',
-            hint: 'check device.caps.compute before calling createComputePipeline',
-          }),
+          RhiErrorClass.featureNotEnabled(
+            'caps.compute === true',
+            'check device.caps.compute before calling createComputePipeline',
+          ),
         );
       }
       try {
@@ -1867,11 +1841,10 @@ export function makeRhiDevice(
           );
         }
         return err(
-          new RhiErrorClass({
-            code: 'webgpu-runtime-error',
-            expected: 'underlying GPUDevice.createComputePipeline to succeed',
-            hint: `createComputePipeline raised: ${message}`,
-          }),
+          RhiErrorClass.runtimeFailure(
+            'underlying GPUDevice.createComputePipeline to succeed',
+            `createComputePipeline raised: ${message}`,
+          ),
         );
       }
     },
@@ -1890,11 +1863,10 @@ export function makeRhiDevice(
       // Hard constraint: timestamp requires caps.timestampQuery.
       if (desc.type === 'timestamp' && caps.timestampQuery !== true) {
         return err(
-          new RhiErrorClass({
-            code: 'feature-not-enabled',
-            expected: 'caps.timestampQuery === true (timestamp-query feature)',
-            hint: 'request the timestamp-query feature at requestDevice and check device.caps.timestampQuery before creating timestamp QuerySets',
-          }),
+          RhiErrorClass.featureNotEnabled(
+            'caps.timestampQuery === true (timestamp-query feature)',
+            'request the timestamp-query feature at requestDevice and check device.caps.timestampQuery before creating timestamp QuerySets',
+          ),
         );
       }
       try {
@@ -1910,11 +1882,10 @@ export function makeRhiDevice(
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
         return err(
-          new RhiErrorClass({
-            code: 'webgpu-runtime-error',
-            expected: 'underlying GPUDevice.createQuerySet to succeed',
-            hint: `createQuerySet raised: ${message}`,
-          }),
+          RhiErrorClass.runtimeFailure(
+            'underlying GPUDevice.createQuerySet to succeed',
+            `createQuerySet raised: ${message}`,
+          ),
         );
       }
     },
@@ -1922,11 +1893,10 @@ export function makeRhiDevice(
       const marker = QUERY_SET_DESTROYED_MAP.get(querySet);
       if (marker?.destroyed) {
         return err(
-          new RhiErrorClass({
-            code: 'destroy-after-destroy',
-            expected: 'GPU query-set handle has not been destroyed yet',
-            hint: 'object already destroyed; release each timestamp QuerySet exactly once',
-          }),
+          RhiErrorClass.alreadyDestroyed(
+            'GPU query-set handle has not been destroyed yet',
+            'object already destroyed; release each timestamp QuerySet exactly once',
+          ),
         );
       }
       const rawQuery = QUERY_SET_RAW_MAP.get(querySet) as
@@ -1937,11 +1907,10 @@ export function makeRhiDevice(
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
         return err(
-          new RhiErrorClass({
-            code: 'webgpu-runtime-error',
-            expected: 'underlying GPUQuerySet.destroy() to succeed',
-            hint: `destroy raised: ${message}`,
-          }),
+          RhiErrorClass.runtimeFailure(
+            'underlying GPUQuerySet.destroy() to succeed',
+            `destroy raised: ${message}`,
+          ),
         );
       }
       if (marker !== undefined) marker.destroyed = true;
@@ -1954,13 +1923,7 @@ export function makeRhiDevice(
         const raw = rawDevice.createRenderBundleEncoder(desc as GPURenderBundleEncoderDescriptor);
         return ok(new WebGpuRenderBundleEncoder(raw));
       } catch (cause) {
-        return err(
-          new RhiErrorClass({
-            code: 'webgpu-runtime-error',
-            expected: 'a valid render bundle descriptor',
-            hint: String(cause),
-          }),
-        );
+        return err(RhiErrorClass.runtimeFailure('a valid render bundle descriptor', String(cause)));
       }
     },
     createCommandEncoder(
@@ -2048,11 +2011,10 @@ export function makeCanvasContext(rawContext: GpuCanvasContextLike): RhiCanvasCo
       const fmt = desc.format as GPUTextureFormat | undefined;
       if (typeof fmt === 'string' && !SUPPORTED_CONTEXT_FORMATS.has(fmt)) {
         return err(
-          new RhiErrorClass({
-            code: 'webgpu-runtime-error',
-            expected: 'one of bgra8unorm/rgba8unorm/rgba16float',
-            hint: `got format='${fmt}'; canvas configuration cannot use srgb formats — use the non-srgb form (e.g. 'bgra8unorm') and put the srgb format in viewFormats, then createView with the srgb format`,
-          }),
+          RhiErrorClass.runtimeFailure(
+            'one of bgra8unorm/rgba8unorm/rgba16float',
+            `got format='${fmt}'; canvas configuration cannot use srgb formats — use the non-srgb form (e.g. 'bgra8unorm') and put the srgb format in viewFormats, then createView with the srgb format`,
+          ),
         );
       }
       try {
@@ -2074,12 +2036,10 @@ export function makeCanvasContext(rawContext: GpuCanvasContextLike): RhiCanvasCo
           const rawDev = RAW_DEVICE_MAP.get(forgeaxDevice);
           if (rawDev === undefined) {
             return err(
-              new RhiErrorClass({
-                code: 'rhi-not-available',
-                expected:
-                  'CanvasConfiguration.device must be a RhiDevice produced by rhi.requestAdapter().requestDevice() (or the deprecated rhi.requestDevice factory)',
-                hint: 'pass the device returned by the forgeax rhi.requestAdapter() / rhi.requestDevice() entries; passing a foreign RhiDevice or a raw GPUDevice is rejected because the canvas-context spec requires the same raw GPUDevice that the forgeax shim wraps',
-              }),
+              RhiErrorClass.unavailable(
+                'CanvasConfiguration.device must be a RhiDevice produced by rhi.requestAdapter().requestDevice() (or the deprecated rhi.requestDevice factory)',
+                'pass the device returned by the forgeax rhi.requestAdapter() / rhi.requestDevice() entries; passing a foreign RhiDevice or a raw GPUDevice is rejected because the canvas-context spec requires the same raw GPUDevice that the forgeax shim wraps',
+              ),
             );
           }
           mirrored.device = rawDev;
@@ -2093,19 +2053,17 @@ export function makeCanvasContext(rawContext: GpuCanvasContextLike): RhiCanvasCo
         // failure (charter proposition 4 explicit failure).
         if (e instanceof Error && (e.name === 'InvalidStateError' || /lost|destroyed/i.test(msg))) {
           return err(
-            new RhiErrorClass({
-              code: 'rhi-not-available',
-              expected: 'CanvasConfiguration.device must be valid (not lost / destroyed)',
-              hint: `configure raised: ${msg}`,
-            }),
+            RhiErrorClass.unavailable(
+              'CanvasConfiguration.device must be valid (not lost / destroyed)',
+              `configure raised: ${msg}`,
+            ),
           );
         }
         return err(
-          new RhiErrorClass({
-            code: 'webgpu-runtime-error',
-            expected: 'underlying GPUCanvasContext.configure to succeed',
-            hint: `configure raised: ${msg}`,
-          }),
+          RhiErrorClass.runtimeFailure(
+            'underlying GPUCanvasContext.configure to succeed',
+            `configure raised: ${msg}`,
+          ),
         );
       }
     },
@@ -2137,11 +2095,10 @@ export function makeCanvasContext(rawContext: GpuCanvasContextLike): RhiCanvasCo
         // Spec InvalidStateError on unconfigured context maps to
         // 'webgpu-runtime-error' (charter proposition 4).
         return err(
-          new RhiErrorClass({
-            code: 'webgpu-runtime-error',
-            expected: 'GPUCanvasContext.getCurrentTexture to succeed (context configured)',
-            hint: `getCurrentTexture raised: ${msg}`,
-          }),
+          RhiErrorClass.runtimeFailure(
+            'GPUCanvasContext.getCurrentTexture to succeed (context configured)',
+            `getCurrentTexture raised: ${msg}`,
+          ),
         );
       }
     },

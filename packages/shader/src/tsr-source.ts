@@ -36,6 +36,8 @@ import rejectFused from './tsr-reject-fused.wgsl?raw';
 import resolve from './tsr-resolve.wgsl?raw';
 import resolveCommon from './tsr-resolve-common.wgsl?raw';
 import resolveFragment from './tsr-resolve-fragment.wgsl?raw';
+import resurrectClamp from './tsr-resurrect-clamp.wgsl?raw';
+import resurrectClampFragment from './tsr-resurrect-clamp-fragment.wgsl?raw';
 import resurrectCommon from './tsr-resurrect-common.wgsl?raw';
 import resurrectGuide from './tsr-resurrect-guide.wgsl?raw';
 import resurrectGuideFragment from './tsr-resurrect-guide-fragment.wgsl?raw';
@@ -144,7 +146,11 @@ export const TSR_REJECT_FUSED_WGSL = rejectionSource(rejectFused);
 export const TSR_CLAMP_FRAGMENT_WGSL = rejectionSource(fullscreen + clampFragment);
 export const TSR_MEASURE_FRAGMENT_WGSL = rejectionSource(fullscreen + measureFragment);
 export const TSR_REJECT_FRAGMENT_WGSL = rejectionSource(fullscreen + rejectFragment);
-// The resurrected guide is clamped by the unchanged clamp stage and measured without flicker error.
+// The resurrected guide is clamped with clampEnergy tile-ballot early-out and measured without flicker error.
+export const TSR_RESURRECT_CLAMP_WGSL = rejectionSource(resurrectClamp);
+export const TSR_RESURRECT_CLAMP_FRAGMENT_WGSL = rejectionSource(
+  fullscreen + resurrectClampFragment,
+);
 export const TSR_RESURRECT_MEASURE_WGSL = rejectionSource(resurrectMeasure);
 export const TSR_RESURRECT_MEASURE_FRAGMENT_WGSL = rejectionSource(
   fullscreen + resurrectMeasureFragment,

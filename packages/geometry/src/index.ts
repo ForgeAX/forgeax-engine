@@ -15,10 +15,7 @@ export type { VertexAttributePackDetail } from '@forgeax/engine-types';
 export { MeshBinAssetError } from './assets/mesh-bin-error';
 export { decodeMeshBinary, normalizeMeshPayload } from './assets/mesh-binary';
 export { meshAssetContribution, meshAssetDecoder, meshAssetKind } from './assets/mesh-decoder';
-export {
-  createPrimitiveMesh,
-  type PrimitiveMeshKind,
-} from './assets/primitive-mesh';
+export * from './assets/primitive-mesh';
 export { type UnpackedMeshBin, unpackMeshBin } from './assets/unpack-mesh-bin';
 export {
   createBoxGeometry,
@@ -26,20 +23,13 @@ export {
   PROCEDURAL_FLOATS_PER_VERTEX,
 } from './box';
 export { createCapsuleGeometry } from './capsule';
+export { bakeClothSurface, clothAssetContribution, clothNodeFrame } from './cloth';
 export { createConeGeometry } from './cone';
 export type { PolygonShape } from './contour';
 export { createCylinderGeometry } from './cylinder';
 export { createDecalGeometry, type DecalGeometryOptions } from './decal';
-export {
-  compute2dBounds,
-  create2dGeometry,
-  create2dRingGeometry,
-  type Shape2d,
-  type Shape2dBounds,
-  type Shape2dMeshOptions,
-  type Shape2dPose,
-  type Vec2,
-} from './dim2';
+export { deformationMeshSignature } from './deformation-mesh-signature';
+export * from './dim2';
 export type {
   DistanceFieldError,
   DistanceFieldPolicy,
@@ -77,12 +67,7 @@ export {
   type StagingMeshBuilderOptions,
   type StagingMeshBuildOptions,
 } from './mesh-builder';
-export {
-  admitsMeshCardLayout,
-  decodeMeshCardLayout,
-  encodeMeshCardLayout,
-  validateMeshCardLayout,
-} from './mesh-card-artifact';
+export * from './mesh-card-artifact';
 export {
   buildMeshCardLayout,
   type MeshCardLayout,
@@ -90,22 +75,10 @@ export {
   meshCardSidednessDigest,
 } from './mesh-card-layout';
 export { buildMeshCollision, validateMeshCollisionAttachment } from './mesh-collision';
-export {
-  type MeshBinEncodeError,
-  packMeshBin,
-  prepareMeshData,
-} from './mesh-data.js';
+export * from './mesh-data.js';
 export * from './mesh-distance-field-product';
-export {
-  describeMeshDraw,
-  isStandaloneStaticMesh,
-  type MeshDrawDescription,
-} from './mesh-draw-description';
-export {
-  applyMeshMaterialSlotTopology,
-  meshMaterialSlotsFromTopology,
-  meshMaterialSlotsToTopology,
-} from './mesh-material-slots';
+export * from './mesh-draw-description';
+export * from './mesh-material-slots';
 export type { ReadonlyMeshAttributeWindow } from './mesh-storage';
 export {
   copyMeshAttribute,
@@ -121,28 +94,14 @@ export {
 } from './mesh-storage';
 export { packMeshTangentFrame32 } from './pack-tangent-frame32';
 export { createPlaneGeometry } from './plane';
-export {
-  createDodecahedronGeometry,
-  createIcosahedronGeometry,
-  createOctahedronGeometry,
-  createTetrahedronGeometry,
-  type PolyhedronOptions,
-} from './polyhedron';
-export {
-  createRevolutionGeometry,
-  createSweepGeometry,
-  type Vec2Point,
-  type Vec3Point,
-} from './procedural';
+export * from './polyhedron';
+export * from './procedural';
 export { createProfileSweepGeometry, type ProfileSweepOptions } from './profile-sweep';
+export { bakeSoftBody, softBodyAssetContribution } from './soft-body';
 export { createSphereGeometry } from './sphere';
 export { computeTangentVec4, writeNormalPlaneTangent } from './tangent';
 export { decodeTangentFrame32, encodeTangentFrame32 } from './tangent-frame32';
-export {
-  createTeapotGeometry,
-  type TeapotMeshAsset,
-  type TeapotProvenance,
-} from './teapot';
+export * from './teapot';
 export { createTerrainGrids } from './terrain-grid.js';
 export { createTorusGeometry } from './torus';
 export {
@@ -174,8 +133,4 @@ export {
   visitVertexUvAliases,
 } from './vertex-attribute-layout';
 export { type WithVertexColorsOptions, withVertexColor, withVertexColors } from './vertex-color';
-export {
-  buildVisibilityDistanceField,
-  type VisibilityDistanceFieldOptions,
-  visibilityDistanceFieldSourceDigest,
-} from './visibility-distance-field';
+export * from './visibility-distance-field';

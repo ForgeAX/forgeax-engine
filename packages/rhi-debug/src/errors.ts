@@ -2,6 +2,8 @@
 
 /// <reference types="@webgpu/types" />
 
+import { err } from '@forgeax/engine-types';
+
 /** The only error vocabulary crossing the RHI-debug core boundary. */
 export type RhiDebugErrorCode = keyof RhiDebugDetailByCode;
 
@@ -109,6 +111,17 @@ export function createRhiDebugError<C extends RhiDebugErrorCode>(
     hint: recoveryHint(code),
     detail,
   };
+}
+
+export function debugFailure<C extends RhiDebugErrorCode>(
+  code: C,
+  detail: RhiDebugDetailByCode[C],
+) {
+  return err(createRhiDebugError(code, detail));
+}
+
+export function invalidTape(cause: string) {
+  return debugFailure('tape-invalid', { stage: 'validate', cause });
 }
 
 function expectedFor(code: RhiDebugErrorCode): string {

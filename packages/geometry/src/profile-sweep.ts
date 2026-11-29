@@ -41,7 +41,9 @@ export function createProfileSweepGeometry(
     path.some((p) => p.length !== 3 || p.some((v) => !Number.isFinite(v)))
   )
     return err(geometryError('path', 'needs 2..4096 finite 3D points'));
-  if (prepared.value.flat().length * path.length > 262144)
+  const section = prepared.value;
+  const contourPoints = section.flat();
+  if (contourPoints.length * path.length > 262144)
     return err(geometryError('mesh', 'at most 262144 ring vertices'));
   const closed = options.closed ?? false;
   if (
@@ -113,7 +115,6 @@ export function createProfileSweepGeometry(
       );
     axes[axes.length - 1] = first;
   }
-  const section = prepared.value;
   return polygonMesh(
     path.map((p, i) => {
       const x = axes[i] as Vec3Point,
@@ -121,15 +122,13 @@ export function createProfileSweepGeometry(
       return {
         section,
         v: (lengths[i] as number) / (lengths.at(-1) as number),
-        points: section
-          .flat()
-          .map(
-            (q): Vec3Point => [
-              p[0] + x[0] * q.x + y[0] * q.y,
-              p[1] + x[1] * q.x + y[1] * q.y,
-              p[2] + x[2] * q.x + y[2] * q.y,
-            ],
-          ),
+        points: contourPoints.map(
+          (q): Vec3Point => [
+            p[0] + x[0] * q.x + y[0] * q.y,
+            p[1] + x[1] * q.x + y[1] * q.y,
+            p[2] + x[2] * q.x + y[2] * q.y,
+          ],
+        ),
       };
     }),
     !closed && (options.capped ?? true),

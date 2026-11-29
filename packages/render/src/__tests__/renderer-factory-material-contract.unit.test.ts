@@ -1391,7 +1391,7 @@ describe('material shader color-domain contract', () => {
       "isHdr &&\n    passKind === 'forward' &&\n    (materialShaderId === 'forgeax::sprite' || materialShaderId === 'forgeax::sprite-lit')",
     );
     expect(source).toContain("? 'fs_main_hdr'");
-    expect(source).toContain('colorFormat: isHdr ? HDR_COLOR_ATTACHMENT_FORMAT : ldrColorFormat');
+    expect(source).toContain('?? (isHdr ? HDR_COLOR_ATTACHMENT_FORMAT : ldrColorFormat)');
     expect(source).toContain("entryPoint = 'fs_main_hdr'");
   });
 

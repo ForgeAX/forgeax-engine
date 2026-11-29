@@ -2,6 +2,7 @@ import {
   type AnimatedBoundsMesh,
   cubicValueEnvelope,
   deriveConservativeAnimatedBounds,
+  morphPositionExtent,
 } from '@forgeax/engine-animation/animated-bounds';
 import { skinWeightDenominator } from '@forgeax/engine-geometry';
 import { groupMeshPrimitives } from './mesh-primitives';
@@ -67,11 +68,10 @@ export function deriveGltfAnimatedBounds(doc: GltfDoc): GltfDoc {
                   )
                 : channel.sampler.output)
                 maxMorphWeight = Math.max(maxMorphWeight, Math.abs(weight));
-        const morphExtent = Float32Array.from(mesh.positions, (_, component) =>
-          (mesh.morphTargets ?? []).reduce(
-            (sum, target) => sum + Math.abs(target.position?.[component] ?? 0) * maxMorphWeight,
-            0,
-          ),
+        const morphExtent = morphPositionExtent(
+          mesh.positions.length,
+          mesh.morphTargets,
+          maxMorphWeight,
         );
         meshes.push({
           node: index,

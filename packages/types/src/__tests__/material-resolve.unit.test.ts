@@ -39,6 +39,27 @@ describe('Material effective root contract', () => {
     }
   });
 
+  it('looks up only the inheritance chain in a mixed asset source', () => {
+    const visited: string[] = [];
+    const child: MaterialAsset = { kind: 'material', parent: rootGuid };
+    const result = resolveMaterialAsset('child', (id) => {
+      visited.push(id);
+      return id === 'child' ? child : root;
+    });
+    expect(result).toEqual(resolveMaterialAsset('child', { child, [rootId]: root }));
+    expect(visited).toEqual(['child', rootId]);
+    expect(resolveMaterialAsset('child', () => ({ kind: 'scene', entities: {} }))).toMatchObject({
+      ok: false,
+      error: { code: 'material-parent-not-found' },
+    });
+  });
+
+  it('reports the same missing material for a name inherited from Object', () => {
+    const missing = resolveMaterialAsset('constructor', () => undefined);
+    expect(missing).toMatchObject({ ok: false, error: { code: 'material-parent-not-found' } });
+    expect(resolveMaterialAsset('constructor', {})).toEqual(missing);
+  });
+
   it('rejects a child value that attempts to add a new root parameter', () => {
     const result = resolveMaterialAsset('child', {
       [rootId]: root,

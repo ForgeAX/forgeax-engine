@@ -1,10 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { buildVisibilityDistanceField } from '@forgeax/engine-geometry';
 import { SDF_SURFACE_INTERSECTION_WGSL as publishedPrimitive } from '@forgeax/engine-shader';
+import { SDF_INSTANCE_WORD_GUARDS_WGSL } from '../../../../shader/src/sdf-instance-word-guards-wgsl';
 import { SDF_SURFACE_CANDIDATES_WGSL } from '../../../../shader/src/sdf-surface-candidates-wgsl';
 import { SDF_SURFACE_INTERSECTION_WGSL } from '../../../../shader/src/sdf-surface-intersection-wgsl';
 import { SDF_SURFACE_TRACE_WGSL } from '../../../../shader/src/sdf-surface-trace-wgsl';
-import { SDF_INSTANCE_WGSL } from '../../raytracing/sdf-instance-wgsl';
 import { packSdfScene, SDF_INSTANCE_STRIDE } from '../../raytracing/sdf-query';
 import { SDF_SCENE_SURFACE_TRACE_WGSL } from '../../raytracing/sdf-surface-trace';
 import {
@@ -64,11 +64,12 @@ export function requireEndpointPhysicalAdapter(
 
 export function endpointCases(): readonly EndpointCase[] {
   const base = { origin, end: 1, probeRow: 0, probePrimitive: 0 };
-  return [
+  const surface = edge(1);
+  const cases: EndpointCase[] = [
     {
       ...base,
       name: 'edge-at-closed-end',
-      meshes: [[edge(1)]],
+      meshes: [[surface]],
       row: 'primitive',
       scene: 'primitive',
       nearest: 1,
@@ -77,7 +78,7 @@ export function endpointCases(): readonly EndpointCase[] {
       ...base,
       name: 'clear-before-end',
       end: 0.5,
-      meshes: [[edge(1)]],
+      meshes: [[surface]],
       row: 'clear',
       scene: 'clear',
       nearest: null,
@@ -86,7 +87,7 @@ export function endpointCases(): readonly EndpointCase[] {
       ...base,
       name: 'interior-at-closed-end',
       origin: [0.25, 0.75, 0],
-      meshes: [[edge(1)]],
+      meshes: [[surface]],
       row: 'hit',
       scene: 'hit',
       nearest: 1,
@@ -95,7 +96,7 @@ export function endpointCases(): readonly EndpointCase[] {
       ...base,
       name: 'real-triangle-miss',
       origin: [0.75, 0.25, 0],
-      meshes: [[edge(1)]],
+      meshes: [[surface]],
       row: 'clear',
       scene: 'clear',
       nearest: null,
@@ -104,7 +105,7 @@ export function endpointCases(): readonly EndpointCase[] {
       ...base,
       name: 'row-unknown-before-known',
       end: 2,
-      meshes: [[edge(1), broad(1.5)]],
+      meshes: [[surface, broad(1.5)]],
       row: 'primitive',
       scene: 'primitive',
       nearest: 1,
@@ -113,7 +114,7 @@ export function endpointCases(): readonly EndpointCase[] {
       ...base,
       name: 'scene-unknown-before-known',
       end: 2,
-      meshes: [[edge(1)], [broad(1.5)]],
+      meshes: [[surface], [broad(1.5)]],
       row: 'primitive',
       scene: 'primitive',
       nearest: 1,
@@ -122,7 +123,7 @@ export function endpointCases(): readonly EndpointCase[] {
       ...base,
       name: 'row-unknown-behind-earlier-hit',
       probePrimitive: 1,
-      meshes: [[broad(0.5), edge(1)]],
+      meshes: [[broad(0.5), surface]],
       row: 'hit',
       scene: 'hit',
       nearest: 0.5,
@@ -131,30 +132,51 @@ export function endpointCases(): readonly EndpointCase[] {
       ...base,
       name: 'scene-unknown-behind-earlier-hit',
       probeRow: 1,
-      meshes: [[broad(0.5)], [edge(1)]],
+      meshes: [[broad(0.5)], [surface]],
       row: 'primitive',
       scene: 'hit',
       nearest: 0.5,
     },
     {
       ...base,
-      name: 'row-endpoint-identity-ambiguity',
+      name: 'row-coplanar-opaque-tie',
       probePrimitive: 1,
-      meshes: [[broad(1), edge(1)]],
-      row: 'unknown',
-      scene: 'unknown',
+      meshes: [[broad(1), surface]],
+      row: 'primitive',
+      scene: 'primitive',
       nearest: 1,
     },
     {
       ...base,
       name: 'scene-endpoint-identity-ambiguity',
       probeRow: 1,
-      meshes: [[broad(1)], [edge(1)]],
+      meshes: [[broad(1)], [surface]],
       row: 'primitive',
       scene: 'unknown',
       nearest: 1,
     },
   ];
+  // The exact axis-aligned edge is now certifiable. Keep it and pair its
+  // aggregation cases with an oblique edge whose barycentric sign is unresolved.
+  // Its determinant is exactly one, preserving the point t interval [1, 1].
+  const oblique: Triangle = [
+    [-1.5, -2, 1],
+    [-0.5, -1, 1],
+    [1.5, 2, 1],
+  ];
+  const uncertain = cases
+    .filter((item) => item.origin === origin && item.nearest !== null)
+    .map(
+      (item): EndpointCase => ({
+        ...item,
+        name: `oblique-${item.name}`,
+        origin: [0.25, 0.125, 0],
+        meshes: item.meshes.map((mesh) =>
+          mesh.map((triangle) => (triangle === surface ? oblique : triangle)),
+        ),
+      }),
+    );
+  return [...uncertain, ...cases];
 }
 
 export function endpointOracle(row: EndpointCase) {
@@ -200,9 +222,7 @@ export function endpointFunction(source: string, name: string): string {
 export const endpointOwningFunctions = [
   endpointStruct(SDF_SURFACE_CANDIDATES_WGSL, 'SdfSurfaceCandidates'),
   endpointFunction(SDF_SURFACE_CANDIDATES_WGSL, 'sdfSurfaceCandidateContains'),
-  endpointFunction(SDF_INSTANCE_WGSL, 'sdfInstanceMask'),
-  endpointFunction(SDF_INSTANCE_WGSL, 'sdfInstanceFloatUsable'),
-  endpointFunction(SDF_INSTANCE_WGSL, 'sdfInstanceValid'),
+  SDF_INSTANCE_WORD_GUARDS_WGSL,
   endpointFunction(SDF_SCENE_SURFACE_TRACE_WGSL, 'sdfSceneSurfaceReady'),
   endpointFunction(SDF_SCENE_SURFACE_TRACE_WGSL, 'sdfSceneSurfaceTraceRows'),
   endpointFunction(SDF_SCENE_SURFACE_TRACE_WGSL, 'sdfSceneSurfaceTrace'),

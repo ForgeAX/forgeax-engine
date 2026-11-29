@@ -1532,26 +1532,6 @@
           "script": "smoke"
         }
       ]
-    },
-    {
-      "package": "@forgeax/hello-transform-gizmo",
-      "path": "apps/hello/transform-gizmo/package.json",
-      "classification": "run",
-      "gates": [
-        {
-          "gateId": "hello-transform-gizmo/smoke",
-          "commandId": "smoke",
-          "executionClass": "sharded",
-          "oracle": "frameReceipt"
-        },
-        {
-          "gateId": "hello-transform-gizmo/browser",
-          "commandId": "smoke:browser",
-          "executionClass": "sharded",
-          "script": "smoke:browser",
-          "oracle": "frameReceipt"
-        }
-      ]
     }
   ],
   "roots": ["apps/hello", "apps/learn-render"]

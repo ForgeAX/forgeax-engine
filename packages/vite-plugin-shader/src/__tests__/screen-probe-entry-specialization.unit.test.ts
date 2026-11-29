@@ -31,6 +31,7 @@ it('publishes one cached Generate closure beside the ordinary cache-free Screen 
     throw new Error('Actual selected-entry reflection required');
   expect(cachedEntries.map((entry) => entry.name)).toEqual([
     'generateCachedProbeRays',
+    'generateUniformProbeRays',
     'generateHistoryProbeRays',
   ]);
   expect(mainEntries.some((entry) => entry.name === 'integrateScreenProbes')).toBe(true);
@@ -39,6 +40,8 @@ it('publishes one cached Generate closure beside the ordinary cache-free Screen 
   expect(cachedEntries[0]?.bindings).toEqual(
     mainEntries.find((entry) => entry.name === 'generateProbeRays')?.bindings,
   );
+  const uniform = cachedEntries.find((entry) => entry.name === 'generateUniformProbeRays');
+  expect(uniform?.bindings.map(({ group }) => group)).toEqual([0, 0, 0, 0]);
   const guide = cachedEntries.find((entry) => entry.name === 'generateHistoryProbeRays');
   expect(
     guide?.bindings

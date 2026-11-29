@@ -388,23 +388,46 @@ export async function createIrradianceFieldHarness(options: {
   /** Ready, submitted, then `frames` further full-field updates. */
   const settle = async (frames = 12, submittedPasses?: Set<string>) => {
     const drawAndObserve = async () => {
-      await draw();
-      if (submittedPasses === undefined) return;
-      const frame = renderer.inspect({ fields: ['perFramePassNames'] });
-      for (const pass of frame.perFramePassNames) submittedPasses.add(pass);
+      const receipt = await draw();
+      if (submittedPasses !== undefined) {
+        const frame = renderer.inspect({ fields: ['perFramePassNames'] });
+        for (const pass of frame.perFramePassNames) submittedPasses.add(pass);
+      }
+      return receipt;
     };
-    const started = performance.now();
+    const expiresAt = performance.now() + 120_000;
     for (;;) {
-      await drawAndObserve();
+      const receipt = await drawAndObserve();
       const state = renderer.inspect().diffuseGi;
       if (state?.state === 'failed') throw new Error(JSON.stringify({ state, errors }));
+      // This fixture waits for a real submitted GI update, including its fence.
+      // A ready direct picture can precede that update on software devices.
       if (state?.state === 'ready' && state.submittedFrames > 0) {
         requireNativeRayQuery(state);
         break;
       }
-      if (performance.now() - started > 120000)
-        throw new Error(`irradiance field did not settle: ${JSON.stringify({ state, errors })}`);
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      const remaining = expiresAt - performance.now();
+      const timedOut = () =>
+        new Error(`irradiance field did not settle: ${JSON.stringify({ state, errors })}`);
+      if (remaining <= 0) throw timedOut();
+      if (receipt.preparationCompleted !== undefined) {
+        // Do not repeat draws while this receipt owns outstanding preparation.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          renderValue(
+            await Promise.race([
+              receipt.preparationCompleted,
+              new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(timedOut()), remaining);
+              }),
+            ]),
+          );
+        } finally {
+          clearTimeout(timer);
+        }
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
     }
     for (let i = 0; i < frames; i++) await drawAndObserve();
   };

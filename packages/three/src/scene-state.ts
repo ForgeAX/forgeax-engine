@@ -5,10 +5,12 @@ import type { RenderItem } from 'three/src/renderers/common/Renderer.js';
 import type {
   BufferGeometry,
   Camera,
+  Color,
   Frustum,
   Material,
   Matrix4,
   Object3D,
+  SpotLight,
   Sprite,
   Texture,
 } from 'three/src/Three.Core.js';
@@ -78,6 +80,10 @@ export interface NodeRecord extends PoseRecord, Partial<Record<WalkSlot, number>
 export interface SceneBuffers {
   externalDemand?: ExternalTextureDemand | undefined;
   pixelRatio?: number;
+  /** Owner of GLSL material programs; without it those materials are rejected. */
+  glsl?: import('./glsl-materials').ThreeGlslMaterials | undefined;
+  /** Height in pixels of the surface this view draws into, for `gl_FragCoord`. */
+  renderHeight?: number;
   /** Keep leases observed by preceding offscreen passes in this composition. */
   deferResourceSweep?: boolean;
   depth: boolean;
@@ -215,6 +221,8 @@ export interface ScenePreparation {
   readonly reusedDraws: Pick<Set<Renderable>, 'has'> & { add(object: Renderable): unknown };
   cameraClipping: ClippingOptions | undefined;
   orderedOpaque?: boolean;
+  /** The spot light whose map is this frame's single native projector. */
+  spotProjector?: SpotLight;
   frustum?: Frustum | undefined;
   readWorld?: (object: Object3D) => Matrix4 | undefined;
 }
@@ -246,4 +254,22 @@ export function createScenePreparation(
     reusedDraws,
     cameraClipping: undefined,
   };
+}
+
+export interface SceneCameraInput {
+  readonly toneMapping: number;
+  readonly exposure: number;
+  readonly clearColor: Color;
+  readonly clearAlpha: number;
+  readonly antialias?: number;
+  readonly temperature?: number | undefined;
+  readonly tint?: number | undefined;
+  readonly bloom?: import('./post-processing').ThreePostProcessing['bloom'];
+}
+
+/** Release the shared mesh-cache entries a node pinned. */
+export function releaseMeshCache(record: NodeRecord): void {
+  if (record.meshCachePins === undefined) return;
+  for (const release of record.meshCachePins) release();
+  record.meshCachePins = undefined;
 }

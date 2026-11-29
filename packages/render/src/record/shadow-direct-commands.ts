@@ -33,6 +33,7 @@ export class ShadowDirectCommands {
     range: MeshGpuRange,
     instanceCount: number,
     firstInstance: number,
+    generatedVertex?: Buffer,
   ): void {
     const pass = this.pass;
     const changedPipeline = this.pipeline !== pipeline;
@@ -40,7 +41,8 @@ export class ShadowDirectCommands {
       pass.setPipeline(pipeline);
       this.pipeline = pipeline;
     }
-    this.vertices.bind(mesh.vertexBuffer.handle, mesh.vertexStreams, pipeline);
+    if (generatedVertex) this.vertices.bindSingle(generatedVertex);
+    else this.vertices.bind(mesh.vertexBuffer.handle, mesh.vertexStreams, pipeline);
     if (
       mesh.indexed &&
       mesh.indexBuffer !== null &&

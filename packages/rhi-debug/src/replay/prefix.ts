@@ -4,7 +4,6 @@ import type { RhiDebugError } from '../errors';
 import type { TapeIndex, TapeWorkEntry } from '../protocol/tape-index';
 import type { RhiCallEvent } from '../protocol/types';
 import { eventFailure, executeEvent, type ReplayExecutionContext } from './execute';
-import { requireResource } from './execute-support';
 
 export async function replayThroughWork(
   context: ReplayExecutionContext,
@@ -186,8 +185,7 @@ async function finishPrecedingSubmission(
   }
   const buffers: CommandBuffer[] = [];
   for (const id of submit.cmdHandleIds.slice(0, position)) {
-    const buffer = requireResource(
-      context,
+    const buffer = context.table.require(
       id,
       'command-buffer',
       submitEventIndex as number,

@@ -283,7 +283,8 @@ inherited into scene overrides; override rotation and scale stay selected.
 LineDashedNodeMaterial accepts uniform offsetNode, dashScaleNode, dashSizeNode
 and gapSizeNode through existing lineDistance projection; dashSize > 0 and
 gapSize >= 0, with signed/zero scale. Transform-only edits reuse material assets.
-anisotropyNode remains rejected pending the captured native shading gap.
+`anisotropyNode` remains outside the admitted uniform-node surface. Use the
+ordinary Physical `anisotropy` and `anisotropyRotation` inputs for brushed metal.
 Normal/Matcap and unlisted graph fields retain null inputs. No node callbacks, operators, ConstNode, Fn, custom UV/LOD,
 precision override, attachment sampling or runtime graph compilation is supplied.
 Use ordinary color for fixed values. Existing topology and material boundaries
@@ -391,11 +392,26 @@ light profile.
 
 ## Optional physical features
 
-Enable clearcoat, sheen, anisotropy, iridescence, or diffuse transmission through `staticSwitches: { feature: true }`
+Select native root lighting with `Materials.surface({ shadingModel, ... })`. Use `unlit` for light-independent color, `default-lit` for Standard PBR and `clear-coat` for lacquer. The clear-coat model selects its own compiled layer. Use `clearcoat` and `clearcoatRoughness` for coverage and width. Use `two-sided-foliage` for a two-sided leaf with backlighting and `cloth` for fabric with directional fuzz. Foliage accepts `diffuseTransmission`, its tint and vein mask. Cloth accepts independent `clothWeight` (0 to 1), `sheenColor` and `sheenRoughness`. Named foliage keeps front reflection and adds wrapped, view-dependent backlighting. Standard glTF diffuse transmission splits the diffuse energy. The model selects its own switch and all lit models accept custom Surface modules.
+
+For hair cards use `Materials.surface({ shadingModel: 'hair', baseColor, baseColorTexture, alphaCutoff: 0.48, roughness: 0.35, backlit: 1 })`. Provide root-to-tip mesh tangents or map this direction to increasing U. Compare the procedural ponytail at `?shadingModel=hair&lights=back` with `hair-base` or `hair-no-backlit` under the same light.
+
+For tinted glass panes use `Materials.surface({ shadingModel: 'thin-translucent', transmittanceColor: [0.94, 0.4, 0.068] })`. Assign one material to each single-sheet mesh. Linear RGB controls the transmitted light, `surfaceCoverage` fades the whole sheet, and `coatingOpacity` adds diffuse coating. Compare the procedural cabinet at `?shadingModel=glass-thin` and `?shadingModel=glass-alpha`.
+
+For opaque wax and jade, choose `shadingModel: 'subsurface'`. Set the transmitted hue with `subsurfaceColor` and density with `subsurfaceOpacity` (0 to 1). A white backlight makes the model easy to inspect. For screen-space diffusion, use the separate Deferred radius/weight profile. The procedural `wax` and `jade` studio samples each include a matched Default Lit control.
+
+For low-level assets and existing Standard authoring, enable clearcoat, sheen, anisotropy, iridescence, or diffuse transmission through `staticSwitches: { feature: true }`
 in the authored root or child, then cook and load that selection. Omitted
 choices disable these layers; a scalar weight is runtime data. An explicitly
 enabled zero weight keeps code available for animation. glTF import derives
 these choices from the source extensions.
+
+For brushed Standard materials, use `anisotropyStrength` and
+`anisotropyRotation` in radians. Use a linear `anisotropyTexture` for varying
+direction in RG and strength modulation in B. Supply a mesh tangent frame.
+Check a 90-degree rotation under direct light, then disable direct lights to
+inspect the environment specular response separately. The forward reflection
+boundary is in the [Standard physical material contract](../../packages/render/README.md#standard-physical-material-authoring).
 
 ## Transmission/refraction
 
@@ -444,30 +460,15 @@ matches Unreal's path-traced balance, and leave out its GGX back-scatter peak (r
 A glTF source carrying the extension imports through the same fields; out-of-range values fail as
 `gltf-material-physical-invalid`.
 
-## Opaque Standard surface diffusion
+## Preintegrated skin
 
-Author ordinary `Materials.standard({ baseColor, subsurfaceRadius: [9, 6, 3], subsurfaceWeight: 1 })`
-values in a Pack, cook and load the material by GUID, and assign it through `MeshRenderer`.
-`subsurfaceRadius` is linear RGB support in presentation pixels, each finite in [0,12]; weight
-is finite in [0,1]. Select the Deferred profile with `subsurfaceQuality: 'high'` or `'low'`.
-The renderer scales the support to each view's actual internal extent. Zero radius or weight
-uses the ordinary path without diffusion passes or new targets.
+Use `Materials.surface({ shadingModel: 'preintegrated-skin', baseColorTexture, normalTexture, baseColor: [1, 1, 1, 1], subsurfaceColor: [0.8, 0.32, 0.18], subsurfaceOpacity: 0.35 })` for local colored scattering at the light terminator. Forward and Deferred evaluate each direct light. A linear zero scattering color restores Default Lit. Opacity of 1 selects the flat row of the transfer table. A custom Surface can paint both inputs through its `subsurface` RGBA multiplier. Run `pnpm --dir apps/preview dev:skin-study` for the matched-light scan and in-place model selector.
 
-This lane diffuses direct and existing environment diffuse while preserving specular and
-emissive. It requires compute/storage textures, float32 HDR filtering/blending,
-`texture-formats-tier2` read-write storage and 32KiB
-workgroup storage; missing capabilities fail explicitly. Its initial roster is opaque,
-single-sample Standard rigid, instanced and skinned surfaces with at most 16 active quantized
-RGB profiles per view. Positive demand with Forward, MSAA, blending, disabled depth writes,
-single-layer medium, Diffuse GI, cube/planar captures or ray-reference programs fails rather
-than silently changing the requested material. Thin diffuse transmission has its own local
-backlighting semantics and is not surface diffusion.
+## Subsurface Profile skin
 
-For capture and diagnosis follow [the Render contract](../../packages/render/README.md#subsurface-surface-diffusion)
-and the RHI Debug skill. Check the published material values, the second lighting-context
-lane, the separated diffuse carrier and `cs_subsurface` bindings before changing author values.
-The implementation acceptance record is ROI25 evidence;
-an API description is not a measured quality, performance or complete-CI receipt.
+Use `Materials.surface({ shadingModel: 'subsurface-profile', baseColor: [1, 1, 1, 1], baseColorTexture, normalTexture })` for opaque skin. Select a single-sample Deferred camera. The default tissue profile uses scene metres and RGB mean free paths in millimetres. A shared `subsurface-profile` asset supplies `surfaceAlbedo` and `meanFreePathMm`; bind its GUID through `profile`. Instances can override the GUID. A linear red-channel `scatterMaskTexture` multiplies `scatterMask`. Pixels at or below 0.10 use ordinary lighting.
+
+Run `pnpm --dir apps/preview dev:shading-models` and open `/?shadingModel=head-profile` or `/?shadingModel=head-off`. Use identical `distance=near|far` and `quality=low|high` for matched comparisons. Inspect the material's resolved tissue parameters, the GBuffer model and mask, the separated diffuse target, and `fs_subsurface` in a frame capture. [Render contract](../../packages/render/README.md#subsurface-profile)
 
 ## Projection and non-PBR materials
 

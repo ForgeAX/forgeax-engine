@@ -16,9 +16,12 @@ import {
   type Binding,
   type CardRadiosityInput,
   IRRADIANCE_FIELD_PENDING_OFFSET,
+  IRRADIANCE_FIELD_REFLECTION_ARGS_BYTES,
   IRRADIANCE_FIELD_REFLECTION_HISTORY_BYTES,
   IRRADIANCE_FIELD_REFLECTION_RAY_BYTES,
   type IrradianceFieldKernelInput,
+  irradianceFieldReflectionListBytes,
+  irradianceFieldReflectionRoughSize,
 } from './irradiance-field';
 import {
   type KernelGraphHandle,
@@ -34,7 +37,7 @@ import { worldAccelerationTableWords } from './world-acceleration-coverage';
 type ViewKernels = PreparedIrradianceField['view'];
 type FieldKernelStage = keyof PreparedIrradianceField['kernels'];
 
-type ViewRecordInput = 'reflectionRays' | 'reflectionSignal';
+type ViewRecordInput = 'reflectionRays' | 'reflectionSignal' | 'reflectionLists';
 type RayQueryInput = 'tlas' | 'traversalInstances' | 'faceNormals';
 /** Field-scoped handles; per-view reflection records are bound by their own passes.
  * The Ray Query handles exist exactly when the field selected that traversal. */
@@ -83,11 +86,14 @@ export function addIrradianceFieldPasses(
   prepared: PreparedIrradianceField,
   target: RayDiffuseTargets,
   /** A consumer that samples the field itself (Screen Probe gather) replaces
-   * the view gather/upsample/composite after the field and Card radiance are current. */
+   * the view gather/upsample/composite after the field and Card radiance are current,
+   * and may return its full-res denoised irradiance buffer (D = E / pi) so rough
+   * reflections reuse exact visibility-checked Screen Probe irradiance (UE 5.8
+   * LumenScreenProbeGather.usf:1505) instead of the coarse world probe grid. */
   consume?: (
     handles: IrradianceFieldGraphHandles,
     far?: FieldRadianceGraphHandles,
-  ) => Result<void, RenderGraphError>,
+  ) => Result<GraphBuffer | void, RenderGraphError>,
 ) {
   const current = () => {
     if (prepared.fence.currentGeneration() !== prepared.generation)
@@ -289,6 +295,7 @@ export function addIrradianceFieldPasses(
     surfaces,
     cardReceivers,
     cardPrimitiveIndex: primitiveIndex,
+    cardDirect,
     cardLit,
     probeRays,
     probeList,
@@ -425,7 +432,7 @@ export function addIrradianceFieldPasses(
         })
       : consume(handles, far);
   if (!gathered.ok) return gathered;
-  return addFieldReflectionPasses(scope);
+  return addFieldReflectionPasses(scope, gathered.value);
 }
 
 type Current = () => PreparedIrradianceField;
@@ -778,15 +785,333 @@ export function addFieldGatherPasses<E extends FieldGatherExtent>({
  * weight) -> Global SDF/Card trace with cache fallback -> temporal accumulation
  * -> spatial filter -> additive specular into scene color and the
  * SSR-replaceable fallback, exactly like the exact lane. */
-function addFieldReflectionPasses({
-  graph,
-  current,
-  target,
-  extent,
-  handles,
-  extentBuffer,
-  view,
-}: ViewScope): Result<void, RenderGraphError> {
+interface ReflectionHandles {
+  readonly frameUniform: GraphBuffer;
+  readonly rays: GraphBuffer;
+  readonly signal: GraphBuffer;
+  readonly rough: GraphBuffer;
+  readonly args: GraphBuffer;
+  readonly lists: GraphBuffer;
+  readonly previous: GraphBuffer;
+  readonly history: GraphBuffer;
+  readonly momentsPrevious: GraphBuffer;
+  readonly momentsCurrent: GraphBuffer;
+  readonly denoised: GraphBuffer;
+  readonly tileGroupsX: number;
+  readonly tileGroupsY: number;
+  readonly roughGroupsX: number;
+  readonly roughGroupsY: number;
+  readonly tileCap: number;
+  readonly pixelCount: number;
+}
+
+function addReflectionPreparePasses(
+  scope: ViewScope,
+  ref: ReflectionHandles,
+  currentReflection: () => Extract<
+    ReturnType<PreparedIrradianceField['reflection']>,
+    { state: 'ready' }
+  >['value'],
+  hasExternalRough: boolean,
+): Result<void, RenderGraphError> {
+  const { graph, current, target, handles, view } = scope;
+  const initArgs = graph.addComputePass('irradiance-field.reflection-init-args', {
+    accesses: [{ resource: ref.args, usage: 'storage-write' }],
+    encodeDirect: (pass, _graphframe, resources) =>
+      currentReflection()
+        .view.initReflectionIndirectArgs.recordGroups(
+          pass,
+          [{ buffer: resources.buffer(ref.args).unwrap() }],
+          undefined,
+          1,
+        )
+        .unwrap(),
+  });
+  if (!initArgs.ok) return initArgs;
+  if (!hasExternalRough) {
+    const roughGather = graph.addComputePass('irradiance-field.reflection-rough-gather', {
+      accesses: [
+        { resource: ref.frameUniform, usage: 'uniform-read' },
+        { resource: target.depth, usage: 'sampled-read' },
+        { resource: target.normal.view, usage: 'sampled-read' },
+        { resource: view, usage: 'uniform-read' },
+        ...fieldReadsOf(handles),
+        { resource: ref.rough, usage: 'storage-write' },
+      ],
+      encodeDirect: (pass, _graphframe, resources) =>
+        currentReflection()
+          .view.gatherRoughReflections.recordGroups(
+            pass,
+            [
+              { buffer: resources.buffer(ref.frameUniform).unwrap() },
+              resources.textureView(target.depth).unwrap(),
+              resources.textureView(target.normal.view).unwrap(),
+              { buffer: resources.buffer(view).unwrap(), size: VIEW_UNIFORM_BYTES },
+              { buffer: resources.buffer(ref.rough).unwrap() },
+            ],
+            current().sample,
+            ref.roughGroupsX,
+            ref.roughGroupsY,
+          )
+          .unwrap(),
+    });
+    if (!roughGather.ok) return roughGather;
+  }
+  const generated = graph.addComputePass('irradiance-field.reflection-generate', {
+    accesses: [
+      { resource: ref.frameUniform, usage: 'uniform-read' },
+      { resource: target.depth, usage: 'sampled-read' },
+      { resource: target.normal.view, usage: 'sampled-read' },
+      { resource: view, usage: 'uniform-read' },
+      ...fieldReadsOf(handles),
+      { resource: ref.rays, usage: 'storage-write' },
+      { resource: ref.signal, usage: 'storage-write' },
+      { resource: ref.rough, usage: 'storage-read' },
+      { resource: ref.args, usage: 'storage-read-write' },
+      { resource: ref.lists, usage: 'storage-write' },
+    ],
+    encodeDirect: (pass, _graphframe, resources) =>
+      currentReflection()
+        .view.generateFieldReflections.recordGroups(
+          pass,
+          [
+            { buffer: resources.buffer(ref.frameUniform).unwrap() },
+            resources.textureView(target.depth).unwrap(),
+            resources.textureView(target.normal.view).unwrap(),
+            { buffer: resources.buffer(view).unwrap(), size: VIEW_UNIFORM_BYTES },
+            { buffer: resources.buffer(ref.rays).unwrap() },
+            { buffer: resources.buffer(ref.signal).unwrap() },
+            { buffer: resources.buffer(ref.rough).unwrap() },
+            { buffer: resources.buffer(ref.args).unwrap() },
+            { buffer: resources.buffer(ref.lists).unwrap() },
+          ],
+          current().sample,
+          ref.tileGroupsX,
+          ref.tileGroupsY,
+        )
+        .unwrap(),
+  });
+  if (!generated.ok) return generated;
+  return graph.addComputePass('irradiance-field.reflection-trace-args', {
+    accesses: [
+      { resource: ref.frameUniform, usage: 'uniform-read' },
+      { resource: ref.args, usage: 'storage-read-write' },
+      { resource: ref.lists, usage: 'storage-read-write' },
+    ],
+    encodeDirect: (pass, _graphframe, resources) =>
+      currentReflection()
+        .view.setupReflectionTraceArgs.recordGroups(
+          pass,
+          [
+            { buffer: resources.buffer(ref.frameUniform).unwrap() },
+            { buffer: resources.buffer(ref.args).unwrap() },
+            { buffer: resources.buffer(ref.lists).unwrap() },
+          ],
+          undefined,
+          1,
+        )
+        .unwrap(),
+  });
+}
+
+function addReflectionTracePasses(
+  scope: ViewScope,
+  ref: ReflectionHandles,
+  currentReflection: () => Extract<
+    ReturnType<PreparedIrradianceField['reflection']>,
+    { state: 'ready' }
+  >['value'],
+): Result<void, RenderGraphError> {
+  const { graph, current, target, handles, view } = scope;
+  const kernel = currentReflection().trace;
+  const local: KernelHandles = {
+    ...handles,
+    reflectionRays: ref.rays,
+    reflectionSignal: ref.signal,
+    reflectionLists: ref.lists,
+  };
+  const indirectAccess = current().indirect
+    ? [{ resource: ref.args, usage: 'indirect-read' as const }]
+    : [];
+  const rayQueryCompacted = current().traversal === 'ray-query';
+  const traced = graph.addComputePass('irradiance-field.reflection-trace', {
+    accesses: [
+      ...kernelAccesses(kernel.bindings, local, 'storage-read-write'),
+      ...(rayQueryCompacted ? indirectAccess : []),
+    ],
+    encodeDirect: (pass, _graphframe, resources) => {
+      const resolve = kernelResolver(kernel.bindings, local, resources);
+      if (rayQueryCompacted) {
+        currentReflection()
+          .trace.recordIndirect(
+            pass,
+            resolve,
+            resources.buffer(ref.args).unwrap(),
+            12,
+            ref.pixelCount,
+          )
+          .unwrap();
+      } else {
+        currentReflection().trace.record(pass, resolve, ref.pixelCount).unwrap();
+      }
+    },
+  });
+  if (!traced.ok) return traced;
+  const fallbackGroups = Math.ceil(ref.pixelCount / 64);
+  return graph.addComputePass('irradiance-field.reflection-fallback', {
+    accesses: [
+      { resource: ref.frameUniform, usage: 'uniform-read' },
+      { resource: target.depth, usage: 'sampled-read' },
+      { resource: target.normal.view, usage: 'sampled-read' },
+      { resource: view, usage: 'uniform-read' },
+      ...fieldReadsOf(handles),
+      { resource: ref.signal, usage: 'storage-read-write' },
+      { resource: ref.rays, usage: 'storage-read' },
+      { resource: ref.rough, usage: 'storage-read' },
+      { resource: ref.lists, usage: 'storage-read' },
+      ...indirectAccess,
+    ],
+    encodeDirect: (pass, _graphframe, resources) =>
+      currentReflection()
+        .view.resolveReflectionFallbacks.recordIndirect(
+          pass,
+          [
+            { buffer: resources.buffer(ref.frameUniform).unwrap() },
+            resources.textureView(target.depth).unwrap(),
+            resources.textureView(target.normal.view).unwrap(),
+            { buffer: resources.buffer(view).unwrap(), size: VIEW_UNIFORM_BYTES },
+            { buffer: resources.buffer(ref.signal).unwrap() },
+            { buffer: resources.buffer(ref.rays).unwrap() },
+            { buffer: resources.buffer(ref.rough).unwrap() },
+            { buffer: resources.buffer(ref.lists).unwrap() },
+          ],
+          current().sample,
+          resources.buffer(ref.args).unwrap(),
+          12,
+          fallbackGroups,
+        )
+        .unwrap(),
+  });
+}
+
+function addReflectionDenoisePasses(
+  scope: ViewScope,
+  ref: ReflectionHandles,
+  currentReflection: () => Extract<
+    ReturnType<PreparedIrradianceField['reflection']>,
+    { state: 'ready' }
+  >['value'],
+): Result<void, RenderGraphError> {
+  const { graph, current, target, view } = scope;
+  const indirectAccess = current().indirect
+    ? [{ resource: ref.args, usage: 'indirect-read' as const }]
+    : [];
+  const copiedRough = graph.addComputePass('irradiance-field.reflection-copy-rough', {
+    accesses: [
+      { resource: ref.frameUniform, usage: 'uniform-read' },
+      { resource: ref.signal, usage: 'storage-read' },
+      { resource: ref.history, usage: 'storage-write' },
+      { resource: ref.denoised, usage: 'storage-write' },
+      { resource: ref.lists, usage: 'storage-read' },
+      ...indirectAccess,
+    ],
+    encodeDirect: (pass, _graphframe, resources) =>
+      currentReflection()
+        .view.copyRoughReflectionTiles.recordIndirect(
+          pass,
+          [
+            { buffer: resources.buffer(ref.frameUniform).unwrap() },
+            { buffer: resources.buffer(ref.signal).unwrap() },
+            { buffer: resources.buffer(ref.history).unwrap() },
+            { buffer: resources.buffer(ref.denoised).unwrap() },
+            { buffer: resources.buffer(ref.lists).unwrap() },
+          ],
+          undefined,
+          resources.buffer(ref.args).unwrap(),
+          24,
+          ref.tileCap,
+        )
+        .unwrap(),
+  });
+  if (!copiedRough.ok) return copiedRough;
+  const accumulated = graph.addComputePass('irradiance-field.reflection-temporal', {
+    accesses: [
+      { resource: ref.frameUniform, usage: 'uniform-read' },
+      { resource: target.depth, usage: 'sampled-read' },
+      { resource: target.normal.view, usage: 'sampled-read' },
+      { resource: target.motion.view, usage: 'sampled-read' },
+      { resource: view, usage: 'uniform-read' },
+      { resource: ref.signal, usage: 'storage-read' },
+      { resource: ref.previous, usage: 'storage-read' },
+      { resource: ref.history, usage: 'storage-read-write' },
+      { resource: ref.rays, usage: 'storage-read' },
+      { resource: ref.lists, usage: 'storage-read' },
+      { resource: ref.momentsCurrent, usage: 'storage-read-write' },
+      { resource: ref.momentsPrevious, usage: 'storage-read' },
+      ...indirectAccess,
+    ],
+    encodeDirect: (pass, _graphframe, resources) =>
+      currentReflection()
+        .view.accumulateFieldReflections.recordIndirect(
+          pass,
+          [
+            { buffer: resources.buffer(ref.frameUniform).unwrap() },
+            resources.textureView(target.depth).unwrap(),
+            resources.textureView(target.normal.view).unwrap(),
+            { buffer: resources.buffer(view).unwrap(), size: VIEW_UNIFORM_BYTES },
+            { buffer: resources.buffer(ref.signal).unwrap() },
+            { buffer: resources.buffer(ref.previous).unwrap() },
+            { buffer: resources.buffer(ref.history).unwrap() },
+            resources.textureView(target.motion.view).unwrap(),
+            { buffer: resources.buffer(ref.rays).unwrap() },
+            { buffer: resources.buffer(ref.lists).unwrap() },
+            { buffer: resources.buffer(ref.momentsCurrent).unwrap() },
+            { buffer: resources.buffer(ref.momentsPrevious).unwrap() },
+          ],
+          undefined,
+          resources.buffer(ref.args).unwrap(),
+          0,
+          ref.tileCap,
+        )
+        .unwrap(),
+  });
+  if (!accumulated.ok) return accumulated;
+  return graph.addComputePass('irradiance-field.reflection-denoise', {
+    accesses: [
+      { resource: ref.frameUniform, usage: 'uniform-read' },
+      { resource: view, usage: 'uniform-read' },
+      { resource: ref.history, usage: 'storage-read' },
+      { resource: ref.denoised, usage: 'storage-read-write' },
+      { resource: ref.lists, usage: 'storage-read' },
+      { resource: ref.momentsCurrent, usage: 'storage-read' },
+      ...indirectAccess,
+    ],
+    encodeDirect: (pass, _graphframe, resources) =>
+      currentReflection()
+        .view.filterFieldReflections.recordIndirect(
+          pass,
+          [
+            { buffer: resources.buffer(ref.frameUniform).unwrap() },
+            { buffer: resources.buffer(view).unwrap(), size: VIEW_UNIFORM_BYTES },
+            { buffer: resources.buffer(ref.history).unwrap() },
+            { buffer: resources.buffer(ref.denoised).unwrap() },
+            { buffer: resources.buffer(ref.lists).unwrap() },
+            { buffer: resources.buffer(ref.momentsCurrent).unwrap() },
+          ],
+          undefined,
+          resources.buffer(ref.args).unwrap(),
+          0,
+          ref.tileCap,
+        )
+        .unwrap(),
+  });
+}
+
+function addFieldReflectionPasses(
+  scope: ViewScope,
+  roughSource?: GraphBuffer | void,
+): Result<void, RenderGraphError> {
+  const { graph, current, target, extent, handles, extentBuffer } = scope;
   const reflection = target.reflection;
   if (extent.reflection === undefined || reflection === undefined) return ok(undefined);
   const currentReflection = () => {
@@ -796,134 +1121,89 @@ function addFieldReflectionPasses({
     return bundle.value;
   };
   const pixelCount = extent.width * extent.height;
-  const frameUniform = handles.frame as GraphBuffer;
-  const rays = extentBuffer(
-    'reflection-rays',
-    pixelCount * IRRADIANCE_FIELD_REFLECTION_RAY_BYTES,
-    (value) => value.reflection?.rays,
-  );
-  const signal = extentBuffer(
-    'reflection-signal',
-    pixelCount * 16,
-    (value) => value.reflection?.signal,
-  );
-  const generated = graph.addComputePass('irradiance-field.reflection-generate', {
-    accesses: [
-      { resource: frameUniform, usage: 'uniform-read' },
-      { resource: target.depth, usage: 'sampled-read' },
-      { resource: target.normal.view, usage: 'sampled-read' },
-      { resource: view, usage: 'uniform-read' },
-      ...fieldReadsOf(handles),
-      { resource: rays, usage: 'storage-write' },
-      { resource: signal, usage: 'storage-write' },
-    ],
-    encodeDirect: (pass, _graphframe, resources) => {
-      currentReflection()
-        .view.generateFieldReflections.record(
-          pass,
-          [
-            { buffer: resources.buffer(frameUniform).unwrap() },
-            resources.textureView(target.depth).unwrap(),
-            resources.textureView(target.normal.view).unwrap(),
-            { buffer: resources.buffer(view).unwrap(), size: VIEW_UNIFORM_BYTES },
-            { buffer: resources.buffer(rays).unwrap() },
-            { buffer: resources.buffer(signal).unwrap() },
-          ],
-          current().sample,
-          pixelCount,
-        )
-        .unwrap();
-    },
-  });
-  if (!generated.ok) return generated;
-  const kernel = currentReflection().trace;
-  const local: KernelHandles = {
-    ...handles,
-    reflectionRays: rays,
-    reflectionSignal: signal,
-  };
-  // The trace accumulates into the signal the generate pass seeded.
-  const traced = graph.addComputePass('irradiance-field.reflection-trace', {
-    accesses: kernelAccesses(kernel.bindings, local, 'storage-read-write'),
-    encodeDirect: (pass, _graphframe, resources) => {
-      currentReflection()
-        .trace.record(pass, kernelResolver(kernel.bindings, local, resources), pixelCount)
-        .unwrap();
-    },
-  });
-  if (!traced.ok) return traced;
+  const roughSize = irradianceFieldReflectionRoughSize(extent.width, extent.height);
+  const roughWidth = roughSize.width;
+  const roughHeight = roughSize.height;
+  const tileGroupsX = Math.ceil(extent.width / 8);
+  const tileGroupsY = Math.ceil(extent.height / 8);
   const historyBytes = pixelCount * IRRADIANCE_FIELD_REFLECTION_HISTORY_BYTES;
-  const previous = extentBuffer(
-    'reflection-history.previous',
-    historyBytes,
-    (value) => value.reflection?.history().previous,
+  const argsUsage = 128 | 12 | (current().indirect ? 256 : 0);
+  const args = graph
+    .importBuffer(
+      'irradiance-field.reflection-args',
+      { size: IRRADIANCE_FIELD_REFLECTION_ARGS_BYTES, usage: argsUsage },
+      () => {
+        const buffer = current().extent().reflection?.args;
+        if (buffer === undefined)
+          throw new Error('irradiance field reflection-args is unavailable');
+        return buffer;
+      },
+    )
+    .unwrap();
+  const ref: ReflectionHandles = {
+    frameUniform: handles.frame as GraphBuffer,
+    rays: extentBuffer(
+      'reflection-rays',
+      pixelCount * IRRADIANCE_FIELD_REFLECTION_RAY_BYTES,
+      (value) => value.reflection?.rays,
+    ),
+    signal: extentBuffer('reflection-signal', pixelCount * 16, (value) => value.reflection?.signal),
+    rough:
+      roughSource ??
+      extentBuffer(
+        'reflection-rough',
+        roughWidth * roughHeight * 16,
+        (value) => value.reflection?.rough,
+      ),
+    args,
+    lists: extentBuffer(
+      'reflection-lists',
+      irradianceFieldReflectionListBytes(extent.width, extent.height),
+      (value) => value.reflection?.lists,
+    ),
+    previous: extentBuffer(
+      'reflection-history.previous',
+      historyBytes,
+      (value) => value.reflection?.history().previous,
+    ),
+    history: extentBuffer(
+      'reflection-history.current',
+      historyBytes,
+      (value) => value.reflection?.history().current,
+    ),
+    momentsPrevious: extentBuffer(
+      'reflection-moments.previous',
+      pixelCount * 4,
+      (value) => value.reflection?.moments().previous,
+    ),
+    momentsCurrent: extentBuffer(
+      'reflection-moments.current',
+      pixelCount * 4,
+      (value) => value.reflection?.moments().current,
+    ),
+    denoised: extentBuffer(
+      'reflection-denoised',
+      pixelCount * 16,
+      (value) => value.reflection?.denoised,
+    ),
+    tileGroupsX,
+    tileGroupsY,
+    roughGroupsX: Math.ceil(roughWidth / 8),
+    roughGroupsY: Math.ceil(roughHeight / 8),
+    tileCap: tileGroupsX * tileGroupsY,
+    pixelCount,
+  };
+  const preparedPasses = addReflectionPreparePasses(
+    scope,
+    ref,
+    currentReflection,
+    roughSource !== undefined,
   );
-  const history = extentBuffer(
-    'reflection-history.current',
-    historyBytes,
-    (value) => value.reflection?.history().current,
-  );
-  const denoised = extentBuffer(
-    'reflection-denoised',
-    pixelCount * 16,
-    (value) => value.reflection?.denoised,
-  );
-  const accumulated = graph.addComputePass('irradiance-field.reflection-temporal', {
-    accesses: [
-      { resource: frameUniform, usage: 'uniform-read' },
-      { resource: target.depth, usage: 'sampled-read' },
-      { resource: target.normal.view, usage: 'sampled-read' },
-      { resource: target.motion.view, usage: 'sampled-read' },
-      { resource: view, usage: 'uniform-read' },
-      { resource: signal, usage: 'storage-read' },
-      { resource: previous, usage: 'storage-read' },
-      { resource: history, usage: 'storage-write' },
-      { resource: rays, usage: 'storage-read' },
-    ],
-    encodeDirect: (pass, _graphframe, resources) =>
-      currentReflection()
-        .view.accumulateFieldReflections.record(
-          pass,
-          [
-            { buffer: resources.buffer(frameUniform).unwrap() },
-            resources.textureView(target.depth).unwrap(),
-            resources.textureView(target.normal.view).unwrap(),
-            { buffer: resources.buffer(view).unwrap(), size: VIEW_UNIFORM_BYTES },
-            { buffer: resources.buffer(signal).unwrap() },
-            { buffer: resources.buffer(previous).unwrap() },
-            { buffer: resources.buffer(history).unwrap() },
-            resources.textureView(target.motion.view).unwrap(),
-            { buffer: resources.buffer(rays).unwrap() },
-          ],
-          undefined,
-          pixelCount,
-        )
-        .unwrap(),
-  });
-  if (!accumulated.ok) return accumulated;
-  const filtered = graph.addComputePass('irradiance-field.reflection-denoise', {
-    accesses: [
-      { resource: frameUniform, usage: 'uniform-read' },
-      { resource: view, usage: 'uniform-read' },
-      { resource: history, usage: 'storage-read' },
-      { resource: denoised, usage: 'storage-write' },
-    ],
-    encodeDirect: (pass, _graphframe, resources) =>
-      currentReflection()
-        .view.filterFieldReflections.record(
-          pass,
-          [
-            { buffer: resources.buffer(frameUniform).unwrap() },
-            { buffer: resources.buffer(view).unwrap(), size: VIEW_UNIFORM_BYTES },
-            { buffer: resources.buffer(history).unwrap() },
-            { buffer: resources.buffer(denoised).unwrap() },
-          ],
-          undefined,
-          pixelCount,
-        )
-        .unwrap(),
-  });
-  if (!filtered.ok) return filtered;
+  if (!preparedPasses.ok) return preparedPasses;
+  const tracedPasses = addReflectionTracePasses(scope, ref, currentReflection);
+  if (!tracedPasses.ok) return tracedPasses;
+  const denoisedPasses = addReflectionDenoisePasses(scope, ref, currentReflection);
+  if (!denoisedPasses.ok) return denoisedPasses;
   const fallbackBeforeComposite = snapshotRayReflectionFallback(
     graph,
     'irradiance-field.previous-fallback',
@@ -934,7 +1214,7 @@ function addFieldReflectionPasses({
     accesses: [
       { resource: target.scene.view, usage: 'color-attachment' },
       { resource: reflection.fallback.view, usage: 'color-attachment' },
-      { resource: denoised, usage: 'storage-read' },
+      { resource: ref.denoised, usage: 'storage-read' },
       { resource: target.depth, usage: 'sampled-read' },
       { resource: target.normal.view, usage: 'sampled-read' },
       { resource: reflection.response.view, usage: 'sampled-read' },
@@ -949,7 +1229,7 @@ function addFieldReflectionPasses({
         .composite.record(
           pass,
           {
-            reconstructed: resources.buffer(denoised).unwrap(),
+            reconstructed: resources.buffer(ref.denoised).unwrap(),
             depth: resources.textureView(target.depth).unwrap(),
             normal: resources.textureView(target.normal.view).unwrap(),
             response: resources.textureView(reflection.response.view).unwrap(),

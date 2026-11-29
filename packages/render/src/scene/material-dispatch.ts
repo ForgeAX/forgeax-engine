@@ -367,6 +367,7 @@ interface MaterialDemandCounts {
   readonly rough: number;
   readonly backs: number;
   readonly medium: number;
+  readonly coloredSubsurface: number;
   readonly unfogged: number;
   readonly borrowed: number;
   readonly foldableSprites: number;
@@ -378,11 +379,19 @@ const EMPTY_DEMAND: MaterialDemandCounts = {
   rough: 0,
   backs: 0,
   medium: 0,
+  coloredSubsurface: 0,
   unfogged: 0,
   borrowed: 0,
   foldableSprites: 0,
   shadowPreparation: 0,
 };
+
+function coloredSubsurfaceBindings(material: AcceptedMaterial): number {
+  const { staticSwitches, deferredPass } = material.snapshot;
+  return (staticSwitches?.subsurface || staticSwitches?.preintegratedSkin) && deferredPass !== false
+    ? material.bindings
+    : 0;
+}
 
 function demandCounts(material: AcceptedMaterial | undefined): MaterialDemandCounts {
   if (material === undefined) return EMPTY_DEMAND;
@@ -391,6 +400,7 @@ function demandCounts(material: AcceptedMaterial | undefined): MaterialDemandCou
   const transmission = matchesRecordMode(snapshot, 'transmission');
   const roughness = snapshot.paramSnapshot?.roughness ?? snapshot.roughness;
   return {
+    coloredSubsurface: coloredSubsurfaceBindings(material),
     water: snapshot.surfaceModel === 'single-layer-water' ? material.bindings : 0,
     transmission: transmission ? material.bindings : 0,
     rough: transmission && typeof roughness === 'number' && roughness > 0 ? material.bindings : 0,
@@ -431,6 +441,7 @@ function replaceDemand(
     water: counts.water - old.water + current.water,
     transmission: counts.transmission - old.transmission + current.transmission,
     rough: counts.rough - old.rough + current.rough,
+    coloredSubsurface: counts.coloredSubsurface - old.coloredSubsurface + current.coloredSubsurface,
     medium: counts.medium - old.medium + current.medium,
     backs: counts.backs - old.backs + current.backs,
     unfogged: counts.unfogged - old.unfogged + current.unfogged,
@@ -557,6 +568,9 @@ export class MaterialFrame {
       needsRoughMips: counts.rough > 0,
       ...(counts.backs > 0 ? { needsBackPass: true } : {}),
     });
+  }
+  get hasColoredSubsurface(): boolean {
+    return this.counts.coloredSubsurface > 0;
   }
   get hasMedium(): boolean {
     return this.counts.medium > 0;

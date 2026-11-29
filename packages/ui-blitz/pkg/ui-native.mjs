@@ -1,5 +1,5 @@
 import { sha256 } from '@noble/hashes/sha2.js';
-const artifact = {"bytes":17077571,"sha256":"f71239eaf4bccd4aa248e472d980395b877c0bb397226fca18050210fd14d1f6"};
+const artifact = {"bytes":17089660,"sha256":"012a18bbf22dbe528a97a248428d2b3fed23bebf87fde60efd7bbf8610e752a9"};
 /* @ts-self-types="./ui_blitz.d.ts" */
 
 export class UiDocument {
@@ -18,6 +18,20 @@ export class UiDocument {
     free() {
         const ptr = this.__destroy_into_raw();
         wasm.__wbg_uidocument_free(ptr, 0);
+    }
+    /**
+     * @param {Uint8Array} font
+     * @param {string | null} [family_name]
+     */
+    add_font(font, family_name) {
+        const ptr0 = passArray8ToWasm0(font, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        var ptr1 = isLikeNone(family_name) ? 0 : passStringToWasm0(family_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        var len1 = WASM_VECTOR_LEN;
+        const ret = wasm.uidocument_add_font(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
     }
     /**
      * @param {bigint} id
@@ -176,6 +190,22 @@ export class UiDocument {
         return BigInt.asUintN(64, ret);
     }
     /**
+     * Returns `[x, y, width, height, borderRadius]` in physical viewport pixels for a
+     * promoted layer element. Reads Taffy's cached layout box directly without forcing a
+     * full Stylo CSS resolve on every frame (resolves only if the element has no box yet).
+     * @param {bigint} id
+     * @returns {Float64Array}
+     */
+    element_layer_rect(id) {
+        const ret = wasm.uidocument_element_layer_rect(this.__wbg_ptr, id);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v1 = getArrayF64FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
+        return v1;
+    }
+    /**
      * @param {bigint} id
      * @param {boolean} by_pointer
      */
@@ -202,6 +232,13 @@ export class UiDocument {
             throw takeFromExternrefTable0(ret[1]);
         }
         return BigInt.asUintN(64, ret[0]);
+    }
+    /**
+     * @returns {boolean}
+     */
+    has_detached_candidates() {
+        const ret = wasm.uidocument_has_detached_candidates(this.__wbg_ptr);
+        return ret !== 0;
     }
     /**
      * @param {number} x
@@ -337,6 +374,13 @@ export class UiDocument {
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
+    }
+    /**
+     * @returns {boolean}
+     */
+    is_dirty() {
+        const ret = wasm.uidocument_is_dirty(this.__wbg_ptr);
+        return ret !== 0;
     }
     keyboard_focus() {
         wasm.uidocument_keyboard_focus(this.__wbg_ptr);
@@ -779,6 +823,35 @@ export class UiDocument {
         }
     }
     /**
+     * Directly binds straight RGBA8 pixel data to a `<canvas>` (or image) DOM element without
+     * PNG encoding, base64 data URLs, or CSS stylesheet re-parsing.
+     * @param {bigint} id
+     * @param {number} width
+     * @param {number} height
+     * @param {Uint8Array} rgba
+     */
+    set_canvas_image(id, width, height, rgba) {
+        const ptr0 = passArray8ToWasm0(rgba, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.uidocument_set_canvas_image(this.__wbg_ptr, id, width, height, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * Marks a `<canvas>` element as an independently composited GPU layer.
+     * Clears any inline `SpecialElementData::Image` once so Blitz keeps its CSS layout box
+     * transparent without dirtying or triggering full-document Stylo/Taffy/`vello_gpu` repaints.
+     * @param {bigint} id
+     * @param {boolean} promoted
+     */
+    set_canvas_layer_promoted(id, promoted) {
+        const ret = wasm.uidocument_set_canvas_layer_promoted(this.__wbg_ptr, id, promoted);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * @param {bigint} id
      */
     set_hover(id) {
@@ -1048,6 +1121,20 @@ export class UiDocument {
             throw takeFromExternrefTable0(ret[1]);
         }
         return ret[0];
+    }
+    /**
+     * @returns {number}
+     */
+    viewport_height() {
+        const ret = wasm.uidocument_viewport_height(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @returns {number}
+     */
+    viewport_width() {
+        const ret = wasm.uidocument_viewport_width(this.__wbg_ptr);
+        return ret >>> 0;
     }
     /**
      * @param {string} html

@@ -2,10 +2,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { buildVisibilityDistanceField, createBoxGeometry } from '@forgeax/engine-geometry';
 import { encodePng } from '@forgeax/engine-image/png';
 import { GLOBAL_SDF_COMPOSE_WGSL, packGlobalSdfComposition } from '../../raytracing/global-sdf';
-import {
-  WORLD_LOCAL_BOUNDS_INTERVAL_WGSL,
-  WORLD_SDF_CLEARANCE_WGSL,
-} from '../../raytracing/world-clearance';
+import { WORLD_SDF_CLEARANCE_WGSL } from '../../raytracing/world-clearance';
 import { worldTraversalWgsl } from '../../raytracing/world-traversal';
 
 const SLAB_Z = 0.35;
@@ -13,7 +10,7 @@ const SLAB_DEPTH = 0.1;
 const MESH_SPACING = 0.025;
 const FRONT = SLAB_Z - SLAB_DEPTH / 2;
 const BACK = SLAB_Z + SLAB_DEPTH / 2;
-const RESULT_FLOATS = 24;
+const RESULT_FLOATS = 28;
 
 interface IntervalCase {
   readonly name: string;
@@ -24,6 +21,8 @@ interface IntervalCase {
   readonly end: number;
   readonly steps: number;
   readonly mask: number;
+  readonly coarseSteps?: number;
+  readonly minStepFactor?: number;
   readonly expected: number;
   readonly firstSurface: number | null;
 }
@@ -32,7 +31,7 @@ function intervalCases(): IntervalCase[] {
   const cases: IntervalCase[] = [];
   for (const speed of [0.5, 1, 2])
     for (const x of [-0.75, 0, 0.75])
-      for (const steps of [1, 3, 4])
+      for (const steps of [1, 2, 3, 4, 128])
         cases.push({
           name: `finite-budget-${speed}-${x}-${steps}`,
           x,
@@ -42,8 +41,8 @@ function intervalCases(): IntervalCase[] {
           end: 2 / speed,
           steps,
           mask: 255,
-          // The first positive Mesh sample advances to the front; a second sample is required.
-          expected: steps === 1 ? 3 : 1,
+          // The exact mesh owner charges nodes and triangles from one bank.
+          expected: steps === 128 ? 1 : 3,
           firstSurface: FRONT / speed,
         });
   for (const speed of [0.5, 1, 2])
@@ -55,6 +54,34 @@ function intervalCases(): IntervalCase[] {
       speed,
       end: 8 / speed,
       steps: 128,
+      mask: 255,
+      expected: 1,
+      firstSurface: FRONT / speed,
+    });
+  for (const speed of [0.5, 1, 2])
+    cases.push({
+      name: `outside-grid-through-slab-${speed}`,
+      x: 0,
+      y: 0,
+      originZ: -1.75,
+      speed,
+      end: 8 / speed,
+      steps: 128,
+      mask: 255,
+      expected: 1,
+      firstSurface: (FRONT + 1.75) / speed,
+    });
+  for (const speed of [0.5, 1, 2])
+    cases.push({
+      name: `coarse-exhausted-after-slab-${speed}`,
+      x: 0,
+      y: 0,
+      originZ: 0,
+      speed,
+      end: 2 / speed,
+      steps: 128,
+      coarseSteps: 2,
+      minStepFactor: 4,
       mask: 255,
       expected: 1,
       firstSurface: FRONT / speed,
@@ -87,14 +114,14 @@ fn worldSceneExpected()->vec4u{return expectedWorld;}
 @group(0) @binding(8) var<storage,read_write> results:array<vec4f>;
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u){
  if(id.x>=arrayLength(&tests)){return;}
- let r=tests[id.x];let coarse=traceGlobal(r,r.mask.z,1.0);
- let actual=traceWorld(r,r.mask.z,1.0);
+ let r=tests[id.x];let coarse=traceGlobal(r,r.mask.w,f32(r.mask.y));
+ let actual=traceWorld(r,r.mask.z,f32(r.mask.y));
  // Deliberately wrong: a last Global sample is not an empty-prefix proof.
  var shortened=r;shortened.tMin=max(r.tMin,coarse.metrics.x);
  let partial=traceSdf(shortened,grid.dimensionsCount.w,r.mask.z,false);
  // Retired diagnostic only: never the production empty-prefix certificate.
  let legacyClearanceDiagnostic=worldRayClearance(r,coarse.metrics.x);
- let base=id.x*6u;
+ let base=id.x*7u;
  results[base]=vec4f(f32(actual.state.x),actual.metrics.x,actual.position.z,actual.normal.z);
  results[base+1u]=vec4f(f32(coarse.state.x),coarse.metrics.x,f32(coarse.state.z),coarse.position.z);
  results[base+2u]=vec4f(f32(partial.state.x),partial.metrics.x,partial.position.z,partial.normal.z);
@@ -109,15 +136,14 @@ fn worldSceneExpected()->vec4u{return expectedWorld;}
  let expansion=m.error.x*clamp(max(0.0,initial)/(2.0*m.error.x),0.0,1.0);
  let next=first+max(initial,m.error.z)/length(d);
  results[base+5u]=vec4f(first,initial,expansion,next);
+ let march=traceSdf(r,grid.dimensionsCount.w,r.mask.z,false);
+ results[base+6u]=vec4f(f32(march.state.x),march.metrics.x,march.position.z,march.normal.z);
 }`;
 
 /** Preserve the historical diagnostic columns without restoring their retired
  * ordinary-f32 hint to the production World module or treating it as proof. */
 export function worldBudgetIntervalCode() {
-  if (!WORLD_SDF_CLEARANCE_WGSL.startsWith(WORLD_LOCAL_BOUNDS_INTERVAL_WGSL))
-    throw Error('The legacy diagnostic must share exactly one local-bounds helper');
-  const legacyDiagnostic = WORLD_SDF_CLEARANCE_WGSL.slice(WORLD_LOCAL_BOUNDS_INTERVAL_WGSL.length);
-  return worldTraversalWgsl('global-sdf') + legacyDiagnostic + QUERY_WGSL;
+  return worldTraversalWgsl('global-sdf') + WORLD_SDF_CLEARANCE_WGSL + QUERY_WGSL;
 }
 
 export async function runBudgetIntervalCases() {
@@ -190,7 +216,9 @@ export async function runBudgetIntervalCases() {
         rayView.setFloat32(i * 48 + k * 4, v, true);
       });
       rayView.setUint32(i * 48 + 32, row.mask, true);
+      rayView.setUint32(i * 48 + 36, row.minStepFactor ?? 1, true);
       rayView.setUint32(i * 48 + 40, row.steps, true);
+      rayView.setUint32(i * 48 + 44, row.coarseSteps ?? row.steps, true);
     }
     const rayBuffer = make(rays, storage);
     const output = make(

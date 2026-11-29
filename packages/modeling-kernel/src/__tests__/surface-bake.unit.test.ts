@@ -28,6 +28,28 @@ beforeAll(() => {
   initModelingKernelWasmSync(readFileSync(modelingKernelWasmUrl()));
 });
 
+it('rejects images from a different WASM instance even with matching handle values', () => {
+  const image = () => createRustImageBufferFromFloat32(1, 1, 1, new Float32Array([1])).unwrap();
+  const previous = image();
+  const surface = createRustPbrSurface(1, 1).unwrap();
+  initModelingKernelWasmSync(readFileSync(modelingKernelWasmUrl()));
+  const current = image();
+  try {
+    for (const result of [
+      previous.blend(current),
+      previous.blend(previous, { mask: current }),
+      surface.addLayer({ baseColor: [1, 1, 1], metallic: 0, roughness: 1, mask: current }),
+      surface.applyAo(current),
+      surface.applyBaseNormal(current),
+    ])
+      expect(result).toMatchObject({ ok: false, error: { code: 'kernel-invalid-handle' } });
+  } finally {
+    previous.dispose();
+    surface.dispose();
+    current.dispose();
+  }
+});
+
 describe('@forgeax/modeling-kernel Phase 4 surface, mesh bake, and standard PBR export', () => {
   it('generates tileable procedural images and filters without arena leaks', () => {
     const fbm = generatePerlinFbm({

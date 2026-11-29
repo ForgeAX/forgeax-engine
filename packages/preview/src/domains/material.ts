@@ -2,11 +2,13 @@ import { evaluateMaterialOracle, type MaterialOracleInput } from '../evidence/or
 import { canonicalPresentation, createCanonicalPreviewRecipe } from '../kit/canonical.js';
 import { isRecord } from '../request-schema.js';
 import {
+  invalidSubjectField,
   type ResourcePreviewArgs,
   type ResourcePreviewInput,
   type ResourceSubject,
   readResourceSubject,
   subjectFailure,
+  subjectKindMismatch,
 } from './subject.js';
 
 interface MaterialSubjectInspection {
@@ -74,26 +76,11 @@ function digest(value: unknown): string | undefined {
 
 function inspectMaterialSubject(input: ResourceSubject): InspectionResult {
   if (!isRecord(input.asset) || input.asset.kind !== 'material') {
-    return subjectFailure('resource-preview-kind-mismatch', 'a MaterialAsset with kind material', {
-      phase: 'subject',
-      guid: input.guid,
-      actualKind:
-        isRecord(input.asset) && typeof input.asset.kind === 'string'
-          ? input.asset.kind
-          : 'unknown',
-    });
+    return subjectKindMismatch(input, 'a MaterialAsset with kind material');
   }
   const passes = input.asset.passes;
   if (!Array.isArray(passes) || passes.length === 0) {
-    return subjectFailure(
-      'resource-preview-subject-invalid',
-      'a MaterialAsset with at least one pass',
-      {
-        phase: 'subject',
-        guid: input.guid,
-        field: 'passes',
-      },
-    );
+    return invalidSubjectField(input.guid, 'passes', 'a MaterialAsset with at least one pass');
   }
   const first =
     passes.find((pass) => {
@@ -106,25 +93,13 @@ function inspectMaterialSubject(input: ResourceSubject): InspectionResult {
       return !/shadow|depth/i.test(String(mode));
     }) ?? passes[0];
   if (!isRecord(first) || typeof first.name !== 'string' || !isRecord(first.program)) {
-    return subjectFailure(
-      'resource-preview-subject-invalid',
-      'every material pass to declare a program',
-      {
-        phase: 'subject',
-        guid: input.guid,
-        field: 'passes[0]',
-      },
-    );
+    return invalidSubjectField(input.guid, 'passes[0]', 'every material pass to declare a program');
   }
   if (typeof first.program.module !== 'string' || first.program.module.length === 0) {
-    return subjectFailure(
-      'resource-preview-subject-invalid',
+    return invalidSubjectField(
+      input.guid,
+      'passes[0].program.module',
       'the material program module identity to be present',
-      {
-        phase: 'subject',
-        guid: input.guid,
-        field: 'passes[0].program.module',
-      },
     );
   }
   const owner = input.asset.ownerFacts;
@@ -133,10 +108,10 @@ function inspectMaterialSubject(input: ResourceSubject): InspectionResult {
   const bindingsDigest = digest(input.asset.bindingsDigest ?? ownerFacts?.bindingsDigest);
   const closureDigest = digest(input.asset.closureDigest ?? ownerFacts?.closureDigest);
   if (subjectDigest === undefined || bindingsDigest === undefined || closureDigest === undefined) {
-    return subjectFailure(
-      'resource-preview-subject-invalid',
+    return invalidSubjectField(
+      input.guid,
+      'ownerFacts',
       'the MaterialAsset owner to publish subject, bindings, and closure digests',
-      { phase: 'subject', guid: input.guid, field: 'ownerFacts' },
     );
   }
   return {

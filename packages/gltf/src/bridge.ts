@@ -53,7 +53,7 @@ import {
   standardMaterialParameters,
   unlitMaterialParameters,
 } from '@forgeax/engine-types';
-import { createMaterialError, err, type GltfError, gltfErr, ok } from './errors.js';
+import { createMaterialError, err, type GltfError, gltfFailure, ok } from './errors.js';
 import {
   GLTF_MATERIAL_TEXTURE_SLOTS,
   type GltfMaterialTextureSlot,
@@ -112,12 +112,10 @@ export function meshIrToMeshAsset(
   materials: MeshMaterialSlotSource = {},
 ): Result<MeshAsset, GltfError> {
   if (prims.length === 0) {
-    return err(
-      gltfErr('gltf-mesh-bridge-invalid', {
-        reason: 'empty-input',
-        primitiveCount: 0,
-      }),
-    );
+    return gltfFailure('gltf-mesh-bridge-invalid', {
+      reason: 'empty-input',
+      primitiveCount: 0,
+    });
   }
   const shape = measureMergedMesh(prims);
   if (!shape.ok) return shape;
@@ -153,13 +151,11 @@ export function meshIrToMeshAsset(
   const attributes = mergedVertexAttributes(streams);
   const packed = packInterleavedVertexAttributes(attributes, shape.value.vertexCount);
   if (!packed.ok) {
-    return err(
-      gltfErr('gltf-mesh-bridge-invalid', {
-        meshIndex: prims[0]?.meshIndex ?? -1,
-        reason: 'layout-invalid',
-        cause: packed.error.detail,
-      }),
-    );
+    return gltfFailure('gltf-mesh-bridge-invalid', {
+      meshIndex: prims[0]?.meshIndex ?? -1,
+      reason: 'layout-invalid',
+      cause: packed.error.detail,
+    });
   }
 
   return ok({
@@ -228,15 +224,13 @@ function measureMergedMesh(prims: readonly GltfMeshIr[]): Result<MergedMeshShape
     }
     if (p.joints0 !== undefined && p.weights0 !== undefined) hasSkin = true;
     if ((p.morphTargets?.length ?? 0) !== morphTargetCount) {
-      return err(
-        gltfErr('gltf-mesh-bridge-invalid', {
-          meshIndex: p.meshIndex,
-          primitiveIndex: prims.indexOf(p),
-          reason: 'morph-count-mismatch',
-          expectedTargetCount: morphTargetCount,
-          actualTargetCount: p.morphTargets?.length ?? 0,
-        }),
-      );
+      return gltfFailure('gltf-mesh-bridge-invalid', {
+        meshIndex: p.meshIndex,
+        primitiveIndex: prims.indexOf(p),
+        reason: 'morph-count-mismatch',
+        expectedTargetCount: morphTargetCount,
+        actualTargetCount: p.morphTargets?.length ?? 0,
+      });
     }
     extraUvSetCount = Math.max(extraUvSetCount, widestExtraUvSet(p));
   }
@@ -465,13 +459,11 @@ function repairParallelTangentFrames(
       tz = tangents[i * 4 + 2] ?? 0;
     if (Math.hypot(ny * tz - nz * ty, nz * tx - nx * tz, nx * ty - ny * tx) > 1e-8) continue;
     if (!writeNormalPlaneTangent(tangents, i * 4, nx, ny, nz))
-      return err(
-        gltfErr('gltf-mesh-bridge-invalid', {
-          reason: 'tangent-frame',
-          meshIndex: mesh.meshIndex,
-          primitiveIndex,
-        }),
-      );
+      return gltfFailure('gltf-mesh-bridge-invalid', {
+        reason: 'tangent-frame',
+        meshIndex: mesh.meshIndex,
+        primitiveIndex,
+      });
   }
   return ok(tangents);
 }
@@ -482,17 +474,15 @@ function validatePrimitiveColors(
   vertexCount: number,
 ): Result<void, GltfError> {
   if (mesh.colors0 !== undefined && mesh.colors0.length !== vertexCount * 4) {
-    return err(
-      gltfErr('gltf-mesh-bridge-invalid', {
-        meshIndex: mesh.meshIndex,
-        primitiveIndex,
-        reason: 'color-cardinality',
-        semantic: 'COLOR_0',
-        vertexCount,
-        expectedLength: vertexCount * 4,
-        actualLength: mesh.colors0.length,
-      }),
-    );
+    return gltfFailure('gltf-mesh-bridge-invalid', {
+      meshIndex: mesh.meshIndex,
+      primitiveIndex,
+      reason: 'color-cardinality',
+      semantic: 'COLOR_0',
+      vertexCount,
+      expectedLength: vertexCount * 4,
+      actualLength: mesh.colors0.length,
+    });
   }
   return ok(undefined);
 }

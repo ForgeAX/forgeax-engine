@@ -572,14 +572,12 @@ export class CompiledRenderGraphImpl<FrameCtx extends RenderGraphFrame>
     pendingPasses?: Set<string>,
   ): Result<void, RenderGraphError> {
     if (this.nativeResources.isRetired()) {
-      return err(
-        new RenderGraphError({
-          code: 'compiled-graph-retired',
-          expected: 'a compiled graph executes only before retire()',
-          hint: 'publish and execute the replacement compiled graph',
-          detail: { generation: this.generation },
-        }),
-      );
+      return RenderGraphError.failure({
+        code: 'compiled-graph-retired',
+        expected: 'a compiled graph executes only before retire()',
+        hint: 'publish and execute the replacement compiled graph',
+        detail: { generation: this.generation },
+      });
     }
 
     const resolved = this.resolveFrameResources(frame);
@@ -647,18 +645,16 @@ export class CompiledRenderGraphImpl<FrameCtx extends RenderGraphFrame>
               continue;
             }
           } catch (cause) {
-            return err(
-              new RenderGraphError({
-                code: 'pass-encode-failed',
-                expected: `raster batch '${batch.name}' observes a valid execution boundary`,
-                hint: 'repair the observation callback and retry the graph',
-                detail: {
-                  passName: this.passes[passIndex]?.name ?? batch.name,
-                  passKind: 'raster',
-                  cause,
-                },
-              }),
-            );
+            return RenderGraphError.failure({
+              code: 'pass-encode-failed',
+              expected: `raster batch '${batch.name}' observes a valid execution boundary`,
+              hint: 'repair the observation callback and retry the graph',
+              detail: {
+                passName: this.passes[passIndex]?.name ?? batch.name,
+                passKind: 'raster',
+                cause,
+              },
+            });
           }
         }
         const pass = this.passes[passIndex] as CompiledPass<FrameCtx>;
@@ -706,14 +702,12 @@ export class CompiledRenderGraphImpl<FrameCtx extends RenderGraphFrame>
             cause.code === 'pass-encode-failed'
           )
             return err(cause);
-          return err(
-            new RenderGraphError({
-              code: 'pass-encode-failed',
-              expected: `pass '${pass.name}' encodes without throwing`,
-              hint: 'inspect detail.cause and repair the pass-owned RHI command',
-              detail: { passName: pass.name, passKind: pass.pass.kind, cause },
-            }),
-          );
+          return RenderGraphError.failure({
+            code: 'pass-encode-failed',
+            expected: `pass '${pass.name}' encodes without throwing`,
+            hint: 'inspect detail.cause and repair the pass-owned RHI command',
+            detail: { passName: pass.name, passKind: pass.pass.kind, cause },
+          });
         }
       }
       return ok(undefined);
@@ -851,26 +845,22 @@ export class CompiledRenderGraphImpl<FrameCtx extends RenderGraphFrame>
       // store/resolve semantics, even when a diagnostic omits a logical body.
       if (encoder !== undefined) this.#stagePassTextureWrites(final, writes);
     } catch (cause) {
-      outcome = err(
-        new RenderGraphError({
-          code: 'pass-encode-failed',
-          expected: `pass '${active.name}' encodes without throwing`,
-          hint: 'inspect detail.cause and repair the pass-owned RHI command',
-          detail: { passName: active.name, passKind: 'raster', cause },
-        }),
-      );
+      outcome = RenderGraphError.failure({
+        code: 'pass-encode-failed',
+        expected: `pass '${active.name}' encodes without throwing`,
+        hint: 'inspect detail.cause and repair the pass-owned RHI command',
+        detail: { passName: active.name, passKind: 'raster', cause },
+      });
     } finally {
       try {
         encoder?.end();
       } catch (cause) {
-        outcome = err(
-          new RenderGraphError({
-            code: 'pass-encode-failed',
-            expected: `raster batch '${name}' closes without throwing`,
-            hint: 'inspect detail.cause and repair the pass-owned RHI command',
-            detail: { passName: active.name, passKind: 'raster', cause },
-          }),
-        );
+        outcome = RenderGraphError.failure({
+          code: 'pass-encode-failed',
+          expected: `raster batch '${name}' closes without throwing`,
+          hint: 'inspect detail.cause and repair the pass-owned RHI command',
+          detail: { passName: active.name, passKind: 'raster', cause },
+        });
       } finally {
         safeEndPass(scope);
       }
@@ -1058,14 +1048,12 @@ export class CompiledRenderGraphImpl<FrameCtx extends RenderGraphFrame>
   }
 
   private subgraphError(field: string, expected: string): Result<never, RenderGraphError> {
-    return err(
-      new RenderGraphError({
-        code: 'resource-descriptor-invalid',
-        expected,
-        hint: 'repair the subgraph ports or use the ordinary graph projection',
-        detail: { resourceLabel: 'subgraph', field, expected },
-      }),
-    );
+    return RenderGraphError.failure({
+      code: 'resource-descriptor-invalid',
+      expected,
+      hint: 'repair the subgraph ports or use the ordinary graph projection',
+      detail: { resourceLabel: 'subgraph', field, expected },
+    });
   }
 
   private executeSubgraph(
@@ -1222,14 +1210,12 @@ export class CompiledRenderGraphImpl<FrameCtx extends RenderGraphFrame>
     try {
       await this.device.queue.onSubmittedWorkDone();
     } catch (cause) {
-      return err(
-        new RenderGraphError({
-          code: 'resource-retire-failed',
-          expected: 'the GPU submission fence resolves before graph resources retire',
-          hint: 'recover the device before retiring the replacement generation',
-          detail: { generation: this.generation, cause },
-        }),
-      );
+      return RenderGraphError.failure({
+        code: 'resource-retire-failed',
+        expected: 'the GPU submission fence resolves before graph resources retire',
+        hint: 'recover the device before retiring the replacement generation',
+        detail: { generation: this.generation, cause },
+      });
     }
 
     let firstFailure: RenderGraphError | undefined;
@@ -1380,36 +1366,30 @@ export class CompiledRenderGraphImpl<FrameCtx extends RenderGraphFrame>
       const data = handleData(resource);
       const resourceId = data?.kind === 'texture-view' ? data.textureId : data?.id;
       if (data === undefined || data.owner !== this.owner || data.kind !== expectedKind) {
-        return err(
-          new RenderGraphError({
-            code: 'foreign-resource-handle',
-            expected: `pass '${pass.name}' resolves a handle owned by this compiled graph`,
-            hint: 'use only handles created by the builder that declared this pass',
-            detail: { passName: pass.name },
-          }),
-        );
+        return RenderGraphError.failure({
+          code: 'foreign-resource-handle',
+          expected: `pass '${pass.name}' resolves a handle owned by this compiled graph`,
+          hint: 'use only handles created by the builder that declared this pass',
+          detail: { passName: pass.name },
+        });
       }
       if (passGrantsAccess(this.accessIds, pass, data.id)) return data;
       if (data.kind !== 'texture-view' || !passGrantsAccess(this.accessIds, pass, data.textureId)) {
         const label = this.physical.resource(resourceId ?? -1)?.label;
-        return err(
-          new RenderGraphError({
-            code: 'resource-not-declared-by-pass',
-            expected: `pass '${pass.name}' resolves only resources present in its accesses`,
-            hint: 'add the resource access to this pass before resolving it',
-            detail: { passName: pass.name, resourceLabel: label },
-          }),
-        );
+        return RenderGraphError.failure({
+          code: 'resource-not-declared-by-pass',
+          expected: `pass '${pass.name}' resolves only resources present in its accesses`,
+          hint: 'add the resource access to this pass before resolving it',
+          detail: { passName: pass.name, resourceLabel: label },
+        });
       }
       const label = this.physical.view(data.id)?.label;
-      return err(
-        new RenderGraphError({
-          code: 'resource-not-declared-by-pass',
-          expected: `pass '${pass.name}' resolves only texture views present in its accesses`,
-          hint: 'add this exact texture view to the pass accesses',
-          detail: { passName: pass.name, resourceLabel: label },
-        }),
-      );
+      return RenderGraphError.failure({
+        code: 'resource-not-declared-by-pass',
+        expected: `pass '${pass.name}' resolves only texture views present in its accesses`,
+        hint: 'add this exact texture view to the pass accesses',
+        detail: { passName: pass.name, resourceLabel: label },
+      });
     };
 
     return {

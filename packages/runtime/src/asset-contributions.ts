@@ -3,12 +3,17 @@ import {
   type AssetRegistry,
   gpuTextureContribution,
   iesProfileContribution,
+  subsurfaceProfileContribution,
   terrainContribution,
   textureGeneratorContribution,
 } from '@forgeax/engine-assets-runtime';
 import { audioContribution } from '@forgeax/engine-audio';
 import { fontContribution } from '@forgeax/engine-font';
-import { meshAssetContribution } from '@forgeax/engine-geometry';
+import {
+  clothAssetContribution,
+  meshAssetContribution,
+  softBodyAssetContribution,
+} from '@forgeax/engine-geometry';
 import { tilesetContribution, videoContribution } from '@forgeax/engine-graphics-extras';
 import { equirectContribution, textureContribution } from '@forgeax/engine-image';
 import { navigationMeshContribution } from '@forgeax/engine-navigation';
@@ -36,6 +41,8 @@ import { waterAssetDecoderContributions } from '@forgeax/engine-water';
  * it with kinds owned by the application or its plugins.
  */
 const typedDefaultAssetDecoderContributions = [
+  softBodyAssetContribution,
+  clothAssetContribution,
   meshAssetContribution,
   materialContribution,
   cloudMaterialDecoder,
@@ -61,6 +68,7 @@ const typedDefaultAssetDecoderContributions = [
   navigationMeshContribution,
   ...waterAssetDecoderContributions,
   iesProfileContribution,
+  subsurfaceProfileContribution,
 ] as const;
 
 // The registry installation seam intentionally erases the payload type while

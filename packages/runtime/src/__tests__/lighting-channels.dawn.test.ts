@@ -1,8 +1,8 @@
 import { it } from 'vitest';
 import { runChannelDawnCase } from './lighting-channels-dawn.fixture';
 
-// Browser owns these World receivers. Dawn owns their published counterparts;
-// each retains Forward/Deferred pixels, capture and fresh-device falsification.
+// Dawn verifies published receivers on both profiles. The physical receiver
+// also owns fresh-device replay and channel predicate falsification.
 it.each([
   'sections',
   'instances',

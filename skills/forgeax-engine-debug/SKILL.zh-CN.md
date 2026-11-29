@@ -1,8 +1,24 @@
 # forgeax-engine-debug 中文参考
 
+上传已完成但最终确认丢失时，先用提交的归档摘要和字节数核对当前运行中的产物，再决定是否覆盖。原生发布产物命中时执行本地验证，缓存恢复和源码构建位于嵌套的恢复动作中。
+
+完整 nightly 的 Radiance Cache 随 GI-2 在原生 Dawn 第二分片执行，沿用单光栅线程。Screen Probe 在原生第一分片执行，移动遮挡体的屏幕模式由 smoke 第零分片负责。排查超时时，对照各完整用例的实际耗时和原有 40 分钟时限。
+
 [English tool entry](SKILL.md)
 
+排查 WebGL2 胶囊阴影帧完成失败时，检查 Browser 失败产物中的设备错误、最后完成的变体图像和 RHI tape。沿用原有并行调度，用新的 Chromium 进程复测整个分组。
+
 供人阅读的简体中文版本。工具仍读取固定英文入口；下述门禁、错误码、命令与证据要求保持原契约。
+
+Linux 上 pnpm 准备或收尾缓慢时，分别检查 runner 本机的工具版本验证和远端锁文件验证缓存传输。View 分片一耗时过长时，用四个分片的完整记录回放，并计入 Project Play 的时间。两条路径见 [CI 操作指南](../../scripts/ci/README.md)。
+
+Focus 准备慢时，先确认 Node 用例是否消费构建产物。需要包产物时，先检查 Rapier 是否命中已验证的发布包，再定位 Rust 构建。
+
+Engine Coverage 保留 B-rep 三角化、序列化和四边形重网格公开接口。完整内核单测由 Modeling CI 承担。Engine 核心检查保留示例集成、参考样例、烘焙、倒角、混合、布尔、高光、关节、配方和 UV 的代表性算子测试。完整 Coverage 可运行资产构造单测及上述算子的扩展参数组合。网格任务、拓扑导出、重网格和烘焙参考结果仍独立验证。炮塔着色、UV 图集和 S6a 整车展示可在本地运行。Browser 核心检查保留 WebGL2 两个缩放比例的时序画质验证，完整模式还录制 512 像素的计时回放。Smoke 覆盖全部六组 Standard transmission 原生测试和 60 帧回执，分片省去重复执行。Three.js 引用输入、节点族、材质实例、场景格式扩展和顶点点色由 Browser 运行共享样例并与 r187 比较。 修改主工作流后先运行 `actionlint -shellcheck= -pyflakes= .github/workflows/ci.yml`。
+
+Modeling Coverage 分配不均时，用四个成功分片的普通文件核对 core 计时。同一 reporter 进程内按模块入队到完成计时，调整后用完整 CI 验证。
+
+Modeling Coverage 子进程过长时，检查单用例耗时。housing query 的解析断言在 coverage-perf 执行，完整套件保留拼图。Modeling 交线语料与 NURBS 解析曲面求交、线缆与运动细分压力测试、Profiler D-6 和 ECS 迭代检查由 coverage-perf 执行。脚本、应用和 Modeling 测试的类型检查在 primary-pnpm 构建声明后执行。Coverage 进程收到 SIGKILL 时，对照 cgroup OOM 计数和启动下一组时的可用内存。
 
 Native GI 作业因共享 shader 准备耗尽执行窗口而取消时，在 GPU 作业前使用现有 Main core/point producer 准入。保留精确源码、compiler/profile/payload 验证、三份完整 roster 和原来的 30 分钟执行界限。显式手动诊断仍使用独立完整源码 producer。仅复用符合资格的早期成功；不得重新标记 artifact receipt，或把取消作业中已完成的前缀称为整个 owner 通过。参见[输入准入](../../scripts/ci/README.md#native-gi-shader-input-admission)。
 
@@ -20,6 +36,8 @@ Browser 在测试收集之前发生模块获取失败时，重试浏览器前先
 
 Three Dawn 输入族耗时长，调整 placement 前先数 native device request。同一串行不可变配置内复用一个 Renderer，cleanup 归文件；保留每条完整帧流和 fresh-device replay。边界拒绝用例仍用 fresh Renderer、保留空源码断言。隔离文件间不共享 device，不改 deadline。fixture lifetime 改动后，运行完整 Dawn roster Focus 和 native owner。守恒检查保留语义用例输入、deadline、oracle helper；历史 whole-body hash 不变，不能把分配样板当成验收或重写旧证据。
 
+完整 V8 覆盖率在串行几何子进程中运行运动细分和 NURBS 解析求交，保留各用例原有的 60 秒上限。
+
 subdivision/sweep 的 CPU coverage Focus 只准备 package output，shader profile 与其 oracle 无关。候选 Modeling 集成使用原有有界 worker 准入，与 CI 资源策略一致。干净候选先构建 package，再让 digest fixture 导入两个 invariant owner；完整 suite 复用原 file-phase reporter。
 
 Renderer 启动慢，先 profile 真实 Browser 工作，再改 prewarm 策略。publication metadata 在完整 structural interning 前无损合并 JSON row child；保留 signed zero、sparse array、optional value、非标准 prototype 的 fallback，以及全部 source digest 和严格 reflection 准入。在原 retained-heap 界限内验收两个完整 SDK profile；延迟整张表可能节省 CPU 却导致内存门禁失败。
@@ -32,7 +50,7 @@ View/live Browser producer 被 kill，先关联 cgroup OOM delta 和 process tre
 
 大型 native fixture manifest 使用共享 owned sealed-byte publication，不在每个 Renderer 重复 decode 和 percent-encode 整份文档。保独立 device、所有 workload/falsifier，在所有 owner 结束后退役 URL。transport 优化不能验收先前卡住的 GPU frame。
 
-CPU 性能用例超时，区分 ratio 断言与总 sampling 时间。用 performance Focus 的 ecs-ratios/render-ratios 复现 CI 完整 single-worker、无 instrumentation 的 project 和共享 CPU 诊断。daily visibility 只延后无关且无断言的 flat 诊断；两条各 101 sample、10k entity 的数据流、10% 界限、60 秒限制保留。full profile 保留 flat baseline；保留失败 sample，发布前验证整个 performance owner。
+CPU 性能用例超时，区分 ratio 断言与总 sampling 时间。用 performance Focus 的 ecs-ratios/render-ratios 复现 CI 完整 single-worker、无 instrumentation 的 project 和共享 CPU 诊断。性能配置和完整工作区共用项目定义，只加载 ECS、Modeling 和 Render；关系基准两组都运行构建后的 ECS 包。daily visibility 只延后无关且无断言的 flat 诊断；两条各 101 sample、10k entity 的数据流、10% 界限、60 秒限制保留。full profile 保留 flat baseline；保留失败 sample，发布前验证整个 performance owner。
 
 干净 ci-core 的 Content Water ENOENT，在 package JavaScript 构建前通过 prepare-assets-checkout.mjs 准备 pinned Assets。Content lifecycle 验证原 digest，public SDK source 使用 sealed resource closure；不能豁免 binary gate 或替换缺失源码字节。
 
@@ -56,6 +74,8 @@ direct-DFG cold-source 超时，先比完整 Engine manifest roster 和 compiler
 
 移动 ordinary coverage child 时，比较实测 file-worker policy 与目标 lane request。当前 Render half2 receipt 用两个 admitted worker，四 shard 都请求两个；CPU/memory cap 和 exclusive source policy 仍权威。纯资源修复保持成员稳定、保原成功 artifact，按正常资格决定复用；旧较快 child 不证修复后的完整 lane wall time。
 
+验证光线 Surface 的 Pack 错误传播时，让计算分支调用无效 WGSL 函数，沿用 Coverage 分配的编译 Worker 预算。
+
 ## 每日 CI 工作量与磁盘
 
 CI 缓慢或不稳定时，先看已完成步骤、cgroup 和磁盘，再改预算。干净 SDK seed 缺 Node 工具，先核实 locked install 在 source guard 前执行；不能依赖 persistent node_modules 或删除 guard。Browser/Dawn/Coverage core 使用经过审查的 core-validation-deferred.json；full 保留全部 owner。core 的 RHI、completed-frame、像素门禁不变，coverage 保全部 project/threshold，consumer 仅移除冗余准备。默认 shell 尽早禁用 native core dump，保普通诊断，queue/execution 分开报告。参见[运行指南](../../scripts/ci/README.md#core-validation-cost-and-crash-output)。
@@ -65,6 +85,8 @@ CI 缓慢或不稳定时，先看已完成步骤、cgroup 和磁盘，再改预�
 Core App producer 使用产物契约声明的 Smoke root。新增 App 构建前，先确定消费其输出的 shader、Pack 或 preview。必需 inventory 检查和 Browser 合并独立于 Smoke 执行。Vite transport 和 DFG coverage 测试消费已准入的 BASE profile，Core 负责冷编译；full-profile 与独立源码检查保留独立编译路径。SDK CI 修复时，检查每份回执记录的 archive profile；无法确认有效的扩展范围前序运行时，扩展范围必须重新执行。参见[按消费者划分的 PR 必需工作](../../scripts/ci/README.md#required-pr-work-by-consumer)。
 
 <a id="pr-ci-repair-workflow"></a>
+分片开始较晚时，对照 Core 完成时间与首个消费者步骤。Core 输出两个产物 ID 和共享输入指纹，SDK 核对实际生产任务和上传记录。
+
 ## PR CI 修复流程
 
 普通 Dawn SIGKILL 必须关联原 job 与 cgroup OOM counter delta。原有界 module-phase reporter 虽沿用 Modeling 历史名称，但观察公共 Vitest lifecycle，并不限 Modeling。保留 ordinary fork 和 case 界限。仅凭 signal、生命周期内存峰值或未完成文件不能定位泄漏；修复资格仍取决于 fresh native 执行。
@@ -136,6 +158,8 @@ PR 创建后，每次后续更新都必须采用此流程。初始 CI 运行建�
 | 观察 | 核对新运行对应最终 PR 提交，检查 `[ci-repair-reused]` 步骤和资格摘要。分别记录继承结果的原始运行、作业、源码 SHA，以及重新执行的结果。检查为绿色本身不能证明复用有效。 |
 | 无法复用 | 检查资格拒绝原因；在下次推送前修正声明或基线，并报告缺失的历史或产物。保留符合资格的成功结果，让其他检查按契约重新执行。 |
 | 资格验收 | 最终提交通过完整的新执行或合格继承，取得受保护审查后正常合并。下次更新前，将基线推进至本次已完成的运行。 |
+
+初次运行也保留各独立分片的完成结果，首次修复可以直接核验并复用。
 
 Coverage core 保留 Modeling 内核测试、标称 S6，以及代表性的运动和网格发布集成测试。CI 运行指南列出移出的示例及其保留用例。产出和合并使用同一 profile。现有四个 job 跑 12 个 Modeling 分区，full profile 跑 16 个。成员变化后重新验证四个 Coverage 分片，旧分区耗时仅供原清单回放。
 
@@ -421,7 +445,9 @@ shared catalog/shader preparation 不需 Runtime/Rapier：empty Vite entry 不�
 
 DevKit native unit queue 中，new-project-workers CPU 准备在外层 GPU lease 之外，native-unit-owner 为已准备工作取 lease；scene-bootstrap 直接用 WebGPU，保留外层 lease。split-unit runner 从共享 file-set 定义将两个完整 journey 排最后。
 
-DevKit Browser 慢分别测 Vite server 创建和首个 presented frame，并查 active fixture 的 authored-Pack timing。轻量 Worker、live-look、MCP Game3D、Runtime Vase 各自拥有资产，共用 optional Engine content mount 的 opt-in reduction。View JS live/cold 链同置 shard2，为 shard0 留完整 Runtime Pack Browser owner。library admission 独立 owner，full profile 保留 template mount。轻量 Worker interaction 可省 optional local reflection probe，但 IBL diagnostic/full profile 保留 authored probe。
+私有 Chromium 的 Worker 动态导入失败时，检查传递依赖的网络事件。入口返回 HTTP 200 后，依赖仍可能在 HTTP 304 后读取缓存失败。查找 `ERR_CACHE_WRITE_FAILURE`，在首次启动和重载时验证模块响应完整。
+
+DevKit Browser 慢分别测 Vite server 创建和首个 presented frame，并查 active fixture 的 authored-Pack timing。轻量 Worker、live-look、MCP Game3D、Runtime Vase 各自拥有资产，共用 optional Engine content mount 的 opt-in reduction。View 的 JS live/cold 链在分片 0 连续运行。分片 1 为 game-3d 的 MCP、工作区和项目 Play 检查共享缓存。library admission 独立 owner，full profile 保留 template mount。轻量 Worker interaction 可省 optional local reflection probe，但 IBL diagnostic/full profile 保留 authored probe。
 
 Windows GPU timing lifecycle child import 用 pathToFileURL 转 built fixture path，保留 real-device receipt GC、destroy count、child-exit 断言和原 deadline。资源探测/并发预算归 [runner-resources](../../scripts/lib/runner-resources.mjs)，ordinary fixture 尺寸归 [render-quality](../../scripts/test/render-quality.json)。Coverage child compiler budget 按 container capacity：parallel child 共享 CPU/memory，exclusive 拥有完整预算；shard membership 不来自具体 runner quota。
 
@@ -605,5 +631,7 @@ native Shader manifest URI 编码 Invalid string length，在 bounded native smo
 native Blob manifest 经 local Pack fetch shim 报404，用 createDistAssetFetch 只拦 fixture origin、保留 native transport。delta expansion ENOSPC 保留 merged catalog sealed/atomic，prepared Bevy 只展开 selected group；frame/pixel/完整四 group roster 不变。prepared consumer 必须用 restored app-shard projection 或 source builder retain-artifact-only layout；raw producer delta 非 runtime manifest。
 
 这些 harness 执行设施变更后审 compatibility surface diff，只在真实 owner 执行后更新已审 input。repair push 前本地跑 surface checker；同 gate 在 core producer fanout 前，防未经审查的 harness 变更先启动 native/browser fleet。
+
+完整 nightly 的 Radiance Cache 随 GI-2 在原生 Dawn 第二分片执行，沿用单光栅线程。Screen Probe 在原生第一分片执行，移动遮挡体的屏幕模式由 smoke 第零分片负责。排查超时时，对照各完整用例的实际耗时和原有 40 分钟时限。
 
 [English tool entry](SKILL.md)

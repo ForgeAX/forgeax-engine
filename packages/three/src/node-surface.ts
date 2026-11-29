@@ -7,21 +7,31 @@ import {
   sha256,
 } from '@forgeax/engine-types';
 import MaterialReferenceNode from 'three/src/nodes/accessors/MaterialReferenceNode.js';
+import { normalLocal, normalWorldGeometry } from 'three/src/nodes/accessors/Normal.js';
+import { positionLocal, positionWorld } from 'three/src/nodes/accessors/Position.js';
 import ReferenceBaseNode from 'three/src/nodes/accessors/ReferenceBaseNode.js';
 import ReferenceNode from 'three/src/nodes/accessors/ReferenceNode.js';
 import TextureNode from 'three/src/nodes/accessors/TextureNode.js';
 import UserDataNode from 'three/src/nodes/accessors/UserDataNode.js';
+import VertexColorNode from 'three/src/nodes/accessors/VertexColorNode.js';
 import AttributeNode from 'three/src/nodes/core/AttributeNode.js';
 import ConstNode from 'three/src/nodes/core/ConstNode.js';
 import Node from 'three/src/nodes/core/Node.js';
 import { objectGroup } from 'three/src/nodes/core/UniformGroupNode.js';
 import UniformNode from 'three/src/nodes/core/UniformNode.js';
+import NormalMapNode from 'three/src/nodes/display/NormalMapNode.js';
+import {
+  mx_perlin_noise_float_0,
+  mx_perlin_noise_float_1,
+} from 'three/src/nodes/materialx/MaterialXNoise.js';
 import ConditionalNode from 'three/src/nodes/math/ConditionalNode.js';
 import MathNode from 'three/src/nodes/math/MathNode.js';
 import OperatorNode from 'three/src/nodes/math/OperatorNode.js';
 import ConvertNode from 'three/src/nodes/utils/ConvertNode.js';
+import FunctionOverloadingNode from 'three/src/nodes/utils/FunctionOverloadingNode.js';
 import JoinNode from 'three/src/nodes/utils/JoinNode.js';
 import SplitNode from 'three/src/nodes/utils/SplitNode.js';
+import { time } from 'three/src/nodes/utils/Timer.js';
 import {
   type BufferGeometry,
   CanvasTexture,
@@ -31,8 +41,10 @@ import {
   LinearSRGBColorSpace,
   Material,
   NoColorSpace,
+  NoNormalPacking,
   RGBAFormat,
   SRGBColorSpace,
+  TangentSpaceNormalMap,
   Texture,
   UnsignedByteType,
   Vector2,
@@ -56,6 +68,10 @@ export const SURFACE_ROOTS = [
   'emissiveNode',
   'opacityNode',
   'alphaTestNode',
+  // The local position r187 projects: the Surface's vertex function.
+  'positionNode',
+  'aoNode',
+  'normalNode',
 ] as const;
 export type SurfaceRoot = (typeof SURFACE_ROOTS)[number];
 type ValueType = 'float' | 'vec2' | 'vec3' | 'vec4' | 'bool';
@@ -137,7 +153,21 @@ export interface ThreeSurfaceRecipe {
 }
 export interface SurfaceExpression {
   readonly type: ValueType;
-  readonly op: Operation | 'const' | 'input' | 'uv' | 'texture' | 'split' | 'construct' | 'select';
+  readonly op:
+    | Operation
+    | 'const'
+    | 'input'
+    | 'uv'
+    | 'texture'
+    | 'split'
+    | 'construct'
+    | 'select'
+    // The authored local position and normal, available to `positionNode` alone.
+    | 'position'
+    | 'normal'
+    | 'surface-input'
+    | 'normal-map'
+    | 'mx-noise';
   readonly args: readonly number[];
   readonly data?: string | readonly number[];
 }
@@ -161,6 +191,8 @@ export interface NormalizedSurface {
   readonly parameters: readonly MaterialParameter[];
   readonly uvSets: readonly number[];
   readonly ordinaryMaps: readonly string[];
+  /** Present only if the expression reads the raw color. The value controls implicit tinting. */
+  readonly explicitVertexColor?: boolean;
   readonly inputs: readonly LiveInput[];
   readonly textures: readonly LiveTexture[];
 }
@@ -188,6 +220,9 @@ export function hasSurfaceBinding(material: Material): boolean {
 }
 export function boundSurfaceRoot(material: Material, field: string): boolean {
   return bindingFor(material)?.graph.roots[field as SurfaceRoot] !== undefined;
+}
+export function threeSurfaceReadsVertexColor(material: Material): boolean {
+  return bindingFor(material)?.graph.explicitVertexColor !== undefined;
 }
 const source = (value: object) => value as Source;
 const structuralJson = (value: unknown) =>
@@ -248,6 +283,9 @@ const nodeClasses = [
   SplitNode,
   ConvertNode,
   AttributeNode,
+  VertexColorNode,
+  NormalMapNode,
+  FunctionOverloadingNode,
   MaterialReferenceNode,
   ReferenceBaseNode,
   ReferenceNode,
@@ -284,6 +322,19 @@ function pristine(node: Node): boolean {
     Object.values(node).every((value) => typeof value !== 'function')
   );
 }
+// These original r187 singletons are evaluated by the native surface inputs.
+// Match identity, never a user-assignable name or a shader builder callback.
+const surfaceInputs = new Map<Node, SurfaceExpression>([
+  [positionWorld as Node, { type: 'vec3', op: 'surface-input', args: [], data: 'positionWS' }],
+  [
+    normalWorldGeometry as Node,
+    { type: 'vec3', op: 'surface-input', args: [], data: 'vertexNormalWS' },
+  ],
+  [time as Node, { type: 'float', op: 'surface-input', args: [], data: 'frameTime' }],
+]);
+const surfaceNodeBudget = 512;
+const surfaceDepthBudget = 64;
+const perlinOverloads = [mx_perlin_noise_float_0, mx_perlin_noise_float_1] as const;
 const textureKinds = new Map<object, string>([
   [Texture, 'image'],
   [DataTexture, 'data'],
@@ -316,6 +367,9 @@ const replacedMaps: Record<string, SurfaceRoot> = {
   metalnessMap: 'metalnessNode',
   emissiveMap: 'emissiveNode',
   alphaMap: 'opacityNode',
+  aoMap: 'aoNode',
+  normalMap: 'normalNode',
+  bumpMap: 'normalNode',
 };
 function ordinaryTextureMembership(
   material: Material,
@@ -347,6 +401,59 @@ function textureValid(texture: unknown): texture is Texture {
   );
 }
 
+/** The expressions `root` evaluates, itself last, in evaluation order. */
+export function surfaceDependencies(
+  expressions: readonly SurfaceExpression[],
+  root: number,
+): readonly (SurfaceExpression & { readonly index: number })[] {
+  const reached = new Set<number>();
+  const reach = (index: number) => {
+    if (reached.has(index)) return;
+    reached.add(index);
+    for (const argument of expressions[index]?.args ?? []) reach(argument);
+  };
+  reach(root);
+  return [...reached]
+    .sort((a, b) => a - b)
+    .map((index) => ({ ...(expressions[index] as SurfaceExpression), index }));
+}
+
+/** The material-level conditions an expression recipe needs before its graph is walked. */
+function admitSurfaceMaterial(
+  material: Material,
+  fail: (path: string, reason: SurfaceFailure, message: string) => never,
+): void {
+  if (!['MeshStandardNodeMaterial', 'MeshBasicNodeMaterial'].includes(material.type))
+    fail(
+      'material',
+      'unsupported-node',
+      'expression recipes require exact Standard or Basic NodeMaterial',
+    );
+  if (
+    material.onBeforeCompile !== Material.prototype.onBeforeCompile ||
+    material.onBeforeRender !== Material.prototype.onBeforeRender ||
+    SURFACE_ROOTS.some((root) => {
+      const descriptor = Object.getOwnPropertyDescriptor(material, root);
+      return descriptor !== undefined && !observedData(material, root, descriptor);
+    })
+  )
+    fail('material', 'unsafe-hook', 'material callbacks and root accessors are unsupported');
+  const admission = admitNodeMaterial(material, true);
+  if (!admission.ok) fail('material', 'unsafe-hook', admission.error.message);
+  if (ColorManagement.workingColorSpace !== LinearSRGBColorSpace)
+    fail(
+      'colorSpace',
+      'unsupported-node',
+      'surface recipes require linear-sRGB working color space',
+    );
+  if (source(material).lights !== true)
+    fail(
+      'lights',
+      'unsupported-node',
+      'expression recipes retain the original model lighting policy',
+    );
+}
+
 /** Walk only at authoring/bind time. The result is a private typed DAG, never a public shader DSL. */
 export function normalizeThreeSurface(
   material: Material,
@@ -355,36 +462,8 @@ export function normalizeThreeSurface(
     throw new ThreeSurfaceError(material, path, reason, message);
   };
   try {
-    if (!['MeshStandardNodeMaterial', 'MeshBasicNodeMaterial'].includes(material.type))
-      fail(
-        'material',
-        'unsupported-node',
-        'expression recipes require exact Standard or Basic NodeMaterial',
-      );
-    if (
-      material.onBeforeCompile !== Material.prototype.onBeforeCompile ||
-      material.onBeforeRender !== Material.prototype.onBeforeRender ||
-      SURFACE_ROOTS.some((root) => {
-        const descriptor = Object.getOwnPropertyDescriptor(material, root);
-        return descriptor !== undefined && !observedData(material, root, descriptor);
-      })
-    )
-      fail('material', 'unsafe-hook', 'material callbacks and root accessors are unsupported');
-    const admission = admitNodeMaterial(material, true);
-    if (!admission.ok) fail('material', 'unsafe-hook', admission.error.message);
-    if (ColorManagement.workingColorSpace !== LinearSRGBColorSpace)
-      fail(
-        'colorSpace',
-        'unsupported-node',
-        'surface recipes require linear-sRGB working color space',
-      );
+    admitSurfaceMaterial(material, fail);
     const model = material.type === 'MeshBasicNodeMaterial' ? 'unlit' : 'standard';
-    if (source(material).lights !== true)
-      fail(
-        'lights',
-        'unsupported-node',
-        'expression recipes retain the original model lighting policy',
-      );
     const expressions: SurfaceExpression[] = [],
       inputs: LiveInput[] = [],
       textures: LiveTexture[] = [];
@@ -441,8 +520,14 @@ export function normalizeThreeSurface(
     };
     const parseAttribute = (node: Source, path: string): SurfaceExpression => {
       const name = node._attributeName ?? node.attributeName;
+      if ((name === 'position' || name === 'normal') && node.nodeType === 'vec3')
+        return { type: 'vec3', op: name, args: [] };
       if (typeof name !== 'string' || !/^uv[1-7]?$/.test(name) || node.nodeType !== 'vec2')
-        return fail(path, 'dependency', 'only explicit uv(0..7) attributes are available');
+        return fail(
+          path,
+          'dependency',
+          'only explicit uv(0..7), position and normal attributes are available',
+        );
       return {
         type: 'vec2',
         op: 'uv',
@@ -523,6 +608,40 @@ export function normalizeThreeSurface(
         data: components,
       };
     };
+    const resolveConstructType = (
+      ctor: unknown,
+      declared: unknown,
+      args: readonly number[],
+      count: number,
+      path: string,
+    ): ValueType => {
+      const operand = expressions[args[0] ?? -1]?.type;
+      if (
+        ctor === ConvertNode &&
+        declared === 'vec2|vec3' &&
+        (operand === 'vec2' || operand === 'vec3')
+      )
+        return operand;
+      const type =
+        declared == null
+          ? (['float', 'vec2', 'vec3', 'vec4'] as const)[count - 1]
+          : declared === 'color'
+            ? 'vec3'
+            : declared;
+      const invalidJoin =
+        ctor === JoinNode &&
+        count !== widths[type as ValueType] &&
+        !(args.length === 1 && count === 1);
+      if (
+        typeof type !== 'string' ||
+        !['float', 'vec2', 'vec3', 'vec4'].includes(type) ||
+        args.length === 0 ||
+        args.some((i) => expressions[i]?.type === 'bool') ||
+        invalidJoin
+      )
+        return fail(path, 'type', 'unsupported float/vector construction');
+      return type as ValueType;
+    };
     const parseConstruct = (
       node: Source,
       ctor: unknown,
@@ -545,23 +664,11 @@ export function normalizeThreeSurface(
         0,
       );
       const declared = ctor === ConvertNode ? node.convertTo : node.nodeType;
-      const type =
-        declared == null
-          ? (['float', 'vec2', 'vec3', 'vec4'] as const)[count - 1]
-          : declared === 'color'
-            ? 'vec3'
-            : declared;
-      if (
-        typeof type !== 'string' ||
-        !['float', 'vec2', 'vec3', 'vec4'].includes(type) ||
-        args.length === 0 ||
-        args.some((i) => expressions[i]?.type === 'bool') ||
-        (ctor === JoinNode &&
-          count !== widths[type as ValueType] &&
-          !(args.length === 1 && count === 1))
-      )
-        return fail(path, 'type', 'unsupported float/vector construction');
-      return { type: type as ValueType, op: 'construct', args };
+      return {
+        type: resolveConstructType(ctor, declared, args, count, path),
+        op: 'construct',
+        args,
+      };
     };
     const parseConditional = (path: string, child: (name: string) => number): SurfaceExpression => {
       const args = [child('condNode'), child('ifNode'), child('elseNode')];
@@ -616,7 +723,7 @@ export function normalizeThreeSurface(
     ): void => {
       // Unknown node-bearing fields cannot hide unvisited renderer dependencies.
       for (const [name, item] of Object.entries(node)) {
-        if (Array.isArray(item) && item.length > 256)
+        if (Array.isArray(item) && item.length > surfaceNodeBudget)
           fail(`${path}.${name}`, 'budget', 'dependency array exceeds the expression budget');
         const children = Array.isArray(item) ? item : [item];
         for (const dependency of children)
@@ -633,6 +740,62 @@ export function normalizeThreeSurface(
             fail(`${path}.${name}`, 'dependency', 'undeclared dependency');
       }
     };
+    const parseNormalMap = (
+      node: Source,
+      path: string,
+      child: (name: string) => number,
+    ): SurfaceExpression => {
+      if (
+        path !== 'normalNode' ||
+        node.normalMapType !== TangentSpaceNormalMap ||
+        node.unpackNormalMode !== NoNormalPacking
+      )
+        return fail(
+          path,
+          'unsupported-node',
+          'expected a tangent-space RGB normal map at the normal root',
+        );
+      const rgb = child('node');
+      if (!['vec3', 'vec4'].includes(expressions[rgb]?.type ?? ''))
+        return fail(path, 'type', 'normal map color must be vec3 or vec4');
+      const args = [rgb];
+      if (node.scaleNode != null) {
+        const scale = child('scaleNode');
+        if (expressions[scale]?.type !== 'vec2')
+          return fail(path, 'type', 'normal scale must be vec2');
+        args.push(scale);
+      }
+      return { type: 'vec3', op: 'normal-map', args };
+    };
+    const parsePerlinNoise = (
+      node: Source,
+      path: string,
+      depth: number,
+      dependencies: Set<Node>,
+    ): SurfaceExpression => {
+      const functions = node.functionNodes;
+      const inputs = node.parametersNodes;
+      if (
+        !Array.isArray(functions) ||
+        functions.length !== perlinOverloads.length ||
+        !perlinOverloads.every((fn, i) => functions[i] === fn) ||
+        !Array.isArray(inputs) ||
+        inputs.length !== 1 ||
+        node._candidateFn !== null
+      )
+        return fail(
+          path,
+          'unsupported-node',
+          'only original scalar MaterialX Perlin noise overloads are supported',
+        );
+      const input = inputs[0];
+      if (input instanceof Node) dependencies.add(input);
+      const coordinate = visit(input, `${path}.parametersNodes[0]`, depth + 1);
+      const type = expressions[coordinate]?.type;
+      if (type !== 'vec2' && type !== 'vec3')
+        return fail(path, 'type', 'noise position must be vec2 or vec3');
+      return { type: 'float', op: 'mx-noise', args: [coordinate], data: type };
+    };
     const parseExpression = (
       value: Node,
       node: Source,
@@ -645,6 +808,14 @@ export function normalizeThreeSurface(
       if (ctor === ConstNode || ctor === UniformNode || isValueReference(value))
         return parseValue(value, node, ctor, path);
       if (ctor === AttributeNode) return parseAttribute(node, path);
+      if (ctor === VertexColorNode) {
+        if (node.index !== 0 || node.nodeType !== 'vec4')
+          return fail(path, 'dependency', 'only the default vertex color stream is available');
+        return { type: 'vec4', op: 'surface-input', args: [], data: 'vertexColor' };
+      }
+      if (ctor === NormalMapNode) return parseNormalMap(node, path, child);
+      if (ctor === FunctionOverloadingNode)
+        return parsePerlinNoise(node, path, depth, dependencies);
       if (ctor === TextureNode) return parseTexture(value, node, path, child);
       if (ctor === SplitNode) return parseSplit(node, path, child);
       if (ctor === JoinNode || ctor === ConvertNode)
@@ -654,11 +825,24 @@ export function normalizeThreeSurface(
     };
     const visit = (value: unknown, path: string, depth: number): number => {
       if (!(value instanceof Node)) return fail(path, 'type', 'expected an original r187 Node');
+      // r187's own accessors for the two local vertex facts.
+      if (value === positionLocal || value === normalLocal)
+        return add({ type: 'vec3', op: value === positionLocal ? 'position' : 'normal', args: [] });
       if (active.has(value)) return fail(path, 'cycle', 'cyclic dependency');
       const previous = visited.get(value);
       if (previous !== undefined) return previous;
-      if (depth > 64 || ++sourceNodes > 256)
-        return fail(path, 'budget', 'maximum 64 depth / 256 expressions');
+      if (depth > surfaceDepthBudget || ++sourceNodes > surfaceNodeBudget)
+        return fail(
+          path,
+          'budget',
+          `maximum ${surfaceDepthBudget} depth / ${surfaceNodeBudget} source nodes`,
+        );
+      const intrinsic = surfaceInputs.get(value);
+      if (intrinsic !== undefined) {
+        const index = add(intrinsic);
+        visited.set(value, index);
+        return index;
+      }
       const node = source(value),
         ctor = originalConstructors.get(Object.getPrototypeOf(value) as object);
       if (ctor === undefined) return fail(path, 'unsupported-node', 'unsupported node class');
@@ -683,26 +867,65 @@ export function normalizeThreeSurface(
       };
       const expression = parseExpression(value, node, ctor, path, depth, dependencies, child);
       validateDependencies(value, node, ctor, path, dependencies);
-      if (expressions.length >= 256) return fail(path, 'budget', 'maximum 256 expressions');
+      if (expressions.length >= surfaceNodeBudget)
+        return fail(path, 'budget', `maximum ${surfaceNodeBudget} expressions`);
       const index = add(expression);
       visited.set(value, index);
       active.delete(value);
       return index;
     };
+    const validateSurfaceRoot = (root: SurfaceRoot, index: number): void => {
+      const type = expressions[index]?.type;
+      const expected =
+        root === 'colorNode'
+          ? ['vec3', 'vec4']
+          : root === 'emissiveNode' || root === 'positionNode' || root === 'normalNode'
+            ? ['vec3']
+            : ['float'];
+      if (root === 'normalNode' && expressions[index]?.op !== 'normal-map')
+        fail(
+          root,
+          'unsupported-node',
+          'normal root requires a supported tangent-space NormalMapNode',
+        );
+      if (!expected.includes(type ?? '')) fail(root, 'type', `expected ${expected.join(' or ')}`);
+      const deps = surfaceDependencies(expressions, index);
+      // The fragment stage sees the moved vertex, not the authored one.
+      if (root !== 'positionNode' && deps.some(({ op }) => op === 'position' || op === 'normal'))
+        fail(
+          root,
+          'dependency',
+          'the local position and normal are available to positionNode alone',
+        );
+      if (
+        root === 'positionNode' &&
+        deps.some(({ op, data }) => op === 'surface-input' && data !== 'frameTime')
+      )
+        fail(
+          root,
+          'dependency',
+          'world position, world normal and vertex color are unavailable to positionNode',
+        );
+    };
     for (const root of SURFACE_ROOTS) {
       const value = source(material)[root];
       if (value == null) continue;
-      if (model === 'unlit' && ['roughnessNode', 'metalnessNode', 'emissiveNode'].includes(root))
+      if (
+        model === 'unlit' &&
+        ['roughnessNode', 'metalnessNode', 'emissiveNode', 'aoNode', 'normalNode'].includes(root)
+      )
         fail(root, 'unsupported-node', 'Basic has no lit surface inputs');
-      const index = visit(value, root, 0),
-        type = expressions[index]?.type;
-      const expected =
-        root === 'colorNode' ? ['vec3', 'vec4'] : root === 'emissiveNode' ? ['vec3'] : ['float'];
-      if (!expected.includes(type ?? '')) fail(root, 'type', `expected ${expected.join(' or ')}`);
+      const index = visit(value, root, 0);
+      validateSurfaceRoot(root, index);
       roots[root] = index;
     }
     if (Object.keys(roots).length === 0) fail('material', 'type', 'recipe has no surface roots');
     const ordinaryTextures = ordinaryTextureMembership(material, roots);
+    const colorMode = expressions.some(
+      ({ op, data }) => op === 'surface-input' && data === 'vertexColor',
+    )
+      ? { explicitVertexColor: material.vertexColors }
+      : {};
     const graphKey = sha256(
       structuralJson({
         version: 'three-r187-surface/1',
@@ -711,6 +934,7 @@ export function normalizeThreeSurface(
         roots,
         textures: textures.map(({ contract }) => contract),
         ordinaryTextures,
+        ...colorMode,
       }),
     );
     return ok({
@@ -720,6 +944,7 @@ export function normalizeThreeSurface(
       graphKey,
       inputs,
       ordinaryMaps: ordinaryTextures,
+      ...colorMode,
       uvSets: [
         ...new Set([
           ...expressions
@@ -810,6 +1035,16 @@ function readSurfaceValues(
     );
   if (SURFACE_ROOTS.some((root, i) => source(material)[root] !== binding.roots[i]))
     throw new ThreeSurfaceError(material, 'material', 'rebind-required', 'surface roots changed');
+  if (
+    binding.graph.explicitVertexColor !== undefined &&
+    material.vertexColors !== binding.graph.explicitVertexColor
+  )
+    throw new ThreeSurfaceError(
+      material,
+      'vertexColors',
+      'rebind-required',
+      'implicit vertex tint changed',
+    );
   const membership = ordinaryTextureMembership(material, binding.graph.roots);
   if (
     membership.length !== binding.graph.ordinaryMaps.length ||

@@ -133,7 +133,7 @@ export class RhiWgpuDevice {
     createBindGroup(desc_js: any): RhiWgpuBindGroup;
     createBuffer(desc_js: any): RhiWgpuBuffer;
     createCommandEncoder(desc_js: any): RhiWgpuCommandEncoder;
-    createComputePipeline(desc_js: any, module: RhiWgpuShaderModule, layout?: RhiWgpuPipelineLayout | null): RhiWgpuComputePipeline;
+    createComputePipeline(desc_js: any, module: RhiWgpuShaderModule, layout?: any | null): RhiWgpuComputePipeline;
     /**
      * bug-20260610: take ONE descriptor whose `bindGroupLayouts` is an Array
      * of `RhiWgpuBindGroupLayout` handles, mirroring the WebGPU spec
@@ -528,6 +528,27 @@ export function specialize_compute_entries(source: string, entries_json: string)
 export function start(): void;
 
 /**
+ * A WebGL program's two stages -> one validated WGSL module, as JSON.
+ *
+ * The stages are linked as a WebGL program links them: uniforms are shared by
+ * name in one block, and the fragment stage reads the vertex stage's outputs
+ * by name. Failures throw as `translate_glsl_stage` does; a parse position
+ * refers to the stage that failed.
+ */
+export function translate_glsl_program(vertex: string, fragment: string, options_json: string): string;
+
+/**
+ * One GLSL stage -> validated WGSL and its interface, as JSON.
+ *
+ * Vulkan GLSL must declare explicit locations and bindings. With `webgl` the
+ * frontend resolves a WebGL program's loose interface itself: bare uniforms,
+ * combined samplers, unlocated varyings and `gl_FragColor`. A parse failure
+ * throws the `parse` payload shape for the first diagnostic with every
+ * diagnostic in `summary`; a validation failure throws the validator's prose.
+ */
+export function translate_glsl_stage(source: string, options_json: string): string;
+
+/**
  * `naga::Module` -> `ModuleInfo`. On failure throws a `JsError` whose message is the
  * validator's prose diagnostic (no source position is attached).
  */
@@ -679,6 +700,8 @@ export interface InitOutput {
     readonly rhiwgputextureview_forgeaxToken: (a: number) => number;
     readonly specialize_compute_entries: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly start: () => void;
+    readonly translate_glsl_program: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+    readonly translate_glsl_stage: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly validate: (a: number) => [number, number, number];
     readonly validate_render_entries: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly wasmwgpurenderkernel_begin_frame: (a: number, b: number, c: number, d: number) => [number, number];
@@ -721,8 +744,8 @@ export interface InitOutput {
     readonly wasmwgpurenderkernel_write_buffer: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly wasm_bindgen__convert__closures_____invoke__h1312d179d1d9248b: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__h9a8e4b1067196a8b: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__h09995749915d5b17: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__hc3cc56db47cb764c: (a: number, b: number) => number;
+    readonly wasm_bindgen__convert__closures_____invoke__h97ed1a418acbcee5: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__heb711a0de9369028: (a: number, b: number) => number;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;

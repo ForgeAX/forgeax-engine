@@ -9,12 +9,7 @@ export type {
 } from '@forgeax/engine-types';
 export { terrainDerivedClosureValid } from './closure.js';
 export { Terrain } from './component.js';
-export {
-  decodeTerrainHeight,
-  encodeTerrainHeight,
-  terrainHeightAtlas,
-  terrainHeightMipOffset,
-} from './height-atlas.js';
+export * from './height-atlas.js';
 export {
   terrainAxisEndpoint,
   terrainHeightBounds,
@@ -28,9 +23,5 @@ export {
 } from './layer-plan.js';
 export { terrainLod, terrainVertexCoordinates } from './lod.js';
 export { terrainHeight, terrainHeightfield, terrainSampleHeight } from './query.js';
-export {
-  type TerrainSurface,
-  terrainSurfaceHeight,
-  terrainSurfaceVertex,
-} from './submitted-surface.js';
+export * from './submitted-surface.js';
 export { terrainDerivedLayoutValid, validateTerrain } from './validation.js';

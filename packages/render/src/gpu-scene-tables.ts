@@ -7,6 +7,7 @@ import type {
   TextureView,
 } from '@forgeax/engine-rhi';
 import { err, ok, RhiError as TableError } from '@forgeax/engine-rhi';
+import { writeUintTableRange } from './device/uint-table';
 import {
   GPU_BUFFER_USAGE_COPY_DST,
   GPU_BUFFER_USAGE_COPY_SRC,
@@ -167,23 +168,5 @@ export function writeGpuSceneTable(
     const written = device.queue.writeBuffer(table.buffer, offset, source, offset, size);
     return written.ok ? ok(size) : written;
   }
-  const first = Math.floor(offset / TEXEL_BYTES);
-  const end = Math.ceil((offset + size) / TEXEL_BYTES);
-  let texel = first;
-  while (texel < end) {
-    const x = texel % table.width;
-    const y = Math.floor(texel / table.width);
-    const lineEnd = (y + 1) * table.width;
-    const rows = x === 0 && end >= lineEnd ? Math.floor((end - texel) / table.width) : 1;
-    const width = Math.min(end, lineEnd) - texel;
-    const written = device.queue.writeTexture(
-      { texture: table.texture, origin: { x, y, z: 0 } },
-      source,
-      { offset: texel * TEXEL_BYTES, bytesPerRow: table.width * TEXEL_BYTES, rowsPerImage: rows },
-      { width, height: rows, depthOrArrayLayers: 1 },
-    );
-    if (!written.ok) return written;
-    texel += rows > 1 ? rows * table.width : width;
-  }
-  return ok((end - first) * TEXEL_BYTES);
+  return writeUintTableRange(device, table.texture, table.width, source, offset, size);
 }

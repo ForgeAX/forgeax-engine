@@ -12,6 +12,8 @@
 
 PR source cancellation：分别检查 shader admission、两个 cold profile 时长、browser journey、上传。专用 manifest producer 在预留 V8 heap/native memory 后准入 Worker budget，profile packager 保留子进程请求并行度。保留 source job 40 分钟、seed/peer consumer 30 分钟、两个 cold profile publications、全部 browser assertions；下一完整运行重新 qualify。
 
+若 SDK seed 为 Modeling kernel 请求 Cargo，检查同一提交的 Core 归档中 `packages/modeling-kernel-wasm/dist` 的 WASM 与来源记录。SDK 独立于包构建记录验证并恢复这两个文件。
+
 PR seed 在 `build:engine` 取消：检查实时 stage 输出及同 head Core base/shared point admission 前提。等待 producer 发生在不变的 30 分钟 seed 预算之前。下载在 runner temp 中跨 clean 保留；重建 compiler 后，两份原始 path-bound publications 必须通过当前 source/profile/digest 检查。clean JS 重建前，从同一现有 archive 采用 source-qualified Core native WASM/glue 对，因为独立原生构建可能字节不同；保留匹配派生 browser glue。不能把 point 改称 base、复制 JS compiler outputs、重写 receipt、延长 seed 预算。见 [SDK consumers](../../scripts/ci/README.md#sdk-consumers)。seed 准备变化时跑完整 source-export contract 命令。public-policy owner 在 Core native adoption 前检查 source acceptance，在 SDK production 前检查 provenance，使用实际命令而非已退役独立 native-build step 名称。
 
 cold SDK 在 shader 编译后 heap 失败：分别检查 profile-container/declaration 子进程，其 heap 必须继承 runner 预算；compiler 子进程显式 heap 不会传给父进程。遵循 [CI 内存策略](../../scripts/ci/README.md)，SDK seed packaging 保留一个 compiler worker 与有界 publication verification subprocess。publication verification 的 JSON admission 继承相同 runner-derived child heap；GC 后独立的 128 MiB retained-heap 断言及完整 source/count/digest 检查仍必需，显式 512 MiB Node 参数不能覆盖环境使检查未执行即失败。

@@ -1,6 +1,6 @@
 import { GlobalSdfQueryStatus } from './global-sdf-query';
 
-export const CARD_RADIOSITY_LINK_MODEL = 3;
+export const CARD_RADIOSITY_LINK_MODEL = 4;
 export const CARD_RADIOSITY_FINITE_WGSL = `
 fn cardRadiosityFinite(value:f32)->bool{return (bitcast<u32>(value)&0x7fffffffu)<0x7f800000u;}
 `;
@@ -56,9 +56,9 @@ fn cardLinkVisible(a:vec3f,na:vec3f,b:vec3f,nb:vec3f)->u32 {
  let pixel=vec2u(tile%radiosity.atlas.z,tile/radiosity.atlas.z)*res+local;
  let texel=pixel.y*radiosity.atlas.x+pixel.x;let surface=surfaces[texel];
  let geometric=cardGeometricNormal(textureLoad(normal,vec2i(pixel),0).zw);
- let q=vec2f(local)/f32(radiosity.sampling.y);let base=vec2u(floor(q));let f=fract(q);
- let probeAnchor=all(local%vec2u(radiosity.sampling.y)==vec2u(0u));
+ let q=cardProbeCoordinate(local);let base=vec2u(floor(q));let f=fract(q);
  let center=local/radiosity.sampling.y;
+ let probeAnchor=all(local==cardProbeAnchor(center));
  let probe=tile*cardProbeCount()+center.y*radiosity.sampling.x+center.x;
  var visible=vec4u(0u);
  var neighbors=vec4u(0u);

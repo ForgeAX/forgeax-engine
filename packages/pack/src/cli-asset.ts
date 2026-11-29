@@ -24,7 +24,7 @@ import { decodeCatalogWire } from './catalog-wire.js';
 import type { AssetCliError } from './cli-output.js';
 import { readSourceInventory } from './evidence/source-inventory.js';
 
-export type { AssetVerificationReport } from './evidence/source-inventory.js';
+export type { AssetVerificationReport } from './evidence/verification-report.js';
 
 import { parsePackV2 } from './schema-compiled.js';
 

@@ -1,4 +1,4 @@
-import { ASSET_ERROR_HINTS, AssetError, err, ok, type Result } from '@forgeax/engine-types';
+import { AssetError, err, ok, type Result } from '@forgeax/engine-types';
 import earcut from 'earcut';
 import type { Vec2Point } from './procedural';
 
@@ -11,7 +11,6 @@ export function geometryError(field: string, reason: string): AssetError {
   return new AssetError({
     code: 'asset-parse-failed',
     expected: `valid procedural ${field}`,
-    hint: ASSET_ERROR_HINTS['asset-parse-failed'],
     detail: { field, value: reason, reason },
   });
 }

@@ -7,8 +7,14 @@
 // members and this cluster owner never performs an all-probe loop.
 
 #define_import_path forgeax_standard::cluster
+#ifdef SHEEN_AVAILABLE
+#import forgeax_pbr::sheen::{SheenLayer}
+#endif
 #import forgeax_view::common::{DirectLightSlot, lightingChannelsMatch, view}
-#import forgeax_pbr::brdf::{DirectLobes, directLobesRadiance, scaleDirectLobes, prepareDirectMultiScatterView, DirectMultiScatterView, directLightingAlpha}
+#ifdef ANISOTROPY_AVAILABLE
+#import forgeax_pbr::anisotropy::{AnisotropicLobe}
+#endif
+#import forgeax_pbr::brdf::{DirectLobes, directLobesRadiance, scaleDirectLobes, prepareDirectSpecularView, DirectSpecularView, directLightingAlpha}
 
 #import forgeax_pbr::lighting_attenuation::{decodeSpotDecay}
 #import forgeax_pbr::lighting_punctual::{evalDirectionalSlotLobes, evalPointLobes, evalPointFlat, evalSpotLobes, evalSpotFlat, evalSpotShadowedLobes, punctualRangeReaches, spotConeReaches, spotDefaultShadowParams}
@@ -154,7 +160,7 @@ fn evaluate_cluster_light(
   flat_2d    : bool,
   receive_shadows : bool,
   pixel: vec2<f32>,
-  ms: DirectMultiScatterView,
+  ms: DirectSpecularView,
   useDirectDfgLut: bool,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
   directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
@@ -394,6 +400,12 @@ fn evaluateStandardClusterLobes(
   receiver_channels : u32,
   projected_channels : bool,
   useDirectDfgLut: bool,
+#ifdef ANISOTROPY_AVAILABLE
+  anisotropic : AnisotropicLobe,
+#endif
+#ifdef SHEEN_AVAILABLE
+  sheen : SheenLayer,
+#endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
   directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
 #endif
@@ -450,12 +462,18 @@ fn evaluateStandardClusterLobes(
   }
   // Per-pixel view terms of the direct multi-scatter lobe (nDotV, the view
   // DFG sample, E_avg/F_avg), hoisted out of the light loop.
-  let ms = prepareDirectMultiScatterView(directLightingAlpha(alpha_sq), max(dot(normal, view_dir), 1e-5), f0,
+  var ms = prepareDirectSpecularView(directLightingAlpha(alpha_sq), max(dot(normal, view_dir), 1e-5), f0,
     useDirectDfgLut,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,
 #endif
   );
+#ifdef ANISOTROPY_AVAILABLE
+  ms.anisotropic = anisotropic;
+#endif
+#ifdef SHEEN_AVAILABLE
+  ms.sheen = sheen;
+#endif
   for (var i = 0u; i < list_count; i = i + 1u) {
 #ifdef STORAGE_BUFFER_AVAILABLE
     let light = light_data[light_index_list[list_offset + i]];
@@ -528,6 +546,12 @@ fn evaluateStandardClusterLights(
 #endif
 ) -> vec3<f32> {
   return directLobesRadiance(evaluateStandardClusterLobes(ndc, pixel, view_z, world_pos, normal, view_dir, base_color, metallic, alpha_sq, f0, transmission, flat_2d, receive_shadows, receiver_channels, false, useDirectDfgLut,
+#ifdef ANISOTROPY_AVAILABLE
+    AnisotropicLobe(),
+#endif
+#ifdef SHEEN_AVAILABLE
+    SheenLayer(),
+#endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,
 #endif

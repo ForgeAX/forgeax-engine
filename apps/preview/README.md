@@ -191,7 +191,10 @@ another template's fixtures before Catalog readiness.
 
 The template browser smoke bounds renderer startup and its first GPU completion to 30 seconds
 each. A healthy renderer must still complete its submitted frame; cold software GPU startup
-does not consume that completion budget.
+does not consume that completion budget. For the fresh game-3d collision journey, the
+existing 120-second renderer check then requires a completed frame with a ready
+presentation. The smoke records both times and starts forward input against the sphere
+only after the scene has been presented.
 
 The shipped production counterpart rebuilds after a material edit and compares both the Pack v2
 payload and the visible frame:
@@ -275,6 +278,10 @@ renderer, physics, audio, or GPU objects through the inspection surface. Recover
 from a failure by reading `code`, `expected`, `hint`, and `detail`, then retry
 the owner-level path with a fresh target.
 
+## Academic hair study
+
+Load Cem Yuksel's wWavy hairstyle on Murat Afshar's registered head to compare Hair, anisotropic Default Lit and zero backlighting. The research assets are prepared locally. [Preparation and attribution](research-hair/README.md)
+
 ## Shoreline water study
 
 ```bash
@@ -295,3 +302,5 @@ sky asset through the ordinary Pack/Catalog route.
 > Reflections use the Engine sky environment. This example does not claim
 > real-time reflection of shore objects. The Engine owns optical integration;
 > the material owns waves, sand appearance, and footstep disturbance.
+
+Use the U2Eyes eye region to compare corneal reflection and iris parallax with Default Lit and zero iris depth. [Prepare the academic study](research-eye/README.md)

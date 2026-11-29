@@ -25,6 +25,7 @@ fn encodeStandardReceiverContext(reflection : u32, probeRow : u32, receiveShadow
 }
 
 fn encodeStandardSubsurfaceRadius(subsurface : vec4<f32>) -> u32 {
+  if (subsurface.a <= 0.1) { return 0u; }
   // Use explicit UNORM rounding for both source and native WebGPU backends.
   let bytes = vec4<u32>(floor(vec4<f32>(0.5) + 255.0 *
     clamp(vec4<f32>(subsurface.rgb / 12.0, subsurface.a), vec4<f32>(0.0), vec4<f32>(1.0))));
@@ -82,7 +83,7 @@ struct StandardGBufferPassOutput {
 };
 
 fn encodeCompactStandardGBuffer(normal : vec3<f32>, roughness : f32, baseColor : vec3<f32>,
-  metallic : f32, dielectricF0 : f32, ao : f32, emissive : vec3<f32>, opacity : f32, receiver : vec4<u32>, customData : u32, objectFlags : u32, hasBackfaceDiffuse : bool) -> CompactGBufferOutput {
-  let words = encodeCompactGBuffer(normal, metallic, dielectricF0, roughness, baseColor, ao, customData != 0u, hasBackfaceDiffuse, objectFlags);
+  metallic : f32, dielectricF0 : f32, ao : f32, emissive : vec3<f32>, opacity : f32, receiver : vec4<u32>, customData : u32, objectFlags : u32, model : u32) -> CompactGBufferOutput {
+  let words = encodeCompactGBuffer(normal, metallic, dielectricF0, roughness, baseColor, ao, model, objectFlags);
   return CompactGBufferOutput(vec4<f32>(emissive, opacity), words.x, words.y, words.z, customData, receiver, vec4<u32>(0u));
 }

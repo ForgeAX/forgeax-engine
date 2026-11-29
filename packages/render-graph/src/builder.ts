@@ -557,14 +557,12 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
     const record = this.resourceAt(data.id);
     if (record?.kind !== 'texture') return err(this.foreignHandleError());
     if (record.origin === 'imported' && record.native?.resolvedExtent !== undefined)
-      return err(
-        new RenderGraphError({
-          code: 'resource-descriptor-invalid',
-          expected: 'a graph-created image has a fixed allocation descriptor',
-          hint: 'allocate the corresponding destination from the current owner extent',
-          detail: { resourceLabel: label, field: 'size', expected: 'fixed source extent' },
-        }),
-      );
+      return RenderGraphError.failure({
+        code: 'resource-descriptor-invalid',
+        expected: 'a graph-created image has a fixed allocation descriptor',
+        hint: 'allocate the corresponding destination from the current owner extent',
+        detail: { resourceLabel: label, field: 'size', expected: 'fixed source extent' },
+      });
     return this.createTexture(
       label,
       sampleCount === undefined ? record.descriptor : { ...record.descriptor, sampleCount },
@@ -664,19 +662,17 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
     }
     const textureRecord = this.resourceAt(data.id);
     if (textureRecord?.kind !== 'texture' || textureRecord.origin !== 'imported') {
-      return err(
-        new RenderGraphError({
-          code: 'resource-descriptor-invalid',
-          expected: 'an imported view belongs to an imported texture',
-          hint: 'use view() for graph-created textures and importView() for host-owned views',
-          detail: {
-            resourceLabel: textureRecord?.label ?? 'foreign',
-            field: 'origin',
-            expected: 'imported',
-            actual: textureRecord?.origin ?? 'foreign',
-          },
-        }),
-      );
+      return RenderGraphError.failure({
+        code: 'resource-descriptor-invalid',
+        expected: 'an imported view belongs to an imported texture',
+        hint: 'use view() for graph-created textures and importView() for host-owned views',
+        detail: {
+          resourceLabel: textureRecord?.label ?? 'foreign',
+          field: 'origin',
+          expected: 'imported',
+          actual: textureRecord?.origin ?? 'foreign',
+        },
+      });
     }
     return this.declareView(textureRecord, descriptor, resolve);
   }
@@ -697,14 +693,12 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
         (descriptor.baseArrayLayer ?? 0) !== 0 ||
         descriptor.arrayLayerCount !== undefined)
     ) {
-      return err(
-        new RenderGraphError({
-          code: 'resource-descriptor-invalid',
-          expected: 'an owner-sized image exposes its complete single-mip imported view',
-          hint: 'record physical attachment slices inside the owner pass',
-          detail: { resourceLabel: label, field: 'view', expected: 'whole imported texture view' },
-        }),
-      );
+      return RenderGraphError.failure({
+        code: 'resource-descriptor-invalid',
+        expected: 'an owner-sized image exposes its complete single-mip imported view',
+        hint: 'record physical attachment slices inside the owner pass',
+        detail: { resourceLabel: label, field: 'view', expected: 'whole imported texture view' },
+      });
     }
     const unique = this.reserveLabel(label);
     if (unique !== undefined) return err(unique);
@@ -758,18 +752,16 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
     options: RenderGraphCompileOptions,
   ): Result<CompiledRenderGraph<FrameCtx>, RenderGraphError> {
     if (this.bindings !== undefined)
-      return err(
-        new RenderGraphError({
-          code: 'resource-descriptor-invalid',
-          expected: 'bind the resources of the active procedure',
-          hint: 'call bindResources on the procedure that owns the device and surface',
-          detail: {
-            resourceLabel: 'active procedure',
-            field: 'compile',
-            expected: 'bindResources',
-          },
-        }),
-      );
+      return RenderGraphError.failure({
+        code: 'resource-descriptor-invalid',
+        expected: 'bind the resources of the active procedure',
+        hint: 'call bindResources on the procedure that owns the device and surface',
+        detail: {
+          resourceLabel: 'active procedure',
+          field: 'compile',
+          expected: 'bindResources',
+        },
+      });
     return this.finish(bindingOptions(options));
   }
 
@@ -868,14 +860,12 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
   ): Result<void, RenderGraphError> {
     if (this.sealed) return err(this.sealedError());
     if (this.passNames.has(name)) {
-      return err(
-        new RenderGraphError({
-          code: 'duplicate-pass-name',
-          expected: `pass name '${name}' is unique within one builder`,
-          hint: `rename the second '${name}' pass; names are diagnostics, not identity`,
-          detail: { passName: name },
-        }),
-      );
+      return RenderGraphError.failure({
+        code: 'duplicate-pass-name',
+        expected: `pass name '${name}' is unique within one builder`,
+        hint: `rename the second '${name}' pass; names are diagnostics, not identity`,
+        detail: { passName: name },
+      });
     }
     for (const access of pass.descriptor.accesses) {
       const valid = this.validateAccessHandle(name, access);
@@ -889,18 +879,16 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
         (encodeDirect !== undefined && typeof encodeDirect !== 'function') ||
         (typeof encode === 'function') === (typeof encodeDirect === 'function')
       )
-        return err(
-          new RenderGraphError({
-            code: 'resource-descriptor-invalid',
-            expected: 'exactly one encode or encodeDirect callback',
-            hint: 'choose the context form or direct encoder/frame/resources arguments',
-            detail: {
-              resourceLabel: name,
-              field: 'encode',
-              expected: 'exactly one encoding callback',
-            },
-          }),
-        );
+        return RenderGraphError.failure({
+          code: 'resource-descriptor-invalid',
+          expected: 'exactly one encode or encodeDirect callback',
+          hint: 'choose the context form or direct encoder/frame/resources arguments',
+          detail: {
+            resourceLabel: name,
+            field: 'encode',
+            expected: 'exactly one encoding callback',
+          },
+        });
     }
     const id = this.passNames.size;
     const record = {

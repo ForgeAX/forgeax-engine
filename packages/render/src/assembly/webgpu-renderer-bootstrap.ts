@@ -85,7 +85,10 @@ export async function tryCreateRendererFromBackend(
       pack,
       importTransport,
       lossObserver,
-      outputColorSpace: createOutputColorSpaceState(options?.outputColorSpace ?? 'srgb'),
+      outputColorSpace: createOutputColorSpaceState(
+        options?.outputColorSpace ?? 'srgb',
+        options?.surfaceAlphaMode,
+      ),
       generationState,
     }),
   };

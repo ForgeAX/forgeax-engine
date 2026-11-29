@@ -25,7 +25,8 @@ it('filters noisy reflections along the surface without borrowing a different de
   const errors: string[] = [];
   device.addEventListener('uncapturederror', (error) => errors.push(error.error.message));
 
-  const [width, height] = [4, 1];
+  const [width, height] = [8, 8];
+  const pixelCount = width * height;
   const frameData = packIrradianceFieldFrame({
     worldSource: { traversal: 'unused' },
     probeBudget: 0,
@@ -48,11 +49,25 @@ it('filters noisy reflections along the surface without borrowing a different de
     query: new Uint8Array(8),
     reflections: [0.5, 0.1],
   });
-  // Each production history row is radiance/age, normal/roughness, and position/valid.
-  const history = new Float32Array([
-    1, 1, 1, 2, 0, 0, 1, 0.3, 0, 0, -3, 1, 3, 3, 3, 2, 0, 0, 1, 0.3, 1, 0, -3, 1, 101, 101, 101, 2,
-    0, 0, 1, 0.3, 2, 0, -8, 1, 101, 101, 101, 2, 0, 0, 1, 0.3, 3, 0, -3, 0,
-  ]);
+  // Left half (x < 4): radiance 1 at z = -3; right half (x >= 4): radiance 101
+  // at z = -8 (isolated depth). Bottom-right corner (7, 7) is invalid.
+  const history = new Float32Array(pixelCount * 12);
+  const moments = new Float32Array(pixelCount);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x;
+      const base = i * 12;
+      const right = x >= 4;
+      const invalid = x === 7 && y === 7;
+      const rad = right ? 101 : 1;
+      history.set(
+        [rad, rad, rad, 1, 0, 0, 1, 0.3, x * 0.25, y * 0.25, right ? -8 : -3, invalid ? 0 : 1],
+        base,
+      );
+      moments[i] = rad * rad * 4;
+    }
+  }
+  const lists = new Uint32Array([1, 0, pixelCount, 1, 0]);
   const uploaded = (data: Uint8Array, usage: number) => {
     const buffer = device.createBuffer({
       size: data.byteLength,
@@ -64,7 +79,9 @@ it('filters noisy reflections along the surface without borrowing a different de
   const frame = uploaded(frameData, GPUBufferUsage.UNIFORM);
   const view = uploaded(new Uint8Array(VIEW_UNIFORM_BYTES), GPUBufferUsage.UNIFORM);
   const input = uploaded(new Uint8Array(history.buffer), GPUBufferUsage.STORAGE);
-  const byteLength = width * 16;
+  const listsBuf = uploaded(new Uint8Array(lists.buffer), GPUBufferUsage.STORAGE);
+  const momentsBuf = uploaded(new Uint8Array(moments.buffer), GPUBufferUsage.STORAGE);
+  const byteLength = pixelCount * 16;
   const output = device.createBuffer({
     size: byteLength,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
@@ -85,6 +102,8 @@ it('filters noisy reflections along the surface without borrowing a different de
         { binding: 8, resource: { buffer: view } },
         { binding: 18, resource: { buffer: input } },
         { binding: 19, resource: { buffer: output } },
+        { binding: 26, resource: { buffer: listsBuf } },
+        { binding: 30, resource: { buffer: momentsBuf } },
       ],
     });
     const filter = async () => {
@@ -102,19 +121,37 @@ it('filters noisy reflections along the surface without borrowing a different de
       return [...pixels];
     };
     const isolated = await filter();
-    expect(isolated[0]).toBeCloseTo((9 + 6 * 3) / 15, 5);
-    expect(isolated[4]).toBeCloseTo((6 + 9 * 3) / 15, 5);
-    expect(isolated.slice(8, 12)).toEqual([101, 101, 101, 1]);
-    expect(isolated.slice(12)).toEqual([0, 0, 0, 0]);
-    // Change only the bright pixel's depth. The wider young-history filter
-    // must now pick it up, falsifying an unwired filter or a dead neighbor.
-    history[34] = -3;
+    // Left half must remain isolated from the z = -8 bright half.
+    const leftMeanIsolated =
+      Array.from({ length: height }, (_, y) =>
+        Array.from({ length: 4 }, (_, x) => isolated[(y * width + x) * 4] ?? 0),
+      )
+        .flat()
+        .reduce((a, b) => a + b, 0) /
+      (height * 4);
+    expect(leftMeanIsolated).toBeCloseTo(1, 4);
+    expect(isolated.slice((pixelCount - 1) * 4)).toEqual([0, 0, 0, 0]);
+    // Move the bright right half onto the same z = -3 plane: the bilateral
+    // filter must now blend across the seam, falsifying an unwired filter.
+    for (let y = 0; y < height; y++) {
+      for (let x = 4; x < width; x++) {
+        history[(y * width + x) * 12 + 10] = -3;
+      }
+    }
     device.queue.writeBuffer(input, 0, new Uint8Array(history.buffer));
     const sameSurface = await filter();
-    expect(sameSurface[0]).toBeCloseTo((9 + 6 * 3 + 3 * 101) / 18, 5);
+    const leftMeanSamePlane =
+      Array.from({ length: height }, (_, y) =>
+        Array.from({ length: 4 }, (_, x) => sameSurface[(y * width + x) * 4] ?? 0),
+      )
+        .flat()
+        .reduce((a, b) => a + b, 0) /
+      (height * 4);
+    expect(leftMeanSamePlane).toBeGreaterThan(2.5);
     expect(errors).toEqual([]);
   } finally {
-    for (const buffer of [frame, view, input, output, readback]) buffer.destroy();
+    for (const buffer of [frame, view, input, listsBuf, momentsBuf, output, readback])
+      buffer.destroy();
     device.destroy();
   }
 });

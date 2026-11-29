@@ -47,6 +47,7 @@ export class WasmRenderKernel {
     destroy_sampler(id: number): void;
     destroy_shader(id: number): void;
     destroy_texture(id: number): void;
+    dirty_ranges_ptr(): number;
     ensure_cmd_buffer(min_words: number): number;
     /**
      * Ensures delta staging buffer has at least `min_bytes` and returns its linear memory pointer.
@@ -54,8 +55,15 @@ export class WasmRenderKernel {
     ensure_delta_buffer(min_bytes: number): number;
     instance_rows_len(): number;
     instance_rows_ptr(): number;
+    lights_dirty(): boolean;
     constructor();
     object_count(): number;
+    /**
+     * Packs only dirty scene object ranges from the latest `commit_scene_delta` into a compact
+     * staging buffer. Returns the number of contiguous ranges; each range is encoded as 3 u32s
+     * `[dst_byte_offset, byte_len, src_byte_offset]` at `dirty_ranges_ptr()`.
+     */
+    pack_dirty_scene_objects_gpu(): number;
     /**
      * Packs live scene lights into 64-byte GPU records matching `kernel-wgpu/src/scene_gpu.rs`.
      */
@@ -75,7 +83,12 @@ export class WasmRenderKernel {
     resolved_cmds_len(): number;
     resolved_cmds_ptr(): number;
     scene_lights_gpu_ptr(): number;
+    scene_objects_gpu_dirty_ptr(): number;
     scene_objects_gpu_ptr(): number;
+    /**
+     * Total packed GPU byte size of all live scene objects (`object_count * 96`).
+     */
+    scene_objects_total_bytes(): number;
     /**
      * Sets submesh ranges for a registered mesh (packed 5 u32 words per submesh:
      * `[first_index, index_count, base_vertex_bits, first_vertex, vertex_count]`).
@@ -134,12 +147,15 @@ export interface InitOutput {
     readonly wasmrenderkernel_destroy_sampler: (a: number, b: number) => [number, number];
     readonly wasmrenderkernel_destroy_shader: (a: number, b: number) => [number, number];
     readonly wasmrenderkernel_destroy_texture: (a: number, b: number) => [number, number];
+    readonly wasmrenderkernel_dirty_ranges_ptr: (a: number) => number;
     readonly wasmrenderkernel_ensure_cmd_buffer: (a: number, b: number) => number;
     readonly wasmrenderkernel_ensure_delta_buffer: (a: number, b: number) => number;
     readonly wasmrenderkernel_instance_rows_len: (a: number) => number;
     readonly wasmrenderkernel_instance_rows_ptr: (a: number) => number;
+    readonly wasmrenderkernel_lights_dirty: (a: number) => number;
     readonly wasmrenderkernel_new: () => number;
     readonly wasmrenderkernel_object_count: (a: number) => number;
+    readonly wasmrenderkernel_pack_dirty_scene_objects_gpu: (a: number) => number;
     readonly wasmrenderkernel_pack_scene_lights_gpu: (a: number) => number;
     readonly wasmrenderkernel_pack_scene_objects_gpu: (a: number) => number;
     readonly wasmrenderkernel_receipt_ptr: (a: number) => number;
@@ -153,7 +169,9 @@ export interface InitOutput {
     readonly wasmrenderkernel_resolved_cmds_len: (a: number) => number;
     readonly wasmrenderkernel_resolved_cmds_ptr: (a: number) => number;
     readonly wasmrenderkernel_scene_lights_gpu_ptr: (a: number) => number;
+    readonly wasmrenderkernel_scene_objects_gpu_dirty_ptr: (a: number) => number;
     readonly wasmrenderkernel_scene_objects_gpu_ptr: (a: number) => number;
+    readonly wasmrenderkernel_scene_objects_total_bytes: (a: number) => number;
     readonly wasmrenderkernel_set_mesh_submeshes: (a: number, b: number, c: number, d: number) => [number, number];
     readonly wasmrenderkernel_submit_frame_words: (a: number, b: number) => [number, number, number];
     readonly wasmrenderkernel_submitted_bitmap_len: (a: number) => number;

@@ -1,5 +1,24 @@
 #define_import_path forgeax_pbr::lighting_rect_area
 #import forgeax_pbr::brdf::{DirectLobes, directLobesRadiance}
+#ifdef PREINTEGRATED_SKIN_SHADING_MODEL
+#import forgeax_pbr::brdf::{subsurfaceMaterial, preintegratedSkinTransfer}
+#endif
+#ifdef EYE_SHADING_MODEL
+#import forgeax_pbr::brdf::{irisLighting, eyeCaustic}
+#endif
+#ifdef HAIR_SHADING_MODEL
+#import forgeax_pbr::brdf::{hairDirectLobes, hairUnit}
+#endif
+fn triangleSolidAngle(a: vec3f, b: vec3f, c: vec3f) -> f32 {
+  return 2.0 * atan2(abs(dot(a, cross(b, c))), 1.0 + dot(a, b) + dot(b, c) + dot(c, a));
+}
+fn rectSolidAngle(center: vec3f, x: vec3f, y: vec3f) -> f32 {
+  let a = normalize(center - x - y);
+  let b = normalize(center + x - y);
+  let c = normalize(center + x + y);
+  let d = normalize(center - x + y);
+  return triangleSolidAngle(a, b, c) + triangleSolidAngle(a, c, d);
+}
 #ifdef EXTENDED_LIGHTING_AVAILABLE
 #import forgeax_pbr::brdf::{specularF90, directLightingAlpha}
 #import forgeax_view::common::{ltcLambertTexture, ltcGgxTexture, spotModifierSampler, cookieTexture}
@@ -206,6 +225,15 @@ fn evalRectAreaLtcLobes(
   transmission : vec3<f32>, sourceSlice : u32,
 ) -> DirectLobes {
 #ifdef EXTENDED_LIGHTING_AVAILABLE
+#ifdef HAIR_SHADING_MODEL
+  // Sample the fiber lobe at the center and integrate the emitter's solid angle.
+  let center = lightPos - worldPos;
+  if dot(center, cross(axisX, axisY)) >= 0.0 { return DirectLobes(); }
+  let direction = hairUnit(center, vec3f(0.0));
+  let omega = rectSolidAngle(center, axisX * halfWidth, axisY * halfHeight);
+  let source = rectSourceTextureRadiance(sourceSlice, worldPos, direction, lightPos, axisX, axisY, halfWidth, halfHeight, 1.0);
+  return hairDirectLobes(v, direction, lightColor * source * omega * rectAreaRangeFactor(lightPos, worldPos, invRangeSquared));
+#else
   // Unreal's View.MinRoughness reaches rect lights through the same direct-light
   // integration (CapsuleLightIntegrate.ush:110, SceneView.cpp:2921).
   let directAlpha = directLightingAlpha(alphaSq);
@@ -224,10 +252,20 @@ fn evalRectAreaLtcLobes(
   let source = rectSourceTextureRadiance(
     sourceSlice, worldPos, specular.direction, lightPos, axisX, axisY, halfWidth, halfHeight, directAlpha,
   );
-  let diffuse = evalRectAreaLtcDiffuse(
+  var diffuse = evalRectAreaLtcDiffuse(
     lightPos, lightColor, axisX, axisY, halfWidth, halfHeight, invRangeSquared,
     worldPos, n, v, baseColor, metallic, alphaSq, F0, sourceSlice,
   );
+#ifdef EYE_SHADING_MODEL
+  if irisLighting.mask > 0.0 {
+    let center = lightPos - worldPos;
+    let direction = center * inverseSqrt(max(dot(center, center), 1e-12));
+    let iris = evalRectAreaLtcDiffuse(lightPos, lightColor, axisX, axisY, halfWidth, halfHeight,
+      invRangeSquared, worldPos, irisLighting.plane, v, baseColor, metallic, alphaSq, F0, sourceSlice);
+    diffuse = mix(diffuse, iris * eyeCaustic(direction), irisLighting.mask);
+  }
+  diffuse *= vec3f(1.0) - fresnel;
+#endif
   var transmitted = vec3<f32>(0.0);
   // The diffuse-transmission lobe is the same cosine form factor over the
   // opposite hemisphere; opaque materials skip the second edge integral.
@@ -237,8 +275,21 @@ fn evalRectAreaLtcLobes(
       worldPos, -n, v, transmission, 0.0, alphaSq, F0, sourceSlice,
     );
   }
+#ifdef PREINTEGRATED_SKIN_SHADING_MODEL
+  if (subsurfaceMaterial.preintegrated) {
+    let center = lightPos - worldPos;
+    if (dot(center, cross(axisX, axisY)) < 0.0) {
+      let direction = normalize(center);
+      let radiance = rectSourceTextureRadiance(sourceSlice, worldPos, direction, lightPos, axisX, axisY, halfWidth, halfHeight, 1.0);
+      let omega = rectSolidAngle(center, axisX * halfWidth, axisY * halfHeight);
+      transmitted += subsurfaceMaterial.color * preintegratedSkinTransfer(dot(n, direction), subsurfaceMaterial.opacity)
+        * lightColor * radiance * omega * rectAreaRangeFactor(lightPos, worldPos, invRangeSquared);
+    }
+  }
+#endif
   let specularRadiance = lightColor * source * fresnel * specular.formFactor * rectAreaRangeFactor(lightPos, worldPos, invRangeSquared);
   return DirectLobes(diffuse + transmitted + specularRadiance, diffuse, transmitted + specularRadiance);
+#endif
 #else
   return DirectLobes(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
 #endif

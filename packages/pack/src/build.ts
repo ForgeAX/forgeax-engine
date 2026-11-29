@@ -24,43 +24,11 @@ export type {
 } from '@forgeax/engine-types';
 export type { ArtifactPathContext } from './artifact-path.js';
 export { validateArtifactPath, visitPackArtifactDescriptors } from './artifact-path.js';
-export {
-  type AuthorPackClosure,
-  type AuthorPackFile,
-  assertAuthorPackUnchanged,
-  authorFileDigest,
-  collectAuthorPackClosure,
-} from './author-closure.js';
-export {
-  buildCatalogProjection,
-  type CatalogAuthority,
-  type CatalogBuildError,
-  type CatalogBuildErrorCode,
-  type CatalogBuildProjectionOptions,
-  type CatalogBuildResult,
-  type CatalogImporterPolicy,
-  type CatalogProducerVisibility,
-  catalogSourcePathFor,
-  emptyCatalogProjection,
-  metaPathForGuid,
-} from './catalog-builder.js';
+export * from './author-closure.js';
+export * from './catalog-builder.js';
 export { calculateCatalogDelta } from './catalog-delta.js';
-export {
-  type CatalogOutputDeclaration,
-  type CatalogProducerMeta,
-  catalogProjectionFor,
-  currentProjectionFor,
-  type PackageCatalogInput,
-  projectExternalCatalogEntries,
-  projectPackageCatalog,
-  sourceOverridesForOutput,
-} from './catalog-projection.js';
-export {
-  type AssetCliContext,
-  type AssetCliError,
-  emitAssetCliError,
-  serializeMetaJson,
-} from './cli-output.js';
+export * from './catalog-projection.js';
+export * from './cli-output.js';
 export {
   type CookedMaterialRecord,
   collectMaterialCookRefs,
@@ -104,11 +72,7 @@ export * from './pack-authoring-document.js';
 export * from './pack-authoring-draft.js';
 export * from './pack-authoring-drafts-node.js';
 export * from './pack-authoring-literals.js';
-export {
-  createFileSystemPackAuthoringGateway,
-  createFileSystemPackAuthoringPort,
-  type FileSystemPackAuthoringOptions,
-} from './pack-authoring-node.js';
+export * from './pack-authoring-node.js';
 export * from './pack-generation-projection.js';
 export { listPackSources, type PackSourceIndexRow } from './pack-source-index.js';
 export {

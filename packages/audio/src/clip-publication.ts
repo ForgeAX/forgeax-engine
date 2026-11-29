@@ -27,12 +27,11 @@ export function borrowAudioClip(
 } {
   const valid = assets.validate(handle, 'audio');
   if (!valid.ok)
-    throw new AudioError({
-      code: 'invalid-clip-handle',
-      expected: 'a live audio handle in the supplied asset owner',
-      hint: 'load or create an audio asset before playback',
-      detail: { code: 'invalid-clip-handle', clipHandleId: Number(handle) },
-    });
+    throw AudioError.fromDetail(
+      'a live audio handle in the supplied asset owner',
+      { code: 'invalid-clip-handle', clipHandleId: Number(handle) },
+      'load or create an audio asset before playback',
+    );
   const records = runtimeAssets(assets);
   return {
     identity: { owner: assets.identity, handle, revision: records.version(handle).unwrap() },

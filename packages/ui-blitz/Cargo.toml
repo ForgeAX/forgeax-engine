@@ -8,6 +8,12 @@ publish = false
 path = "rust/lib.rs"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["wasm"]
+wasm = ["dep:wasm-bindgen", "dep:serde-wasm-bindgen"]
+multithreading = ["anyrender_vello_cpu/multithreading"]
+gpu-wgpu = ["vello_gpu/wgpu", "vello_gpu/text", "vello_gpu/std"]
+
 [dependencies]
 blitz-dom = { path = "../../third_party/blitz/packages/blitz-dom", default-features = false, features = ["woff", "raster", "svg"] }
 blitz-html = { path = "../../third_party/blitz/packages/blitz-html", default-features = false }
@@ -16,11 +22,13 @@ blitz-traits = { path = "../../third_party/blitz/packages/blitz-traits", default
 anyrender = "=0.14.0"
 vello_gpu = { path = "vendor/vello_gpu", version = "=0.3.0", default-features = false, features = ["portable"] }
 vello_common = { version = "=0.3.0", default-features = false, features = ["std"] }
+vello_cpu = { version = "=0.3.0", default-features = false, features = ["std", "text"] }
+parley = { git = "https://github.com/linebender/parley", rev = "62790943af982ad3388a3ff96cef6f90ac80a8bb", default-features = false, features = ["std"] }
 glifo = { version = "=0.4.0", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
-serde-wasm-bindgen = "0.6"
+serde-wasm-bindgen = { version = "0.6", optional = true }
 anyrender_vello_cpu = { version = "=0.18.0", default-features = false, features = ["filters"] }
-wasm-bindgen = "=0.2.129"
+wasm-bindgen = { version = "=0.2.129", optional = true }
 data-url = "=0.3.2"
 
 [profile.release]
@@ -33,3 +41,4 @@ opt-level = 3
 
 [patch.crates-io]
 vello_common = { path = "vendor/vello_common" }
+wgpu = { path = "../../third_party/wgpu/wgpu" }

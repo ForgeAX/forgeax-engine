@@ -20,12 +20,11 @@ export interface AcousticEnvironment {
 
 export function acousticFailure(reason: string): Result<never, AudioError> {
   return err(
-    new AudioError({
-      code: 'control-failed',
-      expected: 'bounded valid acoustic regions and accepted bus/send references',
-      hint: 'repair the saved region shape/transform, use finite native-range gains, reduce capacity, or configure the referenced bus/send before activation',
-      detail: { code: 'control-failed', reason },
-    }),
+    AudioError.fromDetail(
+      'bounded valid acoustic regions and accepted bus/send references',
+      { code: 'control-failed', reason },
+      'repair the saved region shape/transform, use finite native-range gains, reduce capacity, or configure the referenced bus/send before activation',
+    ),
   );
 }
 

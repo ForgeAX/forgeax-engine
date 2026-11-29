@@ -36,13 +36,11 @@ export function decodeHdr(bytes: Uint8Array): Result<HdrDecoded, ImageError> {
 
   // Step 1a: magic -- must start with "#?RADIANCE" or "#?RGBE"
   if (bytes.length < 11) {
-    return err(hdrDecodeError('file too short for Radiance HDR header'));
+    return hdrDecodeError('file too short for Radiance HDR header');
   }
   const magic = String.fromCharCode(...bytes.subarray(0, 11));
   if (magic !== '#?RADIANCE\n' && magic !== '#?RGBE\n') {
-    return err(
-      hdrDecodeError('missing or invalid Radiance HDR magic; expected #?RADIANCE or #?RGBE'),
-    );
+    return hdrDecodeError('missing or invalid Radiance HDR magic; expected #?RADIANCE or #?RGBE');
   }
   pos = 11;
 
@@ -50,7 +48,7 @@ export function decodeHdr(bytes: Uint8Array): Result<HdrDecoded, ImageError> {
   let formatFound = false;
   while (pos < bytes.length) {
     const lineEnd = findByte(bytes, LF, pos);
-    if (lineEnd === -1) return err(hdrDecodeError('header truncated before empty line'));
+    if (lineEnd === -1) return hdrDecodeError('header truncated before empty line');
     const line = asciiSubstring(bytes, pos, lineEnd);
     pos = lineEnd + 1;
     if (line === '') break;
@@ -62,25 +60,23 @@ export function decodeHdr(bytes: Uint8Array): Result<HdrDecoded, ImageError> {
     }
   }
   if (!formatFound) {
-    return err(hdrDecodeError('missing or unsupported FORMAT; expected FORMAT=32-bit_rle_rgbe'));
+    return hdrDecodeError('missing or unsupported FORMAT; expected FORMAT=32-bit_rle_rgbe');
   }
 
   // Step 1c: resolution line (-Y height +X width)
-  if (pos >= bytes.length) return err(hdrDecodeError('missing resolution line'));
+  if (pos >= bytes.length) return hdrDecodeError('missing resolution line');
   const resLineEnd = findByte(bytes, LF, pos);
-  if (resLineEnd === -1) return err(hdrDecodeError('resolution line truncated'));
+  if (resLineEnd === -1) return hdrDecodeError('resolution line truncated');
   const resLine = asciiSubstring(bytes, pos, resLineEnd);
   pos = resLineEnd + 1;
   const resMatch = /^-Y\s+(\d+)\s+\+X\s+(\d+)\s*$/.exec(resLine);
   if (resMatch === null) {
-    return err(
-      hdrDecodeError(`unexpected resolution line format: "${resLine}"; expected "-Y H +X W"`),
-    );
+    return hdrDecodeError(`unexpected resolution line format: "${resLine}"; expected "-Y H +X W"`);
   }
   const height = Number(resMatch[1]);
   const width = Number(resMatch[2]);
   if (height === undefined || width === undefined || height <= 0 || width <= 0) {
-    return err(hdrDecodeError(`invalid dimensions: ${width}x${height}`));
+    return hdrDecodeError(`invalid dimensions: ${width}x${height}`);
   }
 
   // Step 2: decode per-scanline new-RLE pixel data
@@ -90,14 +86,14 @@ export function decodeHdr(bytes: Uint8Array): Result<HdrDecoded, ImageError> {
 
   for (let y = 0; y < height; y++) {
     if (pos + 4 > bytes.length) {
-      return err(hdrDecodeError(`truncated at scanline ${y}: expected 4-byte prefix`));
+      return hdrDecodeError(`truncated at scanline ${y}: expected 4-byte prefix`);
     }
     const p0 = bytes[pos];
     const p1 = bytes[pos + 1];
     const pHi = bytes[pos + 2];
     const pLo = bytes[pos + 3];
     if (p0 === undefined || p1 === undefined || pHi === undefined || pLo === undefined) {
-      return err(hdrDecodeError(`truncated at scanline ${y}`));
+      return hdrDecodeError(`truncated at scanline ${y}`);
     }
     // biome-ignore lint/style/noNonNullAssertion: checked above
     const prefixWidth = (pHi! << 8) | pLo!;
@@ -106,7 +102,7 @@ export function decodeHdr(bytes: Uint8Array): Result<HdrDecoded, ImageError> {
       // New-RLE: 4 channels independently RLE-encoded, then interleaved
       const decoded = decodeNewRleScanline(bytes, pos + 4, width);
       if (decoded === null) {
-        return err(hdrDecodeError(`RLE decode failed at scanline ${y}`));
+        return hdrDecodeError(`RLE decode failed at scanline ${y}`);
       }
       const base = y * scanlineBytes;
       for (let x = 0; x < width; x++) {
@@ -123,10 +119,8 @@ export function decodeHdr(bytes: Uint8Array): Result<HdrDecoded, ImageError> {
       pos += 4 + decoded.totalBytes;
     } else {
       // Old-RLE: not supported
-      return err(
-        hdrDecodeError(
-          'old-RLE format is not supported; only new-RLE (32-bit_rle_rgbe) is accepted',
-        ),
+      return hdrDecodeError(
+        'old-RLE format is not supported; only new-RLE (32-bit_rle_rgbe) is accepted',
       );
     }
   }
@@ -201,9 +195,11 @@ function asciiSubstring(bytes: Uint8Array, start: number, end: number): string {
   return s;
 }
 
-function hdrDecodeError(reason: string): ImageError {
-  return imageError({
-    code: 'image-hdr-decode-failed',
-    reason,
-  });
+function hdrDecodeError(reason: string) {
+  return err<ImageError>(
+    imageError({
+      code: 'image-hdr-decode-failed',
+      reason,
+    }),
+  );
 }

@@ -48,6 +48,17 @@ export const TEXTURE_FORMAT_DEPTH24_PLUS = 14;
 export const TEXTURE_FORMAT_DEPTH24_PLUS_STENCIL8 = 15;
 export const TEXTURE_FORMAT_RGB10A2_UNORM = 16;
 export const TEXTURE_FORMAT_RG32_FLOAT = 17;
+export const TEXTURE_FORMAT_BC7_RGBA_UNORM = 18;
+export const TEXTURE_FORMAT_BC7_RGBA_UNORM_SRGB = 19;
+export const TEXTURE_FORMAT_BC5_RG_UNORM = 20;
+export const TEXTURE_FORMAT_BC4_R_UNORM = 21;
+export const TEXTURE_FORMAT_BC6H_RGB_UFLOAT = 22;
+export const TEXTURE_FORMAT_ETC2_RGBA8_UNORM = 23;
+export const TEXTURE_FORMAT_ETC2_RGBA8_UNORM_SRGB = 24;
+export const TEXTURE_FORMAT_EAC_R11_UNORM = 25;
+export const TEXTURE_FORMAT_EAC_RG11_UNORM = 26;
+export const TEXTURE_FORMAT_ASTC_4X4_UNORM = 27;
+export const TEXTURE_FORMAT_ASTC_4X4_UNORM_SRGB = 28;
 
 export type TextureFormatCode =
   | typeof TEXTURE_FORMAT_RGBA8_UNORM
@@ -66,7 +77,18 @@ export type TextureFormatCode =
   | typeof TEXTURE_FORMAT_DEPTH24_PLUS
   | typeof TEXTURE_FORMAT_DEPTH24_PLUS_STENCIL8
   | typeof TEXTURE_FORMAT_RGB10A2_UNORM
-  | typeof TEXTURE_FORMAT_RG32_FLOAT;
+  | typeof TEXTURE_FORMAT_RG32_FLOAT
+  | typeof TEXTURE_FORMAT_BC7_RGBA_UNORM
+  | typeof TEXTURE_FORMAT_BC7_RGBA_UNORM_SRGB
+  | typeof TEXTURE_FORMAT_BC5_RG_UNORM
+  | typeof TEXTURE_FORMAT_BC4_R_UNORM
+  | typeof TEXTURE_FORMAT_BC6H_RGB_UFLOAT
+  | typeof TEXTURE_FORMAT_ETC2_RGBA8_UNORM
+  | typeof TEXTURE_FORMAT_ETC2_RGBA8_UNORM_SRGB
+  | typeof TEXTURE_FORMAT_EAC_R11_UNORM
+  | typeof TEXTURE_FORMAT_EAC_RG11_UNORM
+  | typeof TEXTURE_FORMAT_ASTC_4X4_UNORM
+  | typeof TEXTURE_FORMAT_ASTC_4X4_UNORM_SRGB;
 
 const CODE_TO_GPU_FORMAT: Readonly<Record<number, GPUTextureFormat>> = {
   [TEXTURE_FORMAT_RGBA8_UNORM]: 'rgba8unorm',
@@ -86,6 +108,17 @@ const CODE_TO_GPU_FORMAT: Readonly<Record<number, GPUTextureFormat>> = {
   [TEXTURE_FORMAT_DEPTH24_PLUS_STENCIL8]: 'depth24plus-stencil8',
   [TEXTURE_FORMAT_RGB10A2_UNORM]: 'rgb10a2unorm',
   [TEXTURE_FORMAT_RG32_FLOAT]: 'rg32float',
+  [TEXTURE_FORMAT_BC7_RGBA_UNORM]: 'bc7-rgba-unorm',
+  [TEXTURE_FORMAT_BC7_RGBA_UNORM_SRGB]: 'bc7-rgba-unorm-srgb',
+  [TEXTURE_FORMAT_BC5_RG_UNORM]: 'bc5-rg-unorm',
+  [TEXTURE_FORMAT_BC4_R_UNORM]: 'bc4-r-unorm',
+  [TEXTURE_FORMAT_BC6H_RGB_UFLOAT]: 'bc6h-rgb-ufloat',
+  [TEXTURE_FORMAT_ETC2_RGBA8_UNORM]: 'etc2-rgba8unorm',
+  [TEXTURE_FORMAT_ETC2_RGBA8_UNORM_SRGB]: 'etc2-rgba8unorm-srgb',
+  [TEXTURE_FORMAT_EAC_R11_UNORM]: 'eac-r11unorm',
+  [TEXTURE_FORMAT_EAC_RG11_UNORM]: 'eac-rg11unorm',
+  [TEXTURE_FORMAT_ASTC_4X4_UNORM]: 'astc-4x4-unorm',
+  [TEXTURE_FORMAT_ASTC_4X4_UNORM_SRGB]: 'astc-4x4-unorm-srgb',
 };
 
 const GPU_FORMAT_TO_CODE: Readonly<Partial<Record<GPUTextureFormat, TextureFormatCode>>> = {
@@ -106,6 +139,17 @@ const GPU_FORMAT_TO_CODE: Readonly<Partial<Record<GPUTextureFormat, TextureForma
   'depth24plus-stencil8': TEXTURE_FORMAT_DEPTH24_PLUS_STENCIL8,
   rgb10a2unorm: TEXTURE_FORMAT_RGB10A2_UNORM,
   rg32float: TEXTURE_FORMAT_RG32_FLOAT,
+  'bc7-rgba-unorm': TEXTURE_FORMAT_BC7_RGBA_UNORM,
+  'bc7-rgba-unorm-srgb': TEXTURE_FORMAT_BC7_RGBA_UNORM_SRGB,
+  'bc5-rg-unorm': TEXTURE_FORMAT_BC5_RG_UNORM,
+  'bc4-r-unorm': TEXTURE_FORMAT_BC4_R_UNORM,
+  'bc6h-rgb-ufloat': TEXTURE_FORMAT_BC6H_RGB_UFLOAT,
+  'etc2-rgba8unorm': TEXTURE_FORMAT_ETC2_RGBA8_UNORM,
+  'etc2-rgba8unorm-srgb': TEXTURE_FORMAT_ETC2_RGBA8_UNORM_SRGB,
+  'eac-r11unorm': TEXTURE_FORMAT_EAC_R11_UNORM,
+  'eac-rg11unorm': TEXTURE_FORMAT_EAC_RG11_UNORM,
+  'astc-4x4-unorm': TEXTURE_FORMAT_ASTC_4X4_UNORM,
+  'astc-4x4-unorm-srgb': TEXTURE_FORMAT_ASTC_4X4_UNORM_SRGB,
 };
 
 const FORMAT_BYTES_PER_PIXEL: Readonly<Partial<Record<GPUTextureFormat, number>>> = {
@@ -138,6 +182,10 @@ export function gpuTextureFormatToCode(format: GPUTextureFormat): TextureFormatC
 
 export function textureFormatBytesPerPixel(format: GPUTextureFormat): number {
   return FORMAT_BYTES_PER_PIXEL[format] ?? 4;
+}
+
+export function isCompressedTextureFormat(code: number): boolean {
+  return code >= TEXTURE_FORMAT_BC7_RGBA_UNORM && code <= TEXTURE_FORMAT_ASTC_4X4_UNORM_SRGB;
 }
 
 export function isDepthTextureFormat(format: GPUTextureFormat): boolean {

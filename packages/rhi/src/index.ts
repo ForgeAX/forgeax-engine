@@ -2425,38 +2425,7 @@ export {
   renderPassNotEnded,
   shaderCompileFailed,
 } from './errors.js';
-export {
-  type AccelerationStructureBindingLayout,
-  type AccelerationStructureBuildPreference,
-  type AccelerationStructureUpdateMode,
-  BLAS_INPUT_BUFFER_USAGE,
-  type Blas,
-  type BlasBuildEntry,
-  type BlasDescriptor,
-  type BlasTriangleGeometry,
-  type BlasTriangleGeometrySize,
-  type BlasVertexFormat,
-  deriveRayQueryCaps,
-  RAY_QUERY_BACKEND_UNSUPPORTED,
-  RAY_QUERY_FEATURE,
-  RAY_QUERY_WGSL_ENABLE,
-  type RhiRayQueryCaps,
-  type RhiRayQueryLimits,
-  type RhiRayQueryUnsupportedReason,
-  rayQueryUnsupported,
-  type Tlas,
-  type TlasBuildEntry,
-  type TlasDescriptor,
-  type TlasInstance,
-  validateBlasBuild,
-  validateBlasDescriptor,
-  validateRayQueryBindGroupLayout,
-  validateRayQueryBufferUsage,
-  validateRayQueryShader,
-  validateTlasBuild,
-  validateTlasDescriptor,
-  wgslEnablesRayQuery,
-} from './ray-query';
+export * from './ray-query';
 
 // re-export common descriptor-related aliases for single-entry consumption.
 export type { AddressMode, CompareFunction, FilterMode, TextureFormat };
@@ -2551,28 +2520,12 @@ export function cubeArrayDepthFaceView(
 
 export { projectAdapterCapabilities } from './adapter-capabilities';
 export { bufferWriteRange, readBufferWriteRange } from './buffer-write-range';
-export {
-  type MultisampleRenderCapability,
-  multisampleRenderCapability,
-  probeMultisampleRenderCapability,
-} from './capability/multisample-render-probe';
+export * from './capability/multisample-render-probe';
 export { probeR32FloatRenderCapability } from './capability/r32float-render-probe';
-export {
-  inspectRhiDeviceFacts,
-  type RhiCapabilityStatus,
-  type RhiDeviceFacts,
-} from './device-facts.js';
+export * from './device-facts.js';
 export { PIPELINE_LIBRARY_LIMITS } from './pipeline-library';
-export {
-  checkPipelineLibraryAllocation,
-  pipelineLibraryLimit,
-  pipelineLibraryLimits,
-} from './pipeline-library-limits';
+export * from './pipeline-library-limits';
 export { ownPipelineLibrary } from './pipeline-library-source';
 export { PipelineRecipeState, pipelineDescriptorState } from './pipeline-recipe-state';
 export { createQueueCompletionHold, type QueueCompletionHold } from './queue-completion-hold';
-export {
-  TEXTURE_COPY_BYTES_PER_ROW_ALIGNMENT,
-  textureCopyOrigin,
-  textureReadbackLayout,
-} from './texture-copy-layout';
+export * from './texture-copy-layout';

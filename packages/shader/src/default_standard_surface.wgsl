@@ -46,7 +46,37 @@ fn evaluate_standard_surface(sourceInput : SurfaceInput, materialValue : Materia
 #else
   let projection = SurfaceProjection();
 #endif
+#ifdef EYE_SHADING_MODEL
+  let region = materialValue.irisRegion;
+  let radius = max(region.z, 1e-5);
+  let radial = (input.uv0 - region.xy) / radius;
+  let plane = surfaceObjectNormalToWorld(input, vec3f(0.0, 0.0, 1.0));
+  let normalWS = normalize(input.vertexNormalWS);
+  let mask = (1.0 - smoothstep(0.94, 1.0, length(radial))) * step(0.0, dot(plane, normalWS));
+  var irisInput = input;
+#ifndef RAY_SURFACE_CONTEXT
+  // Convert displacement in the iris plane into the signed UV0 chart,
+  // including mirrored charts and the model's world scale.
+  let dx = dpdx(input.positionWS);
+  let dy = dpdy(input.positionWS);
+  let ux = dpdx(input.uv0);
+  let uy = dpdy(input.uv0);
+  let area = dot(cross(dx, dy), plane);
+  let uvArea = ux.x * uy.y - ux.y * uy.x;
+  let ray = refract(-normalize(input.viewDirectionWS), normalWS, 1.0 / max(1.0, materialValue.ior));
+  if abs(area) > 1e-15 && abs(uvArea) > 1e-16 && mask > 0.0 {
+    let scale = sqrt(abs(area / uvArea));
+    let depth = clamp(materialValue.irisDepth, 0.0, 1.0) * radius * scale * max(0.0, 1.0 - dot(radial, radial));
+    let shift = ray * depth / max(0.15, -dot(ray, plane));
+    let offset = (ux * dot(cross(shift, dy), plane)
+               + uy * dot(cross(dx, shift), plane)) / area;
+    irisInput.uv0 += offset * min(1.0, radius / max(length(offset), 1e-6)) * mask;
+  }
+#endif
+  let baseSample = sampleStandardBaseColor(irisInput, materialValue, triplanar, projection);
+#else
   let baseSample = sampleStandardBaseColor(input, materialValue, triplanar, projection);
+#endif
   var metallicRoughnessSample = vec4<f32>(1.0);
 #ifdef METALLIC_ROUGHNESS_TEXTURE_AVAILABLE
   if (standardUsesMetallicRoughnessTexture()) {
@@ -204,6 +234,18 @@ fn evaluate_standard_surface(sourceInput : SurfaceInput, materialValue : Materia
     coverage.opacity,
     coverage.clipThreshold,
     0.0,
+#ifdef EYE_SHADING_MODEL
+  vec4f(plane, mask),
+#endif
+#ifdef HAIR_SHADING_MODEL
+  vec3f(0.0),
+#endif
+#ifdef THIN_TRANSLUCENT
+    vec4f(1.0),
+#endif
+#ifdef SUBSURFACE_SHADING_MODEL
+    vec4f(1.0),
+#endif
   );
 }
 

@@ -51,11 +51,10 @@ import { webgpuRuntimeError } from './errors';
  */
 function doubleDestroy(expected: string): Result<never, RhiError> {
   return err(
-    new RhiErrorClass({
-      code: 'destroy-after-destroy',
+    RhiErrorClass.alreadyDestroyed(
       expected,
-      hint: 'object already destroyed; track lifecycle in caller or check isDestroyed before re-destroy',
-    }),
+      'object already destroyed; track lifecycle in caller or check isDestroyed before re-destroy',
+    ),
   );
 }
 

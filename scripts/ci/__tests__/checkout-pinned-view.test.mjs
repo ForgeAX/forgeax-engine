@@ -139,17 +139,20 @@ test('every workflow job that installs the workspace materializes the Modeling g
   assert.deepEqual([...new Set(failures)], [], 'jobs installing without packages/modeling');
 });
 
-test('primary-pnpm type-checks Modeling tests and examples and lints its internals', () => {
+test('Modeling typecheck and internal lint each have one CI owner that materializes the pin first', () => {
   const workflow = readFileSync(resolve('.github/workflows/ci.yml'), 'utf8');
-  const job = workflow
-    .slice(workflow.indexOf('jobs:\n'))
-    .split(/\n(?= {2}[\w-]+:\n)/)
-    .find((section) => section.startsWith('  primary-pnpm:'));
-  assert.ok(job, 'primary-pnpm job exists');
-  assert.ok(job.includes('uses: ./.github/actions/prepare-source-checkouts'));
-  assert.match(job, /tsc -p packages\/modeling\/tsconfig\.test\.json/);
-  assert.match(
-    job,
+  const jobs = workflow.slice(workflow.indexOf('jobs:\n')).split(/\n(?= {2}[\w-]+:\n)/);
+  for (const command of [
+    /tsc -p packages\/modeling\/tsconfig\.test\.json/,
     /node --test scripts\/__tests__\/lint-internal\.test\.mjs scripts\/__tests__\/lint-internal-entry\.test\.mjs\s+pnpm lint:internal/,
-  );
+  ]) {
+    const owners = jobs.filter((job) => command.test(job));
+    assert.equal(owners.length, 1, `expected one CI owner for ${command}`);
+    assert.ok(
+      owners[0]
+        .slice(0, owners[0].search(command))
+        .includes('uses: ./.github/actions/prepare-source-checkouts'),
+      `the owner of ${command} must materialize the Modeling pin first`,
+    );
+  }
 });

@@ -1,13 +1,19 @@
 #define_import_path forgeax_pbr::standard_lighting
+#ifdef SHEEN_AVAILABLE
+#import forgeax_pbr::sheen::{SheenLayer}
+#endif
 #import forgeax_pbr::sky_sh_polynomial::{SkyShPolynomial, evaluateSkyPolynomial}
 #import forgeax_pbr::ibl_shared::{inverseRotateEnvironment}
 #import forgeax_view::common::{view, lightingChannelsMatch}
+#ifdef ANISOTROPY_AVAILABLE
+#import forgeax_pbr::anisotropy::{AnisotropicLobe}
+#endif
 #import forgeax_pbr::gbuffer::{projectDeferredReceiverChannels}
-#import forgeax_pbr::brdf::{DirectLobes, directLobesRadiance, scaleDirectLobes}
+#import forgeax_pbr::brdf::{subsurfaceMaterial, subsurfaceTransmission, DirectLobes, directLobesRadiance, scaleDirectLobes}
 #import forgeax_pbr::ibl_shared::{fresnelSchlickRoughness, standardDiffuseWeight}
 #import forgeax_pbr::ibl_sampling::{box_project, projectSpecularRadiance, sampleIblRadiance, environmentScatteringFromDfg, environmentDfg, environmentReflectionDirection}
 #import forgeax_view::atmosphere::{view_apply_direct_solar}
-#import forgeax_pbr::lighting_directional::{evalDirectionalNoShadowLobes, evalDirectionalShadowFactor}
+#import forgeax_pbr::lighting_directional::{directionalTransmissionVisibility, evalDirectionalNoShadowLobes, evalDirectionalShadowFactor}
 #ifdef CLUSTER_FORWARD_AVAILABLE
 #import forgeax_standard::cluster::{evaluateStandardClusterLobes}
 #endif
@@ -111,7 +117,7 @@ fn sampleStandardDiffuseIrradiance(
 }
 
 fn evaluateStandardEnvironment(
-  worldPosition : vec3<f32>, normal : vec3<f32>, direction : vec3<f32>,
+  worldPosition : vec3<f32>, normal : vec3<f32>, direction : vec3<f32>, reflectionNormal : vec3<f32>,
   albedo : vec3<f32>, transmission : vec3<f32>, metallic : f32, roughness : f32, f0 : vec3<f32>, dielectricSpecular : vec4<f32>, metallicF0 : vec3<f32>,
   sky : SkylightUniforms,
   ambientIrradiance : vec3<f32>, irradiance : StandardDiffuseIrradiance,
@@ -120,7 +126,7 @@ fn evaluateStandardEnvironment(
   brdfLut : texture_2d<f32>, irradianceSampler : sampler,
 #endif
 ) -> StandardEnvironment {
-  let reflectionDirection = environmentReflectionDirection(normal, direction, roughness);
+  let reflectionDirection = environmentReflectionDirection(reflectionNormal, direction, roughness);
   let specular = sampleStandardReflectionRadiance(sky, worldPosition, reflectionDirection, roughness,
     prefilterMap, prefilterSampler);
   return evaluateStandardEnvironmentFromRadiance(normal, direction, albedo, transmission, metallic, roughness,
@@ -156,10 +162,11 @@ fn evaluateStandardEnvironmentFromRadiance(
   let kD = max(vec3<f32>(0.0), vec3<f32>(1.0) - dielectric.single - dielectric.multi) * (1.0 - metallic);
   // Broad multiple scattering follows the same low-frequency irradiance as
   // diffuse and remains independent of the directional reflection signal.
-  let diffuseWeight = kD * albedo + select(multi, vec3<f32>(0.0), view.fogSky.w >= 2097152.0);
+  let skyAlbedo = select(albedo + subsurfaceMaterial.color, albedo, subsurfaceMaterial.preintegrated);
+  let diffuseWeight = kD * skyAlbedo + select(multi, vec3<f32>(0.0), view.fogSky.w >= 2097152.0);
   let lowFrequency = diffuseWeight * irradiance.front;
   var diffuse = lowFrequency;
-  diffuse += ambientIrradiance * albedo * (1.0 - metallic) * 0.3183098861837907;
+  diffuse += ambientIrradiance * skyAlbedo * (1.0 - metallic) * 0.3183098861837907;
   // Transmission albedo already carries (1 - metallic).
   diffuse += (vec3<f32>(1.0) - fresnel) * irradiance.back * transmission;
   return StandardEnvironment(diffuse, specular * single, diffuseWeight, lowFrequency,
@@ -168,11 +175,21 @@ fn evaluateStandardEnvironmentFromRadiance(
 
 struct StandardDirect {
   radiance : vec3<f32>,
+  // The reflected-diffuse part of `radiance`: what a Surface's `finish_surface`
+  // receives as direct diffuse, and what Deferred SSS reads.
   diffuse : vec3<f32>,
 };
 
 // Direct lighting evaluates each light once and accumulates its components.
 // Forward consumes their sum; Deferred SSS also consumes reflected diffuse.
+// Only material entry points that consume ordinary Subsurface import a raw shadow map.
+fn prepareSubsurfaceSolar(worldPosition: vec3f, viewZ: f32, layerBase: u32, receiveShadows: bool) {
+  if (subsurfaceMaterial.enabled && !subsurfaceMaterial.preintegrated && receiveShadows) {
+    subsurfaceMaterial.solarOptical = directionalTransmissionVisibility(worldPosition, -viewZ,
+      layerBase, subsurfaceMaterial.opacity);
+  }
+}
+
 fn evaluateStandardDirectLobes(
   worldPosition : vec3<f32>, ndc : vec3<f32>, viewZ : f32, pixel : vec2<f32>,
   normal : vec3<f32>, direction : vec3<f32>, albedo : vec3<f32>,
@@ -180,6 +197,12 @@ fn evaluateStandardDirectLobes(
   receiveShadows : bool, receiverChannels : u32,
   sunChannels : u32, projectedChannels : bool,
   useDirectDfgLut: bool,
+#ifdef ANISOTROPY_AVAILABLE
+  anisotropic : AnisotropicLobe,
+#endif
+#ifdef SHEEN_AVAILABLE
+  sheen : SheenLayer,
+#endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
   directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
 #endif
@@ -188,17 +211,36 @@ fn evaluateStandardDirectLobes(
   if (lightingChannelsMatch(sunChannels, receiverChannels)) {
     let solar = evalDirectionalNoShadowLobes(normal, direction, albedo, metallic, alpha, f0, transmission,
     useDirectDfgLut,
+#ifdef ANISOTROPY_AVAILABLE
+    anisotropic,
+#endif
+#ifdef SHEEN_AVAILABLE
+    sheen,
+#endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,
 #endif
   );
     let solarFactor = view_apply_direct_solar(view, vec3<f32>(shadow), worldPosition);
     direct = scaleDirectLobes(solar, solarFactor);
+    if (subsurfaceMaterial.enabled) {
+      let l = normalize(-view.lightDir);
+      let optical = subsurfaceMaterial.solarOptical;
+      let visibility = select(mix(1.0, optical, 1.0 - view.splitPlanes[1].w), shadow, subsurfaceMaterial.preintegrated);
+      let flux = subsurfaceTransmission(dot(normal, l), dot(direction, l), optical) * view.lightColor;
+      direct.radiance += flux * view_apply_direct_solar(view, vec3f(visibility), worldPosition);
+    }
   }
 #ifdef CLUSTER_FORWARD_AVAILABLE
   let local = evaluateStandardClusterLobes(ndc, pixel, viewZ, worldPosition, normal, direction,
     albedo, metallic, alpha, f0, transmission, false, receiveShadows, receiverChannels, projectedChannels,
     useDirectDfgLut,
+#ifdef ANISOTROPY_AVAILABLE
+    anisotropic,
+#endif
+#ifdef SHEEN_AVAILABLE
+    sheen,
+#endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,
 #endif
@@ -216,16 +258,28 @@ fn evaluateStandardDirect(
   transmission : vec3<f32>, metallic : f32, alpha : f32, f0 : vec3<f32>, shadow : f32,
   receiveShadows : bool, receiverChannels : u32,
   useDirectDfgLut: bool,
+#ifdef ANISOTROPY_AVAILABLE
+  anisotropic : AnisotropicLobe,
+#endif
+#ifdef SHEEN_AVAILABLE
+  sheen : SheenLayer,
+#endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
   directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
 #endif
 ) -> StandardDirect {
   let lobes = evaluateStandardDirectLobes(worldPosition, ndc, viewZ, pixel, normal, direction, albedo, transmission, metallic, alpha, f0, shadow, receiveShadows, receiverChannels, view.lightingChannels, false, useDirectDfgLut,
+#ifdef ANISOTROPY_AVAILABLE
+    anisotropic,
+#endif
+#ifdef SHEEN_AVAILABLE
+    sheen,
+#endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,
 #endif
 );
-  return StandardDirect(directLobesRadiance(lobes), vec3<f32>(0.0));
+  return StandardDirect(directLobesRadiance(lobes), lobes.diffuse);
 }
 
 // Deferred variant: `splitDiffuse` is a per-pixel G-buffer fact there.
@@ -244,6 +298,12 @@ fn evaluateStandardDirectSplit(
   let packedChannels = select(receiverChannels, projectDeferredReceiverChannels(receiverChannels, channelProjection), projectedChannels && !channelsAlreadyPacked);
   let sunChannels = select(view.lightingChannels, (channelProjection >> 17u) & 7u, projectedChannels);
   let lobes = evaluateStandardDirectLobes(worldPosition, ndc, viewZ, pixel, normal, direction, albedo, transmission, metallic, alpha, f0, shadow, receiveShadows, packedChannels, sunChannels, projectedChannels, useDirectDfgLut,
+#ifdef ANISOTROPY_AVAILABLE
+    AnisotropicLobe(),
+#endif
+#ifdef SHEEN_AVAILABLE
+    SheenLayer(),
+#endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,
 #endif

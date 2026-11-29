@@ -283,11 +283,10 @@ export function createCommandEncoderProxy(
           (args[2] as number | undefined) ??
           (typeof declaredSize === 'number' ? declaredSize : undefined);
         if (size === undefined) {
-          throw new RhiError({
-            code: 'rhi-descriptor-invalid',
-            expected: 'a recorded source buffer size for an omitted copy size',
-            hint: 'create the buffer through the recording device or provide an explicit size',
-          });
+          throw RhiError.invalidDescriptor(
+            'a recorded source buffer size for an omitted copy size',
+            'create the buffer through the recording device or provide an explicit size',
+          );
         }
         pushEvent(s, {
           kind: 'copyBufferToBuffer',

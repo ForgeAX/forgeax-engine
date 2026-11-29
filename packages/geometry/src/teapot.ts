@@ -3,7 +3,7 @@
 // Three.js is MIT licensed; this file preserves the upstream attribution.
 
 import type { MeshAsset } from '@forgeax/engine-types';
-import { ASSET_ERROR_HINTS, AssetError, err, ok, type Result } from '@forgeax/engine-types';
+import { AssetError, err, ok, type Result } from '@forgeax/engine-types';
 import { createPrimitiveAttributes, finishPrimitiveMesh } from './primitive-attributes';
 
 const PATCHES = new Uint16Array([
@@ -182,7 +182,6 @@ export function createTeapotGeometry(
       new AssetError({
         code: 'asset-parse-failed',
         expected: 'finite positive size and segments >= 2',
-        hint: ASSET_ERROR_HINTS['asset-parse-failed'],
         detail: { field: 'parameters', value: size, reason: `segments=${segments}` },
       }),
     );

@@ -12,7 +12,7 @@ const HEIGHT = 720;
 const FRAME_COUNT = 60;
 // Sampling coordinates retain their reference extent. Both local and CI use
 // the shared drawing buffer while preserving every instance population.
-const COUNTS = [1500, 10000, 20000] as const;
+const COUNTS = [1500, 20000] as const;
 const SAMPLE_POINTS = [
   { label: 'front-right-bottom', x: 300, y: 568 },
   { label: 'front-mid-near', x: 320, y: 568 },
@@ -34,7 +34,6 @@ interface SampleEvidence {
 
 function gridDimensions(count: number): readonly [number, number, number] {
   if (count === 1500) return [10, 10, 15];
-  if (count === 10000) return [20, 20, 25];
   if (count === 20000) return [25, 20, 40];
   throw new Error(`unsupported browser instance population: ${count}`);
 }

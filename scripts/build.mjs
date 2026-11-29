@@ -185,7 +185,14 @@ const reuseSdkBuild = process.argv.includes('--reuse-core-build');
 if (reuseSdkBuild && (mode !== 'engine' || !coreBuildInput))
   throw new Error('--reuse-core-build requires the admitted PR Core archive and the Engine build');
 const sdkCore = reuseSdkBuild ? sdkCoreBuildRoot(root, coreBuildInput) : null;
-if (sdkCore !== null) seedSdkPackageBuilds(root, sdkCore);
+if (sdkCore !== null) {
+  seedSdkPackageBuilds(root, sdkCore);
+  await runStage('restore-modeling-kernel', process.execPath, [
+    'packages/modeling-kernel-wasm/scripts/ensure-dist-wasm.mjs',
+    '--from-core-dist',
+    join(sdkCore, 'packages/modeling-kernel-wasm/dist'),
+  ]);
+}
 await runStage(
   'packages',
   process.execPath,

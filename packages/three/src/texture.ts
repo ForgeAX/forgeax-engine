@@ -114,7 +114,7 @@ export function projectTextureUpload(
   const height = allocate ? (image.height ?? 0) : block.blockHeight;
   if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1)
     return invalid('Texture image extent', texture.uuid);
-  const shape = { viewDimension: '2d' as const, extent: { width, height } };
+  const shape = uploadShape(texture, width, height);
   const mips = { kind: 'none' as const };
   const layout = deriveTextureLayout({ shape, format, mips });
   if (!layout.ok) return layout;
@@ -136,6 +136,7 @@ export function samplerValues(texture: Texture): unknown[] {
     texture.minFilter,
     texture.wrapS,
     texture.wrapT,
+    'wrapR' in texture ? texture.wrapR : undefined,
     texture.anisotropy,
     texture.generateMipmaps,
     texture.mipmaps.length,
@@ -149,10 +150,72 @@ function unsupportedTextureSource(texture: Texture): boolean {
     ('isStorageTexture' in texture && texture.isStorageTexture === true) ||
     texture instanceof FramebufferTexture ||
     texture instanceof CubeTexture ||
-    texture instanceof Data3DTexture ||
-    texture instanceof DataArrayTexture ||
     texture instanceof DepthTexture
   );
+}
+
+/** A volume or layered data texture: a GLSL program's `sampler3D` or `sampler2DArray`. */
+export function layeredTexture(texture: Texture): '3d' | '2d-array' | undefined {
+  return texture instanceof Data3DTexture
+    ? '3d'
+    : texture instanceof DataArrayTexture
+      ? '2d-array'
+      : undefined;
+}
+
+function layeredShape(dimension: '3d' | '2d-array', width: number, height: number, depth: number) {
+  return dimension === '3d'
+    ? { viewDimension: dimension, extent: { width, height, depth } }
+    : { viewDimension: dimension, extent: { width, height, layers: depth } };
+}
+
+/** The shape an upload allocates: one 2D level, or one layer of a layered texture. */
+function uploadShape(texture: Texture, width: number, height: number) {
+  const layered = layeredTexture(texture);
+  return layered === undefined
+    ? { viewDimension: '2d' as const, extent: { width, height } }
+    : layeredShape(layered, width, height, 1);
+}
+
+/** Layers are stored one after another, each as WebGL uploads it: no row flip. */
+function projectLayeredTexture(
+  texture: Texture,
+  dimension: '3d' | '2d-array',
+): Result<TextureAsset, Error | TextureError> {
+  const channels = texture.format === RGBAFormat ? 4 : texture.format === RGFormat ? 2 : 1;
+  const format = textureStorageFormat(texture, channels);
+  const image = texture.image as {
+    data?: unknown;
+    width?: number;
+    height?: number;
+    depth?: number;
+  };
+  const { width = 0, height = 0, depth = 0, data } = image;
+  if (![width, height, depth].every((extent) => Number.isInteger(extent) && extent >= 1))
+    return invalid('Texture image extent', texture.uuid);
+  if (
+    texture.type === FloatType
+      ? !(data instanceof Float32Array)
+      : texture.type === HalfFloatType
+        ? !(data instanceof Uint16Array)
+        : !(data instanceof Uint8Array || data instanceof Uint8ClampedArray)
+  )
+    return invalid('DataTexture storage', texture.uuid);
+  const shape = layeredShape(dimension, width, height, depth);
+  const mips = { kind: 'none' as const };
+  const layout = deriveTextureLayout({ shape, format, mips });
+  if (!layout.ok) return layout;
+  const view = data as Uint8Array | Uint16Array | Float32Array;
+  if (view.byteLength < layout.value.byteLength)
+    return invalid('DataTexture byte length', texture.uuid);
+  return ok({
+    kind: 'texture',
+    shape,
+    format,
+    colorSpace: texture.colorSpace === SRGBColorSpace ? 'srgb' : 'linear',
+    mips,
+    data: new Uint8Array(view.buffer, view.byteOffset, layout.value.byteLength).slice(),
+  });
 }
 
 export function validateTexture(
@@ -172,7 +235,11 @@ export function validateTexture(
     return unsupported('Texture.channel outside r187 UV0-UV3', texture.uuid);
   if (![1, 2, 4, 8].includes(texture.unpackAlignment))
     return invalid('Texture.unpackAlignment', texture.uuid);
-  if (texture.type !== UnsignedByteType && !(texture instanceof DataTexture))
+  if (
+    texture.type !== UnsignedByteType &&
+    !(texture instanceof DataTexture) &&
+    layeredTexture(texture) === undefined
+  )
     return unsupported('Float image sources require DataTexture', texture.uuid);
   if (
     !(texture instanceof CompressedTexture) &&
@@ -196,7 +263,17 @@ export function projectTexture(
 ): Result<TextureAsset, Error | TextureError> {
   const valid = validateTexture(texture, usage);
   if (!valid.ok) return valid;
+  const layered = layeredTexture(texture);
+  if (layered !== undefined) return projectLayeredTexture(texture, layered);
   if (texture instanceof CompressedTexture) return ok(projectCompressedTexture(texture));
+  return projectImageTexture(texture, flipY);
+}
+
+/** A 2D image or data texture with its authored or generated mip chain. */
+function projectImageTexture(
+  texture: Texture,
+  flipY: boolean,
+): Result<TextureAsset, Error | TextureError> {
   const channels = texture.format === RGBAFormat ? 4 : texture.format === RGFormat ? 2 : 1;
   const srgb = texture.colorSpace === SRGBColorSpace;
   const format = textureStorageFormat(texture, channels);
@@ -360,10 +437,13 @@ export function projectSampler(texture: Texture): Result<SamplerAsset, Error> {
   )
     return unsupported('Texture.minFilter', texture.uuid);
   const u = address(texture.wrapS),
-    v = address(texture.wrapT);
+    v = address(texture.wrapT),
+    // A volume's third axis: r187 Data3DTexture.wrapR.
+    w = texture instanceof Data3DTexture ? address(texture.wrapR) : 'clamp-to-edge';
   if (
     u === undefined ||
     v === undefined ||
+    w === undefined ||
     ![NearestFilter, LinearFilter].includes(texture.magFilter)
   )
     return unsupported('Texture wrapping/magFilter', texture.uuid);
@@ -382,6 +462,7 @@ export function projectSampler(texture: Texture): Result<SamplerAsset, Error> {
     kind: 'sampler',
     addressModeU: u,
     addressModeV: v,
+    ...(texture instanceof Data3DTexture ? { addressModeW: w } : {}),
     magFilter: texture.magFilter === NearestFilter ? 'nearest' : 'linear',
     minFilter: filter,
     mipmapFilter: filter,

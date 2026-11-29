@@ -307,8 +307,55 @@ fn forgeax_vfx_sort_main() {
 }`;
 }
 
+// Expand static renderer layouts at module initialization, retaining the GPU's unrolled stores.
+function instanceVectorWords(offset: number, ...fields: string[]): string {
+  const lines: string[] = [];
+  for (const field of fields) {
+    const dot = field.lastIndexOf('.');
+    const vector = field.slice(0, dot);
+    for (const component of field.slice(dot + 1)) {
+      const target = offset === 0 ? 'base' : `base + ${offset}u`;
+      lines.push(`  forgeax_vfx_billboard_instances[${target}] = ${vector}.${component};`);
+      offset++;
+    }
+  }
+  return lines.join('\n');
+}
+
+const BILLBOARD_MAIN_WORDS_0 = instanceVectorWords(0, 'center.xyz', 'right.xy', 'up.xy');
+const BILLBOARD_MAIN_WORDS_7 = instanceVectorWords(
+  7,
+  'color.xyzw',
+  'forgeax_vfx_runtime.baseColor.xyzw',
+  'forgeax_vfx_runtime.emissiveIntensity.xyzw',
+  'forgeax_vfx_runtime.surface.xyzw',
+);
+const MESH_MAIN_WORDS_0 = instanceVectorWords(
+  0,
+  'center.xyz',
+  'right.xyz',
+  'up.xyz',
+  'forward.xyz',
+);
+const MESH_MAIN_WORDS_12 = instanceVectorWords(12, 'color.xyzw');
+const RIBBON_MAIN_WORDS_0 = instanceVectorWords(0, 'start.xyz', 'endpoint.xyz');
+const RIBBON_MAIN_WORDS_6 = instanceVectorWords(6, 'color.xyzw');
+
 /** Single executable Program v3 GPU shell; no legacy-ABI rewrite step. */
-export const PARTICLE_MANAGED_RUNTIME_V3 = `
+export const PARTICLE_MANAGED_RUNTIME_V3 = particleManagedSource();
+
+function particleManagedSource(options?: {
+  capacity: number;
+  custom: import('@forgeax/engine-vfx').VfxCustomLayout | undefined;
+  customHook: boolean;
+  waterGridEmission: boolean;
+  helpers: string;
+  maxLanes: number;
+}): string {
+  const custom = options?.custom?.stride ? options.custom : undefined;
+  const hook = custom && options?.customHook ? ', &custom' : '';
+  const water = options?.waterGridEmission;
+  return `
 struct ForgeaxVfxRuntime {
   delta: f32,
   tick: u32,
@@ -367,7 +414,10 @@ struct ForgeaxVfxIndirect {
 fn forgeax_vfx_water_spawn_count() -> u32 {
   return atomicLoad(&forgeax_vfx_counters.gridEmissionCount);
 }
-fn forgeax_vfx_water_initialize_particle(
+${
+  water
+    ? WATER_GRID_PARTICLE_INITIALIZATION_WGSL
+    : `fn forgeax_vfx_water_initialize_particle(
   particle: ptr<function, VfxParticle>,
   isGridSpawn: bool,
   spawnRank: u32,
@@ -377,21 +427,30 @@ fn forgeax_vfx_water_initialize_particle(
   _ = isGridSpawn;
   _ = spawnRank;
   _ = ctx;
+}`
 }
-fn forgeax_vfx_water_update_particle(
+${
+  water
+    ? WATER_GRID_PARTICLE_UPDATE_WGSL
+    : `fn forgeax_vfx_water_update_particle(
   particle: ptr<function, VfxParticle>,
 ) {
   _ = particle;
+}`
 }
-fn forgeax_vfx_water_apply_acceleration(
+${
+  water
+    ? WATER_GRID_PARTICLE_ACCELERATION_WGSL
+    : `fn forgeax_vfx_water_apply_acceleration(
   particle: ptr<function, VfxParticle>,
   ctx: VfxUpdateContext,
 ) {
   _ = particle;
   _ = ctx;
+}`
 }
 
-@compute @workgroup_size(256)
+${options ? `${options.helpers}\n` : ''}@compute @workgroup_size(256)
 fn forgeax_vfx_spawn_main(@builtin(global_invocation_id) invocation: vec3<u32>) {
   let index = invocation.x;
   if (index >= forgeax_vfx_runtime.capacity) { return; }
@@ -417,7 +476,7 @@ fn forgeax_vfx_spawn_main(@builtin(global_invocation_id) invocation: vec3<u32>) 
         forgeax_vfx_runtime.firstParticleId + deadRank,
         1u,
       );
-      let ctx = VfxSpawnContext(
+${custom ? `      var custom = VfxCustom(${custom.fields.map((field) => wgslDefault(field.type)).join(', ')});\n` : ''}      let ctx = VfxSpawnContext(
         forgeax_vfx_runtime.delta,
         forgeax_vfx_runtime.tick,
         forgeax_vfx_runtime.seed,
@@ -435,8 +494,8 @@ fn forgeax_vfx_spawn_main(@builtin(global_invocation_id) invocation: vec3<u32>) 
         forgeax_vfx_runtime.worldTimeFract,
       );
       particle.id = ctx.particleId;
-      vfx_spawn(ctx, &particle);
-      forgeax_vfx_particles[index] = particle;
+      vfx_spawn(ctx, &particle${hook});
+${water ? '      forgeax_vfx_water_initialize_particle(&particle, isGridSpawn, spawnRank, ctx);\n' : ''}      forgeax_vfx_particles[index] = particle;${custom ? '\n      forgeax_vfx_custom[index] = custom;' : ''}
       forgeax_vfx_scratch[index] = 1u;
     }
   }
@@ -454,7 +513,7 @@ fn forgeax_vfx_spawn_main(@builtin(global_invocation_id) invocation: vec3<u32>) 
 fn forgeax_vfx_update_main(@builtin(global_invocation_id) invocation: vec3<u32>) {
   let index = invocation.x;
   if (index >= forgeax_vfx_runtime.capacity) { return; }
-  var particle = forgeax_vfx_particles[index];
+  var particle = forgeax_vfx_particles[index];${custom ? '\n  var custom = forgeax_vfx_custom[index];' : ''}
   if (forgeax_vfx_scratch[index] == 0u) { return; }
   let ctx = VfxUpdateContext(
     forgeax_vfx_runtime.delta,
@@ -470,14 +529,14 @@ fn forgeax_vfx_update_main(@builtin(global_invocation_id) invocation: vec3<u32>)
     forgeax_vfx_runtime.worldTimeFract,
   );
   forgeax_vfx_water_apply_acceleration(&particle, ctx);
-  vfx_update(ctx, &particle);
+  vfx_update(ctx, &particle${hook});
   particle.age += forgeax_vfx_runtime.delta;
   forgeax_vfx_water_update_particle(&particle);
   if (particle.age >= particle.lifetime) {
     particle.alive = 0u;
   }
   forgeax_vfx_scratch[index] = select(0u, 1u, particle.alive != 0u);
-  forgeax_vfx_particles[index] = particle;
+  forgeax_vfx_particles[index] = particle;${custom ? '\n  forgeax_vfx_custom[index] = custom;' : ''}
 }
 
 var<workgroup> forgeax_vfx_scan_scratch: array<u32, 256>;
@@ -558,15 +617,19 @@ fn forgeax_vfx_compact_main(@builtin(global_invocation_id) invocation: vec3<u32>
   }
 }
 
-fn forgeax_vfx_custom_sort_key(index: u32) -> f32 {
+${
+  options
+    ? `fn forgeax_vfx_custom_sort_key(index: u32) -> f32 {\n  return forgeax_vfx_renderer_sort(index);\n}`
+    : `fn forgeax_vfx_custom_sort_key(index: u32) -> f32 {
   // The generated emitter runtime replaces this implementation when a
   // renderer declares a reflected VfxCustom sort key. Keeping a valid default
   // lets emitters without Custom storage share the same managed program.
   _ = index;
   return 0.0;
+}`
 }
 
-${PARTICLE_SORT_MAIN_V3}
+${options ? particleSortRuntime(options.capacity) : PARTICLE_SORT_MAIN_V3}
 
 fn forgeax_vfx_project(position: vec3<f32>) -> vec3<f32> {
   let clip = forgeax_vfx_runtime.viewProjection * vec4<f32>(position, 1.0);
@@ -628,30 +691,9 @@ fn forgeax_vfx_billboard_main(@builtin(global_invocation_id) invocation: vec3<u3
   // as f32 values. Keep the projection stride in the same units as the
   // renderer-owned byte allocation (16 bytes per lane).
   let base = rank * (31u + materialLanes * 4u);
-  forgeax_vfx_billboard_instances[base] = center.x;
-  forgeax_vfx_billboard_instances[base + 1u] = center.y;
-  forgeax_vfx_billboard_instances[base + 2u] = center.z;
-  forgeax_vfx_billboard_instances[base + 3u] = right.x;
-  forgeax_vfx_billboard_instances[base + 4u] = right.y;
-  forgeax_vfx_billboard_instances[base + 5u] = up.x;
-  forgeax_vfx_billboard_instances[base + 6u] = up.y;
+${BILLBOARD_MAIN_WORDS_0}
   let color = forgeax_vfx_renderer_color(particleIndex);
-  forgeax_vfx_billboard_instances[base + 7u] = color.x;
-  forgeax_vfx_billboard_instances[base + 8u] = color.y;
-  forgeax_vfx_billboard_instances[base + 9u] = color.z;
-  forgeax_vfx_billboard_instances[base + 10u] = color.w;
-  forgeax_vfx_billboard_instances[base + 11u] = forgeax_vfx_runtime.baseColor.x;
-  forgeax_vfx_billboard_instances[base + 12u] = forgeax_vfx_runtime.baseColor.y;
-  forgeax_vfx_billboard_instances[base + 13u] = forgeax_vfx_runtime.baseColor.z;
-  forgeax_vfx_billboard_instances[base + 14u] = forgeax_vfx_runtime.baseColor.w;
-  forgeax_vfx_billboard_instances[base + 15u] = forgeax_vfx_runtime.emissiveIntensity.x;
-  forgeax_vfx_billboard_instances[base + 16u] = forgeax_vfx_runtime.emissiveIntensity.y;
-  forgeax_vfx_billboard_instances[base + 17u] = forgeax_vfx_runtime.emissiveIntensity.z;
-  forgeax_vfx_billboard_instances[base + 18u] = forgeax_vfx_runtime.emissiveIntensity.w;
-  forgeax_vfx_billboard_instances[base + 19u] = forgeax_vfx_runtime.surface.x;
-  forgeax_vfx_billboard_instances[base + 20u] = forgeax_vfx_runtime.surface.y;
-  forgeax_vfx_billboard_instances[base + 21u] = forgeax_vfx_runtime.surface.z;
-  forgeax_vfx_billboard_instances[base + 22u] = forgeax_vfx_runtime.surface.w;
+${BILLBOARD_MAIN_WORDS_7}
   let frameCount = max(1.0, forgeax_vfx_runtime.textureSheet.w);
   let ageFrame = min(frameCount - 1.0, floor(max(0.0, forgeax_vfx_renderer_age(particleIndex)) * forgeax_vfx_runtime.textureSheet.z));
   let subImage = forgeax_vfx_renderer_subImage(particleIndex);
@@ -664,12 +706,7 @@ fn forgeax_vfx_billboard_main(@builtin(global_invocation_id) invocation: vec3<u3
   forgeax_vfx_billboard_instances[base + 28u] = forgeax_vfx_runtime.textureSheet.y;
   forgeax_vfx_billboard_instances[base + 29u] = forgeax_vfx_runtime.billboard.z;
   forgeax_vfx_billboard_instances[base + 30u] = f32(forgeax_vfx_runtime.topology.w);
-  if (materialLanes > 0u) {
-    forgeax_vfx_billboard_instances[base + 31u] = particle.material_random;
-    forgeax_vfx_billboard_instances[base + 32u] = particle.material_random;
-    forgeax_vfx_billboard_instances[base + 33u] = particle.material_random;
-    forgeax_vfx_billboard_instances[base + 34u] = particle.material_random;
-  }
+${materialWrites(31, options?.maxLanes)}
 }
 
 
@@ -758,32 +795,13 @@ fn forgeax_vfx_mesh_main(@builtin(global_invocation_id) invocation: vec3<u32>) {
   let forward = (forgeax_vfx_runtime.localToWorld * vec4<f32>(axisZ, 0.0)).xyz;
   let materialLanes = u32(max(0.0, forgeax_vfx_runtime.billboard.w));
   let base = rank * (18u + materialLanes * 4u);
-  forgeax_vfx_billboard_instances[base] = center.x;
-  forgeax_vfx_billboard_instances[base + 1u] = center.y;
-  forgeax_vfx_billboard_instances[base + 2u] = center.z;
-  forgeax_vfx_billboard_instances[base + 3u] = right.x;
-  forgeax_vfx_billboard_instances[base + 4u] = right.y;
-  forgeax_vfx_billboard_instances[base + 5u] = right.z;
-  forgeax_vfx_billboard_instances[base + 6u] = up.x;
-  forgeax_vfx_billboard_instances[base + 7u] = up.y;
-  forgeax_vfx_billboard_instances[base + 8u] = up.z;
-  forgeax_vfx_billboard_instances[base + 9u] = forward.x;
-  forgeax_vfx_billboard_instances[base + 10u] = forward.y;
-  forgeax_vfx_billboard_instances[base + 11u] = forward.z;
+${MESH_MAIN_WORDS_0}
   let color = forgeax_vfx_renderer_color(particleIndex);
-  forgeax_vfx_billboard_instances[base + 12u] = color.x;
-  forgeax_vfx_billboard_instances[base + 13u] = color.y;
-  forgeax_vfx_billboard_instances[base + 14u] = color.z;
-  forgeax_vfx_billboard_instances[base + 15u] = color.w;
+${MESH_MAIN_WORDS_12}
   let controls = forgeax_vfx_mesh_controls(forgeax_vfx_runtime.topology.x);
   forgeax_vfx_billboard_instances[base + 16u] = controls.x;
   forgeax_vfx_billboard_instances[base + 17u] = controls.y;
-  if (materialLanes > 0u) {
-    forgeax_vfx_billboard_instances[base + 18u] = particle.material_random;
-    forgeax_vfx_billboard_instances[base + 19u] = particle.material_random;
-    forgeax_vfx_billboard_instances[base + 20u] = particle.material_random;
-    forgeax_vfx_billboard_instances[base + 21u] = particle.material_random;
-  }
+${materialWrites(18, options?.maxLanes)}
 }
 
 @compute @workgroup_size(256)
@@ -801,25 +819,12 @@ fn forgeax_vfx_ribbon_main(@builtin(global_invocation_id) invocation: vec3<u32>)
   let endpoint = forgeax_vfx_project(forgeax_vfx_world_position(forgeax_vfx_renderer_position(nextIndex)));
   let materialLanes = u32(max(0.0, forgeax_vfx_runtime.billboard.w));
   let base = rank * (12u + materialLanes * 4u);
-  forgeax_vfx_billboard_instances[base] = start.x;
-  forgeax_vfx_billboard_instances[base + 1u] = start.y;
-  forgeax_vfx_billboard_instances[base + 2u] = start.z;
-  forgeax_vfx_billboard_instances[base + 3u] = endpoint.x;
-  forgeax_vfx_billboard_instances[base + 4u] = endpoint.y;
-  forgeax_vfx_billboard_instances[base + 5u] = endpoint.z;
+${RIBBON_MAIN_WORDS_0}
   let color = forgeax_vfx_renderer_color(particleIndex);
-  forgeax_vfx_billboard_instances[base + 6u] = color.x;
-  forgeax_vfx_billboard_instances[base + 7u] = color.y;
-  forgeax_vfx_billboard_instances[base + 8u] = color.z;
-  forgeax_vfx_billboard_instances[base + 9u] = color.w;
+${RIBBON_MAIN_WORDS_6}
   forgeax_vfx_billboard_instances[base + 10u] = forgeax_vfx_renderer_width(particleIndex);
   forgeax_vfx_billboard_instances[base + 11u] = 0.0;
-  if (materialLanes > 0u) {
-    forgeax_vfx_billboard_instances[base + 12u] = particle.material_random;
-    forgeax_vfx_billboard_instances[base + 13u] = particle.material_random;
-    forgeax_vfx_billboard_instances[base + 14u] = particle.material_random;
-    forgeax_vfx_billboard_instances[base + 15u] = particle.material_random;
-  }
+${materialWrites(12, options?.maxLanes)}
 }
 
 @compute @workgroup_size(256)
@@ -898,26 +903,13 @@ fn forgeax_vfx_trail_main(@builtin(global_invocation_id) invocation: vec3<u32>) 
   let endpoint = forgeax_vfx_project(second.xyz);
   let materialLanes = u32(max(0.0, forgeax_vfx_runtime.billboard.w));
   let base = outputRank * (12u + materialLanes * 4u);
-  forgeax_vfx_billboard_instances[base] = start.x;
-  forgeax_vfx_billboard_instances[base + 1u] = start.y;
-  forgeax_vfx_billboard_instances[base + 2u] = start.z;
-  forgeax_vfx_billboard_instances[base + 3u] = endpoint.x;
-  forgeax_vfx_billboard_instances[base + 4u] = endpoint.y;
-  forgeax_vfx_billboard_instances[base + 5u] = endpoint.z;
+${RIBBON_MAIN_WORDS_0}
   let color = forgeax_vfx_renderer_color(particleIndex);
-  forgeax_vfx_billboard_instances[base + 6u] = color.x;
-  forgeax_vfx_billboard_instances[base + 7u] = color.y;
-  forgeax_vfx_billboard_instances[base + 8u] = color.z;
-  forgeax_vfx_billboard_instances[base + 9u] = color.w;
+${RIBBON_MAIN_WORDS_6}
   let taper = clamp(forgeax_vfx_renderer_taper(particleIndex), 0.0, 1.0);
   forgeax_vfx_billboard_instances[base + 10u] = forgeax_vfx_renderer_width(particleIndex) * mix(1.0, taper, f32(segment) / f32(segmentCount));
   forgeax_vfx_billboard_instances[base + 11u] = f32(segment) / f32(segmentCount);
-  if (materialLanes > 0u) {
-    forgeax_vfx_billboard_instances[base + 12u] = particle.material_random;
-    forgeax_vfx_billboard_instances[base + 13u] = particle.material_random;
-    forgeax_vfx_billboard_instances[base + 14u] = particle.material_random;
-    forgeax_vfx_billboard_instances[base + 15u] = particle.material_random;
-  }
+${materialWrites(12, options?.maxLanes)}
 }
 
 @compute @workgroup_size(256)
@@ -939,27 +931,15 @@ fn forgeax_vfx_beam_main(@builtin(global_invocation_id) invocation: vec3<u32>) {
   );
   let start = forgeax_vfx_project(worldStart);
   let endpoint = forgeax_vfx_project(worldEndpoint);
-  forgeax_vfx_billboard_instances[base] = start.x;
-  forgeax_vfx_billboard_instances[base + 1u] = start.y;
-  forgeax_vfx_billboard_instances[base + 2u] = start.z;
-  forgeax_vfx_billboard_instances[base + 3u] = endpoint.x;
-  forgeax_vfx_billboard_instances[base + 4u] = endpoint.y;
-  forgeax_vfx_billboard_instances[base + 5u] = endpoint.z;
+${RIBBON_MAIN_WORDS_0}
   let color = forgeax_vfx_renderer_color(particleIndex);
-  forgeax_vfx_billboard_instances[base + 6u] = color.x;
-  forgeax_vfx_billboard_instances[base + 7u] = color.y;
-  forgeax_vfx_billboard_instances[base + 8u] = color.z;
-  forgeax_vfx_billboard_instances[base + 9u] = color.w;
+${RIBBON_MAIN_WORDS_6}
   forgeax_vfx_billboard_instances[base + 10u] = forgeax_vfx_renderer_width(particleIndex);
   forgeax_vfx_billboard_instances[base + 11u] = 0.0;
-  if (materialLanes > 0u) {
-    forgeax_vfx_billboard_instances[base + 12u] = particle.material_random;
-    forgeax_vfx_billboard_instances[base + 13u] = particle.material_random;
-    forgeax_vfx_billboard_instances[base + 14u] = particle.material_random;
-    forgeax_vfx_billboard_instances[base + 15u] = particle.material_random;
-  }
+${materialWrites(12, options?.maxLanes)}
 }
 `;
+}
 
 function createParticleDataInterfaceRuntimeV3(
   requirements: readonly VfxDataInterfaceRequirement[],
@@ -1251,15 +1231,16 @@ function createParticleMaterialInputRuntime(
   };
 }
 
-function replaceParticleMaterialWrites(runtime: string, maxLanes: number, offset: number): string {
-  const block = `  if (materialLanes > 0u) {
+function materialWrites(offset: number, maxLanes?: number): string {
+  if (maxLanes === undefined)
+    return `  if (materialLanes > 0u) {
     forgeax_vfx_billboard_instances[base + ${offset}u] = particle.material_random;
     forgeax_vfx_billboard_instances[base + ${offset + 1}u] = particle.material_random;
     forgeax_vfx_billboard_instances[base + ${offset + 2}u] = particle.material_random;
     forgeax_vfx_billboard_instances[base + ${offset + 3}u] = particle.material_random;
   }`;
   const limit = Math.max(1, Math.min(4, maxLanes));
-  const replacement = `  if (materialLanes > 0u) {
+  return `  if (materialLanes > 0u) {
     var materialLane = 0u;
     loop {
       if (materialLane >= materialLanes || materialLane >= ${limit}u) { break; }
@@ -1272,7 +1253,6 @@ function replaceParticleMaterialWrites(runtime: string, maxLanes: number, offset
       materialLane += 1u;
     }
   }`;
-  return runtime.replaceAll(block, replacement);
 }
 
 function singleBlockParticleRuntime(runtime: string, capacity: number): string {
@@ -1725,66 +1705,6 @@ function createParticleManagedRuntimeV3(options: {
   ]
     .filter((line) => line.length > 0)
     .join('\n');
-  let runtime = PARTICLE_MANAGED_RUNTIME_V3.replace(
-    PARTICLE_SORT_MAIN_V3,
-    particleSortRuntime(options.capacity),
-  );
-  if (declarations.length > 0) runtime = `${declarations}\n${runtime}`;
-  if (custom !== undefined && custom.stride > 0) {
-    const initial = `var custom = VfxCustom(${custom.fields.map((field) => wgslDefault(field.type)).join(', ')});`;
-    runtime = runtime
-      .replace(
-        '      let ctx = VfxSpawnContext(',
-        `      ${initial}\n      let ctx = VfxSpawnContext(`,
-      )
-      .replace(
-        '      vfx_spawn(ctx, &particle);\n      forgeax_vfx_particles[index] = particle;',
-        options.customHook
-          ? '      vfx_spawn(ctx, &particle, &custom);\n      forgeax_vfx_particles[index] = particle;\n      forgeax_vfx_custom[index] = custom;'
-          : '      vfx_spawn(ctx, &particle);\n      forgeax_vfx_particles[index] = particle;\n      forgeax_vfx_custom[index] = custom;',
-      )
-      .replace(
-        '  var particle = forgeax_vfx_particles[index];\n  if (forgeax_vfx_scratch[index] == 0u) { return; }',
-        '  var particle = forgeax_vfx_particles[index];\n  var custom = forgeax_vfx_custom[index];\n  if (forgeax_vfx_scratch[index] == 0u) { return; }',
-      )
-      .replace(
-        '  vfx_update(ctx, &particle);',
-        options.customHook
-          ? '  vfx_update(ctx, &particle, &custom);'
-          : '  vfx_update(ctx, &particle);',
-      )
-      .replace(
-        '  forgeax_vfx_particles[index] = particle;\n}',
-        '  forgeax_vfx_particles[index] = particle;\n  forgeax_vfx_custom[index] = custom;\n}',
-      );
-  }
-  runtime = runtime.replace(
-    `fn forgeax_vfx_custom_sort_key(index: u32) -> f32 {\n  // The generated emitter runtime replaces this implementation when a\n  // renderer declares a reflected VfxCustom sort key. Keeping a valid default\n  // lets emitters without Custom storage share the same managed program.\n  _ = index;\n  return 0.0;\n}`,
-    `fn forgeax_vfx_custom_sort_key(index: u32) -> f32 {\n  return forgeax_vfx_renderer_sort(index);\n}`,
-  );
-  if (options.waterGridEmission) {
-    runtime = runtime
-      .replace(
-        'fn forgeax_vfx_water_initialize_particle(\n  particle: ptr<function, VfxParticle>,\n  isGridSpawn: bool,\n  spawnRank: u32,\n  ctx: VfxSpawnContext,\n) {\n  _ = particle;\n  _ = isGridSpawn;\n  _ = spawnRank;\n  _ = ctx;\n}',
-        WATER_GRID_PARTICLE_INITIALIZATION_WGSL,
-      )
-      .replace(
-        'fn forgeax_vfx_water_update_particle(\n  particle: ptr<function, VfxParticle>,\n) {\n  _ = particle;\n}',
-        WATER_GRID_PARTICLE_UPDATE_WGSL,
-      )
-      .replace(
-        'fn forgeax_vfx_water_apply_acceleration(\n  particle: ptr<function, VfxParticle>,\n  ctx: VfxUpdateContext,\n) {\n  _ = particle;\n  _ = ctx;\n}',
-        WATER_GRID_PARTICLE_ACCELERATION_WGSL,
-      );
-    runtime = runtime.replace(
-      '      forgeax_vfx_particles[index] = particle;',
-      '      forgeax_vfx_water_initialize_particle(&particle, isGridSpawn, spawnRank, ctx);\n      forgeax_vfx_particles[index] = particle;',
-    );
-    runtime = `${WATER_GRID_EMISSION_SCAN_WGSL}\n${runtime}`;
-  }
-  runtime = replaceParticleMaterialWrites(runtime, materialInputs.maxLanes, 31);
-  runtime = replaceParticleMaterialWrites(runtime, materialInputs.maxLanes, 18);
-  runtime = replaceParticleMaterialWrites(runtime, materialInputs.maxLanes, 12);
   const meshControls = `fn forgeax_vfx_mesh_controls(renderer: u32) -> vec2<f32> {
     switch renderer {
       ${options.renderers
@@ -1797,10 +1717,16 @@ function createParticleManagedRuntimeV3(options: {
       default: { return vec2<f32>(0.0); }
     }
   }`;
-  const generatedHelpers = `${rendererAttributes}\n${materialInputs.wgsl}\n${meshControls}`;
-  const marker = '@compute @workgroup_size(256)\nfn forgeax_vfx_spawn_main';
-  runtime = runtime.replace(marker, `${generatedHelpers}\n${marker}`);
-  return singleBlockParticleRuntime(runtime, options.capacity);
+  const source = particleManagedSource({
+    ...options,
+    helpers: `${rendererAttributes}\n${materialInputs.wgsl}\n${meshControls}`,
+    maxLanes: materialInputs.maxLanes,
+  });
+  const declared = declarations ? `${declarations}\n${source}` : source;
+  return singleBlockParticleRuntime(
+    options.waterGridEmission ? `${WATER_GRID_EMISSION_SCAN_WGSL}\n${declared}` : declared,
+    options.capacity,
+  );
 }
 
 export interface ParticleCodeModuleSet {

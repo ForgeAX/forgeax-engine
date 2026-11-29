@@ -1,5 +1,5 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugError } from '../errors';
+import { debugFailure, type RhiDebugError } from '../errors';
 import {
   concatParts,
   decodeTape,
@@ -56,12 +56,10 @@ export function tapeArtifact(
 export function assembleTape(recorder: DebugRhiInstance): Result<EncodedTape, RhiDebugError> {
   const legacy = recorder.getTape();
   if (legacy === undefined) {
-    return err(
-      createRhiDebugError('capture-snapshot-failed', {
-        stage: 'snapshot',
-        cause: 'the recorder finalized without a frame event',
-      }),
-    );
+    return debugFailure('capture-snapshot-failed', {
+      stage: 'snapshot',
+      cause: 'the recorder finalized without a frame event',
+    });
   }
   if ('code' in legacy) {
     return err(legacy);

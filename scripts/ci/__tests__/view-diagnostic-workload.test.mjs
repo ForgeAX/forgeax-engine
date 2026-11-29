@@ -267,15 +267,15 @@ test('measured diagnostic owners share the original four jobs and Modeling runs 
   ]);
   assert.deepEqual(groupOwner('tools/view/scripts/verify-texture-preview-integration.mjs'), []);
   assert.deepEqual(groupOwner('tools/view/scripts/verify-gpu-texture-preview.mjs'), [
-    { owner: 'diagnostic-gpu-array', shard: 1 },
+    { owner: 'diagnostic-gpu-array', shard: 2 },
   ]);
   assert.deepEqual(groupOwner('tools/view/scripts/verify-pack-authoring-integration.mjs'), []);
   assert.deepEqual(groupOwner('tools/view/scripts/verify-pack-save-reopen-integration.mjs'), [
-    { owner: 'diagnostic-pack-save', shard: 1 },
+    { owner: 'diagnostic-pack-save', shard: 2 },
   ]);
   for (const probe of ['owner-surface-resize', 'page-plugin-lifecycle', 'startup-boundaries'])
     assert.deepEqual(groupOwner(`tools/view/scripts/verify-${probe}.mjs`), [
-      { owner: 'lifecycle', shard: 1 },
+      { owner: 'lifecycle', shard: 2 },
     ]);
   assert.deepEqual(groupOwner('tools/view-plugins/integration/verify-modeling.mjs'), [
     { owner: 'modeling', shard: 3 },
@@ -287,15 +287,7 @@ test('measured diagnostic owners share the original four jobs and Modeling runs 
   );
   assert.deepEqual(
     shards[1].filter(([owner]) => owner !== 'prepare').map(([owner]) => owner),
-    [
-      'game3d',
-      'game3d',
-      'lifecycle',
-      'lifecycle',
-      'lifecycle',
-      'diagnostic-pack-save',
-      'diagnostic-gpu-array',
-    ],
+    ['game3d', 'game3d'],
     'the complete Game 3D chain stays contiguous before the other owners',
   );
   assert.equal(
@@ -305,15 +297,23 @@ test('measured diagnostic owners share the original four jobs and Modeling runs 
   );
   assert.deepEqual(
     shards[2].filter(([owner]) => owner !== 'prepare').map(([owner]) => owner),
-    ['plugin', 'workspace', 'runtime-js', 'runtime-js'],
+    [
+      'plugin',
+      'workspace',
+      'lifecycle',
+      'lifecycle',
+      'lifecycle',
+      'diagnostic-pack-save',
+      'diagnostic-gpu-array',
+    ],
     'the plugin journey starts before its remaining paired probes',
   );
   assert.deepEqual(groupOwner('tools/view/scripts/verify-resource-preview-lifecycle.mjs'), [
     { owner: 'workspace-resources', shard: 0 },
   ]);
   assert.deepEqual(groupOwner('tools/view/scripts/verify-runtime-content-engine.mjs'), [
-    { owner: 'runtime-js', shard: 2 },
-    { owner: 'runtime-js', shard: 2 },
+    { owner: 'runtime-js', shard: 0 },
+    { owner: 'runtime-js', shard: 0 },
   ]);
   assert.ok(viewPlan('--list-groups').includes('modeling'));
   assert.deepEqual(viewPlan('--list-shards'), [0, 1, 2, 3]);

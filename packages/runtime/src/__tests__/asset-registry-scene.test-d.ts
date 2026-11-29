@@ -28,6 +28,8 @@ describe('Asset union covers all engine-known kinds', () => {
     // enforced by TypeScript's closed-union narrowing. A missing member
     // triggers `Type 'XxxAsset' is not assignable to type 'never'`.
     expectTypeOf<Asset['kind']>().toEqualTypeOf<
+      | 'cloth'
+      | 'soft-body'
       | 'mesh'
       | 'texture'
       | 'gpu-texture'
@@ -46,6 +48,7 @@ describe('Asset union covers all engine-known kinds', () => {
       | 'tileset'
       | 'video'
       | 'particle-effect'
+      | 'subsurface-profile'
       | 'ies-profile'
       | 'plugin'
       | 'terrain'

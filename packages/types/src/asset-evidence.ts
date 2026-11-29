@@ -172,86 +172,24 @@ function conflict(
   });
 }
 
-function distinct<T>(values: readonly T[], key: (value: T) => string): readonly T[] {
-  const result: T[] = [];
-  const seen = new Set<string>();
-  for (const value of values) {
-    const identity = key(value);
-    if (!seen.has(identity)) {
-      seen.add(identity);
-      result.push(value);
-    }
+function selectEvidence<T>(
+  guid: string,
+  first: T | undefined,
+  alternatives: readonly T[] | undefined,
+  code: AssetEvidenceErrorCode,
+  expected: string,
+): Result<T | undefined, AssetEvidenceError> {
+  if (!alternatives?.length) return ok(first);
+  const distinct = new Map<string | undefined, T>();
+  if (first !== undefined) distinct.set(JSON.stringify(first), first);
+  for (const value of alternatives) {
+    if (value === undefined) continue;
+    const key = JSON.stringify(value);
+    if (!distinct.has(key)) distinct.set(key, value);
   }
-  return result;
-}
-
-function chooseSource(
-  inputs: AssetEvidenceInputs,
-): Result<SourceDeclarationEvidence | undefined, AssetEvidenceError> {
-  const values = distinct(
-    [inputs.source, ...(inputs.sources ?? [])].filter(
-      (value): value is SourceDeclarationEvidence => value !== undefined,
-    ),
-    (value) => JSON.stringify(value),
-  );
-  if (values.length > 1) {
-    return conflict(
-      'asset-evidence-source-conflict',
-      inputs.guid,
-      JSON.stringify(values),
-      'one source declaration per GUID',
-    );
-  }
-  return ok(values[0]);
-}
-
-function chooseLocator(
-  inputs: AssetEvidenceInputs,
-): Result<AssetEvidenceLocator | undefined, AssetEvidenceError> {
-  const values = distinct(
-    [inputs.locator, ...(inputs.locators ?? [])].filter(
-      (value): value is AssetEvidenceLocator => value !== undefined,
-    ),
-    (value) => JSON.stringify(value),
-  );
-  if (values.length > 1) {
-    return conflict(
-      'asset-evidence-locator-conflict',
-      inputs.guid,
-      JSON.stringify(values),
-      'one package locator per GUID',
-    );
-  }
-  return ok(values[0]);
-}
-
-function chooseReceipt(
-  inputs: AssetEvidenceInputs,
-): Result<CookReceipt | undefined, AssetEvidenceError> {
-  const values = distinct(
-    [inputs.receipt, ...(inputs.receipts ?? [])].filter(
-      (value): value is CookReceipt => value !== undefined,
-    ),
-    (value) => JSON.stringify(value),
-  );
-  if (values.length > 1) {
-    return conflict(
-      'asset-evidence-receipt-conflict',
-      inputs.guid,
-      JSON.stringify(values),
-      'one cook receipt per GUID',
-    );
-  }
-  const receipt = values[0];
-  if (receipt !== undefined && receipt.guid.toLowerCase() !== inputs.guid.toLowerCase()) {
-    return conflict(
-      'asset-evidence-receipt-conflict',
-      inputs.guid,
-      receipt.guid,
-      `receipt GUID ${inputs.guid}`,
-    );
-  }
-  return ok(receipt);
+  if (distinct.size > 1)
+    return conflict(code, guid, JSON.stringify([...distinct.values()]), expected);
+  return ok(first ?? distinct.values().next().value);
 }
 
 function packageEvidence(inputs: AssetEvidenceInputs): PackageVerificationEvidence | undefined {
@@ -321,16 +259,42 @@ function cookStatus(
 export function projectAssetEvidence(
   inputs: AssetEvidenceInputs,
 ): Result<AssetEvidence, AssetEvidenceError> {
-  const sourceResult = chooseSource(inputs);
+  const sourceResult = selectEvidence(
+    inputs.guid,
+    inputs.source,
+    inputs.sources,
+    'asset-evidence-source-conflict',
+    'one source declaration per GUID',
+  );
   if (!sourceResult.ok) return sourceResult;
-  const locatorResult = chooseLocator(inputs);
+  const locatorResult = selectEvidence(
+    inputs.guid,
+    inputs.locator,
+    inputs.locators,
+    'asset-evidence-locator-conflict',
+    'one package locator per GUID',
+  );
   if (!locatorResult.ok) return locatorResult;
-  const receiptResult = chooseReceipt(inputs);
+  const receiptResult = selectEvidence(
+    inputs.guid,
+    inputs.receipt,
+    inputs.receipts,
+    'asset-evidence-receipt-conflict',
+    'one cook receipt per GUID',
+  );
   if (!receiptResult.ok) return receiptResult;
 
   const source = sourceResult.value;
   const locator = locatorResult.value;
   const receipt = receiptResult.value;
+  if (receipt !== undefined && receipt.guid.toLowerCase() !== inputs.guid.toLowerCase()) {
+    return conflict(
+      'asset-evidence-receipt-conflict',
+      inputs.guid,
+      receipt.guid,
+      `receipt GUID ${inputs.guid}`,
+    );
+  }
   const packageVerification = packageEvidence(inputs);
   if (
     receipt?.outputDigest !== undefined &&

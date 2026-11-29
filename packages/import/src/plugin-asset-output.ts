@@ -16,14 +16,13 @@ export function producePluginAsset(
   const source = validatePluginAssetSource(input.asset);
   if (!source.ok)
     return err(
-      new ImportError({
-        code: 'import-internal-error',
-        expected: source.error.expected,
-        hint: source.error.hint,
-        detail: {
+      ImportError.internal(
+        source.error.expected,
+        {
           reason: `${input.sourceKey}: ${source.error.detail.path}: ${source.error.detail.reason}`,
         },
-      }),
+        source.error.hint,
+      ),
     );
   const { program, sourceDependencies } = resolveProgram(source.value.module);
   const config =

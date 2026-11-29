@@ -787,5 +787,50 @@
   {
     "file": "packages/shader/src/__tests__/sdf-surface-pool.dawn.test.ts",
     "reason": "Extended GI native correctness and adversarial evidence remains in the full Dawn profile. Retain the existing PR renderer smoke and focused unit checks."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-world-skin-deferred.browser.test.ts",
+    "reason": "World skinning and replay retain the forward pixel oracle. The rigid deferred oracle separately exercises deferred channel masking.",
+    "retained": "packages/runtime/src/__tests__/lighting-channels-world-skin-forward.browser.test.ts"
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-world-rigid-forward.browser.test.ts",
+    "reason": "The identical World rigid scene retains deferred draw and replay. Forward membership retains both skinning and rigid publication cases.",
+    "retained": "packages/runtime/src/__tests__/lighting-channels-world-rigid-deferred.browser.test.ts"
+  },
+  {
+    "file": "packages/runtime/src/__tests__/cube-plane-shadow-contact-deferred.browser.test.ts",
+    "reason": "The forward pixel matrix covers the same camera, caster, bias, scale and filter inputs. Independent deferred lighting and shadow receivers remain in core.",
+    "retained": "packages/runtime/src/__tests__/cube-plane-shadow-contact.browser.test.ts"
+  },
+  {
+    "file": "packages/three/src/__tests__/bound-reference-inputs.dawn.test.ts",
+    "reason": "Browser exercises the same bound reference edits, rejection and recovery with a separate r187 pixel reference.",
+    "retained": "packages/three/src/__tests__/bound-reference-inputs.browser.test.ts"
+  },
+  {
+    "file": "packages/three/src/__tests__/material-reference-inputs.dawn.test.ts",
+    "reason": "Browser exercises all material reference modes and boundary recovery, with exact replay retained for basic and physical modes.",
+    "retained": "packages/three/src/__tests__/material-reference-inputs.browser.test.ts"
+  },
+  {
+    "file": "packages/three/src/__tests__/node-family.dawn.test.ts",
+    "reason": "Browser renders each of the same node families and checks their edits against the independent r187 renderer.",
+    "retained": "packages/three/src/__tests__/node-family.browser.test.ts"
+  },
+  {
+    "file": "packages/three/src/__tests__/node-material-instance.dawn.test.ts",
+    "reason": "Browser exercises each shared material instance and edit, including invalid boundaries and recovery.",
+    "retained": "packages/three/src/__tests__/node-material-instance.browser.test.ts"
+  },
+  {
+    "file": "packages/three/src/__tests__/scene-format-addons-render.dawn.test.ts",
+    "reason": "Browser runs the same legacy scene, static batching and animation journeys with an independent display comparison.",
+    "retained": "packages/three/src/__tests__/scene-format-addons-render.browser.test.ts"
+  },
+  {
+    "file": "packages/three/src/__tests__/point-colors.dawn.test.ts",
+    "reason": "Browser exercises each point color mode and checks mapped additive sprites against the r187 raster size.",
+    "retained": "packages/three/src/__tests__/point-colors.browser.test.ts"
   }
 ]

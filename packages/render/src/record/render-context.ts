@@ -66,6 +66,7 @@ import {
   type OutputColorSpaceState,
   observeDisplayP3Configuration,
   outputColorSpaceFallback,
+  type SurfaceAlphaMode,
 } from '../output-color-space';
 import type { StandardTopologyInputValue } from '../pipeline/standard-lighting/topology';
 import type { StandardProfile } from '../pipeline/standard-profile';
@@ -843,6 +844,8 @@ export interface _StandardForwardSceneView {
   /** Analytic fog or finite atmosphere can affect this View; absence stays conservative. */
   readonly viewFog?: boolean | undefined;
   readonly vertexHeightFog?: boolean | undefined;
+  /** A raw scene capture: its base View slot carries the medium inline. */
+  readonly captureInlineFog?: boolean | undefined;
   /** Proven Forward WebGL2 shadow demand; absent keeps the shader's per-draw reception. */
   readonly viewShadows?: boolean | undefined;
   /** Bind the translucent View copy matching each blended draw's composition. */
@@ -1196,6 +1199,7 @@ export function configureSurface(
   format: TextureFormat,
   colorAttachmentFormat: TextureFormat,
   colorSpace: OutputColorSpace = 'srgb',
+  requestedAlphaMode: SurfaceAlphaMode = 'premultiplied',
 ): Result<OutputColorSpaceReport, RhiError> {
   const backendKind = device.caps?.backendKind ?? 'webgpu';
   const isWebGl2 = backendKind === 'wgpu-webgl2';
@@ -1214,22 +1218,24 @@ export function configureSurface(
   const usage = negotiateSurfaceTextureUsage(context, device);
   if (!usage.ok) return usage;
   const modes = context.supportedAlphaModes;
+  // An opaque request is never widened to a blending mode; a premultiplied
+  // request keeps its existing fallback to the only mode a surface advertises.
   const alphaMode =
     modes === undefined
       ? isWebGl2
         ? 'opaque'
-        : 'premultiplied'
-      : modes.includes('premultiplied')
-        ? 'premultiplied'
-        : modes.includes('opaque')
+        : requestedAlphaMode
+      : modes.includes(requestedAlphaMode)
+        ? requestedAlphaMode
+        : requestedAlphaMode === 'premultiplied' && modes.includes('opaque')
           ? 'opaque'
           : undefined;
   if (alphaMode === undefined)
     return err(
       new RhiError({
         code: 'webgpu-runtime-error',
-        expected: 'the concrete surface supports a canvas composition mode',
-        hint: 'the surface advertised no supported alpha modes; recreate a usable presentation target',
+        expected: `the concrete surface supports ${requestedAlphaMode} canvas composition`,
+        hint: 'the surface does not advertise the requested alpha mode; recreate a usable presentation target or request another mode',
       }),
     );
   const descriptor = {
@@ -1298,6 +1304,7 @@ export function configurePipelineSurface(
     state.format,
     state.colorAttachmentFormat,
     outputColorSpace?.requested,
+    outputColorSpace?.alphaMode,
   );
   if (!configured.ok) return configured;
   state.perPassResources.configured = true;

@@ -40,9 +40,9 @@ import {
   type RhiError,
   type Texture,
 } from '@forgeax/engine-rhi';
+import { probeFloatTextureCapabilities } from '@forgeax/engine-rhi/float-texture-capabilities';
 import { makeRhiDevice, type RawDeviceLike } from './device';
 import { adapterUnavailable, webgpuRuntimeError } from './errors';
-import { probeFloatTextureCapabilities } from './internal/float-texture-capabilities';
 
 /**
  * Minimal shape of a wgpu-wasm or navigator.gpu adapter that the TS shim

@@ -1,9 +1,8 @@
 import {
-  err,
   type GltfColorAccessorMalformedDetail,
   type GltfColorAccessorUnsupportedDetail,
   type GltfError,
-  gltfErr,
+  gltfFailure,
   ok,
   type Result,
 } from '../errors.js';
@@ -18,30 +17,26 @@ export function decodeColorAccessor(
 ): Result<Float32Array, GltfError> {
   const { accessor, accessorIndex, semantic } = input;
   const unsupported = (reason: GltfColorAccessorUnsupportedDetail['reason']) =>
-    err(
-      gltfErr('gltf-color-accessor-unsupported', {
-        semantic,
-        accessorIndex,
-        reason,
-        expectedType: 'VEC3 or VEC4',
-        expectedComponent: 'FLOAT or normalized UNSIGNED_BYTE/UNSIGNED_SHORT',
-        ...(reason === 'normalized' ? { expectedNormalized: true } : {}),
-      }),
-    );
+    gltfFailure('gltf-color-accessor-unsupported', {
+      semantic,
+      accessorIndex,
+      reason,
+      expectedType: 'VEC3 or VEC4',
+      expectedComponent: 'FLOAT or normalized UNSIGNED_BYTE/UNSIGNED_SHORT',
+      ...(reason === 'normalized' ? { expectedNormalized: true } : {}),
+    });
   const malformed = (reason: GltfColorAccessorMalformedDetail['reason']) =>
-    err(
-      gltfErr('gltf-color-accessor-malformed', {
-        semantic,
-        accessorIndex,
-        reason,
-        ...(reason === 'count'
-          ? { expectedCount: 'matches POSITION vertex count and is greater than zero' }
-          : {}),
-        ...(reason === 'range' || reason === 'finite'
-          ? { expectedRange: '[0,1] finite linear values' }
-          : {}),
-      }),
-    );
+    gltfFailure('gltf-color-accessor-malformed', {
+      semantic,
+      accessorIndex,
+      reason,
+      ...(reason === 'count'
+        ? { expectedCount: 'matches POSITION vertex count and is greater than zero' }
+        : {}),
+      ...(reason === 'range' || reason === 'finite'
+        ? { expectedRange: '[0,1] finite linear values' }
+        : {}),
+    });
   if (flags.morph === true) return unsupported('morph');
   if (accessor.type !== 'VEC3' && accessor.type !== 'VEC4') return unsupported('type');
   if (!Number.isSafeInteger(accessor.count) || accessor.count <= 0) return malformed('count');

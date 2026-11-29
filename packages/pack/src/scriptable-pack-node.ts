@@ -678,8 +678,8 @@ function scriptablePackLoadFailure(
   phase: 'module-load' | 'build',
   diagnostic: string,
   timeoutMs?: number,
-): PackAuthoringError {
-  return {
+) {
+  return err<PackAuthoringError>({
     code: 'pack-parameter-invalid',
     expected: 'a trusted Pack v2 authoring module with a valid default export',
     hint: 'repair the source module or its build timeout, then inspect the Pack again',
@@ -690,7 +690,7 @@ function scriptablePackLoadFailure(
       diagnostic,
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
     },
-  };
+  });
 }
 
 /** Load a ScriptablePack source contract in an isolated module executor. */
@@ -798,14 +798,12 @@ async function loadScriptablePackFresh(
     ]);
     if (loaded === timeoutSignal) {
       disposeReason = 'timeout';
-      return err(
-        scriptablePackLoadFailure(
-          sourcePath,
-          'timeout',
-          'module-load',
-          `Pack module initialization exceeded ${timeoutMs}ms`,
-          timeoutMs,
-        ),
+      return scriptablePackLoadFailure(
+        sourcePath,
+        'timeout',
+        'module-load',
+        `Pack module initialization exceeded ${timeoutMs}ms`,
+        timeoutMs,
       );
     }
     const loadedDefinition =
@@ -878,14 +876,12 @@ async function loadScriptablePackFresh(
       ): Promise<Awaited<PackBuildResult>> => {
         let buildTimedOut = false;
         let buildTimeout: ReturnType<typeof setTimeout> | undefined;
-        const timeoutResult = err(
-          scriptablePackLoadFailure(
-            sourcePath,
-            'timeout',
-            'build',
-            `ScriptablePack build exceeded ${buildTimeoutMs}ms`,
-            buildTimeoutMs,
-          ),
+        const timeoutResult = scriptablePackLoadFailure(
+          sourcePath,
+          'timeout',
+          'build',
+          `ScriptablePack build exceeded ${buildTimeoutMs}ms`,
+          buildTimeoutMs,
         );
         try {
           const invocation =
@@ -933,13 +929,11 @@ async function loadScriptablePackFresh(
       (error.code === 'pack-module-not-found' || error.code === 'pack-source-mutation-unsupported')
     )
       return err(error as PackAuthoringError);
-    return err(
-      scriptablePackLoadFailure(
-        sourcePath,
-        'module-load',
-        'module-load',
-        error instanceof Error ? error.message : String(error),
-      ),
+    return scriptablePackLoadFailure(
+      sourcePath,
+      'module-load',
+      'module-load',
+      error instanceof Error ? error.message : String(error),
     );
   } finally {
     if (timeout !== undefined) clearTimeout(timeout);

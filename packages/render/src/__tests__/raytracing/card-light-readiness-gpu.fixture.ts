@@ -1,3 +1,5 @@
+import { packCardRadiosityFrame, planCardRadiosity } from '../../raytracing/card-radiosity';
+import { CARD_RADIOSITY_LINK_MODEL } from '../../raytracing/card-radiosity-links';
 import {
   cardLightReadinessFixture,
   irradianceFieldKernelWgsl,
@@ -110,6 +112,7 @@ interface ProducerCase {
   stateEpoch?: number;
   link?: number;
   linkEpoch?: number;
+  linkModel?: number;
   prior?: Rgb;
   historyEpoch?: number;
   sh?: number;
@@ -146,7 +149,8 @@ const producerCases: readonly ProducerCase[] = [
   { name: 'invalid-surface-with-sh', valid: 0, sh: 1, bounce: UNKNOWN, lit: UNKNOWN },
   { name: 'blocked-link', link: 2, sh: 1, bounce: PRIOR, lit: DIRECT },
   { name: 'unknown-link', link: 0, sh: 1, bounce: PRIOR, lit: DIRECT },
-  { name: 'old-lighting3-with-current-geometry3', model: 3, sh: 1, bounce: DIRECT, lit: DIRECT },
+  { name: 'old-geometry-with-current-lighting', linkModel: 3, sh: 1, bounce: PRIOR, lit: DIRECT },
+  { name: 'old-lighting-with-current-geometry', model: 3, sh: 1, bounce: DIRECT, lit: DIRECT },
   { name: 'stale-geometry-epoch', linkEpoch: 2, sh: 1, bounce: PRIOR, lit: DIRECT },
   { name: 'model4-supported-zero-sh', bounce: PRIOR, lit: DIRECT, history: ZERO },
   {
@@ -192,7 +196,12 @@ function producerInputs() {
     words(origins, i * 32 + 28, [1]);
     for (let channel = 0; channel < 3; channel++) floats(sh, i * 48 + channel * 16, [c.sh ?? 0]);
     words(links, i * 16, [c.link ?? 1]);
-    words(links, (2 * n + i) * 16, [c.linkEpoch ?? 3, 9, 3, 0]);
+    words(links, (2 * n + i) * 16, [
+      c.linkEpoch ?? 3,
+      9,
+      c.linkModel ?? CARD_RADIOSITY_LINK_MODEL,
+      0,
+    ]);
   }
   return { frame, surfaces, direct, prior, state, origins, sh, links };
 }
@@ -244,4 +253,55 @@ export function cardLightingGpuPrograms(): CardLightingGpuProgram[] {
     producerProgram('prepareCardRadiosityBounce'),
     producerProgram('resolveCardRadiosity'),
   ];
+}
+
+export function cardProbeLayoutProgram(
+  traversal: 'global-sdf' | 'ray-query',
+  resolution: number,
+  anchors: readonly number[],
+): CardLightingGpuProgram {
+  const plan = planCardRadiosity(resolution, resolution, resolution);
+  const frame = new Uint8Array(
+    packCardRadiosityFrame(plan, { epoch: 1, tiles: [0] }, 1, 1, resolution, traversal).buffer,
+  );
+  const pixels = Array.from({ length: resolution }, (_, i) => i);
+  const anchorAt = (index: number) => {
+    const anchor = anchors[index];
+    if (anchor === undefined) throw new Error(`Missing authored Card anchor at ${index}`);
+    return anchor;
+  };
+  const coordinate = (pixel: number) => {
+    const high = anchors.findIndex((anchor) => anchor > pixel);
+    if (high < 0) return anchors.length - 1;
+    if (high === 0) return 0;
+    const low = anchorAt(high - 1);
+    return high - 1 + (pixel - low) / (anchorAt(high) - low);
+  };
+  const expected = new Uint8Array(resolution * 16);
+  for (const x of pixels) {
+    const y = resolution - 1 - x;
+    floats(expected, x * 16, [
+      anchorAt(Math.floor(x / 4)),
+      coordinate(x),
+      coordinate(y),
+      anchorAt(Math.floor(y / 4)),
+    ]);
+  }
+  return {
+    name: 'readCardLayout',
+    source: `${irradianceFieldKernelWgsl(traversal).placeCardRadiosity}
+@group(0) @binding(5) var<storage,read_write> layoutRows:array<vec4f>;
+@compute @workgroup_size(64) fn readCardLayout(@builtin(global_invocation_id) gid:vec3u) {
+ let size=radiosity.atlas.w;if(gid.x>=size){return;}
+ let pixel=vec2u(gid.x,size-1u-gid.x);
+ let anchor=cardProbeAnchor(pixel/radiosity.sampling.y);
+ layoutRows[gid.x]=vec4f(f32(anchor.x),cardProbeCoordinate(pixel),f32(anchor.y));
+}`,
+    cases: pixels.map((x) => `${traversal}/${resolution}/${x}`),
+    bindings: [
+      { binding: 0, bytes: frame, uniform: true },
+      { binding: 5, bytes: new Uint8Array(expected.length), output: true },
+    ],
+    outputs: [{ binding: 5, expected, tolerantRows: pixels }],
+  };
 }

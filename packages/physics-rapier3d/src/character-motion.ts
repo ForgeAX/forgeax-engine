@@ -4,7 +4,6 @@ import {
   type CharacterSynchronization,
   Collider,
   type MoveAndSlideOptions,
-  PHYSICS_ERROR_HINTS,
   PhysicsError,
   RigidBodyTypeValue,
 } from '@forgeax/engine-physics';
@@ -25,29 +24,20 @@ export function requireCharacterBody(
   rapier: Rapier3DModule,
 ): RapierRigidBody {
   if (!body)
-    throw new PhysicsError({
+    throw PhysicsError.fromDetail('a registered Rapier body for this entity', {
       code: 'body-not-found',
-      expected: 'a registered Rapier body for this entity',
-      hint: PHYSICS_ERROR_HINTS['body-not-found'],
-      detail: { code: 'body-not-found', entity },
+      entity,
     });
   if (body.numColliders() === 0)
-    throw new PhysicsError({
+    throw PhysicsError.fromDetail('a Collider attached to this entity body', {
       code: 'collider-not-found',
-      expected: 'a Collider attached to this entity body',
-      hint: PHYSICS_ERROR_HINTS['collider-not-found'],
-      detail: { code: 'collider-not-found', entity },
+      entity,
     });
   if (body.bodyType() !== rapier.RigidBodyType.KinematicPositionBased)
-    throw new PhysicsError({
+    throw PhysicsError.fromDetail("RigidBody.type === 'kinematic'", {
       code: 'controller-requires-kinematic',
-      expected: "RigidBody.type === 'kinematic'",
-      hint: PHYSICS_ERROR_HINTS['controller-requires-kinematic'],
-      detail: {
-        code: 'controller-requires-kinematic',
-        entity,
-        bodyType: rapierBodyTypeToString(rapier, body.bodyType()),
-      },
+      entity,
+      bodyType: rapierBodyTypeToString(rapier, body.bodyType()),
     });
   return body;
 }
@@ -61,22 +51,19 @@ export function characterSynchronizationSource(
   rapier: Rapier3DModule,
 ) {
   if (!body)
-    throw new PhysicsError({
+    throw PhysicsError.fromDetail('a registered character body', {
       code: 'body-not-found',
-      expected: 'a registered character body',
-      hint: PHYSICS_ERROR_HINTS['body-not-found'],
-      detail: { code: 'body-not-found', entity },
+      entity,
     });
   if (
     character.position.length !== 3 ||
     !Array.from(character.position).every(Number.isFinite) ||
     typeof character.grounded !== 'boolean'
   )
-    throw new PhysicsError({
+    throw PhysicsError.fromDetail('a finite character center and boolean grounded state', {
       code: 'invalid-body-config',
-      expected: 'a finite character center and boolean grounded state',
-      hint: PHYSICS_ERROR_HINTS['invalid-body-config'],
-      detail: { code: 'invalid-body-config', field: 'character', value: character },
+      field: 'character',
+      value: character,
     });
   const handle = entity as EntityHandle;
   let row: PhysicsSyncQueryRow | undefined;
@@ -86,18 +73,15 @@ export function characterSynchronizationSource(
       if (row) break;
     }
   if (!state || !row?.has(state.transformComponent) || !row.has(CharacterController))
-    throw new PhysicsError({
+    throw PhysicsError.fromDetail('a live CharacterController registered with physics systems', {
       code: 'invalid-body-config',
-      expected: 'a live CharacterController registered with physics systems',
-      hint: PHYSICS_ERROR_HINTS['invalid-body-config'],
-      detail: { code: 'invalid-body-config', field: 'CharacterController', value: entity },
+      field: 'CharacterController',
+      value: entity,
     });
   if (!row.has(Collider))
-    throw new PhysicsError({
+    throw PhysicsError.fromDetail('an authored character Collider', {
       code: 'collider-not-found',
-      expected: 'an authored character Collider',
-      hint: PHYSICS_ERROR_HINTS['collider-not-found'],
-      detail: { code: 'collider-not-found', entity },
+      entity,
     });
   const index = unpackSlot(entity),
     accepted = state.accepted.get(index),
@@ -107,15 +91,10 @@ export function characterSynchronizationSource(
     body.bodyType() !== rapier.RigidBodyType.KinematicPositionBased ||
     current?.rigidBody.type !== RigidBodyTypeValue.kinematic
   )
-    throw new PhysicsError({
+    throw PhysicsError.fromDetail('an authored kinematic character', {
       code: 'controller-requires-kinematic',
-      expected: 'an authored kinematic character',
-      hint: PHYSICS_ERROR_HINTS['controller-requires-kinematic'],
-      detail: {
-        code: 'controller-requires-kinematic',
-        entity,
-        bodyType: rapierBodyTypeToString(rapier, body.bodyType()),
-      },
+      entity,
+      bodyType: rapierBodyTypeToString(rapier, body.bodyType()),
     });
   return { state, handle, index, previous };
 }
@@ -128,28 +107,25 @@ export function characterMovementDeltaTime(
     impulses = options?.applyImpulsesToDynamicBodies,
     deltaTime = options?.deltaTime;
   if (mode !== undefined && mode !== 'live' && mode !== 'frozen')
-    throw new PhysicsError({
-      code: 'invalid-body-config',
-      expected: "bodyMotion is 'live', 'frozen', or omitted",
-      hint: 'Select the live or frozen character movement policy.',
-      detail: { code: 'invalid-body-config', field: 'bodyMotion', value: mode },
-    });
+    throw PhysicsError.fromDetail(
+      "bodyMotion is 'live', 'frozen', or omitted",
+      { code: 'invalid-body-config', field: 'bodyMotion', value: mode },
+      'Select the live or frozen character movement policy.',
+    );
   if (mode === 'frozen' && impulses === true)
-    throw new PhysicsError({
-      code: 'invalid-body-config',
-      expected: 'frozen character movement does not apply dynamic-body impulses',
-      hint: 'Omit applyImpulsesToDynamicBodies or set it to false for frozen movement.',
-      detail: { code: 'invalid-body-config', field: 'applyImpulsesToDynamicBodies', value: true },
-    });
+    throw PhysicsError.fromDetail(
+      'frozen character movement does not apply dynamic-body impulses',
+      { code: 'invalid-body-config', field: 'applyImpulsesToDynamicBodies', value: true },
+      'Omit applyImpulsesToDynamicBodies or set it to false for frozen movement.',
+    );
   if (
     deltaTime !== undefined &&
     (mode === 'frozen' || !Number.isFinite(deltaTime) || deltaTime <= 0)
   )
-    throw new PhysicsError({
-      code: 'invalid-body-config',
-      expected: 'a positive finite live movement interval, or no interval for frozen movement',
-      hint: 'Supply producer deltaTime in seconds for live movement; omit it for frozen movement.',
-      detail: { code: 'invalid-body-config', field: 'deltaTime', value: deltaTime },
-    });
+    throw PhysicsError.fromDetail(
+      'a positive finite live movement interval, or no interval for frozen movement',
+      { code: 'invalid-body-config', field: 'deltaTime', value: deltaTime },
+      'Supply producer deltaTime in seconds for live movement; omit it for frozen movement.',
+    );
   return mode === 'frozen' ? 0 : deltaTime;
 }

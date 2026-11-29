@@ -2,7 +2,6 @@ import { packMeshBin } from '@forgeax/engine-geometry';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import {
   type AssetError,
-  IMPORT_ERROR_HINTS,
   type ImportContext,
   ImportError,
   type ImportedAsset,
@@ -46,12 +45,7 @@ function createMeshImporter(format: MeshSourceFormat) {
       if (!source.ok)
         return {
           ok: false,
-          error: new ImportError({
-            code: 'source-read-failed',
-            expected: 'readable mesh source',
-            hint: IMPORT_ERROR_HINTS['source-read-failed'],
-            detail: { source: ctx.source, reason: String(source.error) },
-          }),
+          error: ImportError.readFailed('readable mesh source', ctx.source, String(source.error)),
         };
       const parsed = await parseMeshSource(
         format,
@@ -68,12 +62,11 @@ function createMeshImporter(format: MeshSourceFormat) {
       if (!parsed.ok)
         return {
           ok: false,
-          error: new ImportError({
-            code: 'import-internal-error',
-            expected: parsed.error.expected,
-            hint: parsed.error.hint,
-            detail: { reason: JSON.stringify(parsed.error.detail) },
-          }),
+          error: ImportError.internal(
+            parsed.error.expected,
+            { reason: JSON.stringify(parsed.error.detail) },
+            parsed.error.hint,
+          ),
         };
       const { meshes, materials, textures, dependencies } = parsed.value;
       try {
@@ -82,12 +75,11 @@ function createMeshImporter(format: MeshSourceFormat) {
         if (declarations.size !== ctx.subAssets.length)
           return {
             ok: false,
-            error: new ImportError({
-              code: 'import-internal-error',
-              expected: 'unique sourceKeys',
-              hint: 'Reimport source sidecar',
-              detail: { reason: 'duplicate sourceKeys' },
-            }),
+            error: ImportError.internal(
+              'unique sourceKeys',
+              { reason: 'duplicate sourceKeys' },
+              'Reimport source sidecar',
+            ),
           };
         for (const texture of textures) {
           const declaration = declarations.get(texture.sourceKey);
@@ -157,12 +149,11 @@ function createMeshImporter(format: MeshSourceFormat) {
           )
             return {
               ok: false,
-              error: new ImportError({
-                code: 'import-internal-error',
-                expected: 'one named mesh for every declared sourceKey',
-                hint: 'Repair object names and reimport the source sidecar.',
-                detail: { reason: `unresolved or ambiguous ${declaration.sourceKey}` },
-              }),
+              error: ImportError.internal(
+                'one named mesh for every declared sourceKey',
+                { reason: `unresolved or ambiguous ${declaration.sourceKey}` },
+                'Repair object names and reimport the source sidecar.',
+              ),
             };
           const refs: { guid: string; sourceField: { fieldName: string; arrayIndex: number } }[] =
             [];
@@ -189,12 +180,11 @@ function createMeshImporter(format: MeshSourceFormat) {
           if (!packed.ok)
             return {
               ok: false,
-              error: new ImportError({
-                code: 'import-internal-error',
-                expected: 'canonical mesh-bin output',
-                hint: 'Repair mesh source and reimport.',
-                detail: { reason: packed.error.actual },
-              }),
+              error: ImportError.internal(
+                'canonical mesh-bin output',
+                { reason: packed.error.actual },
+                'Repair mesh source and reimport.',
+              ),
             };
           assets.push({
             guid: declaration.guid,
@@ -228,12 +218,11 @@ function createMeshImporter(format: MeshSourceFormat) {
       } catch (cause) {
         return {
           ok: false,
-          error: new ImportError({
-            code: 'import-internal-error',
-            expected: 'complete valid OBJ material and image closure',
-            hint: 'Reimport source sidecar and repair missing dependencies.',
-            detail: { reason: cause instanceof Error ? cause.message : String(cause) },
-          }),
+          error: ImportError.internal(
+            'complete valid OBJ material and image closure',
+            { reason: cause instanceof Error ? cause.message : String(cause) },
+            'Reimport source sidecar and repair missing dependencies.',
+          ),
         };
       }
     },

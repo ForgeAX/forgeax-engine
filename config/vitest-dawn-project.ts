@@ -5,6 +5,7 @@ import {
   DAWN_ISOLATED_TEST_FILES,
   DIRECT_LIGHT_DAWN_TEST_FILE,
   dawnAuthoringCapturesOutsideCi,
+  nightlyDawnSmokeFiles,
 } from '../scripts/ci/dawn-gate-roster.mjs';
 import { dawnOrdinaryWorkers } from '../scripts/lib/runner-resources.mjs';
 
@@ -54,6 +55,7 @@ export const dawnProject = defineProject({
     ],
     exclude: [
       ...coreDeferredFiles(),
+      ...(RUNNING_DAWN_ISOLATED ? [] : nightlyDawnSmokeFiles()),
       ...(RUNNING_DAWN_ISOLATED ? [] : dawnAuthoringCapturesOutsideCi()),
       '**/node_modules/**',
       '**/dist/**',

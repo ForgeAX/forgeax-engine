@@ -43,18 +43,8 @@ export {
   validateSceneEntityKeys,
 } from './instances/binding';
 export { SCENE_COLLECT_PROFILE, type SceneCollectProfile } from './instances/collect-profile';
-export {
-  type ExternalizedSceneAsset,
-  externalizeSceneAsset,
-  type SceneComponentSchemaResolver,
-  type SceneExternalizationError,
-} from './instances/externalization';
-export {
-  type SceneFieldWriteError,
-  sceneFieldWritable,
-  worldSceneEntityAddressOf,
-  worldWriteSceneField,
-} from './instances/field-write';
+export * from './instances/externalization';
+export * from './instances/field-write';
 export {
   type CompiledSceneAsset,
   type CompiledSceneEntity,
@@ -95,12 +85,7 @@ export {
   worldValidateMountOverrides,
 } from './instances/scene-instances';
 export { setTransformLookAt } from './look-at';
-export {
-  emitMobilityDiagnostic,
-  type MobilityDiagnosticListener,
-  type MobilityViolation,
-  subscribeMobilityDiagnostics,
-} from './mobility-diagnostics';
+export * from './mobility-diagnostics';
 export { scenePlugin } from './plugin';
 export {
   copyPresentationWorldMatrix,
@@ -108,11 +93,7 @@ export {
   resetTransformInterpolation,
   TransformInterpolation,
 } from './presentation';
-export {
-  projectHierarchy,
-  type SceneHierarchyDiagnostic,
-  type SceneHierarchySnapshot,
-} from './systems/hierarchy-projection';
+export * from './systems/hierarchy-projection';
 export {
   PropagateTransforms,
   PropagateTransformsFixed,

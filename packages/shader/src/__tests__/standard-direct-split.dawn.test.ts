@@ -8,6 +8,7 @@ import {
   validate,
 } from '../../../naga/src/index';
 import { projectShaderConditionals } from '../../../shader-compiler/src/conditionals';
+import { brdfShaderImports } from './shader-library.fixture';
 
 const source = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
 
@@ -137,7 +138,7 @@ function directSplitOracleSource(
 #import forgeax_standard::cluster::{clusterLookupCount}
 #import forgeax_standard::cluster_layout::{cluster_uniform}
 #import test::direct_split::{evaluateStandardDirectSplit, evaluateStandardDirect}
-#import forgeax_pbr::brdf::{standardOpaqueBrdfFromView, prepareDirectMultiScatterView, halfVectorTerms, directLightingAlpha}
+#import forgeax_pbr::brdf::{d_ggx, v_smith, f_schlick, directMultiScatterFromView, prepareDirectSpecularView, halfVectorTerms, directLightingAlpha}
 #import forgeax_pbr::lighting_attenuation::{evalDistanceAttenuation}
 #import forgeax_view::common::{view}
 // Independent former combined-BRDF expression, retaining its operation order.
@@ -149,8 +150,11 @@ fn referencePoint(lightPos: vec3<f32>, radiance: vec3<f32>, worldPos: vec3<f32>,
   let nv = dot(normal, direction);
   let terms = halfVectorTerms(nl, nv, dot(direction, l));
   let alpha = directLightingAlpha(0.25);
-  let brdf = standardOpaqueBrdfFromView(baseColor, 0.3, alpha, f0,
-    prepareDirectMultiScatterView(alpha, max(nv, 1e-5), f0, false), max(nl, 0.0), terms.x, terms.y, false);
+  let ms = prepareDirectSpecularView(alpha, max(nv, 1e-5), f0, false);
+  let positiveNL = max(nl, 0.0);
+  let specular = d_ggx(terms.x, alpha) * v_smith(ms.nDotV, positiveNL, alpha) * f_schlick(terms.y, f0)
+    + directMultiScatterFromView(ms, positiveNL, f0, false);
+  let brdf = (1.0 - 0.3) * baseColor / 3.14159265 + specular;
   return brdf * radiance * max(nl, 0.0) * evalDistanceAttenuation(dSquared, 0.01, 2.0, 1e-4);
 }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -283,7 +287,7 @@ fn view_apply_direct_solar(v: View, radiance: vec3<f32>, position: vec3<f32>) ->
             'forgeax_pbr::lighting_ies_profile': source('lighting-ies-profile.wgsl'),
             'forgeax_pbr::lighting_rect_area': source('lighting-rect-area.wgsl'),
             'forgeax_pbr::lighting_attenuation': source('lighting-attenuation.wgsl'),
-            'forgeax_pbr::brdf': source('brdf.wgsl'),
+            ...brdfShaderImports,
             'forgeax_pbr::shadow_pcf': source('shadow-pcf.wgsl'),
           }).map(([id, text]) => [id, projectShaderConditionals(text, defines, 'all')]),
         ),

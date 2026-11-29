@@ -401,8 +401,10 @@ it('matches standalone Deferred lighting across resident and overflow PMREM clas
     const subsurfacePixel = 6 * 4;
     const carrier = 3 * ROW_STRIDE + subsurfacePixel;
     expect(split[carrier]).toBeGreaterThan(0);
-    for (let channel = 0; channel < 3; channel++) {
-      const combined = (split[subsurfacePixel + channel] ?? 0) + (split[carrier + channel] ?? 0);
+    // The carrier holds irradiance. Composite it with the writer's original pigment.
+    for (const [channel, albedo] of [0.6, 0.65, 0.7].entries()) {
+      const combined =
+        (split[subsurfacePixel + channel] ?? 0) + (split[carrier + channel] ?? 0) * albedo;
       expect(Math.abs(combined - (unsplit[subsurfacePixel + channel] ?? 0))).toBeLessThanOrEqual(1);
     }
     expect(split.slice(ROW_STRIDE, 3 * ROW_STRIDE)).toEqual(

@@ -14,7 +14,7 @@ struct StandardOutputV2Params {
   whiteBalanceG: vec4<f32>,
   whiteBalanceB: vec4<f32>,
   fringeLut: vec4<f32>, // red/green lens scales, start offset, LUT strength
-  bloom: vec4<f32>, // intensity, radius, reserved
+  bloom: vec4<f32>, // intensity, radius, reserved, premultiplied color
   vignette: vec4<f32>, // intensity, radius, softness, reserved
   vignetteColor: vec4<f32>,
   finish: vec4<f32>, // grain intensity, grain size, sharpen, elapsed seconds
@@ -83,6 +83,12 @@ fn gradeScene(scene: vec3<f32>, bloom: vec3<f32>) -> vec3<f32> {
     u32(output.exposureTone.w), output.policy.x);
 }
 
+fn gradeSource(scene: vec4<f32>, bloom: vec3<f32>) -> vec3<f32> {
+  if (output.bloom.w == 0.0) { return gradeScene(scene.rgb, bloom); }
+  if (scene.a <= 0.0) { return vec3<f32>(0.0); }
+  return gradeScene(scene.rgb / scene.a, bloom);
+}
+
 fn gradeLut(color: vec3<f32>) -> vec3<f32> {
   let size = f32(textureDimensions(outputLut).x);
   let encoded = encodeSrgb(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)));
@@ -134,6 +140,9 @@ fn encodeGrade(linear: vec3<f32>, alpha: f32, input: FullscreenOutput) -> vec4<f
     encoded = unpack4x8unorm(pack4x8unorm(encoded));
     encoded = vec4<f32>(finishNoise(encoded.rgb, input.position.xy), encoded.a);
   }
+  if (output.bloom.w != 0.0) {
+    return vec4<f32>(clamp(encoded.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * alpha, alpha);
+  }
   return encoded;
 }
 
@@ -149,22 +158,22 @@ fn encodeGrade(linear: vec3<f32>, alpha: f32, input: FullscreenOutput) -> vec4<f
 
 @fragment fn fs_grade(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let scene = sampleScene(input.uv);
-  return finishGrade(gradeScene(scene.rgb, vec3<f32>(0.0)), scene.a, input);
+  return finishGrade(gradeSource(scene, vec3<f32>(0.0)), scene.a, input);
 }
 
 @fragment fn fs_grade_lut(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let scene = sampleScene(input.uv);
-  return finishGrade(gradeLut(gradeScene(scene.rgb, vec3<f32>(0.0))), scene.a, input);
+  return finishGrade(gradeLut(gradeSource(scene, vec3<f32>(0.0))), scene.a, input);
 }
 
 @fragment fn fs_grade_bloom(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let scene = sampleScene(input.uv);
-  return finishGrade(gradeScene(scene.rgb, sampleBloom(input.uv)), scene.a, input);
+  return finishGrade(gradeSource(scene, sampleBloom(input.uv)), scene.a, input);
 }
 
 @fragment fn fs_grade_lut_bloom(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let scene = sampleScene(input.uv);
-  return finishGrade(gradeLut(gradeScene(scene.rgb, sampleBloom(input.uv))), scene.a, input);
+  return finishGrade(gradeLut(gradeSource(scene, sampleBloom(input.uv))), scene.a, input);
 }
 
 fn filterEncoded(uv: vec2<f32>, fxaa: bool) -> vec4<f32> {
@@ -199,12 +208,17 @@ fn filterEncoded(uv: vec2<f32>, fxaa: bool) -> vec4<f32> {
   return vec4<f32>(color, center.a);
 }
 
+fn finishEncoded(color: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
+  if (output.bloom.w == 0.0) { return vec4<f32>(finishNoise(color.rgb, position), color.a); }
+  if (color.a <= 0.0) { return vec4<f32>(0.0); }
+  let straight = clamp(color.rgb / color.a, vec3<f32>(0.0), vec3<f32>(1.0));
+  return vec4<f32>(clamp(finishNoise(straight, position), vec3<f32>(0.0), vec3<f32>(1.0)) * color.a, color.a);
+}
+
 @fragment fn fs_final(input: FullscreenOutput) -> @location(0) vec4<f32> {
-  let color = filterEncoded(input.uv, false);
-  return vec4<f32>(finishNoise(color.rgb, input.position.xy), color.a);
+  return finishEncoded(filterEncoded(input.uv, false), input.position.xy);
 }
 
 @fragment fn fs_final_fxaa(input: FullscreenOutput) -> @location(0) vec4<f32> {
-  let color = filterEncoded(input.uv, true);
-  return vec4<f32>(finishNoise(color.rgb, input.position.xy), color.a);
+  return finishEncoded(filterEncoded(input.uv, true), input.position.xy);
 }

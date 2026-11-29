@@ -1287,6 +1287,44 @@ function projectPlanCopyPass(
   });
 }
 
+function isBufferPass(
+  pass: RenderFeatureWorkPlan['passes'][number],
+): pass is Extract<typeof pass, { kind: 'copy' | 'deformation-texture' }> {
+  return pass.kind === 'copy' || pass.kind === 'deformation-texture';
+}
+
+function projectBufferPass(
+  slot: FeatureSlot,
+  pass: Extract<RenderFeatureWorkPlan['passes'][number], { kind: 'copy' | 'deformation-texture' }>,
+  prepared: PreparedPlanResources,
+  gpu: RenderFeatureGpuPrepareSession | undefined,
+  targets: readonly RenderFeatureTargetHandle[],
+): Result<RenderFeaturePlanExecutionPass, RenderError> {
+  if (pass.kind === 'copy') return projectPlanCopyPass(slot, pass, prepared, gpu, targets);
+  const resolve = (name: string) => {
+    const ref = prepared.buffers.get(name);
+    return ref === undefined ? undefined : gpu?.resolveBuffer(ref);
+  };
+  const bindings = resolve(pass.bindings),
+    destination = resolve(pass.destination);
+  if (!bindings || !destination) return err(planFailure(slot));
+  return ok({
+    name: pass.name,
+    featureIdentity: slot.feature.identity,
+    order: slot.order,
+    enabled: pass.pose !== undefined,
+    deformationTexture: {
+      bindings,
+      destination,
+      vertexCount: pass.vertexCount,
+      width: pass.width,
+      height: pass.height,
+      volume: pass.volume,
+      pose: pass.pose,
+    },
+  });
+}
+
 function projectPlanPasses(
   slot: FeatureSlot,
   plan: RenderFeatureWorkPlan,
@@ -1320,10 +1358,10 @@ function projectPlanPasses(
     return programFormats.get(program);
   };
   for (const pass of plan.passes) {
-    if (pass.kind === 'copy') {
-      const copy = projectPlanCopyPass(slot, pass, prepared, gpu, targets);
-      if (!copy.ok) return copy;
-      projected.push(copy.value);
+    if (isBufferPass(pass)) {
+      const result = projectBufferPass(slot, pass, prepared, gpu, targets);
+      if (!result.ok) return result;
+      projected.push(result.value);
       continue;
     }
     if (pass.kind === 'compute') {

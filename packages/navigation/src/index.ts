@@ -1,23 +1,7 @@
-export {
-  NavigationAgent,
-  NavigationAgentStatus,
-  navigationFollowSystem,
-  navigationPlugin,
-  setNavigationPath,
-} from './agent';
+export * from './agent';
 export { navigationMeshContribution } from './asset-decoder';
-export {
-  type AvoidanceAgent,
-  type AvoidanceOptions,
-  type AvoidanceVelocity,
-  solveNavigationAvoidance,
-} from './avoidance';
-export {
-  NavigationCharacter,
-  navigationCharacterPlugin,
-  setNavigationMesh,
-  setNavigationTarget,
-} from './character';
+export * from './avoidance';
+export * from './character';
 export type { NavigationError, NavigationErrorCode } from './errors';
 export {
   createNavigationGraph,

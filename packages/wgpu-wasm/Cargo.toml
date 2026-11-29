@@ -18,8 +18,9 @@ crate-type = ["cdylib", "rlib"]
 forgeax-render-kernel-core = { path = "../render-kernel/rust/crates/kernel-core" }
 forgeax-render-kernel-wgpu = { path = "../render-kernel/rust/crates/kernel-wgpu" }
 wgpu = { version = "=30.0.1", path = "../../third_party/wgpu/wgpu", default-features = false, features = ["webgl", "wgsl", "serde"] }
-naga = { version = "=30.0.1", path = "../../third_party/wgpu/naga", features = ["wgsl-in", "wgsl-out", "serialize"] }
-# Disable GLSL inputs and test-shader defaults in the merged WASM payload.
+# glsl-in serves translate_glsl_stage alone; composition and reflection stay WGSL.
+naga = { version = "=30.0.1", path = "../../third_party/wgpu/naga", features = ["wgsl-in", "wgsl-out", "glsl-in", "serialize"] }
+# Disable naga_oil's own GLSL composition and test-shader defaults in the merged WASM payload.
 naga_oil = { version = "0.23", default-features = false }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"

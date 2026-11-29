@@ -1,6 +1,7 @@
 import { type MaterialAsset, standardSurfaceParameters } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { createMaterialPackCooker } from '../pack-cooker';
+import { cookForwardPass } from './standard-forward.fixture.js';
 
 it.each([
   'forgeax_material::standard',
@@ -51,13 +52,7 @@ async function cookedForwardText(declareMode: boolean, declareHost = true): Prom
       },
     ],
   };
-  const cooked = await createMaterialPackCooker().cook({
-    guid: `standard-parallax-${declareMode}-${declareHost}`,
-    source,
-  });
-  return Object.values(cooked.artifacts)
-    .map((a) => new TextDecoder().decode(a.bytes))
-    .join('\n');
+  return (await cookForwardPass(source, 'mesh')).compile.wgsl;
 }
 
 it('selects cooked parallax from the declared closed mode and keeps tangent and basis inputs', async () => {

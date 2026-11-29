@@ -10,7 +10,7 @@ import {
   platformError,
   releasePlatformResources,
 } from '@forgeax/engine-platform';
-import { AUDIO_ERROR_HINTS, AudioError, err, ok, type Result } from '@forgeax/engine-types';
+import { AudioError, err, ok, type Result } from '@forgeax/engine-types';
 
 /** The context is admitted against the Web Audio owner's consumed native surface. */
 export interface WechatAudioSource {
@@ -88,12 +88,10 @@ export function createWechatAudioBackend(
   const report = (operation: string, cause: unknown) => {
     if (!disposed)
       engine.reportError(
-        new AudioError({
-          code: 'context-suspended',
-          expected: 'the owned native audio Context to complete its lifecycle transition',
-          hint: AUDIO_ERROR_HINTS['context-suspended'],
-          detail: { code: 'context-suspended' },
-        }),
+        AudioError.fromDetail(
+          'the owned native audio Context to complete its lifecycle transition',
+          { code: 'context-suspended' },
+        ),
       );
     notify(operation, cause);
   };
@@ -197,14 +195,9 @@ export function createWechatAudioBackend(
       if (native && typeof native.close === 'function') close(native);
       notify('wx.createWebAudioContext', cause);
       return err(
-        new AudioError({
+        AudioError.fromDetail('a native Context satisfying the Web Audio backend contract', {
           code: 'context-creation-failed',
-          expected: 'a native Context satisfying the Web Audio backend contract',
-          hint: AUDIO_ERROR_HINTS['context-creation-failed'],
-          detail: {
-            code: 'context-creation-failed',
-            reason: cause instanceof Error ? cause.message : String(cause),
-          },
+          reason: cause instanceof Error ? cause.message : String(cause),
         }),
       );
     }

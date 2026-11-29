@@ -1,7 +1,7 @@
 import type { AmbientOcclusionData } from '@forgeax/engine-render';
 
 import type { Pass } from './addons/postprocessing/Pass';
-import type { ThreeFullscreenPass } from './fullscreen-pass';
+import type { ThreeFullscreenEntry, ThreeFullscreenPass } from './fullscreen-pass';
 
 export const renderThreePostProcessing = Symbol('renderThreePostProcessing');
 export const threeFullscreenPass = Symbol('threeFullscreenPass');
@@ -11,7 +11,8 @@ export function isThreeFullscreenPass(pass: Pass): pass is ThreeFullscreenPass {
 }
 
 export interface ThreePostProcessing {
-  readonly fullscreen?: ThreeFullscreenPass;
+  /** Enabled fullscreen passes in composer order. */
+  readonly fullscreen?: readonly ThreeFullscreenEntry[];
   readonly ao?: Omit<Partial<AmbientOcclusionData>, 'quality'> & {
     readonly samples: number | undefined;
     readonly downsample?: boolean;

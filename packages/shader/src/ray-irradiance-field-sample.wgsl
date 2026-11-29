@@ -92,9 +92,11 @@ fn fieldSegmentVisibility(origin: vec3f, endpoint: vec3f) -> f32 {
   var t = near;
   var maximum = 0.0;
   var ambiguous = false;
+  var sampledExterior = false;
   for (var step = 0u; step < 256u; step++) {
     let sample = fieldVisibilitySample(clamp(origin + direction * t, lo, hi));
     if (sample.y < 0.0) { return -1.0; }
+    sampledExterior = sampledExterior || sample.x >= 0.0;
     maximum = max(maximum, sample.x);
     let expansion = h * clamp(maximum / (2.0 * h), 0.0, 1.0);
     if (sample.x < expansion) { ambiguous = true; }
@@ -102,7 +104,13 @@ fn fieldSegmentVisibility(origin: vec3f, endpoint: vec3f) -> f32 {
     // Jumping past it makes admission depend on the march phase: neighbouring
     // receivers alternately see a near-surface probe, producing concentric rings.
     if (t >= far) {
-      if (ambiguous) { return fieldCanonicalVisibility(origin, endpoint, 255u - step); }
+      if (ambiguous) {
+        let canonical = fieldCanonicalVisibility(origin, endpoint, 255u - step);
+        // Excluding a surface crossing cannot put a segment outside a solid
+        // when every covered sample was inside. Preserve unavailable queries.
+        if (canonical == 1.0 && !sampledExterior) { return 0.0; }
+        return canonical;
+      }
       return 1.0;
     }
     let next = t + max(sample.x, h * 0.25);

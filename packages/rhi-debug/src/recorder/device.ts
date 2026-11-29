@@ -392,11 +392,10 @@ export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): R
       const textureError = ensureTextureCreateEvent(s, texture as object, srcId, desc.format);
       if (textureError !== undefined) {
         return makeErr(
-          new RhiError({
-            code: 'webgpu-runtime-error',
-            expected: 'texture-view creation to remain representable in the capture graph',
-            hint: textureError.hint,
-            detail: {
+          RhiError.runtimeFailure(
+            'texture-view creation to remain representable in the capture graph',
+            textureError.hint,
+            {
               error: {
                 code: textureError.code,
                 message:
@@ -404,7 +403,7 @@ export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): R
                 name: 'RhiDebugError',
               },
             },
-          }),
+          ),
         );
       }
       const viewId = registerHandle(s, res.value as object, 'textureView');

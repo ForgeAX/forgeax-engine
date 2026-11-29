@@ -2,6 +2,7 @@
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
 export const __wbg_uidocument_free: (a: number, b: number) => void;
+export const uidocument_add_font: (a: number, b: number, c: number, d: number, e: number) => [number, number];
 export const uidocument_attach_shadow: (a: number, b: bigint) => [bigint, number, number];
 export const uidocument_attribute: (a: number, b: bigint, c: number, d: number) => [number, number, number, number];
 export const uidocument_attribute_names: (a: number, b: bigint) => [number, number, number, number];
@@ -14,9 +15,11 @@ export const uidocument_create_element: (a: number, b: number, c: number) => [bi
 export const uidocument_create_fragment: (a: number) => bigint;
 export const uidocument_create_text: (a: number, b: number, c: number) => bigint;
 export const uidocument_document_element: (a: number) => bigint;
+export const uidocument_element_layer_rect: (a: number, b: bigint) => [number, number, number, number];
 export const uidocument_focus: (a: number, b: bigint, c: number) => [number, number];
 export const uidocument_focused: (a: number) => bigint;
 export const uidocument_form_owner: (a: number, b: bigint) => [bigint, number, number];
+export const uidocument_has_detached_candidates: (a: number) => number;
 export const uidocument_hit: (a: number, b: number, c: number) => [bigint, number, number];
 export const uidocument_inner_html: (a: number, b: bigint) => [number, number, number, number];
 export const uidocument_input_bad_input: (a: number, b: bigint) => [number, number, number];
@@ -26,6 +29,7 @@ export const uidocument_input_step: (a: number, b: bigint, c: number) => [number
 export const uidocument_input_text: (a: number, b: bigint) => [number, number, number, number];
 export const uidocument_input_value: (a: number, b: bigint) => [number, number, number, number];
 export const uidocument_insert: (a: number, b: bigint, c: bigint, d: bigint) => [number, number];
+export const uidocument_is_dirty: (a: number) => number;
 export const uidocument_keyboard_focus: (a: number) => void;
 export const uidocument_matches: (a: number, b: bigint, c: number, d: number) => [number, number, number];
 export const uidocument_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
@@ -62,6 +66,8 @@ export const uidocument_select_pointer: (a: number, b: bigint, c: number, d: num
 export const uidocument_sequential_focus_target: (a: number, b: number) => bigint;
 export const uidocument_set_active: (a: number, b: bigint) => [number, number];
 export const uidocument_set_attribute: (a: number, b: bigint, c: number, d: number, e: number, f: number) => [number, number];
+export const uidocument_set_canvas_image: (a: number, b: bigint, c: number, d: number, e: number, f: number) => [number, number];
+export const uidocument_set_canvas_layer_promoted: (a: number, b: bigint, c: number) => [number, number];
 export const uidocument_set_hover: (a: number, b: bigint) => [number, number];
 export const uidocument_set_inner_html: (a: number, b: bigint, c: number, d: number) => [number, number];
 export const uidocument_set_input_checked: (a: number, b: bigint, c: number) => [number, number];
@@ -83,6 +89,8 @@ export const uidocument_tag_name: (a: number, b: bigint) => [number, number, num
 export const uidocument_template_content: (a: number, b: bigint) => [bigint, number, number];
 export const uidocument_text_content: (a: number, b: bigint) => [number, number, number, number];
 export const uidocument_touch_pan_axes: (a: number, b: bigint) => [number, number, number];
+export const uidocument_viewport_height: (a: number) => number;
+export const uidocument_viewport_width: (a: number) => number;
 export const uidocument_with_resources: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number];
 export const Servo_NumericType_MatchesAngle: (a: number) => number;
 export const Servo_NumericType_MatchesLength: (a: number) => number;

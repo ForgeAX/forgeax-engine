@@ -17,13 +17,13 @@ import {
   type BufferViewJson,
   decodeF32Accessor,
 } from './accessor/decode-accessor.js';
-import { err, type GltfError, gltfErr, ok, type Result } from './errors.js';
+import { err, type GltfError, gltfFailure, ok, type Result } from './errors.js';
 import { buildNodeParentMap, resolveNamedNodePath } from './node-path.js';
 
 /** Maximum joints per skin (glTF spec practical limit). */
 const MAX_JOINTS = 256;
 
-interface SkinJson {
+export interface SkinJson {
   readonly name?: string;
   readonly joints: readonly number[];
   readonly inverseBindMatrices?: number;
@@ -73,14 +73,12 @@ function resolveJointPath(
 ): Result<readonly string[], GltfError> {
   const path = resolveNamedNodePath(nodes, parentOf, nodeIndex);
   if (!path.ok) {
-    return err(
-      gltfErr('gltf-skin-joint-name-missing', {
-        reason: path.reason,
-        skinIndex,
-        jointPathIndex,
-        nodeIndex: path.nodeIndex,
-      }),
-    );
+    return gltfFailure('gltf-skin-joint-name-missing', {
+      reason: path.reason,
+      skinIndex,
+      jointPathIndex,
+      nodeIndex: path.nodeIndex,
+    });
   }
   return ok(path.value);
 }
@@ -113,13 +111,11 @@ export function parseSkin(
 
     const joints = skin.joints;
     if (joints.length > MAX_JOINTS) {
-      return err(
-        gltfErr('gltf-skin-joint-count-exceeded', {
-          skinIndex: skinIdx,
-          jointCount: joints.length,
-          maxJoints: MAX_JOINTS,
-        }),
-      );
+      return gltfFailure('gltf-skin-joint-count-exceeded', {
+        skinIndex: skinIdx,
+        jointCount: joints.length,
+        maxJoints: MAX_JOINTS,
+      });
     }
 
     // Decode IBM, or fill identity matrix.
@@ -128,14 +124,12 @@ export function parseSkin(
       const ibmAccIdx = skin.inverseBindMatrices;
       const ibmAcc = accessors[ibmAccIdx];
       if (ibmAcc === undefined) {
-        return err(
-          gltfErr('gltf-buffer-out-of-bounds', {
-            accessor: ibmAccIdx,
-            byteOffset: 0,
-            byteLength: 0,
-            bufferIndex: 0,
-          }),
-        );
+        return gltfFailure('gltf-buffer-out-of-bounds', {
+          accessor: ibmAccIdx,
+          byteOffset: 0,
+          byteLength: 0,
+          bufferIndex: 0,
+        });
       }
       const ibmResult = decodeF32Accessor(
         ibmAccIdx,

@@ -7,6 +7,7 @@ import {
   runDawnPartitions,
   selectDawnTestPartitions,
   selectTransmissionSmokeOwner,
+  validateDawnFileReport,
   validateDawnPartitionReport,
 } from '../run-dawn-partitions.mjs';
 
@@ -236,4 +237,20 @@ test('missing, duplicate, failed, or overlapping assertions fail closed', () => 
     () => validateDawnPartitionReport(report, partitions, partition, covered),
     /duplicate execution/,
   );
+});
+
+test('nightly GI checks the files Vitest executed and each whole-file assertion', () => {
+  const root = '/checkout';
+  const suite = (name, status = 'passed') => ({
+    name: `${root}/${name}`,
+    assertionResults: [{ status }],
+  });
+  const files = ['rooms.dawn.test.ts', 'curved.dawn.test.ts'];
+  const report = { success: true, testResults: files.map((file) => suite(file)).reverse() };
+  validateDawnFileReport(report, files, root);
+  assert.throws(() => validateDawnFileReport(report, files.slice(0, 1), root), /roster/);
+  assert.throws(() => validateDawnFileReport(report, [...files, 'missing'], root), /roster/);
+  const skipped = { ...report, testResults: [suite(files[0]), suite(files[1], 'skipped')] };
+  assert.throws(() => validateDawnFileReport(skipped, files, root), /every case/);
+  validateDawnFileReport(skipped, files, root, true);
 });

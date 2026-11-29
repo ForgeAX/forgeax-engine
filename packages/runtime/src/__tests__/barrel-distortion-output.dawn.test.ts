@@ -26,7 +26,7 @@ import {
 import { renderGraphCompileCount, renderOrderedViewBindCount } from '@forgeax/engine-render-graph';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { TextureAsset } from '@forgeax/engine-types';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
 import {
   BARREL_GPU_HEIGHT,
@@ -541,8 +541,9 @@ describe('barrel distortion real output on Dawn', () => {
     }
   }, 60_000);
 
-  it('keeps the typed rgba16float intermediate when FXAA follows the warp', async () => {
+  it('warps linear float color and feeds encoded 8-bit color to FXAA', async () => {
     const fixture = await createBarrelRendererFixture();
+    const textures = vi.spyOn(fixture.device, 'createTexture');
     try {
       const world = new World({ assets: fixture.assets });
       spawnBarrelScene(world, fixture.assets, {
@@ -579,9 +580,13 @@ describe('barrel distortion real output on Dawn', () => {
       expect(inspection.perFramePassNames.filter((name) => outputOrder.includes(name))).toEqual(
         outputOrder,
       );
+      expect(textures.mock.calls.map(([d]) => [d.label, d.format])).toContainEqual([
+        'standard-barrel-distortion',
+        'rgba16float',
+      ]);
       expect(inspection.output.capability).toBe('rgba16float-renderable');
       expect(inspection.output.standardOutputColor).toMatchObject({
-        format: 'rgba16float',
+        format: 'rgba8unorm',
         domain: 'display-encoded',
       });
       const distinctRgb = new Set<string>();
@@ -592,6 +597,7 @@ describe('barrel distortion real output on Dawn', () => {
       }
       expect(distinctRgb.size).toBeGreaterThan(1);
     } finally {
+      textures.mockRestore();
       await fixture.renderer.dispose();
     }
   });

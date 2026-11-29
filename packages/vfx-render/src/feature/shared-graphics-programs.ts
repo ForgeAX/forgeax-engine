@@ -80,7 +80,7 @@ function samePlainData(left: unknown, right: unknown): boolean {
   return true;
 }
 
-function deepFreeze<T extends object>(value: T): T {
+export function deepFreeze<T extends object>(value: T): T {
   for (const property of Object.values(value))
     if (property !== null && typeof property === 'object') deepFreeze(property);
   return Object.freeze(value);

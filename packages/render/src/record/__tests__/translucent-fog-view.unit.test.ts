@@ -138,7 +138,9 @@ describe('translucent fog composition', () => {
     expect(main?.[321]).toBe(admitted ? 1 : 0);
     expect(main?.[322]).toBeCloseTo(admitted ? 0.2 * Math.exp(-0.1 * CAMERA_HEIGHT) : 0, 6);
     const disabled = slotAt(writes, UNFOGGED_VIEW_UNIFORM_OFFSET);
-    if (!admitted) {
+    // A view whose base slot fogs opaque surfaces inline keeps the identity copy:
+    // the admitted display route, and every raw scene capture.
+    if (!admitted && !capture) {
       expect(disabled).toBeUndefined();
       return;
     }
@@ -150,6 +152,7 @@ describe('translucent fog composition', () => {
     expected[321] = 0;
     expect(disabled).toEqual(expected);
     expect(disabled[291]).toBe(12.5);
+    if (capture) return;
     for (const composition of ['straight', 'premultiplied', 'additive'] as const) {
       const blended = slotAt(writes, translucentViewOffset(composition));
       expect(blended?.[321]).toBe(1);

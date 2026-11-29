@@ -1,6 +1,6 @@
 import type { AccessorJson, BufferViewJson } from './accessor/decode-accessor.js';
 import { accessorStorage, accessorVectorSize, COMPONENT_TYPE } from './accessor/layout.js';
-import { err, type GltfError, gltfErr, ok, type Result } from './errors.js';
+import { err, type GltfError, gltfFailure, ok, type Result } from './errors.js';
 import type { MeshJson, MeshPrimitiveJson } from './parse-gltf.js';
 
 export interface DracoCompressionJson {
@@ -91,7 +91,7 @@ export async function projectDracoPrimitives(
           primitives.push(primitive);
           continue;
         }
-        return err(gltfErr('gltf-draco-decoder-required', detail));
+        return gltfFailure('gltf-draco-decoder-required', detail);
       }
       const decoded = await decodeDracoPrimitive(
         primitive,
@@ -116,7 +116,7 @@ function dracoFailure(
   },
   reason: string,
 ): Result<never, GltfError> {
-  return err(gltfErr('gltf-draco-decode-failed', { ...detail, reason }));
+  return gltfFailure('gltf-draco-decode-failed', { ...detail, reason });
 }
 
 function isDracoExtensionShape(extension: DracoCompressionJson): boolean {

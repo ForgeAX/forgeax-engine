@@ -7,8 +7,34 @@
 // .detail is narrowed per .code via PackErrorDetail discriminated union
 // (requirements §6.2 AC-07; plan-strategy §D-5).
 
-import type { PackErrorCode, PackErrorDetail } from '@forgeax/engine-types';
-import type { PackAuthoringError } from './pack-authoring.js';
+import { err, type PackErrorCode, type PackErrorDetail } from '@forgeax/engine-types';
+import type { PackAuthoringError, PackAuthoringErrorCode } from './pack-authoring.js';
+
+export function authoringError(
+  code: PackAuthoringErrorCode,
+  expected: string,
+  hint: string,
+  detail: Readonly<Record<string, unknown>> = {},
+  actual?: string,
+): PackAuthoringError {
+  return {
+    code,
+    expected,
+    hint,
+    ...(actual === undefined ? {} : { actual }),
+    detail,
+  };
+}
+
+export function authoringFailure(
+  code: PackAuthoringErrorCode,
+  expected: string,
+  hint: string,
+  detail?: Readonly<Record<string, unknown>>,
+  actual?: string,
+) {
+  return err(authoringError(code, expected, hint, detail, actual));
+}
 
 function sourceModuleContext(detail: PackErrorDetail): string {
   if (!('code' in detail) || detail.code !== 'pack-module-not-found') return '';

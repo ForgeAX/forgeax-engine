@@ -1,5 +1,6 @@
 export const DAWN_VITEST_CONFIG = 'config/vitest.dawn.config.ts';
 
+import { coreDeferredFiles } from './core-validation.mjs';
 import { DAWN_COMPACT_TEST_FILES } from './dawn-compact-roster.mjs';
 import { DAWN_HEAVY_TEST_PARTITIONS } from './dawn-heavy-roster.mjs';
 
@@ -8,15 +9,26 @@ export const DIRECT_LIGHT_DAWN_TEST_FILE =
 export const VFX_DEPTH_DAWN_TEST_FILE =
   'packages/runtime/src/__tests__/vfx-depth-material.dawn.test.ts';
 
+const radianceCacheFile = 'packages/runtime/src/__tests__/renderer-radiance-cache.dawn.test.ts';
+
 // Modeling's full example captures remain local authoring tools. Engine CI
 // uses the portable model-render fixtures and the 60-frame Modeling Show.
 const modelingAuthoringCaptures = [
   'packages/modeling/examples/mech-gt/__tests__/s6.case.dawn.test.ts',
   'packages/modeling/examples/mech-gt/__tests__/s6b-paint.case.dawn.test.ts',
+  'packages/modeling/examples/mech-gt/__tests__/s6a.case.dawn.test.ts',
+  'packages/modeling/examples/c4carrier/__tests__/uv-workflows.case.dawn.test.ts',
+  'packages/modeling/examples/c4carrier/__tests__/turret-asset.case.dawn.test.ts',
 ];
 
 export function dawnAuthoringCapturesOutsideCi(environment = process.env) {
   return environment.FORGEAX_DAWN_OMIT_AUTHORING_CAPTURES === '1' ? modelingAuthoringCaptures : [];
+}
+
+// The three required Smoke owners run all transmission partitions and the
+// canonical frame receipt. Direct Dawn invocations keep the complete group.
+export function dawnMatrixOwnsGroup(id, environment = process.env) {
+  return id !== 'transmission' || environment.FORGEAX_DAWN_TRANSMISSION_IN_SMOKE !== '1';
 }
 
 // Every file excluded from the ordinary Dawn project has one execution owner.
@@ -70,6 +82,18 @@ export const DAWN_ISOLATED_GROUPS = [
     // minutes so it still starts before ordinary backfill with time for drift.
     placementReserveSeconds: 600,
     files: ['packages/modeling/examples/mech-gt/__tests__/s6.case.dawn.test.ts'],
+  },
+  {
+    // Keep the full 1024-square bake on the measured Mesa driver and give
+    // its correspondence and map evaluation passes all eight raster workers.
+    id: 'modeling-bake',
+    lockedGraphics: true,
+    nativeProcessSlots: 2,
+    limitSoftwareGpuWorkers: true,
+    softwareGpuHeapRasterThreads: 8,
+    env: { LP_NUM_THREADS: '8' },
+    placementReserveSeconds: 120,
+    files: ['packages/modeling/src/__tests__/bake-atoms.dawn.test.ts'],
   },
   {
     id: 'modeling-show',
@@ -199,7 +223,7 @@ export const DAWN_ISOLATED_GROUPS = [
     files: [
       'packages/runtime/src/__tests__/renderer-reflections.dawn.test.ts',
       'packages/runtime/src/__tests__/renderer-probe-placement.dawn.test.ts',
-      'packages/runtime/src/__tests__/renderer-radiance-cache.dawn.test.ts',
+      radianceCacheFile,
       'packages/render/src/__tests__/raytracing/path-buffer.dawn.test.ts',
       'packages/render/src/__tests__/raytracing/diffuse-gi.dawn.test.ts',
     ],
@@ -233,8 +257,11 @@ export const DAWN_ISOLATED_GROUPS = [
   },
   {
     id: 'gi-5',
-    // Residency and multiview exhausted the runner with four raster workers.
-    softwareGpuHeapRasterThreads: 1,
+    // Keep the LLVM compile path bounded at first dispatch, including a cold
+    // driver cache. Four raster workers previously exhausted the runner.
+    softwareGpuHeapRasterThreads: 2,
+    lockedGraphics: true,
+    env: { GALLIVM_PERF: 'nopt' },
     nativeProcessSlots: 2,
     // The software GPU workers exceeded the runner's memory limit in CI run 44993818078.
     limitSoftwareGpuWorkers: true,
@@ -289,6 +316,25 @@ export const DAWN_ISOLATED_GROUPS = [
     env: { GALLIVM_PERF: 'nopt' },
   },
   {
+    id: 'canonical-query',
+    nativeProcessSlots: 2,
+    limitSoftwareGpuWorkers: true,
+    softwareGpuHeapRasterThreads: 8,
+    lockedGraphics: true,
+    env: {
+      GALLIVM_PERF: 'nopt',
+      LP_NUM_THREADS: '8',
+      FORGEAX_SHADER_COMPILE_WORKERS: '4',
+    },
+    files: [
+      'packages/render/src/__tests__/raytracing/irradiance-field-clearance-qualification.dawn.test.ts',
+      'packages/render/src/__tests__/raytracing/sdf-surface-endpoint-aggregation.dawn.test.ts',
+      'packages/render/src/__tests__/raytracing/screen-probe-interpolation.dawn.test.ts',
+      'packages/render/src/__tests__/raytracing/world-mesh-suffix.dawn.test.ts',
+      'packages/runtime/src/__tests__/screen-canonical-receiver.dawn.test.ts',
+    ],
+  },
+  {
     id: 'screen-probe-support',
     // Run 45814612938 spent 233 s in the first submit even with the worker cap.
     // Share the locked Lavapipe bundle with Default GBuffer GI.
@@ -313,6 +359,117 @@ export const DAWN_ISOLATED_GROUPS = [
     ],
   },
 ];
+
+const roomFile = 'packages/runtime/src/__tests__/renderer-gi-rooms.dawn.test.ts';
+const roomCases = ['field/axis', 'field/yaw-roll', 'screen/axis', 'screen/yaw-roll'];
+const directionalFile = 'packages/runtime/src/__tests__/renderer-gi-directional.dawn.test.ts';
+const directionalCases = ['sphere field', 'ellipsoid field', 'sphere screen', 'ellipsoid screen'];
+const cavityFile = 'packages/runtime/src/__tests__/renderer-gi-cavity.dawn.test.ts';
+const concaveFile = 'packages/runtime/src/__tests__/renderer-gi-concave.dawn.test.ts';
+const gatherModes = ['field', 'screen'];
+const movingOccluderFile =
+  'packages/runtime/src/__tests__/renderer-gi-moving-occluder.dawn.test.ts';
+const scenePartitions = (cases) => cases.map((name) => ({ pattern: `${name}$`, count: 1 }));
+export const nightlyPartitionsByFile = new Map([
+  [roomFile, scenePartitions(roomCases)],
+  [cavityFile, scenePartitions(gatherModes)],
+  [concaveFile, scenePartitions(gatherModes)],
+  [movingOccluderFile, scenePartitions(gatherModes)],
+  [directionalFile, scenePartitions(directionalCases)],
+]);
+
+const fullScene = {
+  nativeProcessSlots: 2,
+  limitSoftwareGpuWorkers: true,
+  softwareGpuHeapRasterThreads: 4,
+  lockedGraphics: true,
+  env: { FORGEAX_DAWN_ISOLATED: '1' },
+};
+
+const eightThreadScene = (llvmPerf) => ({
+  softwareGpuHeapRasterThreads: 8,
+  env: { FORGEAX_DAWN_ISOLATED: '1', GALLIVM_PERF: llvmPerf, LP_NUM_THREADS: '8' },
+});
+
+const roomDrivers = {
+  'field/yaw-roll': eightThreadScene(''),
+  'screen/axis': eightThreadScene('nopt'),
+};
+
+function roomPartition(index) {
+  const name = roomCases[index];
+  return {
+    ...fullScene,
+    ...roomDrivers[name],
+    id: `rooms-${name}`,
+    files: [roomFile],
+    partition: nightlyPartitionsByFile.get(roomFile)[index],
+  };
+}
+
+function rayScenePartition(file, cases, index, family) {
+  return {
+    ...fullScene,
+    id: `${family}-${cases[index].replace(' ', '-')}`,
+    files: [file],
+    partition: nightlyPartitionsByFile.get(file)[index],
+    ...eightThreadScene('nopt'),
+  };
+}
+
+export const nightlyDawnSmokeLanes = [
+  [
+    DAWN_ISOLATED_GROUPS.find(({ id }) => id === 'gi-5'),
+    {
+      ...fullScene,
+      id: 'canonical-card-silhouette',
+      env: { GALLIVM_PERF: 'nopt' },
+      files: [
+        'packages/render/src/__tests__/raytracing/card-unknown-support.dawn.test.ts',
+        'packages/render/src/__tests__/raytracing/card-support-tags.dawn.test.ts',
+        'packages/render/src/__tests__/raytracing/world-silhouette.dawn.test.ts',
+      ],
+    },
+    rayScenePartition(directionalFile, directionalCases, 0, 'directional'),
+    rayScenePartition(cavityFile, gatherModes, 0, 'cavity'),
+    rayScenePartition(concaveFile, gatherModes, 0, 'concave'),
+    rayScenePartition(movingOccluderFile, gatherModes, 1, 'moving-occluder'),
+  ],
+  [rayScenePartition(cavityFile, gatherModes, 1, 'cavity'), roomPartition(0), roomPartition(3)],
+  [
+    roomPartition(1),
+    roomPartition(2),
+    {
+      ...fullScene,
+      id: 'colored-panels',
+      files: ['packages/runtime/src/__tests__/renderer-gi-scenes.dawn.test.ts'],
+    },
+    rayScenePartition(directionalFile, directionalCases, 1, 'directional'),
+    rayScenePartition(movingOccluderFile, gatherModes, 0, 'moving-occluder'),
+  ],
+  [
+    {
+      ...fullScene,
+      id: 'curved',
+      // Mesa 25.2.8 faults in the optimized LLVM path on convex receivers.
+      env: { GALLIVM_PERF: 'nopt' },
+      files: ['packages/runtime/src/__tests__/renderer-gi-curved.dawn.test.ts'],
+    },
+    rayScenePartition(concaveFile, gatherModes, 1, 'concave'),
+    rayScenePartition(directionalFile, directionalCases, 2, 'directional'),
+    rayScenePartition(directionalFile, directionalCases, 3, 'directional'),
+  ],
+];
+
+export function nightlyDawnSmokeFiles(environment = process.env) {
+  if (environment.FORGEAX_DAWN_SPLIT_SMOKE !== '1') return [];
+  if (
+    environment.FORGEAX_CI_CORE_VALIDATION !== '0' ||
+    environment.FORGEAX_DAWN_LIGHTWEIGHT !== '0'
+  )
+    throw new Error('Nightly Dawn smoke placement requires the full workload');
+  return [...new Set(nightlyDawnSmokeLanes.flat().flatMap(({ files }) => files))];
+}
 
 export const DAWN_ISOLATED_TEST_FILES = DAWN_ISOLATED_GROUPS.flatMap(({ files }) => files);
 
@@ -345,18 +502,21 @@ export const DAWN_ISOLATED_TEST_FILES = DAWN_ISOLATED_GROUPS.flatMap(({ files })
 // Run 45672761560 kept one ordinary-1 worker in S6c for over 16 minutes.
 // Give S6c its own process in lane three and move Screen Probe Support to one.
 // Exchange GI-3 and Heavy-2 after the World Bounds Index joins lane two.
+// Move the complete Surface owner to lane four while keeping archived cohorts in bounds.
 export const DAWN_GATE_SHARDS = Object.freeze([
   Object.freeze([
     'ordinary-1',
+    'modeling-bake',
     'compact-1',
     'direct-light',
     'shadow-quality',
     'nested-discard',
-    'heavy-3',
+    'rect-source',
     'modeling-s6',
     'path-tracer',
-    'surface-pipelines',
+    'heavy-4',
     'heavy-2',
+    'canonical-query',
     'screen-probe-support',
   ]),
   Object.freeze([
@@ -366,11 +526,12 @@ export const DAWN_GATE_SHARDS = Object.freeze([
     'alpha-hash',
     'feature-depth',
     'renderer',
-    'rect-source',
+    'heavy-3',
     'three-surface-expression',
     'shadow-fields',
     'world-card-bounds',
     'gi-6',
+    'specular-aa',
   ]),
   Object.freeze([
     'ordinary-3',
@@ -385,14 +546,31 @@ export const DAWN_GATE_SHARDS = Object.freeze([
   Object.freeze([
     'ordinary-4',
     'gi-5',
-    'heavy-4',
+    'surface-pipelines',
     'gi-1',
     'transmission',
     'vfx-depth',
     'default-gbuffer-gi',
-    'specular-aa',
   ]),
 ]);
+
+// Price these complete groups on their nightly native lanes before ordinary
+// backfill. GI-2 retains its full Radiance Cache workload on lane two.
+const nightlyNativePlacement = new Map([
+  ['heavy-4', 'surface-pipelines'],
+  ['surface-pipelines', 'heavy-4'],
+  ['rect-source', 'heavy-3'],
+  ['heavy-3', 'rect-source'],
+]);
+const nightlyNativeMoves = [['screen-probe'], [], [], ['gi-4', 'gi-6', 'three-surface-expression']];
+export function dawnGateShards(environment = process.env) {
+  if (environment.FORGEAX_DAWN_SPLIT_SMOKE !== '1') return DAWN_GATE_SHARDS;
+  const moved = new Set(nightlyNativeMoves.flat());
+  return DAWN_GATE_SHARDS.map((ids, lane) => [
+    ...ids.map((id) => nightlyNativePlacement.get(id) ?? id).filter((id) => !moved.has(id)),
+    ...nightlyNativeMoves[lane],
+  ]);
+}
 
 // Keep heavy first-device journeys and the owners present in the failed
 // two-worker receipts out of the shared phase.
@@ -400,13 +578,21 @@ export const DAWN_ORDINARY_EXCLUSIVE_FILES = new Set([
   'apps/learn-render/1.getting-started/4.textures/src/__tests__/textures-pixel.dawn.test.ts',
   'packages/devkit/src/tools/__tests__/model-surface-views.dawn.test.ts',
   'packages/modeling/examples/mech-gt/__tests__/s6a.case.dawn.test.ts',
+  // These three GPU journeys exceeded their case limits together with a second
+  // ordinary fork in run 46214553996. Keep their complete files in the serial phase.
+  'packages/render/src/__tests__/advanced-shallow-history.dawn.test.ts',
+  'packages/render/src/__tests__/level-initial-view.dawn.test.ts',
+  'packages/render/src/__tests__/raytracing/screen-probe-reconstruction.dawn.test.ts',
   'packages/render/src/__tests__/static-mesh-vertex-streams.dawn.test.ts',
   'packages/render/src/__tests__/raytracing/world-bounds-index.dawn.test.ts',
   'packages/runtime/src/__tests__/default-gbuffer-velocity.dawn.test.ts',
   'packages/runtime/src/__tests__/forward-directional-screen-shadow.dawn.test.ts',
   'packages/runtime/src/__tests__/renderer-diffuse.dawn.test.ts',
+  'packages/runtime/src/__tests__/renderer-gi-curved.dawn.test.ts',
+  'packages/runtime/src/__tests__/renderer-gi-rooms.dawn.test.ts',
   'packages/runtime/src/__tests__/renderer-screen-probe-barriers.dawn.test.ts',
   'packages/runtime/src/__tests__/shadow-receiver-plane.dawn.test.ts',
+  'packages/three/src/__tests__/webgl-pipeline.dawn.test.ts',
 ]);
 
 export const DAWN_GATE_GROUPS = [
@@ -416,12 +602,14 @@ export const DAWN_GATE_GROUPS = [
     env: {},
     retryMode: 'vitest-dawn',
     vitestShard: `${index + 1}/${DAWN_GATE_SHARDS.length}`,
-    // Run 45108873277 recorded OOM kills in ordinary lanes one and four.
+    // Runs 45108873277 and 46124716764 recorded OOM kills in lanes one, three and four.
     // Keep both ordinary workers and bound the per-worker software GPU heap.
-    ...(index === 0 || index === 3 ? { softwareGpuHeapRasterThreads: 2 } : {}),
+    ...(index !== 1 ? { softwareGpuHeapRasterThreads: 2 } : {}),
     // Retain serial execution for the full profile. The daily lane drains
     // its exclusive memory cohort before admitting two bounded forks.
-    ...(index === 3 ? { serialOrdinary: true } : {}),
+    ...(index >= 2 ? { serialOrdinary: true } : {}),
+    // Room and curved GI overlapped at the full lane's 16 GB limit.
+    ...(index >= 2 ? { fullMemoryPhases: true } : {}),
   })),
   ...Array.from({ length: 3 }, (_, partition) => ({
     id: `compact-${partition + 1}`,
@@ -457,6 +645,27 @@ export const DAWN_ORDINARY_FILE_FAMILIES = [
     additionalProcessReserveSeconds: 40,
   },
 ];
+
+const dailyDeferred = new Set(coreDeferredFiles({ FORGEAX_CI_CORE_VALIDATION: '1' }));
+
+export function dawnNativeConcurrency(environment, ordinaryWorkers) {
+  const core = environment.FORGEAX_CI_CORE_VALIDATION;
+  const lightweight = environment.FORGEAX_DAWN_LIGHTWEIGHT;
+  return ordinaryWorkers === 2 && (core === '1' || core === '0') && core === lightweight ? 2 : 1;
+}
+
+export function dawnProfileGroup(group, environment) {
+  // The daily memory qualification covers only the files that actually ran.
+  // A full owner with additional files keeps the entire runner.
+  if (
+    environment.FORGEAX_CI_CORE_VALIDATION === '0' &&
+    group.nativeProcessSlots === 1 &&
+    group.files.some((file) => dailyDeferred.has(file))
+  ) {
+    return { ...group, nativeProcessSlots: 2 };
+  }
+  return group;
+}
 
 export function dawnGateGroupPriority(left, right) {
   // Modeling retains first start even beside a larger native reservation.

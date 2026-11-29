@@ -38,6 +38,9 @@ export function captureOnlyCameras(
       bloomSmoothWidth: 0,
       bloomRadius: 0,
       clearColor: camera.clearColor,
+      ...(camera.cullMask === undefined ? {} : { cullMask: camera.cullMask }),
+      ...(camera.orderOpaqueByLayer ? { orderOpaqueByLayer: true } : {}),
+      ...(camera.clipping === undefined ? {} : { clipping: camera.clipping }),
       ...(camera.entityKey === undefined ? {} : { entityKey: camera.entityKey }),
     }));
 }

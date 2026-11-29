@@ -15,6 +15,7 @@ import type {
 import {
   BatchedMesh,
   BufferGeometry,
+  CubeTexture,
   InstancedMesh,
   Line,
   LineBasicMaterial,
@@ -28,11 +29,13 @@ import {
   MeshNormalMaterial,
   MeshPhysicalMaterial,
   MeshStandardMaterial,
+  NormalBlending,
   type Object3D,
   Points,
   PointsMaterial,
   RedFormat,
   Scene,
+  type ShaderMaterial,
   SkinnedMesh,
   Sprite,
   SpriteMaterial,
@@ -43,6 +46,10 @@ import { invalid, unsupported } from './errors';
 import { isExternalTexture } from './external-textures';
 import { projectFlatNormals } from './flat-normals';
 import { type GeometryMaterial, geometryValues, projectGeometry } from './geometry';
+import { depthStandIn, isDepthMaterial } from './glsl-depth';
+import { isShaderMaterial } from './glsl-material';
+import { isGlslMaterial, type ThreeGlslMaterials } from './glsl-materials';
+import type { HookedMaterial } from './glsl-stock';
 import { isCollapsedInstance, projectInstanceGeometry } from './instance-geometry';
 import { lineStyle } from './lines';
 import {
@@ -63,13 +70,19 @@ import {
 } from './material-kinds';
 import { admitSurfaceInput, surfaceInput, usesTransmission } from './node-inputs';
 import { plainNodeMaterial } from './node-materials';
-import { hasSurfaceBinding, type SurfaceInputObservation } from './node-surface';
+import {
+  boundSurfaceRoot,
+  hasSurfaceBinding,
+  type SurfaceInputObservation,
+  threeSurfaceReadsVertexColor,
+} from './node-surface';
+import { isTargetTexture } from './render-targets';
 import type { SceneBuffers, ScenePreparation } from './scene-state';
 import { sameValues } from './shared-assets';
 import type { CpuSkinGeometry, projectJoints } from './skinning';
 import type { SceneChanges } from './source-changes';
 import { observedData, ownSourceValue } from './source-fields';
-import { textureCoordinates } from './texture';
+import { layeredTexture, textureCoordinates } from './texture';
 import type { UvProjection } from './uv-projection';
 
 const stockDrawMaterials = new Set<object>([
@@ -85,6 +98,15 @@ const stockDrawMaterials = new Set<object>([
   SpriteMaterial.prototype,
 ]);
 export type Renderable = Mesh | Line | Points | Sprite;
+/** Only a GLSL program names a volume, layered or cube sampler. */
+export function requireSampledShape(texture: Texture, source: Material): void {
+  if (
+    (layeredTexture(texture) !== undefined || texture instanceof CubeTexture) &&
+    !isGlslMaterial(source)
+  )
+    unsupported('Texture shape/source kind', texture.uuid).unwrap();
+}
+
 export function isRenderable(object: Object3D): object is Renderable {
   return (
     object instanceof Mesh ||
@@ -375,7 +397,7 @@ function matchesOrdinaryMaterialLayout(
   return !(
     slot === undefined ||
     ('wireframe' in effective && effective.wireframe) ||
-    slot.vertexColors !== effective.vertexColors ||
+    slot.vertexColors !== materialUsesVertexColor(effective) ||
     slot.tangentBasis !== materialTangentBasis(effective) ||
     layout.shading !== Number(usesFlatShading(effective, geometry.hasAttribute('normal'))) ||
     (isBlended(effective) ? !frame.buffers.transparent : !frame.buffers.opaque)
@@ -432,6 +454,12 @@ export interface CanvasTexturePlan {
 export type TexturePlan = AssetTexturePlan | CanvasTexturePlan;
 
 export type TextureProjection = 0 | 1 | 2 | 3 | 4;
+/** The use variant of a `ShaderMaterial` drawn by an InstancedMesh: r187's instanced program. */
+export const GLSL_INSTANCED = 'instanced';
+
+/** The flipped upload a native spot projector reads: r187's map rows run upward. */
+export const SPOT_PROJECTOR_TEXTURE = 1;
+
 export const textureProjectionSlots = [
   [0, ''],
   [1, ''],
@@ -546,11 +574,18 @@ export function selectMaterials(
     if (use === undefined) continue;
     selection.push({
       slot,
-      vertexColors: use.effective.vertexColors,
+      vertexColors: materialUsesVertexColor(use.effective),
       tangentBasis: materialTangentBasis(use.effective),
     });
     list.push(use);
   }
+}
+
+function materialUsesVertexColor(material: SupportedMaterial): boolean {
+  return (
+    material.vertexColors ||
+    ('isNodeMaterial' in material && threeSurfaceReadsVertexColor(material))
+  );
 }
 
 /** Only tangent-space consumers need a UV-derived frame; ordinary models share geometry. */
@@ -569,6 +604,8 @@ function materialTangentBasis(material: SupportedMaterial): 'normal' | 'uv' {
 export function nativeSkinMaterial(use: MaterialUse): boolean {
   return (
     !hasSurfaceBinding(use.effective) &&
+    // A GLSL program reads the skinned vertex, so its geometry is skinned first.
+    !isGlslMaterial(use.effective) &&
     (use.skinProgram === 'unlit' ||
       (use.effective.type === 'MeshStandardMaterial' &&
         isStandardMaterial(use.effective) &&
@@ -593,6 +630,87 @@ function drawnCount(
   return last - first;
 }
 
+/**
+ * The material a slot draws with: a scene override where the material allows
+ * one, and r187's depth program for a MeshDepthMaterial when GLSL compiles.
+ * Undefined until that depth program has loaded.
+ */
+function drawnMaterial(frame: ScenePreparation, original: Material): Material | undefined {
+  const scene = frame.scene;
+  const authored =
+    scene instanceof Scene && original.allowOverride
+      ? (scene.overrideMaterial ?? original)
+      : original;
+  // Only a renderer can compile GLSL; without one the material keeps its migration rejection.
+  // r187 draws a MeshDepthMaterial as ShaderLib's depth program; so does this.
+  return frame.buffers.glsl !== undefined && isDepthMaterial(authored)
+    ? depthStandIn(authored)
+    : authored;
+}
+
+/** The use of a GLSL material, or undefined while its program compiles or its buffers skip it. */
+function glslMaterialUse(
+  frame: ScenePreparation,
+  object: Renderable,
+  material: ShaderMaterial | HookedMaterial,
+  planes: ClippingOptions | undefined,
+  coordinates: Map<Texture, ResolvedMaterialTextureCoordinates>,
+  glsl: ThreeGlslMaterials,
+): MaterialUse | undefined {
+  // As r187: a scene's GLSL override material draws every object that allows it.
+  if (planes !== undefined || !(object instanceof Mesh) || object instanceof BatchedMesh)
+    return unsupported(
+      'A GLSL material draws a Mesh, SkinnedMesh or InstancedMesh without clipping planes',
+      material.uuid,
+    ).unwrap();
+  const instanced = object instanceof InstancedMesh;
+  // A SkinnedMesh is skinned before its program runs, as r187's skinning chunks
+  // would skin it inside the program: those chunks must be there to stand in for.
+  if (
+    object instanceof SkinnedMesh &&
+    isShaderMaterial(material) &&
+    (material.type === 'RawShaderMaterial' ||
+      !/#include\s*<skinning_vertex>/.test(material.vertexShader))
+  )
+    return unsupported(
+      'A ShaderMaterial on a SkinnedMesh skins through #include <skinning_vertex>',
+      material.uuid,
+    ).unwrap();
+  // Instances reach the program as r187 gives them: their own matrices, unbaked.
+  if (instanced && (object.instanceColor !== null || object.morphTexture !== null))
+    return unsupported(
+      'A GLSL material on an InstancedMesh with instanceColor or a morph texture',
+      material.uuid,
+    ).unwrap();
+  const instancedProgram = instanced && isShaderMaterial(material);
+  // Its program compiles off the frame; the object joins once it exists.
+  if (glsl.program(material, instancedProgram) === undefined) return undefined;
+  const blended = material.transparent || material.blending !== NormalBlending;
+  if (blended ? !frame.buffers.transparent : !frame.buffers.opaque) return undefined;
+  return {
+    source: material,
+    effective: material as Material as SupportedMaterial,
+    shading: 0,
+    skinProgram: undefined,
+    coordinates,
+    variant: instancedProgram ? GLSL_INSTANCED : '',
+  };
+}
+
+/**
+ * The source material's position node an override inherits, as r187 moves an
+ * override's vertices with it; null when there is none.
+ */
+function inheritedPositionInput(material: Material, original: Material) {
+  const inherited = surfaceInput(original, 'positionNode');
+  if (material === original) return inherited;
+  if (boundSurfaceRoot(original, 'positionNode'))
+    unsupported('Scene override over a cooked positionNode', original.uuid).unwrap();
+  if (inherited !== null && !('isNodeMaterial' in material))
+    admitSurfaceInput(original, 'positionNode', inherited).unwrap();
+  return inherited;
+}
+
 /** The validated material one slot draws with, or undefined when the requested buffers skip it. */
 function materialUse(
   frame: ScenePreparation,
@@ -602,14 +720,12 @@ function materialUse(
   planes: ClippingOptions | undefined,
   coordinates: Map<Texture, ResolvedMaterialTextureCoordinates>,
 ): MaterialUse | undefined {
-  const scene = frame.scene;
-  const material =
-    scene instanceof Scene && original.allowOverride
-      ? (scene.overrideMaterial ?? original)
-      : original;
-  const inheritedPosition = surfaceInput(original, 'positionNode');
-  if (material !== original && inheritedPosition !== null && !('isNodeMaterial' in material))
-    admitSurfaceInput(original, 'positionNode', inheritedPosition).unwrap();
+  const material = drawnMaterial(frame, original);
+  if (material === undefined) return undefined;
+  const glsl = frame.buffers.glsl;
+  if (glsl !== undefined && isGlslMaterial(material))
+    return glslMaterialUse(frame, object, material, planes, coordinates, glsl);
+  const inheritedPosition = inheritedPositionInput(material, original);
   const observation = observeMaterial(frame, material, original, inheritedPosition !== null);
   const source =
     observation?.material ??
@@ -764,7 +880,7 @@ export function sharedMaterialReads(use: MaterialUse, observation: MaterialObser
     useTextures(use).every(
       ([, texture]) =>
         !isExternalTexture(texture) &&
-        !texture.isRenderTargetTexture &&
+        !isTargetTexture(texture) &&
         hasDataProperties(texture) &&
         texture.updateMatrix === Texture.prototype.updateMatrix,
     );
@@ -860,6 +976,8 @@ export function textureProjection(
   parameter: string,
   texture: Texture,
 ): TextureProjection {
+  // A GLSL sampler reads the image as stored.
+  if (isGlslMaterial(material)) return 0;
   const sphere = isMatcapMaterial(material) && parameter === 'baseColorTexture';
   if (texture.format !== RedFormat) return sphere ? 1 : 0;
   if (scalarColorParameters.includes(parameter)) return sphere ? 3 : 2;

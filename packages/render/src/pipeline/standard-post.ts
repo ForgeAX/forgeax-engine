@@ -723,7 +723,7 @@ export function isStandardNamedPostProcess(identity: string): boolean {
 }
 
 /** Post effects for the generic encoded tail; Standard-owned stages are excluded. */
-function encodedPostEffects(
+export function encodedPostEffects(
   topology: RenderPipelineTopology,
   preTemporalEffects: readonly string[],
 ): readonly string[] {

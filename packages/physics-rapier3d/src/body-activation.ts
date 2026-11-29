@@ -31,12 +31,7 @@ export function changeBodyActivation(
     else body.sleep();
     return ok(undefined);
   } catch (cause) {
-    return err(
-      new ManagedPhysicsError('managed-physics-failed', {
-        reason: String(cause),
-        recovery: 'rebuild-required',
-      }),
-    );
+    return ManagedPhysicsError.nativeFailure(cause);
   }
 }
 
@@ -67,11 +62,6 @@ export function readBodyConstraintCount(
       throw new Error('Native body constraint count exceeded safe integer range');
     return ok(count);
   } catch (cause) {
-    return err(
-      new ManagedPhysicsError('managed-physics-failed', {
-        reason: String(cause),
-        recovery: 'rebuild-required',
-      }),
-    );
+    return ManagedPhysicsError.nativeFailure(cause);
   }
 }

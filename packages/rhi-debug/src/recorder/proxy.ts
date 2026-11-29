@@ -5,8 +5,8 @@ import type {
   RhiError,
   RhiInstance,
 } from '@forgeax/engine-rhi';
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugError } from '../errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { debugFailure, type RhiDebugError } from '../errors';
 import {
   type CreateShaderModuleFn,
   type CreateShaderModuleImmediateFn,
@@ -152,12 +152,10 @@ export function createRecorderProxy(backend: RecordableBackend): RecorderProxy {
     unwrapDeviceForSurface(device) {
       const resolved = surfaceDevice(device);
       if (resolved !== undefined) return ok(resolved);
-      return err(
-        createRhiDebugError('capture-unavailable', {
-          stage: 'capture',
-          cause: 'the recorder backend does not expose a surface device resolver',
-        }),
-      );
+      return debugFailure('capture-unavailable', {
+        stage: 'capture',
+        cause: 'the recorder backend does not expose a surface device resolver',
+      });
     },
   };
   return { backend: wrappedBackend, recorder };

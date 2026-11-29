@@ -66,77 +66,7 @@ import type { VertexAttributeMap, VertexAttributePackDetail } from './media-cont
  * | `'asset-not-imported'` | `load` found the GUID in the catalog but its DDC is absent and no `ImportTransport` is wired (shipped form); `.hint` points back to build-time pre-import rather than a runtime workaround (feat-20260603-asset-import-loader-injection M4; logic wired in M4 w31). |
  * | `'texture-source-not-imported'` | `loadTextureAsset` received an uncooked source locator instead of a Pack v2 artifact; the runtime carries no source decoder. |
  */
-export type AssetErrorCode =
-  | 'asset-reference-invalid'
-  | 'asset-cpu-data-unavailable'
-  | 'asset-owner-closed'
-  | 'asset-write-conflict'
-  | 'asset-budget-exceeded'
-  | 'asset-not-ready'
-  | 'asset-not-found'
-  | 'asset-parse-failed'
-  | 'asset-format-unsupported'
-  | 'asset-fetch-failed'
-  | 'catalog-source-unconfigured'
-  | 'asset-invalid-value'
-  | 'cubemap-handle-missing'
-  | 'invalid-source-format'
-  | 'load-failed'
-  | 'device-unsupported'
-  | 'ibl-precompute-not-dispatched'
-  | 'mesh-vertex-stride-mismatch'
-  // === 1 new code (feat-20260523-shader-template-instance-split M1-T02) ===
-  | 'material-shader-ref-broken'
-  // === 1 new code (feat-20260526-material-asset-multipass-renderstate M1 / w6) ===
-  | 'material-circular-inheritance'
-  // === 2 new codes (feat-20260603-asset-import-loader-injection M1 / w1) ===
-  | 'loader-not-registered'
-  | 'asset-not-imported'
-  // === 1 new code (feat-20260604-hdr-equirect-cube-importer-loader M2 / w4) ===
-  | 'texture-source-not-imported'
-  // === 1 new code (perf-20260706-raw-container-failfast) ===
-  // A mesh/material/scene/skeleton/skin/animation-clip catalog row whose
-  // packageUrl is still a raw source container (.glb/.gltf/.fbx), not an
-  // importer-produced artifact (.bin/.pack.json). Like texture-source-not-imported
-  // this is transport-eligible: the studio form lazily imports via the injected
-  // ImportTransport; the shipped form fails fast. Distinct from the generic
-  // asset-not-imported so it never masks the parent-missing breadcrumb.
-  | 'source-not-imported'
-  // === 3 new codes (feat-20260608-mesh-multi-section-primitive-multi-material-slot M1 / w2) ===
-  | 'mesh-renderer-material-override-invalid'
-  | 'mesh-renderer-material-override-overflow'
-  | 'mesh-asset-submeshes-empty'
-  | 'mesh-asset-material-slot-index-out-of-range'
-  | 'mesh-submesh-index-range-out-of-bounds'
-  // === 1 new code (feat-20260608-tilemap-object-layer-rendering M0 baseline rebuild) ===
-  // Tileset region rectangle out of atlas extent OR tile entry regionIndex out of
-  // regions array bounds (single closed code per plan-strategy §D-6 first-error
-  // ordering). 19 -> 20 baseline-restored.
-  | 'tileset-region-index-out-of-range'
-  // === 1 new code (feat-20260629-multi-uv-set-support M2 / m2-w5) ===
-  // mesh-bin header v2 contract violation: version unknown, uvSetCount out of
-  // [0,8], or stride/floatsPerVertex self-consistency check failed at encode
-  // exit or decode entry (Fail Fast). Carries detail { version, uvSetCount,
-  // stride }. .hint = 're-cook the asset via importer'.
-  | 'mesh-bin-contract-violation'
-  // === 1 new code (feat-20260608-tilemap-object-layer-rendering M1 schema extension) ===
-  // Tile entry optional field (widthCells / heightCells / pivotX / pivotY /
-  // collider) or top-level atlases / region.atlasIndex schema invariant
-  // breached at register time. `.detail.field` carries the closed 7-variant
-  // enum + `.scope?` is 'tile-entry' | 'tileset-asset' (plan-strategy §D-6;
-  // charter P3 closed enum + AI-grep affordance). 20 -> 21 M1 net add.
-  | 'tileset-tile-entry-malformed'
-  // === 1 new code (feat-20260621-asset-registry-robustness-invalidate-inflight-cach M2 / w4) ===
-  | 'asset-invalidated'
-  // === 1 new code (feat-20260707-texture-block-compression M5 / w35, D-9) ===
-  // deriveRenderDataTexture fail-fast: a block-compressed `format` requested
-  // RUNTIME mip generation (`mipmap:true` with no offline `mipLevelCount>1`
-  // chain). Compressed formats are not render targets, so the mipmap blit
-  // pipeline cannot generate their mips (F-7); the chain must be baked offline.
-  // `.hint` carries the self-recovery (bake offline mips, or set the sidecar
-  // `compressionMode:'none'`). A compressed texture whose mips are ALREADY in
-  // `data` (mipLevelCount>1 from a KTX2 level chain) does NOT trip this gate.
-  | 'mipgen-unsupported-compressed-format';
+export type AssetErrorCode = keyof typeof assetErrorHints;
 
 /**
  * Structured asset error -- four-field surface (`.code` / `.expected` /
@@ -178,14 +108,15 @@ export class AssetError extends Error {
   constructor(args: {
     code: AssetErrorCode;
     expected: string;
-    hint: string;
+    hint?: string;
     detail?: Readonly<AssetErrorDetail>;
   }) {
-    super(`[AssetError ${args.code}] expected: ${args.expected}; hint: ${args.hint}`);
+    const hint = args.hint ?? ASSET_ERROR_HINTS[args.code];
+    super(`[AssetError ${args.code}] expected: ${args.expected}; hint: ${hint}`);
     this.name = 'AssetError';
     this.code = args.code;
     this.expected = args.expected;
-    this.hint = args.hint;
+    this.hint = hint;
     if (args.detail !== undefined) {
       this.detail = args.detail;
     }
@@ -202,7 +133,7 @@ export class AssetError extends Error {
  * the closed union are a compile-time error here as well (reinforces
  * charter proposition 4 explicit failure).
  */
-export const ASSET_ERROR_HINTS: Readonly<Record<AssetErrorCode, string>> = {
+const assetErrorHints = {
   'asset-not-ready': 'wait for the requested asset preparation and retry on the next frame',
   'asset-cpu-data-unavailable':
     'load the same Mesh GUID with ordinary assets.load before accessing CPU geometry',
@@ -282,6 +213,7 @@ export const ASSET_ERROR_HINTS: Readonly<Record<AssetErrorCode, string>> = {
   'mipgen-unsupported-compressed-format':
     'compressed-texture mips must be baked offline (the GPU cannot generate mips for a non-render-target block format); re-cook with an offline mip chain, or set the sidecar .meta.json compressionMode:"none" (or mipmap:false) to keep runtime mip generation on an uncompressed texture',
 };
+export const ASSET_ERROR_HINTS: Readonly<Record<AssetErrorCode, string>> = assetErrorHints;
 
 // Font errors cover source bake/load; Text errors cover native runtime layout.
 

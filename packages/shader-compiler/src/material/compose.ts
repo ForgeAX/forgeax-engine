@@ -29,6 +29,7 @@ import {
 import {
   SINGLE_LAYER_MEDIUM_SURFACE_MODULE,
   SINGLE_LAYER_WATER_SURFACE_MODULE,
+  type SurfaceContract,
   validateSurfaceDependency,
   validateSurfaceSource,
 } from './surface-contract.js';
@@ -141,6 +142,24 @@ export interface PreparedStandardSource {
 const IMPORT_RE = /^\s*#import\s+([A-Za-z0-9_:-]+)/gm;
 
 const DEFINE_IMPORT_PATH_RE = /^\s*#define_import_path[^\n]*\n?/m;
+/** One WGSL global directive at the start of a source: `enable`, `requires` or `diagnostic`. */
+const LEADING_DIRECTIVE_RE = /^\s*(?:enable|requires|diagnostic)\b[^;]*;[^\S\n]*\n?/;
+
+/**
+ * A spliced source's global directives and the rest of it. WGSL admits
+ * directives only before every declaration, so a module inlined into another
+ * hands its directives to the top of the composed source.
+ */
+function splitLeadingDirectives(source: string): { directives: string; rest: string } {
+  let directives = '';
+  let rest = source;
+  for (let match = LEADING_DIRECTIVE_RE.exec(rest); match !== null; ) {
+    directives += `${match[0].trim()}\n`;
+    rest = rest.slice(match[0].length);
+    match = LEADING_DIRECTIVE_RE.exec(rest);
+  }
+  return { directives, rest };
+}
 
 interface ImportDirective {
   readonly line: string;
@@ -794,7 +813,9 @@ function inlineSurfaceImplementationUncached(
       ...(useParameterModuleImport ? [] : ['forgeax_material::parameters']),
     ]),
   );
-  const selectedBody = selectedImports.source.replace(DEFINE_IMPORT_PATH_RE, '');
+  const { directives: selectedDirectives, rest: selectedBody } = splitLeadingDirectives(
+    selectedImports.source.replace(DEFINE_IMPORT_PATH_RE, ''),
+  );
   const inlineHelperIds = new Set(inlineHelpers.map((helper) => helper.moduleId));
   const helperRenames = new Map<string, ReadonlyMap<string, string>>();
   for (const helper of inlineHelpers) {
@@ -891,7 +912,7 @@ function inlineSurfaceImplementationUncached(
   const parameters = useParameterModuleImport
     ? parameterModuleImport(generatedParameters, entry)
     : generatedParameters.replace(DEFINE_IMPORT_PATH_RE, '');
-  return `${parameters}\n${entry}`;
+  return `${selectedDirectives}${parameters}\n${entry}`;
 }
 
 function rewriteInlineImports(
@@ -970,7 +991,7 @@ function parameterModuleImport(generatedParameters: string, entry: string): stri
   return `#import forgeax_material::parameters::{${[...symbols].sort().join(', ')}}`;
 }
 
-function hasAuthoredMaterialInterface(source: string): boolean {
+export function hasAuthoredMaterialInterface(source: string): boolean {
   return (
     /\bstruct\s+Material\s*\{/.test(source) &&
     /@group\(1\)\s*@binding\(0\)\s*var<uniform>\s+material\s*:\s*Material\s*;/.test(source)
@@ -1052,6 +1073,13 @@ function inlineDependencyInSurface(
 }
 
 /** Resolve and validate the sole Standard Surface slot at build time. */
+/** The template calls each optional Surface hook only where the Surface declares it. */
+function surfaceHookDefines(contract: SurfaceContract): string {
+  const vertex = contract.vertex ? '#define SURFACE_VERTEX_AVAILABLE\n' : '';
+  const finish = contract.finish ? '#define SURFACE_FINISH_AVAILABLE\n' : '';
+  return `${vertex}${finish}`;
+}
+
 export function composeSurfaceSource(
   request: SurfaceCompositionRequest,
 ): Result<SurfaceComposition, MaterialError> {
@@ -1173,6 +1201,7 @@ export function composeSurfaceSource(
     ...(request.surfaceModel === undefined ? {} : { model: request.surfaceModel }),
   });
   if (!validated.ok) return err(validated.error);
+  templateSource = `${surfaceHookDefines(validated.value)}${templateSource}`;
 
   const surfaceAbiModule =
     request.surfaceModel === 'single-layer-water'

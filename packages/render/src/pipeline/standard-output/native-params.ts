@@ -23,6 +23,7 @@ export interface GradeParameters {
   /** Apply dither at the first UNORM write, before encoded AA. */
   readonly ditherAtEncoding?: boolean | undefined;
   readonly linearGrade?: boolean | undefined;
+  readonly premultiplied?: boolean | undefined;
 }
 
 function writeLensParameters(floats: Float32Array, lens: LensEffectsSnapshot | undefined): void {
@@ -65,7 +66,7 @@ export function createStandardOutputV2ParameterWriter(policy: GradeParameters) {
     floats[19] = lutStrength;
     floats[20] = policy.bloomIntensity === 'camera' ? camera.bloomIntensity : policy.bloomIntensity;
     floats[22] = 0;
-    floats[23] = 0;
+    floats[23] = policy.premultiplied === true ? 1 : 0;
     writeLensParameters(floats, camera.lensEffects);
     floats[34] = policy.sharpen;
     floats[35] = camera.temporal?.sampleTimeSeconds ?? 0;

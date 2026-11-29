@@ -300,14 +300,13 @@ const measuredSmokeGateSeconds = new Map([
   ['hello-sprite-lit/smoke', 6],
   ['hello-sprite/smoke', 5],
   ['hello-tilemap/smoke', 6],
-  ['hello-transform-gizmo/browser', 101],
-  ['hello-transform-gizmo/smoke', 5],
   ['hello-triangle/smoke', 3],
   ['hello-volumetric-fog/smoke', 18],
 ]);
 const defaultSmokeGateSeconds = 11;
 // Reserve the fixed steps so the longest job improves in each complete replay
-// (45609245746, 45814612938 and 45859608750). Actual job times stay in Actions.
+// (45609245746, 45814612938 and 45859608750). Retain this flexible work
+// assignment when moving the complete Bloom and M7 owners to lane 1.
 const smokeFixedSeconds = [580, 677, 815, 501];
 const bevySmokeSeconds = new Map([
   ['clearcoat', 26],
@@ -1107,11 +1106,6 @@ export async function runEntry({
     env: {
       ...process.env,
       SMOKE_MIN_FRAMES: String(frames),
-      // This owner already qualifies its lightweight correctness viewport;
-      // do not enable that policy for unrelated fleet owners.
-      ...(process.env.CI === 'true' && entry.gateId === 'hello-transform-gizmo/browser'
-        ? { FORGEAX_BROWSER_CI_LIGHTWEIGHT: '1' }
-        : {}),
     },
     timeoutMs,
     label: entry.package,

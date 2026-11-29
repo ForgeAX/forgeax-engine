@@ -125,7 +125,11 @@ class NavigationGraph {
           });
       }
       const distance = pointDistance(positions, edge.from, edge.to, metric);
-      const cost = edge.cost ?? pointDistance(positions, edge.from, edge.to, 'euclidean');
+      const cost =
+        edge.cost ??
+        (metric === 'euclidean'
+          ? distance
+          : pointDistance(positions, edge.from, edge.to, 'euclidean'));
       if (!Number.isFinite(cost) || cost < 0 || cost > Number.MAX_VALUE / NAVIGATION_MAX_NODES)
         return err(
           invalidInput(`edges[${i}].cost`, cost, 'Finite non-negative bounded traversal cost'),
@@ -135,16 +139,18 @@ class NavigationGraph {
       offsets[edge.from + 1] = (offsets[edge.from + 1] ?? 0) + 1;
     }
     for (let i = 1; i <= count; i++) offsets[i] = (offsets[i] ?? 0) + (offsets[i - 1] ?? 0);
-    const cursor = offsets.slice();
     const targets = new Uint32Array(source.edges.length);
     const costs = new Float64Array(source.edges.length);
     for (let i = 0; i < source.edges.length; i++) {
       const edge = source.edges[i] as NavigationEdge;
-      const at = cursor[edge.from] ?? 0;
-      cursor[edge.from] = at + 1;
+      const at = offsets[edge.from] as number;
+      offsets[edge.from] = at + 1;
       targets[at] = edge.to;
       costs[at] = edgeCosts[i] as number;
     }
+    // After filling each row its cursor is the start of the next row.
+    offsets.copyWithin(1, 0, count);
+    offsets[0] = 0;
     return ok(new NavigationGraph(positions, blocked, offsets, targets, costs, scale, metric));
   }
 

@@ -1238,6 +1238,7 @@ beforeAll(async () => {
     'forgeax_pbr::clearcoat': readSrc('material/physical/clearcoat.wgsl'),
     'forgeax_pbr::anisotropy': readSrc('material/physical/anisotropy.wgsl'),
     'forgeax_pbr::sheen': readSrc('material/physical/sheen.wgsl'),
+    'forgeax_material::thin_translucent': readSrc('thin-translucent.wgsl'),
     'forgeax_pbr::iridescence': readSrc('material/physical/iridescence.wgsl'),
     'forgeax_material::surface_v1': readSrc('surface_v1.wgsl'),
     'forgeax_material::water_waves': readSrc('water-waves.wgsl'),

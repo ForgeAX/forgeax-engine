@@ -15,13 +15,7 @@ const BUFFER_USAGE_MAP_READ = 0x0001;
 const BUFFER_USAGE_MAP_WRITE = 0x0002;
 
 function rangeError(args: { expected: string; hint: string }): Result<never, RhiError> {
-  return err(
-    new RhiError({
-      code: 'webgpu-runtime-error',
-      expected: args.expected,
-      hint: args.hint,
-    }),
-  );
+  return err(RhiError.runtimeFailure(args.expected, args.hint));
 }
 
 /** The WebGPU handle owns its physical buffer, validation facts and lifecycle. */
@@ -56,11 +50,10 @@ export class WebGpuBuffer
     if (!isObject(handle) || !(#raw in handle)) return ok(undefined);
     if (handle.#destroyed)
       return err(
-        new RhiError({
-          code: 'destroy-after-destroy',
-          expected: 'GPU buffer handle has not been destroyed yet',
-          hint: 'object already destroyed; track lifecycle in caller or check isDestroyed before re-destroy',
-        }),
+        RhiError.alreadyDestroyed(
+          'GPU buffer handle has not been destroyed yet',
+          'object already destroyed; track lifecycle in caller or check isDestroyed before re-destroy',
+        ),
       );
     try {
       if (typeof handle.#raw.destroy === 'function') handle.#raw.destroy();

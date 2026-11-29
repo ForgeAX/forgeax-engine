@@ -55,18 +55,6 @@ export interface RhiCapsRecorded extends ReturnType<typeof recordReplayCapabilit
 // RhiCallEvent — closed union (compound RHI operations use existing events)
 // ============================================================================
 
-/**
- * Marker event inserted at frame boundaries. Appears after all RHI calls
- * within frame N, before calls in frame N+1.
- *
- * Bootstrap-period calls (before the first frameMark) are assigned to frameIdx=0,
- * appearing before the `frameMark { frameIdx: 0 }` event (per AC-08 / Q&A q14).
- */
-interface RhiCallEventFrameMark {
-  readonly kind: 'frameMark';
-  readonly frameIdx: number;
-}
-
 // -- RhiDevice create* calls (each creates a resource, producing a HandleId) --
 
 export interface RhiCallEventCreateBuffer {
@@ -96,29 +84,6 @@ interface RhiCallEventCreateTexture {
   };
 }
 
-/** A successful GPUBuffer.destroy call observed while recording. */
-interface RhiCallEventDestroyBuffer {
-  readonly kind: 'destroyBuffer';
-  readonly handleId: HandleId;
-}
-
-/** A successful GPUTexture.destroy call observed while recording. */
-interface RhiCallEventDestroyTexture {
-  readonly kind: 'destroyTexture';
-  readonly handleId: HandleId;
-}
-
-interface RhiCallEventCreateQuerySet {
-  readonly kind: 'createQuerySet';
-  readonly handleId: HandleId;
-  readonly desc: Pick<GPUQuerySetDescriptor, 'label' | 'type' | 'count'>;
-}
-
-interface RhiCallEventDestroyQuerySet {
-  readonly kind: 'destroyQuerySet';
-  readonly handleId: HandleId;
-}
-
 /** Geometry data of one BLAS build, with buffers named by tape handle. */
 interface RecordedBlasGeometry {
   readonly vertexBufferHandleId: HandleId;
@@ -145,73 +110,6 @@ export interface RecordedTlasInstance {
 export interface RecordedTlasBuild {
   readonly tlasHandleId: HandleId;
   readonly instances: readonly RecordedTlasInstance[];
-}
-
-interface RhiCallEventCreateBlas {
-  readonly kind: 'createBlas';
-  readonly handleId: HandleId;
-  readonly desc: BlasDescriptor;
-  /**
-   * Bootstrap records only: the last build observed before capture. Replay
-   * rebuilds it from the geometry buffers' capture-start contents.
-   */
-  readonly build?: Pick<RecordedBlasBuild, 'geometries'> | undefined;
-}
-
-interface RhiCallEventCreateTlas {
-  readonly kind: 'createTlas';
-  readonly handleId: HandleId;
-  readonly desc: TlasDescriptor;
-  /** Bootstrap records only: the last instance list built before capture. */
-  readonly build?: Pick<RecordedTlasBuild, 'instances'> | undefined;
-}
-
-interface RhiCallEventDestroyBlas {
-  readonly kind: 'destroyBlas';
-  readonly handleId: HandleId;
-}
-
-interface RhiCallEventDestroyTlas {
-  readonly kind: 'destroyTlas';
-  readonly handleId: HandleId;
-}
-
-interface RhiCallEventCreateTextureView {
-  readonly kind: 'createTextureView';
-  readonly sourceHandleId: HandleId;
-  readonly resultHandleId: HandleId;
-  readonly desc: {
-    readonly format?: GPUTextureFormat | undefined;
-    readonly dimension?: GPUTextureViewDimension | undefined;
-    readonly usage?: number | undefined;
-    readonly aspect?: GPUTextureAspect | undefined;
-    readonly baseMipLevel?: number | undefined;
-    readonly mipLevelCount?: number | undefined;
-    readonly baseArrayLayer?: number | undefined;
-    readonly arrayLayerCount?: number | undefined;
-  };
-}
-
-interface RhiCallEventCreateSampler {
-  readonly kind: 'createSampler';
-  readonly handleId: HandleId;
-  readonly desc?: Partial<GPUSamplerDescriptor> | undefined;
-}
-
-interface RhiCallEventGetBindGroupLayout {
-  readonly kind: 'getBindGroupLayout';
-  readonly handleId: HandleId;
-  readonly pipelineHandleId: HandleId;
-  readonly index: number;
-}
-
-interface RhiCallEventCreateBindGroupLayout {
-  readonly kind: 'createBindGroupLayout';
-  readonly handleId: HandleId;
-  readonly desc: {
-    readonly label?: string | undefined;
-    readonly entries: Iterable<GPUBindGroupLayoutEntry>;
-  };
 }
 
 /**
@@ -249,64 +147,6 @@ interface RhiCallEventCreateBindGroup {
   readonly resourceHandleIds: readonly HandleId[];
 }
 
-interface RhiCallEventCreatePipelineLayout {
-  readonly kind: 'createPipelineLayout';
-  readonly handleId: HandleId;
-  readonly bglHandleIds: readonly HandleId[];
-}
-
-interface RhiCallEventCreateRenderPipeline {
-  readonly kind: 'createRenderPipeline';
-  readonly handleId: HandleId;
-  readonly desc: {
-    readonly label?: string;
-    /** Serialized stage omits opaque shader module; the handle id is authoritative. */
-    readonly vertex?: {
-      readonly entryPoint?: string | undefined;
-      readonly buffers: Iterable<GPUVertexBufferLayout | null | undefined>;
-      readonly constants?: Record<string, number> | undefined;
-    };
-    readonly primitive?: GPUPrimitiveState | undefined;
-    readonly depthStencil?: GPUDepthStencilState | undefined;
-    readonly multisample?: GPUMultisampleState | undefined;
-    /** Serialized stage omits opaque shader module; the handle id is authoritative. */
-    readonly fragment?: {
-      readonly entryPoint?: string | undefined;
-      readonly targets: Iterable<GPUColorTargetState | null | undefined>;
-      readonly constants?: Record<string, number> | undefined;
-    };
-  };
-  readonly layoutHandleId: HandleId;
-  /** HandleId of the re-created vertex shader module for cross-device binding. */
-  readonly vertexShaderModuleHandleId?: HandleId | undefined;
-  /** HandleId of the re-created fragment shader module for cross-device binding. */
-  readonly fragmentShaderModuleHandleId?: HandleId | undefined;
-}
-
-interface RhiCallEventCreateComputePipeline {
-  readonly kind: 'createComputePipeline';
-  readonly handleId: HandleId;
-  readonly desc: {
-    readonly label?: string;
-    readonly compute: GPUProgrammableStage;
-  };
-  readonly layoutHandleId: HandleId;
-  /** HandleId of the re-created compute shader module for cross-device binding. */
-  readonly computeShaderModuleHandleId?: HandleId | undefined;
-}
-
-interface RhiCallEventCreateShaderModule {
-  readonly kind: 'createShaderModule';
-  readonly handleId: HandleId;
-  readonly wgslCode: string;
-}
-
-interface RhiCallEventCreateCommandEncoder {
-  readonly kind: 'createCommandEncoder';
-  readonly cmdHandleId: HandleId;
-  readonly desc?: Partial<GPUCommandEncoderDescriptor> | undefined;
-}
-
 // -- RhiQueue operations --
 
 export interface RhiCallEventWriteBuffer {
@@ -332,28 +172,6 @@ export interface RhiCallEventWriteTexture {
     readonly rowsPerImage?: number | undefined;
   };
   readonly size: GPUExtent3DStrict;
-}
-
-interface RhiCallEventCopyExternalImageToTexture {
-  readonly kind: 'copyExternalImageToTexture';
-  readonly source: {
-    readonly origin?: GPUOrigin2DStrict | undefined;
-    readonly flipY?: boolean | undefined;
-  };
-  readonly destination: {
-    readonly textureHandleId: HandleId;
-    readonly mipLevel?: number | undefined;
-    readonly origin?: GPUOrigin3D | undefined;
-    readonly aspect?: GPUTextureAspect | undefined;
-    readonly colorSpace?: PredefinedColorSpace | undefined;
-    readonly premultipliedAlpha?: boolean | undefined;
-  };
-  readonly copySize: GPUExtent3DStrict;
-}
-
-interface RhiCallEventSubmit {
-  readonly kind: 'submit';
-  readonly cmdHandleIds: readonly HandleId[];
 }
 
 // -- RhiCommandEncoder operations --
@@ -385,18 +203,6 @@ export interface RhiCallEventBeginRenderPass {
   readonly timestampQuerySetHandleId?: HandleId | undefined;
 }
 
-interface RhiCallEventBeginComputePass {
-  readonly kind: 'beginComputePass';
-  readonly timestampQuerySetHandleId?: HandleId | undefined;
-  readonly cmdHandleId: HandleId;
-  readonly passHandleId: HandleId;
-  readonly desc?:
-    | (Omit<Partial<GPUComputePassDescriptor>, 'timestampWrites'> & {
-        readonly timestampWrites?: Omit<GPUComputePassTimestampWrites, 'querySet'> | undefined;
-      })
-    | undefined;
-}
-
 export interface RhiCallEventCopyBufferToBuffer {
   readonly kind: 'copyBufferToBuffer';
   readonly cmdHandleId: HandleId;
@@ -407,40 +213,6 @@ export interface RhiCallEventCopyBufferToBuffer {
   readonly size: number;
 }
 
-interface RhiCallEventCopyBufferToTexture {
-  readonly kind: 'copyBufferToTexture';
-  readonly cmdHandleId: HandleId;
-  readonly source: Omit<GPUTexelCopyBufferInfo, 'buffer'> & { readonly bufferHandleId: HandleId };
-  readonly destination: Omit<GPUTexelCopyTextureInfo, 'texture'> & {
-    readonly textureHandleId: HandleId;
-  };
-  readonly copySize: GPUExtent3DStrict;
-}
-
-interface RhiCallEventCopyTextureToBuffer {
-  readonly kind: 'copyTextureToBuffer';
-  readonly cmdHandleId: HandleId;
-  readonly source: Omit<GPUTexelCopyTextureInfo, 'texture'> & {
-    readonly textureHandleId: HandleId;
-  };
-  readonly destination: Omit<GPUTexelCopyBufferInfo, 'buffer'> & {
-    readonly bufferHandleId: HandleId;
-  };
-  readonly copySize: GPUExtent3DStrict;
-}
-
-interface RhiCallEventCopyTextureToTexture {
-  readonly kind: 'copyTextureToTexture';
-  readonly cmdHandleId: HandleId;
-  readonly source: Omit<GPUTexelCopyTextureInfo, 'texture'> & {
-    readonly textureHandleId: HandleId;
-  };
-  readonly destination: Omit<GPUTexelCopyTextureInfo, 'texture'> & {
-    readonly textureHandleId: HandleId;
-  };
-  readonly copySize: GPUExtent3DStrict;
-}
-
 export interface RhiCallEventClearBuffer {
   readonly kind: 'clearBuffer';
   readonly cmdHandleId: HandleId;
@@ -449,32 +221,10 @@ export interface RhiCallEventClearBuffer {
   readonly size?: number | undefined;
 }
 
-interface RhiCallEventResolveQuerySet {
-  readonly kind: 'resolveQuerySet';
-  readonly cmdHandleId: HandleId;
-  readonly querySetHandleId: HandleId;
-  readonly firstQuery: number;
-  readonly queryCount: number;
-  readonly destinationHandleId: HandleId;
-  readonly destinationOffset: number;
-}
-
-interface RhiCallEventBuildAccelerationStructures {
-  readonly kind: 'buildAccelerationStructures';
-  readonly cmdHandleId: HandleId;
-  readonly blas: readonly RecordedBlasBuild[];
-  readonly tlas: readonly RecordedTlasBuild[];
-}
-
 export interface RhiCallEventPushDebugGroup {
   readonly kind: 'pushDebugGroup';
   readonly cmdHandleId: HandleId;
   readonly groupLabel: string;
-}
-
-interface RhiCallEventPopDebugGroup {
-  readonly kind: 'popDebugGroup';
-  readonly cmdHandleId: HandleId;
 }
 
 export interface RhiCallEventInsertDebugMarker {
@@ -483,35 +233,12 @@ export interface RhiCallEventInsertDebugMarker {
   readonly markerLabel: string;
 }
 
-interface RhiCallEventFinish {
-  readonly kind: 'finish';
-  readonly cmdHandleId: HandleId;
-}
-
 // -- RhiRenderPassEncoder operations --
 
 export interface RhiCallEventSetPipeline {
   readonly kind: 'setPipeline';
   readonly passHandleId: HandleId;
   readonly pipelineHandleId: HandleId;
-}
-
-interface RhiCallEventSetVertexBuffer {
-  readonly kind: 'setVertexBuffer';
-  readonly passHandleId: HandleId;
-  readonly slot: number;
-  readonly bufferHandleId: HandleId;
-  readonly offset?: number | undefined;
-  readonly size?: number | undefined;
-}
-
-interface RhiCallEventSetIndexBuffer {
-  readonly kind: 'setIndexBuffer';
-  readonly passHandleId: HandleId;
-  readonly bufferHandleId: HandleId;
-  readonly format: 'uint16' | 'uint32';
-  readonly offset?: number | undefined;
-  readonly size?: number | undefined;
 }
 
 export interface RhiCallEventSetBindGroup {
@@ -561,34 +288,6 @@ export interface RhiCallEventSetScissorRect {
   readonly h: number;
 }
 
-interface RhiCallEventSetStencilReference {
-  readonly kind: 'setStencilReference';
-  readonly passHandleId: HandleId;
-  readonly reference: number;
-}
-
-/** Native executeBundles state boundary; bundle commands are expanded in-place. */
-interface RhiCallEventResetRenderState {
-  readonly kind: 'resetRenderState';
-  readonly passHandleId: HandleId;
-}
-
-interface RhiCallEventEndRenderPass {
-  readonly kind: 'endRenderPass';
-  readonly passHandleId: HandleId;
-}
-
-interface RhiCallEventBeginOcclusionQuery {
-  readonly kind: 'beginOcclusionQuery';
-  readonly passHandleId: HandleId;
-  readonly queryIndex: number;
-}
-
-interface RhiCallEventEndOcclusionQuery {
-  readonly kind: 'endOcclusionQuery';
-  readonly passHandleId: HandleId;
-}
-
 export interface RhiCallEventSetBlendConstant {
   readonly kind: 'setBlendConstant';
   readonly passHandleId: HandleId;
@@ -615,11 +314,6 @@ export interface RhiCallEventPassPushDebugGroup {
   readonly groupLabel: string;
 }
 
-interface RhiCallEventPassPopDebugGroup {
-  readonly kind: 'passPopDebugGroup';
-  readonly passHandleId: HandleId;
-}
-
 export interface RhiCallEventPassInsertDebugMarker {
   readonly kind: 'passInsertDebugMarker';
   readonly passHandleId: HandleId;
@@ -628,30 +322,12 @@ export interface RhiCallEventPassInsertDebugMarker {
 
 // -- RhiComputePassEncoder operations --
 
-interface RhiCallEventSetComputePipeline {
-  readonly kind: 'setComputePipeline';
-  readonly passHandleId: HandleId;
-  readonly pipelineHandleId: HandleId;
-}
-
 interface RhiCallEventDispatchWorkgroups {
   readonly kind: 'dispatchWorkgroups';
   readonly passHandleId: HandleId;
   readonly x: number;
   readonly y: number;
   readonly z: number;
-}
-
-interface RhiCallEventDispatchWorkgroupsIndirect {
-  readonly kind: 'dispatchWorkgroupsIndirect';
-  readonly passHandleId: HandleId;
-  readonly indirectBufferHandleId: HandleId;
-  readonly indirectOffset: number;
-}
-
-interface RhiCallEventEndComputePass {
-  readonly kind: 'endComputePass';
-  readonly passHandleId: HandleId;
 }
 
 /**
@@ -684,67 +360,312 @@ export interface RhiCallEventInitialData {
  * The frameMark kind is the only non-method event — it marks frame boundaries.
  */
 export type RhiCallEvent =
-  | RhiCallEventFrameMark
+  | /**
+   * Marker event inserted at frame boundaries. Appears after all RHI calls
+   * within frame N, before calls in frame N+1.
+   *
+   * Bootstrap-period calls (before the first frameMark) are assigned to frameIdx=0,
+   * appearing before the `frameMark { frameIdx: 0 }` event (per AC-08 / Q&A q14).
+   */
+  {
+      readonly kind: 'frameMark';
+      readonly frameIdx: number;
+    }
   | RhiCallEventCreateBuffer
-  | RhiCallEventCreateTexture
-  | RhiCallEventDestroyBuffer
-  | RhiCallEventDestroyTexture
-  | RhiCallEventCreateQuerySet
-  | RhiCallEventDestroyQuerySet
-  | RhiCallEventCreateBlas
-  | RhiCallEventCreateTlas
-  | RhiCallEventDestroyBlas
-  | RhiCallEventDestroyTlas
-  | RhiCallEventCreateTextureView
-  | RhiCallEventCreateSampler
-  | RhiCallEventCreateBindGroupLayout
-  | RhiCallEventGetBindGroupLayout
+  | RhiCallEventCreateTexture /** A successful GPUBuffer.destroy call observed while recording. */
+  | {
+      readonly kind: 'destroyBuffer';
+      readonly handleId: HandleId;
+    } /** A successful GPUTexture.destroy call observed while recording. */
+  | {
+      readonly kind: 'destroyTexture';
+      readonly handleId: HandleId;
+    }
+  | {
+      readonly kind: 'createQuerySet';
+      readonly handleId: HandleId;
+      readonly desc: Pick<GPUQuerySetDescriptor, 'label' | 'type' | 'count'>;
+    }
+  | {
+      readonly kind: 'destroyQuerySet';
+      readonly handleId: HandleId;
+    }
+  | {
+      readonly kind: 'createBlas';
+      readonly handleId: HandleId;
+      readonly desc: BlasDescriptor;
+      /**
+       * Bootstrap records only: the last build observed before capture. Replay
+       * rebuilds it from the geometry buffers' capture-start contents.
+       */
+      readonly build?: Pick<RecordedBlasBuild, 'geometries'> | undefined;
+    }
+  | {
+      readonly kind: 'createTlas';
+      readonly handleId: HandleId;
+      readonly desc: TlasDescriptor;
+      /** Bootstrap records only: the last instance list built before capture. */
+      readonly build?: Pick<RecordedTlasBuild, 'instances'> | undefined;
+    }
+  | {
+      readonly kind: 'destroyBlas';
+      readonly handleId: HandleId;
+    }
+  | {
+      readonly kind: 'destroyTlas';
+      readonly handleId: HandleId;
+    }
+  | {
+      readonly kind: 'createTextureView';
+      readonly sourceHandleId: HandleId;
+      readonly resultHandleId: HandleId;
+      readonly desc: {
+        readonly format?: GPUTextureFormat | undefined;
+        readonly dimension?: GPUTextureViewDimension | undefined;
+        readonly usage?: number | undefined;
+        readonly aspect?: GPUTextureAspect | undefined;
+        readonly baseMipLevel?: number | undefined;
+        readonly mipLevelCount?: number | undefined;
+        readonly baseArrayLayer?: number | undefined;
+        readonly arrayLayerCount?: number | undefined;
+      };
+    }
+  | {
+      readonly kind: 'createSampler';
+      readonly handleId: HandleId;
+      readonly desc?: Partial<GPUSamplerDescriptor> | undefined;
+    }
+  | {
+      readonly kind: 'createBindGroupLayout';
+      readonly handleId: HandleId;
+      readonly desc: {
+        readonly label?: string | undefined;
+        readonly entries: Iterable<GPUBindGroupLayoutEntry>;
+      };
+    }
+  | {
+      readonly kind: 'getBindGroupLayout';
+      readonly handleId: HandleId;
+      readonly pipelineHandleId: HandleId;
+      readonly index: number;
+    }
   | RhiCallEventCreateBindGroup
-  | RhiCallEventCreatePipelineLayout
-  | RhiCallEventCreateRenderPipeline
-  | RhiCallEventCreateComputePipeline
-  | RhiCallEventCreateShaderModule
-  | RhiCallEventCreateCommandEncoder
+  | {
+      readonly kind: 'createPipelineLayout';
+      readonly handleId: HandleId;
+      readonly bglHandleIds: readonly HandleId[];
+    }
+  | {
+      readonly kind: 'createRenderPipeline';
+      readonly handleId: HandleId;
+      readonly desc: {
+        readonly label?: string;
+        /** Serialized stage omits opaque shader module; the handle id is authoritative. */
+        readonly vertex?: {
+          readonly entryPoint?: string | undefined;
+          readonly buffers: Iterable<GPUVertexBufferLayout | null | undefined>;
+          readonly constants?: Record<string, number> | undefined;
+        };
+        readonly primitive?: GPUPrimitiveState | undefined;
+        readonly depthStencil?: GPUDepthStencilState | undefined;
+        readonly multisample?: GPUMultisampleState | undefined;
+        /** Serialized stage omits opaque shader module; the handle id is authoritative. */
+        readonly fragment?: {
+          readonly entryPoint?: string | undefined;
+          readonly targets: Iterable<GPUColorTargetState | null | undefined>;
+          readonly constants?: Record<string, number> | undefined;
+        };
+      };
+      readonly layoutHandleId: HandleId;
+      /** HandleId of the re-created vertex shader module for cross-device binding. */
+      readonly vertexShaderModuleHandleId?: HandleId | undefined;
+      /** HandleId of the re-created fragment shader module for cross-device binding. */
+      readonly fragmentShaderModuleHandleId?: HandleId | undefined;
+    }
+  | {
+      readonly kind: 'createComputePipeline';
+      readonly handleId: HandleId;
+      readonly desc: {
+        readonly label?: string;
+        readonly compute: GPUProgrammableStage;
+      };
+      readonly layoutHandleId: HandleId;
+      /** HandleId of the re-created compute shader module for cross-device binding. */
+      readonly computeShaderModuleHandleId?: HandleId | undefined;
+    }
+  | {
+      readonly kind: 'createShaderModule';
+      readonly handleId: HandleId;
+      readonly wgslCode: string;
+    }
+  | {
+      readonly kind: 'createCommandEncoder';
+      readonly cmdHandleId: HandleId;
+      readonly desc?: Partial<GPUCommandEncoderDescriptor> | undefined;
+    }
   | RhiCallEventWriteBuffer
   | RhiCallEventWriteTexture
-  | RhiCallEventCopyExternalImageToTexture
-  | RhiCallEventSubmit
+  | {
+      readonly kind: 'copyExternalImageToTexture';
+      readonly source: {
+        readonly origin?: GPUOrigin2DStrict | undefined;
+        readonly flipY?: boolean | undefined;
+      };
+      readonly destination: {
+        readonly textureHandleId: HandleId;
+        readonly mipLevel?: number | undefined;
+        readonly origin?: GPUOrigin3D | undefined;
+        readonly aspect?: GPUTextureAspect | undefined;
+        readonly colorSpace?: PredefinedColorSpace | undefined;
+        readonly premultipliedAlpha?: boolean | undefined;
+      };
+      readonly copySize: GPUExtent3DStrict;
+    }
+  | {
+      readonly kind: 'submit';
+      readonly cmdHandleIds: readonly HandleId[];
+    }
   | RhiCallEventBeginRenderPass
-  | RhiCallEventBeginComputePass
+  | {
+      readonly kind: 'beginComputePass';
+      readonly timestampQuerySetHandleId?: HandleId | undefined;
+      readonly cmdHandleId: HandleId;
+      readonly passHandleId: HandleId;
+      readonly desc?:
+        | (Omit<Partial<GPUComputePassDescriptor>, 'timestampWrites'> & {
+            readonly timestampWrites?: Omit<GPUComputePassTimestampWrites, 'querySet'> | undefined;
+          })
+        | undefined;
+    }
   | RhiCallEventCopyBufferToBuffer
-  | RhiCallEventCopyBufferToTexture
-  | RhiCallEventCopyTextureToBuffer
-  | RhiCallEventCopyTextureToTexture
+  | {
+      readonly kind: 'copyBufferToTexture';
+      readonly cmdHandleId: HandleId;
+      readonly source: Omit<GPUTexelCopyBufferInfo, 'buffer'> & {
+        readonly bufferHandleId: HandleId;
+      };
+      readonly destination: Omit<GPUTexelCopyTextureInfo, 'texture'> & {
+        readonly textureHandleId: HandleId;
+      };
+      readonly copySize: GPUExtent3DStrict;
+    }
+  | {
+      readonly kind: 'copyTextureToBuffer';
+      readonly cmdHandleId: HandleId;
+      readonly source: Omit<GPUTexelCopyTextureInfo, 'texture'> & {
+        readonly textureHandleId: HandleId;
+      };
+      readonly destination: Omit<GPUTexelCopyBufferInfo, 'buffer'> & {
+        readonly bufferHandleId: HandleId;
+      };
+      readonly copySize: GPUExtent3DStrict;
+    }
+  | {
+      readonly kind: 'copyTextureToTexture';
+      readonly cmdHandleId: HandleId;
+      readonly source: Omit<GPUTexelCopyTextureInfo, 'texture'> & {
+        readonly textureHandleId: HandleId;
+      };
+      readonly destination: Omit<GPUTexelCopyTextureInfo, 'texture'> & {
+        readonly textureHandleId: HandleId;
+      };
+      readonly copySize: GPUExtent3DStrict;
+    }
   | RhiCallEventClearBuffer
-  | RhiCallEventResolveQuerySet
-  | RhiCallEventBuildAccelerationStructures
+  | {
+      readonly kind: 'resolveQuerySet';
+      readonly cmdHandleId: HandleId;
+      readonly querySetHandleId: HandleId;
+      readonly firstQuery: number;
+      readonly queryCount: number;
+      readonly destinationHandleId: HandleId;
+      readonly destinationOffset: number;
+    }
+  | {
+      readonly kind: 'buildAccelerationStructures';
+      readonly cmdHandleId: HandleId;
+      readonly blas: readonly RecordedBlasBuild[];
+      readonly tlas: readonly RecordedTlasBuild[];
+    }
   | RhiCallEventPushDebugGroup
-  | RhiCallEventPopDebugGroup
+  | {
+      readonly kind: 'popDebugGroup';
+      readonly cmdHandleId: HandleId;
+    }
   | RhiCallEventInsertDebugMarker
-  | RhiCallEventFinish
+  | {
+      readonly kind: 'finish';
+      readonly cmdHandleId: HandleId;
+    }
   | RhiCallEventSetPipeline
-  | RhiCallEventSetVertexBuffer
-  | RhiCallEventSetIndexBuffer
+  | {
+      readonly kind: 'setVertexBuffer';
+      readonly passHandleId: HandleId;
+      readonly slot: number;
+      readonly bufferHandleId: HandleId;
+      readonly offset?: number | undefined;
+      readonly size?: number | undefined;
+    }
+  | {
+      readonly kind: 'setIndexBuffer';
+      readonly passHandleId: HandleId;
+      readonly bufferHandleId: HandleId;
+      readonly format: 'uint16' | 'uint32';
+      readonly offset?: number | undefined;
+      readonly size?: number | undefined;
+    }
   | RhiCallEventSetBindGroup
   | RhiCallEventDraw
   | RhiCallEventDrawIndexed
   | RhiCallEventSetViewport
   | RhiCallEventSetScissorRect
-  | RhiCallEventSetStencilReference
-  | RhiCallEventResetRenderState
-  | RhiCallEventEndRenderPass
-  | RhiCallEventBeginOcclusionQuery
-  | RhiCallEventEndOcclusionQuery
+  | {
+      readonly kind: 'setStencilReference';
+      readonly passHandleId: HandleId;
+      readonly reference: number;
+    } /** Native executeBundles state boundary; bundle commands are expanded in-place. */
+  | {
+      readonly kind: 'resetRenderState';
+      readonly passHandleId: HandleId;
+    }
+  | {
+      readonly kind: 'endRenderPass';
+      readonly passHandleId: HandleId;
+    }
+  | {
+      readonly kind: 'beginOcclusionQuery';
+      readonly passHandleId: HandleId;
+      readonly queryIndex: number;
+    }
+  | {
+      readonly kind: 'endOcclusionQuery';
+      readonly passHandleId: HandleId;
+    }
   | RhiCallEventSetBlendConstant
   | RhiCallEventDrawIndirect
   | RhiCallEventDrawIndexedIndirect
   | RhiCallEventPassPushDebugGroup
-  | RhiCallEventPassPopDebugGroup
+  | {
+      readonly kind: 'passPopDebugGroup';
+      readonly passHandleId: HandleId;
+    }
   | RhiCallEventPassInsertDebugMarker
-  | RhiCallEventSetComputePipeline
+  | {
+      readonly kind: 'setComputePipeline';
+      readonly passHandleId: HandleId;
+      readonly pipelineHandleId: HandleId;
+    }
   | RhiCallEventDispatchWorkgroups
-  | RhiCallEventDispatchWorkgroupsIndirect
-  | RhiCallEventEndComputePass
+  | {
+      readonly kind: 'dispatchWorkgroupsIndirect';
+      readonly passHandleId: HandleId;
+      readonly indirectBufferHandleId: HandleId;
+      readonly indirectOffset: number;
+    }
+  | {
+      readonly kind: 'endComputePass';
+      readonly passHandleId: HandleId;
+    }
   | RhiCallEventInitialData;
 
 // ============================================================================

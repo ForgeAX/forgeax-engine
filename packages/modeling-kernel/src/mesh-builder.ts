@@ -2,6 +2,7 @@ import {
   getModelingKernelWasm,
   type ModelingKernelWasmExports,
 } from '@forgeax/modeling-kernel-wasm';
+import { readBuiltMesh } from './built-mesh';
 import {
   ATTRIBUTE_FORMATS,
   type AttributeFormat,
@@ -22,21 +23,8 @@ import {
   type RawSubmesh,
   type VertexLayoutDeclaration,
 } from './layout';
-import { err, errorCodeFromId, KernelError, type KernelResult, ok } from './result';
-
-const textDecoder = new TextDecoder();
-
-function readLastWasmError(wasm: ModelingKernelWasmExports): KernelError {
-  const code = errorCodeFromId(wasm.mk_last_error_code());
-  const mem = new Uint8Array(wasm.memory.buffer);
-  const fPtr = wasm.mk_last_error_field_ptr();
-  const fLen = wasm.mk_last_error_field_len();
-  const rPtr = wasm.mk_last_error_reason_ptr();
-  const rLen = wasm.mk_last_error_reason_len();
-  const field = fLen > 0 ? textDecoder.decode(mem.subarray(fPtr, fPtr + fLen)) : 'kernel';
-  const reason = rLen > 0 ? textDecoder.decode(mem.subarray(rPtr, rPtr + rLen)) : 'unknown error';
-  return new KernelError(code, field, reason);
-}
+import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
+import { accumulateTriangleTangents, areaWeightedNormals } from './triangle-frames';
 
 const builderLeakRegistry =
   typeof FinalizationRegistry !== 'undefined'
@@ -220,7 +208,7 @@ class RustKernelMeshBuilder implements KernelMeshBuilder {
     }
     const scratchPtr = this.wasm.mk_scratch_ensure(this.declarations.length * 4);
     const baseVertex = this.wasm.mk_builder_alloc_verts(this.handle, count, scratchPtr);
-    if (baseVertex < 0) return err(readLastWasmError(this.wasm));
+    if (baseVertex < 0) return err(readKernelError(this.wasm));
 
     // Re-read memory.buffer AFTER allocation in case WASM memory grew.
     const ptrs = new Uint32Array(this.wasm.memory.buffer, scratchPtr, this.declarations.length);
@@ -246,7 +234,7 @@ class RustKernelMeshBuilder implements KernelMeshBuilder {
     }
     const scratchPtr = this.wasm.mk_scratch_ensure(4);
     const indexOffset = this.wasm.mk_builder_alloc_indices(this.handle, count, scratchPtr);
-    if (indexOffset < 0) return err(readLastWasmError(this.wasm));
+    if (indexOffset < 0) return err(readKernelError(this.wasm));
     const ptr = new Uint32Array(this.wasm.memory.buffer, scratchPtr, 1)[0] as number;
     const indices = new Uint32Array(this.wasm.memory.buffer, ptr, count);
     return ok({ indexOffset, indices });
@@ -270,7 +258,7 @@ class RustKernelMeshBuilder implements KernelMeshBuilder {
       localVertexCount,
       sectionIndex,
     );
-    return status === 0 ? ok(undefined) : err(readLastWasmError(this.wasm));
+    return status === 0 ? ok(undefined) : err(readKernelError(this.wasm));
   }
 
   addSubmesh(submesh: KernelSubmeshInput): KernelResult<void> {
@@ -298,7 +286,7 @@ class RustKernelMeshBuilder implements KernelMeshBuilder {
       topoId,
       submesh.materialSlot ?? 0,
     );
-    return status === 0 ? ok(undefined) : err(readLastWasmError(this.wasm));
+    return status === 0 ? ok(undefined) : err(readKernelError(this.wasm));
   }
 
   build(options: KernelBuildOptions = {}): KernelResult<RawMeshData> {
@@ -307,107 +295,17 @@ class RustKernelMeshBuilder implements KernelMeshBuilder {
     }
     const outputMode = options.outputMode ?? 'interleaved';
     const status = this.wasm.mk_builder_build(this.handle, outputModeCode(outputMode));
-    if (status !== 0) return err(readLastWasmError(this.wasm));
+    if (status !== 0) return err(readKernelError(this.wasm));
 
-    const metaPtr = this.wasm.mk_scratch_ensure(64);
-    if (this.wasm.mk_builder_built_meta(this.handle, metaPtr) !== 0) {
-      return err(readLastWasmError(this.wasm));
-    }
-    const metaU32 = new Uint32Array(this.wasm.memory.buffer, metaPtr, 16);
-    const metaF32 = new Float32Array(this.wasm.memory.buffer, metaPtr + 40, 6);
-    const vertexCount = metaU32[0] as number;
-    const arrayStride = metaU32[1] as number;
-    const layoutMask = metaU32[2] as number;
-    const interleavedPtr = metaU32[3] as number;
-    const interleavedByteLen = metaU32[4] as number;
-    const indexKind = metaU32[5] as number;
-    const indexPtr = metaU32[6] as number;
-    const indexCount = metaU32[7] as number;
-    const channelCount = metaU32[8] as number;
-    const submeshCount = metaU32[9] as number;
-    const aabb = metaF32.slice();
-
-    // Copy final owned outputs out of WASM linear memory once (safe against future memory.grow).
-    let interleaved: Float32Array | undefined;
-    if (interleavedByteLen > 0) {
-      const bytes = new Uint8Array(
-        this.wasm.memory.buffer,
-        interleavedPtr,
-        interleavedByteLen,
-      ).slice();
-      interleaved = new Float32Array(bytes.buffer);
-    }
-
-    let indices: Uint16Array | Uint32Array | undefined;
-    if (indexKind === 1) {
-      indices = new Uint16Array(this.wasm.memory.buffer, indexPtr, indexCount).slice();
-    } else if (indexKind === 2) {
-      indices = new Uint32Array(this.wasm.memory.buffer, indexPtr, indexCount).slice();
-    }
-
-    let channels: RawAttributeChannels | undefined;
-    if (channelCount > 0) {
-      channels = {};
-      const chPtr = this.wasm.mk_scratch_ensure(16);
-      for (let i = 0; i < channelCount; i++) {
-        this.wasm.mk_builder_built_channel_meta(this.handle, i, chPtr);
-        const chMeta = new Uint32Array(this.wasm.memory.buffer, chPtr, 4);
-        const key = CANONICAL_ATTRIBUTE_KEYS[chMeta[0] as number] as AttributeKey;
-        const fmt = ATTRIBUTE_FORMATS[chMeta[1] as number] as AttributeFormat;
-        const ptr = chMeta[2] as number;
-        const byteLen = chMeta[3] as number;
-        const Ctor = formatArrayCtor(fmt);
-        const copied = new Uint8Array(this.wasm.memory.buffer, ptr, byteLen).slice();
-        channels[key] = new Ctor(copied.buffer);
-      }
-    }
-
-    const layoutLen = this.wasm.mk_builder_built_layout_len(this.handle);
-    const layout: VertexLayoutDeclaration[] = [];
-    const lPtr = this.wasm.mk_scratch_ensure(8);
-    for (let i = 0; i < layoutLen; i++) {
-      this.wasm.mk_builder_built_layout_entry(this.handle, i, lPtr);
-      const entry = new Uint32Array(this.wasm.memory.buffer, lPtr, 2);
-      layout.push({
-        key: CANONICAL_ATTRIBUTE_KEYS[entry[0] as number] as AttributeKey,
-        format: ATTRIBUTE_FORMATS[entry[1] as number] as AttributeFormat,
-      });
-    }
-
-    const submeshes: RawSubmesh[] = [];
-    const sPtr = this.wasm.mk_scratch_ensure(20);
-    for (let i = 0; i < submeshCount; i++) {
-      this.wasm.mk_builder_built_submesh_meta(this.handle, i, sPtr);
-      const sub = new Uint32Array(this.wasm.memory.buffer, sPtr, 5);
-      submeshes.push(
-        Object.freeze({
-          indexOffset: sub[0] as number,
-          indexCount: sub[1] as number,
-          vertexCount: sub[2] as number,
-          topology: PRIMITIVE_TOPOLOGIES[sub[3] as number] as PrimitiveTopology,
-          materialSlot: sub[4] as number,
-        }),
-      );
-    }
-
-    if (options.dispose === true) this.dispose();
-
-    return ok(
-      Object.freeze({
-        backend: 'rust' as const,
-        outputMode,
-        vertexCount,
-        arrayStride,
-        layoutMask,
-        layout: Object.freeze(layout),
-        ...(interleaved === undefined ? {} : { interleaved }),
-        ...(channels === undefined ? {} : { channels }),
-        ...(indices === undefined ? {} : { indices }),
-        submeshes: Object.freeze(submeshes),
-        materialSlotNames: Object.freeze([...this.materialSlotNames]),
-        aabb,
-      }),
+    const result = readBuiltMesh(
+      this.wasm,
+      this.handle,
+      'builder',
+      outputMode,
+      this.materialSlotNames,
     );
+    if (result.ok && options.dispose === true) this.dispose();
+    return result;
   }
 
   dispose(): void {
@@ -434,61 +332,6 @@ function growBytes(buf: Uint8Array, required: number): Uint8Array {
   return next;
 }
 
-function accumulateTriangleNormal(
-  positions: Float32Array,
-  normals: Float32Array,
-  a: number,
-  b: number,
-  c: number,
-): void {
-  const ax = positions[a] as number;
-  const ay = positions[a + 1] as number;
-  const az = positions[a + 2] as number;
-  const e1x = (positions[b] as number) - ax;
-  const e1y = (positions[b + 1] as number) - ay;
-  const e1z = (positions[b + 2] as number) - az;
-  const e2x = (positions[c] as number) - ax;
-  const e2y = (positions[c + 1] as number) - ay;
-  const e2z = (positions[c + 2] as number) - az;
-  const nx = e1y * e2z - e1z * e2y;
-  const ny = e1z * e2x - e1x * e2z;
-  const nz = e1x * e2y - e1y * e2x;
-  for (const o of [a, b, c]) {
-    normals[o] = (normals[o] as number) + nx;
-    normals[o + 1] = (normals[o + 1] as number) + ny;
-    normals[o + 2] = (normals[o + 2] as number) + nz;
-  }
-}
-
-function areaWeightedNormalsTs(positions: Float32Array, tris: Uint32Array): Float32Array {
-  const normals = new Float32Array(positions.length);
-  for (let k = 0; k + 2 < tris.length; k += 3) {
-    accumulateTriangleNormal(
-      positions,
-      normals,
-      (tris[k] as number) * 3,
-      (tris[k + 1] as number) * 3,
-      (tris[k + 2] as number) * 3,
-    );
-  }
-  for (let o = 0; o < normals.length; o += 3) {
-    const x = normals[o] as number;
-    const y = normals[o + 1] as number;
-    const z = normals[o + 2] as number;
-    const len = Math.hypot(x, y, z);
-    if (len > 1e-12 && Number.isFinite(len)) {
-      normals[o] = x / len;
-      normals[o + 1] = y / len;
-      normals[o + 2] = z / len;
-    } else {
-      normals[o] = 0;
-      normals[o + 1] = 0;
-      normals[o + 2] = 1;
-    }
-  }
-  return normals;
-}
-
 function orthogonalUnitAxis(nx: number, ny: number, nz: number): readonly [number, number, number] {
   const ax = Math.abs(nx);
   const ay = Math.abs(ny);
@@ -508,54 +351,6 @@ function orthogonalUnitAxis(nx: number, ny: number, nz: number): readonly [numbe
   const oz = nx * ry - ny * rx;
   const l = Math.hypot(ox, oy, oz) || 1;
   return [ox / l, oy / l, oz / l];
-}
-
-function accumulateTriangleTangents(
-  positions: Float32Array,
-  uvs: Float32Array,
-  tris: Uint32Array,
-  accumT: Float32Array,
-  accumSign: Float32Array,
-): number {
-  let valid = 0;
-  for (let k = 0; k + 2 < tris.length; k += 3) {
-    const i0 = tris[k] as number;
-    const i1 = tris[k + 1] as number;
-    const i2 = tris[k + 2] as number;
-    const p0x = positions[i0 * 3] as number;
-    const p0y = positions[i0 * 3 + 1] as number;
-    const p0z = positions[i0 * 3 + 2] as number;
-    const dp1x = (positions[i1 * 3] as number) - p0x;
-    const dp1y = (positions[i1 * 3 + 1] as number) - p0y;
-    const dp1z = (positions[i1 * 3 + 2] as number) - p0z;
-    const dp2x = (positions[i2 * 3] as number) - p0x;
-    const dp2y = (positions[i2 * 3 + 1] as number) - p0y;
-    const dp2z = (positions[i2 * 3 + 2] as number) - p0z;
-    const du1 = (uvs[i1 * 2] as number) - (uvs[i0 * 2] as number);
-    const dv1 = (uvs[i1 * 2 + 1] as number) - (uvs[i0 * 2 + 1] as number);
-    const du2 = (uvs[i2 * 2] as number) - (uvs[i0 * 2] as number);
-    const dv2 = (uvs[i2 * 2 + 1] as number) - (uvs[i0 * 2 + 1] as number);
-    const det = du1 * dv2 - du2 * dv1;
-    if (Math.abs(det) < 1e-8) continue;
-    const cx = dp1y * dp2z - dp1z * dp2y;
-    const cy = dp1z * dp2x - dp1x * dp2z;
-    const cz = dp1x * dp2y - dp1y * dp2x;
-    const area = 0.5 * Math.sqrt(cx * cx + cy * cy + cz * cz);
-    if (area < 1e-8) continue;
-    valid++;
-    const inv = 1 / det;
-    const tx = inv * (dv2 * dp1x - dv1 * dp2x) * area;
-    const ty = inv * (dv2 * dp1y - dv1 * dp2y) * area;
-    const tz = inv * (dv2 * dp1z - dv1 * dp2z) * area;
-    const sw = area * (det >= 0 ? 1 : -1);
-    for (const v of [i0, i1, i2]) {
-      accumT[v * 3] = (accumT[v * 3] as number) + tx;
-      accumT[v * 3 + 1] = (accumT[v * 3 + 1] as number) + ty;
-      accumT[v * 3 + 2] = (accumT[v * 3 + 2] as number) + tz;
-      accumSign[v] = (accumSign[v] as number) + sw;
-    }
-  }
-  return valid;
 }
 
 function fallbackTangentsFromNormals(normals: Float32Array, vcount: number): Float32Array {
@@ -1038,7 +833,7 @@ export function createKernelMeshBuilder(
       options.vertexCapacity ?? 0,
       options.indexCapacity ?? 0,
     );
-    if (handle === 0n) return err(readLastWasmError(wasm));
+    if (handle === 0n) return err(readKernelError(wasm));
     return ok(new RustKernelMeshBuilder(wasm, decls.value, slots.value, handle));
   }
 
@@ -1097,7 +892,7 @@ function populateDerivedVertexFrames(
   const authoredNormal = channels.get('normal')?.array as Float32Array | undefined;
   let unitNormals: Float32Array;
   if (authoredNormal === undefined) {
-    unitNormals = areaWeightedNormalsTs(positions, triArr);
+    unitNormals = areaWeightedNormals(positions, triArr);
     channels.set('normal', { format: 'float32x3', array: unitNormals });
   } else {
     unitNormals = authoredNormal.slice();
@@ -1112,7 +907,7 @@ function populateDerivedVertexFrames(
         unitNormals[o + 1] = ny / l;
         unitNormals[o + 2] = nz / l;
       } else {
-        derived ??= areaWeightedNormalsTs(positions, triArr);
+        derived ??= areaWeightedNormals(positions, triArr);
         unitNormals.set(derived.subarray(o, o + 3), o);
       }
     }
@@ -1481,7 +1276,7 @@ export function encodeTangentFrame32Rust(
   }
   const ptr = wasm.mk_scratch_ensure(4);
   const status = wasm.mk_encode_tangent_frame32(nx, ny, nz, tx, ty, tz, handedness, ptr);
-  if (status !== 0) return err(readLastWasmError(wasm));
+  if (status !== 0) return err(readKernelError(wasm));
   return ok(new Uint32Array(wasm.memory.buffer, ptr, 1)[0] as number);
 }
 

@@ -22,11 +22,10 @@ export function resolveTimestampQueries(args: {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return err(
-      new RhiError({
-        code: 'webgpu-runtime-error',
-        expected: 'underlying GPUCommandEncoder.resolveQuerySet to succeed',
-        hint: `resolveQuerySet raised: ${message}`,
-      }),
+      RhiError.runtimeFailure(
+        'underlying GPUCommandEncoder.resolveQuerySet to succeed',
+        `resolveQuerySet raised: ${message}`,
+      ),
     );
   }
 }

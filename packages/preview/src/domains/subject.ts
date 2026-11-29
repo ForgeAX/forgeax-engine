@@ -5,6 +5,7 @@ import type {
   ToolDescriptor,
   ToolSchema,
 } from '@forgeax/engine-tool-runtime';
+import { defineTool } from '@forgeax/engine-tool-runtime';
 import type { ResourcePreviewFailure } from '../evidence/errors.js';
 import type { PreviewHostMechanisms } from '../host/preview-host.js';
 import { previewHostCapability } from '../host/preview-host.js';
@@ -132,9 +133,44 @@ export function subjectDescriptor(
   };
 }
 
+export function nativePreviewTool(
+  kind: PreviewSubjectKind,
+  execute: (args: ResourcePreviewArgs, input: ResourcePreviewInput) => Promise<unknown>,
+): ToolContribution<ResourcePreviewArgs, unknown> {
+  return defineTool(subjectDescriptor(kind), (args, context) => {
+    const host = context.require(previewHostCapability);
+    if (!host.ok) return host;
+    return host.value.withSession((mechanisms) => execute(args, mechanisms));
+  });
+}
+
 export interface ResourceSubjectFailure {
   readonly ok: false;
   readonly error: ResourcePreviewFailure;
+}
+
+export function subjectKindMismatch(
+  input: ResourceSubject,
+  expected: string,
+): ResourceSubjectFailure {
+  const asset = input.asset;
+  return subjectFailure('resource-preview-kind-mismatch', expected, {
+    phase: 'subject',
+    guid: input.guid,
+    actualKind: isRecord(asset) && typeof asset.kind === 'string' ? asset.kind : 'unknown',
+  });
+}
+
+export function invalidSubjectField(
+  guid: string,
+  field: string,
+  expected: string,
+): ResourceSubjectFailure {
+  return subjectFailure('resource-preview-subject-invalid', expected, {
+    phase: 'subject',
+    guid,
+    field,
+  });
 }
 
 export function subjectFailure(

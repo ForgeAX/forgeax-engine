@@ -182,7 +182,9 @@ export function deriveStandardLayerPlan(
   // the authored response.
   const hasPhysicalTexture = STANDARD_PHYSICAL_TEXTURE_FIELDS.some((field) => names.has(field));
   const mode: StandardLayerMode =
-    layers.length === 0 && !hasPhysicalTexture ? 'base-only' : 'physical';
+    layers.length === 0 && !hasPhysicalTexture && !staticSwitches?.hair && !staticSwitches?.eye
+      ? 'base-only'
+      : 'physical';
   const passFamily: readonly StandardPassFamily[] =
     mode === 'base-only' ? ['forward', 'deferred', 'shadow'] : ['forward', 'shadow'];
   if (mode === 'physical') {

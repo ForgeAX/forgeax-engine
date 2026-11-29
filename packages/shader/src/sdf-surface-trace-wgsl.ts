@@ -159,6 +159,7 @@ function surfaceTraceRow(
   prepared = false,
   receiver = false,
   hinted = false,
+  rootExit = '',
 ): string {
   const reject = (state: 2 | 3, nearest: string) => (boundsOnly ? `return ${state}u;` : nearest);
   return `fn ${boundsOnly ? 'sdfSurfaceBoundsRow' : 'sdfSurfaceTraceRow'}(row:u32,world:SdfSurfaceRay,remaining:ptr<function,u32>${prepared ? ',request:SdfSurfaceRootRequest,expected:vec4u,mask:u32,consumed:ptr<function,u32>,context:vec2u' : ''}${receiver ? ',contact:SdfSurfaceContact' : ''}${hinted ? ',seed:SdfSurfaceTrace' : ''}) -> ${boundsOnly ? 'u32' : 'SdfSurfaceTrace'} {
@@ -214,7 +215,7 @@ ${
 `
     : ''
 }  if(escape<=node || escape>packet.nodes.y){${reject(2, 'best.state=2u;best.lower=first;return best;')}}
-  let lo=vec3u(sdfFieldWord(at),sdfFieldWord(at+1u),sdfFieldWord(at+2u));
+${rootExit}  let lo=vec3u(sdfFieldWord(at),sdfFieldWord(at+1u),sdfFieldWord(at+2u));
   let hi=vec3u(sdfFieldWord(at+4u),sdfFieldWord(at+5u),sdfFieldWord(at+6u));
 ${boundsOnly ? '  if(!sdfIntervalVectorValid(sdfIntervalVector(lo,hi))){return 2u;}\n' : ''}  if(sdfSurfaceSegmentBoundsClear(&segment,lo,hi)){node=escape;continue;}
   let bounds=sdfSurfaceSlab(ray,lo,hi);
@@ -324,12 +325,18 @@ export const SDF_SURFACE_TRACE_WITH_BOUNDS_WGSL = surfaceTraceModule('both');
 export const SDF_SURFACE_TRACE_ROOT_WGSL =
   SDF_SURFACE_TRACE_COMMON_WGSL + SDF_SURFACE_ROOT_REQUEST_WGSL + surfaceTraceRow(false, true);
 
-/** Receiver-only exact traversal. Construction lineage and the nonparallel
- * unique-contact proof are owned by the Screen World caller, not a raw ID skip. */
+// Only the strict receiver path consumes Card geometry certificates. Screen
+// endpoint hints and prepared queries retain their ordinary root traversal.
+const CARD_OUTWARD_ROOT_EXIT_WGSL = `  // A strict outward Card contact proves the charged root clear.
+  if(contact.valid==2u && contact.row==row && first==0.0){return best;}
+`;
+
+/** Strict World traversal consumes a caller-qualified primitive contact (1)
+ * or an outward Card box contact (2) after charging its root. */
 export const SDF_SURFACE_TRACE_RECEIVER_WGSL =
   SDF_SURFACE_TRACE_COMMON_WGSL +
   `struct SdfSurfaceContact { row:u32, primitive:u32, valid:u32 }\n` +
-  surfaceTraceRow(false, false, true);
+  surfaceTraceRow(false, false, true, false, CARD_OUTWARD_ROOT_EXIT_WGSL);
 
 /** Screen-only certified endpoint hint. It never initializes a proven hit;
  * the ordinary charged traversal must reach its primitive and prove the prefix. */

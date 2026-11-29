@@ -225,11 +225,10 @@ export class RhiNullDevice implements RhiDevice {
 
   nativeDevice(): Result<GPUDevice, RhiErrorType> {
     return err(
-      new RhiErrorClass({
-        code: 'feature-not-enabled',
-        expected: 'a backend that owns a native GPUDevice',
-        hint: 'RhiNull is headless; create interop textures on a WebGPU renderer',
-      }),
+      RhiErrorClass.featureNotEnabled(
+        'a backend that owns a native GPUDevice',
+        'RhiNull is headless; create interop textures on a WebGPU renderer',
+      ),
     );
   }
 
@@ -237,11 +236,10 @@ export class RhiNullDevice implements RhiDevice {
   async importTexture(texture: GPUTexture): Promise<Result<Texture, RhiErrorType>> {
     if (texture.dimension !== '2d' || (texture.usage & TEXTURE_BINDING) === 0) {
       return err(
-        new RhiErrorClass({
-          code: 'rhi-descriptor-invalid',
-          expected: 'a 2d texture with TEXTURE_BINDING usage',
-          hint: `got dimension='${texture.dimension}', usage=0x${texture.usage.toString(16)}`,
-        }),
+        RhiErrorClass.invalidDescriptor(
+          'a 2d texture with TEXTURE_BINDING usage',
+          `got dimension='${texture.dimension}', usage=0x${texture.usage.toString(16)}`,
+        ),
       );
     }
     return ok(this.internalBookkeeper.register('Texture') as unknown as Texture);
@@ -301,11 +299,10 @@ export class RhiNullDevice implements RhiDevice {
     if (!ownership.ok) return ownership;
     if (ownership.value.kind !== 'Texture') {
       return err(
-        new RhiErrorClass({
-          code: 'rhi-descriptor-invalid',
-          expected: 'a live Texture handle created by this RhiNull device',
-          hint: 'create the texture view from a texture resource owned by this device',
-        }),
+        RhiErrorClass.invalidDescriptor(
+          'a live Texture handle created by this RhiNull device',
+          'create the texture view from a texture resource owned by this device',
+        ),
       );
     }
 
@@ -341,11 +338,10 @@ export class RhiNullDevice implements RhiDevice {
       if (!caps.supported) return rayQueryUnsupported(`bind group entry ${entry.binding}`, caps);
       if (!this._accelerationStructures.isBuiltTlas(entry.resource.value)) {
         return err(
-          new RhiErrorClass({
-            code: 'rhi-descriptor-invalid',
-            expected: 'a live TLAS built by encoder.buildAccelerationStructures',
-            hint: `bind group entry ${entry.binding} binds a TLAS that is destroyed or was never built`,
-          }),
+          RhiErrorClass.invalidDescriptor(
+            'a live TLAS built by encoder.buildAccelerationStructures',
+            `bind group entry ${entry.binding} binds a TLAS that is destroyed or was never built`,
+          ),
         );
       }
     }
@@ -367,11 +363,10 @@ export class RhiNullDevice implements RhiDevice {
   createQuerySet(desc: QuerySetDescriptor): Result<QuerySet, RhiErrorType> {
     if (desc.type === 'timestamp') {
       return err(
-        new RhiErrorClass({
-          code: 'feature-not-enabled',
-          expected: 'caps.timestampQuery === true (timestamp-query feature)',
-          hint: 'RhiNull is structural-only and cannot produce GPU timestamp ticks',
-        }),
+        RhiErrorClass.featureNotEnabled(
+          'caps.timestampQuery === true (timestamp-query feature)',
+          'RhiNull is structural-only and cannot produce GPU timestamp ticks',
+        ),
       );
     }
     return ok(this.internalBookkeeper.register('QuerySet') as unknown as QuerySet);

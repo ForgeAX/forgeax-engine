@@ -662,7 +662,7 @@ it('stays within a bounded error of the exact and irradiance-field lanes with th
     h.setSun(0);
     h.spawn(h.emitterMesh, h.emissive, [0, 0, 1]);
     const emitterExact = await render({ ...exactGi(4), environment: [0, 0, 0] });
-    const emitterProbe = await render(screenProbeGi());
+    const emitterProbe = await render(screenProbeGi(), 'comparison-emitter-screen');
     const emitterField = await render(irradianceFieldGi({}));
     const energy = {
       exact: emitterExact.mean,

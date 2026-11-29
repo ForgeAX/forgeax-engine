@@ -60,6 +60,7 @@ const ENGINE_SOURCES = [
   'surface-sampling.wgsl',
   'default_standard_surface.wgsl',
   'material/standard-physical-inputs.wgsl',
+  'thin-translucent.wgsl',
   'material/standard-surface-maps.wgsl',
   'material/standard-physical-layer.wgsl',
   'default-standard-pbr.wgsl',

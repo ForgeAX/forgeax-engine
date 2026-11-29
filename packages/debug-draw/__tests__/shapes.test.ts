@@ -240,6 +240,26 @@ describe('w18: sphere shape geometry (AC-03)', () => {
     }
   });
 
+  it('invalid segment counts leave the staging buffer empty', () => {
+    const dd = makeDd();
+    for (const count of [NaN, Infinity, -Infinity, -1, 0])
+      dd.sphere([0, 0, 0], 1, [1, 1, 1, 1], count);
+    expect(dd._stagingVertexCount).toBe(0);
+  });
+
+  it('each sphere ring joins consecutive segments and closes at its first vertex', () => {
+    const dd = makeDd();
+    const segments = 8;
+    dd.sphere([1, 2, 3], 2, [1, 1, 1, 1], segments);
+    for (let ring = 0; ring < 3; ring++) {
+      const first = ring * segments * 2;
+      for (let i = 0; i < segments; i++)
+        expect(dd._getVertexPosition(first + 2 * i + 1)).toEqual(
+          dd._getVertexPosition(first + 2 * ((i + 1) % segments)),
+        );
+    }
+  });
+
   it('sphere color param accepts ColorLike', () => {
     const dd = makeDd();
     dd.sphere([0, 0, 0], 2, [0, 1, 0, 1]);

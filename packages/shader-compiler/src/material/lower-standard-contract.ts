@@ -66,8 +66,18 @@ export function standardStaticSwitchDefines(
   switches: MaterialStaticSwitches | undefined,
   passes?: readonly MaterialPass[],
 ): Record<string, boolean> {
-  if (switches?.environmentBrdfApprox !== false || !usesStandardTemplate(passes)) return {};
-  return { ENV_BRDF_LUT: true };
+  if (!usesStandardTemplate(passes)) return {};
+  return {
+    ...(switches?.environmentBrdfApprox === false ? { ENV_BRDF_LUT: true } : {}),
+    ...(switches?.eye === true ? { EYE_SHADING_MODEL: true } : {}),
+    ...(switches?.hair === true ? { HAIR_SHADING_MODEL: true } : {}),
+    ...(switches?.preintegratedSkin === true ? { PREINTEGRATED_SKIN_SHADING_MODEL: true } : {}),
+    ...(switches?.subsurface === true || switches?.preintegratedSkin === true
+      ? { SUBSURFACE_SHADING_MODEL: true }
+      : {}),
+    ...(switches?.cloth === true ? { CLOTH_SHADING_MODEL: true } : {}),
+    ...(switches?.twoSidedFoliage === true ? { TWO_SIDED_FOLIAGE: true } : {}),
+  };
 }
 
 export function standardTextureAvailabilityDefine(name: string): string {
@@ -82,8 +92,8 @@ export function standardMaterialDefines(
   if (schema.some((parameter) => parameter.type === 'texture2d'))
     defines.MATERIAL_TEXTURE_COORDINATES_AVAILABLE = true;
   if (
-    schema.some((parameter) => parameter.name === 'subsurfaceRadius') &&
-    schema.some((parameter) => parameter.name === 'subsurfaceWeight')
+    schema.some((parameter) => parameter.name === 'profileShapeMm') &&
+    schema.some((parameter) => parameter.name === 'scatterMask')
   )
     defines.SUBSURFACE_DIFFUSION_AVAILABLE = true;
   if (schema.some((parameter) => parameter.name === 'alphaCutoff'))

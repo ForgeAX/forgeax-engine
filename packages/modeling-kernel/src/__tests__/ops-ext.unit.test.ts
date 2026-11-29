@@ -28,6 +28,7 @@ import {
   rustExtPolygon,
   rustExtQuality,
   rustExtRemesh,
+  rustExtResolveTJunctions,
   rustExtShell,
   rustExtSimplify,
   rustExtSkinBind,
@@ -40,6 +41,34 @@ import {
 
 beforeAll(() => {
   initModelingKernelWasmSync(readFileSync(modelingKernelWasmUrl()));
+});
+
+it('runs retained mesh extensions in their own WASM instance after reinitialization', () => {
+  const original = createRustEditMesh().unwrap();
+  try {
+    original.box({ size: [1, 1, 1] }).unwrap();
+    const faces = liveFaces(original);
+    const expected = rustExtQuality(original, faces).unwrap();
+    initModelingKernelWasmSync(readFileSync(modelingKernelWasmUrl()));
+    expect(rustExtResolveTJunctions(original, 0.001).unwrap()).toBe(0);
+    const other = createRustEditMesh().unwrap();
+    try {
+      expect(rustExtQuality(original, faces).unwrap()).toEqual(expected);
+      for (const result of [
+        rustExtHausdorff(original, faces, other, []),
+        original.assignFrom(other),
+        original.appendMesh(other),
+        original.booleanOp(other, 'union'),
+      ]) {
+        expect(result).toMatchObject({ ok: false, error: { code: 'kernel-invalid-handle' } });
+      }
+      expect(rustExtQuality(original, faces).unwrap()).toEqual(expected);
+    } finally {
+      other.dispose();
+    }
+  } finally {
+    original.dispose();
+  }
 });
 
 function liveFaces(m: RustEditMesh): number[] {

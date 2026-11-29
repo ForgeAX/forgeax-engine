@@ -133,11 +133,8 @@ try {
   await client.openAsset(scene.guid, { projectId: opened.project.id });
   await waitForRenderedViewport(game);
   await page.locator('.fx-viewport-navigation-hint').waitFor({ state: 'visible' });
-  const canvas = page.frameLocator('iframe[data-forgeax-project-document]').locator('canvas[data-forgeax-view-surface="engine-canvas"], [data-forgeax-view-surface="engine-canvas"] canvas, canvas#app').first();
-  assert.equal(await canvas.evaluate(element => {
-    const rect = element.getBoundingClientRect();
-    return document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) === element;
-  }), true, 'The View Shell must not obscure the Engine owner canvas or intercept its clicks');
+  const projectFrame = page.locator('iframe[data-forgeax-project-document]');
+  const canvas = projectFrame.contentFrame().locator('canvas[data-forgeax-view-surface="engine-canvas"], [data-forgeax-view-surface="engine-canvas"] canvas, canvas#app').first();
   await canvas.screenshot({ path: join(output, 'scene-before.png') });
   const target = (await client.getState()).preview.target;
   const identity = { targetId: target.targetId, targetGeneration: target.generation };
@@ -161,30 +158,56 @@ try {
     bounds = await canvas.boundingBox();
     await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
   };
-  const firstClickEvidence = await canvas.evaluateHandle(element => {
-    const input = new AbortController();
-    const events = [];
-    for (const type of ['pointerdown', 'pointerup', 'click']) {
-      element.addEventListener(type, event => {
-        if (events.length === 8) return;
-        const { left, top, width, height } = element.getBoundingClientRect();
-        events.push({ type, x: event.clientX - left, y: event.clientY - top, width, height, trusted: event.isTrusted });
-      }, { capture: true, signal: input.signal });
+  const clickSceneCenter = async () => {
+    // A dedicated Chromium target receives coordinates in the project document.
+    // Root-page mouse input can deliver the iframe origin twice on the first press.
+    const session = await page.context().newCDPSession(game).catch(error => {
+      if (error.message.includes('does not have a separate CDP session')) return undefined;
+      throw error;
+    });
+    try {
+      const evidence = await canvas.evaluateHandle(element => {
+        const controller = new AbortController();
+        const events = [];
+        for (const type of ['pointerdown', 'pointerup', 'click']) {
+          element.addEventListener(type, event => {
+            const rect = element.getBoundingClientRect();
+            events.push({ type, trusted: event.isTrusted,
+              dx: event.clientX - rect.left - rect.width / 2, dy: event.clientY - rect.top - rect.height / 2 });
+          }, { capture: true, once: true, signal: controller.signal });
+        }
+        const rect = element.getBoundingClientRect();
+        const point = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+        return { point, visible: document.elementFromPoint(point.x, point.y) === element, controller, events };
+      });
+      try {
+        const { point, visible } = await evidence.evaluate(value => ({ point: value.point, visible: value.visible }));
+        assert.ok(visible, 'The project document must expose its Scene canvas at the click point');
+        assert.ok(await projectFrame.evaluate((frame, point) => {
+          const rect = frame.getBoundingClientRect();
+          return document.elementFromPoint(rect.left + frame.clientLeft + point.x,
+            rect.top + frame.clientTop + point.y) === frame;
+        }, point), 'The Shell must expose the project iframe at the click point');
+        if (session) {
+          await session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
+          await session.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', buttons: 1, clickCount: 1 });
+          await session.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', buttons: 0, clickCount: 1 });
+        } else {
+          await canvas.click();
+        }
+        const events = await evidence.evaluate(value => value.events);
+        assert.deepEqual(events.map(event => event.type), ['pointerdown', 'pointerup', 'click']);
+        assert.ok(events.every(event => event.trusted && Math.abs(event.dx) <= 1 && Math.abs(event.dy) <= 1),
+          `Expected trusted input at the Scene center: ${JSON.stringify(events)}`);
+      } finally {
+        await evidence.evaluate(value => value.controller.abort()).finally(() => evidence.dispose());
+      }
+    } finally {
+      await session?.detach();
     }
-    return { input, events };
-  });
-  let selected;
-  try {
-    await canvas.click();
-    selected = await until(async () => (await client.getState()).sceneSelection);
-  } catch (error) {
-    const events = await firstClickEvidence.evaluate(receipt => receipt.events).catch(() => null);
-    console.error('First Scene click canvas events', JSON.stringify(events));
-    throw error;
-  } finally {
-    await firstClickEvidence.evaluate(receipt => receipt.input.abort()).catch(() => {});
-    await firstClickEvidence.dispose();
-  }
+  };
+  await clickSceneCenter();
+  const selected = await until(async () => (await client.getState()).sceneSelection);
   assert.ok(selected.primary?.entityId, 'First click must select an actual entity');
   assert.equal(selected.primary.entityId, trianglePick.entityId,
     'The real View Scene click must select the same rear entity found by exact geometry');
@@ -197,7 +220,7 @@ try {
   assert.equal((await client.getState()).sceneSelection, null);
   await client.call('target.pick', { ...identity, ...outputCenter });
   assert.equal((await client.getState()).sceneSelection, null, 'A domain pick query cannot change View selection');
-  await canvas.click();
+  await clickSceneCenter();
   await until(async () => (await client.getState()).sceneSelection?.primary?.entityId === selected.primary.entityId);
   console.error('PASS explicit query is read-only and View click owns selection');
   const camera = () => client.getCamera(identity);
@@ -357,8 +380,7 @@ try {
   await page.screenshot({ path: join(output, 'after-refresh.png') });
   assert.equal(await page.locator('.fx-engine-fatal-banner:not([hidden])').count(), 0,
     'A fresh rendered project must not retain an Engine startup error');
-  bounds = await canvas.boundingBox();
-  await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+  await clickSceneCenter();
   await until(async () => (await client.getState()).sceneSelection?.primary?.entityId);
   await page.locator('.fx-page-tab-btn--new').click();
   const menu = page.getByRole('menu').last();

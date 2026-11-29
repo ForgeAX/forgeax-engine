@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { DAWN_GATE_GROUPS, DAWN_GATE_SHARDS } from '../dawn-gate-roster.mjs';
+import { DAWN_GATE_GROUPS, DAWN_GATE_SHARDS, dawnProfileGroup } from '../dawn-gate-roster.mjs';
 import {
   dawnGroupEnvironment,
   dawnNativeConcurrency,
@@ -37,10 +37,13 @@ test('lane four runs Default GBuffer GI in its dedicated locked graphics process
   assert.ok(!args.some((argument) => argument.startsWith('--shard=')));
 });
 
-test('Screen Probe Support and Default GBuffer GI require locked graphics in CI', () => {
+test('native GI and GPU bake owners require their locked graphics bundle in CI', () => {
   const required = DAWN_GATE_GROUPS.filter((group) => group.lockedGraphics);
   assert.deepEqual(required.map(({ id }) => id).sort(), [
+    'canonical-query',
     'default-gbuffer-gi',
+    'gi-5',
+    'modeling-bake',
     'screen-probe-support',
   ]);
   for (const group of required) {
@@ -72,10 +75,25 @@ test('daily Dawn lane four drains the exclusive cohort before using two bounded 
   assert.equal(phases[0].env.FORGEAX_DAWN_SERIAL_ORDINARY, '2');
   assert.equal(phases[1].env.FORGEAX_DAWN_SERIAL_ORDINARY, undefined);
   assert.equal(
-    dawnOrdinaryInvocations(owner, { ...env, FORGEAX_DAWN_LIGHTWEIGHT: '0' }, 2).length,
-    1,
+    dawnOrdinaryInvocations(
+      owner,
+      { ...env, FORGEAX_DAWN_LIGHTWEIGHT: '0', FORGEAX_CI_CORE_VALIDATION: '0' },
+      2,
+    ).length,
+    2,
   );
   assert.equal(dawnOrdinaryInvocations(owner, env, 1).length, 1);
+});
+
+test('separates the two full-profile GI room fixtures before parallel ordinary work', () => {
+  const owner = DAWN_GATE_GROUPS.find(({ id }) => id === 'ordinary-3');
+  const phases = dawnOrdinaryInvocations(owner, dawnGroupEnvironment(owner, {}, 2), 2);
+  assert.deepEqual(
+    phases.map(({ env }) => env.FORGEAX_DAWN_ORDINARY_MEMORY_PHASE),
+    ['exclusive', 'bounded'],
+  );
+  assert.ok(dawnVitestArgs(phases[0].group, { ordinaryWorkers: 2 }).includes('--maxWorkers=1'));
+  assert.ok(dawnVitestArgs(phases[1].group, { ordinaryWorkers: 2 }).includes('--maxWorkers=2'));
 });
 
 test('runs World Card bounds in a serial native fork with bounded software compilation', () => {
@@ -97,9 +115,16 @@ test('runs World Card bounds in a serial native fork with bounded software compi
   assert.ok(args.includes('--isolate'));
 });
 
-test('only admitted daily two-worker execution pairs measured native owners', () => {
+test('admitted daily and full profiles pair only qualified native owners', () => {
   const core = { FORGEAX_CI_CORE_VALIDATION: '1', FORGEAX_DAWN_LIGHTWEIGHT: '1' };
   assert.equal(dawnNativeConcurrency(core, 2), 2);
+  const full = { FORGEAX_CI_CORE_VALIDATION: '0', FORGEAX_DAWN_LIGHTWEIGHT: '0' };
+  assert.equal(dawnNativeConcurrency(full, 2), 2);
+  assert.equal(dawnNativeConcurrency(full, 1), 1);
+  const fullOnly = 'packages/runtime/src/__tests__/renderer-gi-rooms.dawn.test.ts';
+  const owner = { nativeProcessSlots: 1, files: [fullOnly] };
+  assert.equal(dawnProfileGroup(owner, full).nativeProcessSlots, 2);
+  assert.equal(dawnProfileGroup(owner, core), owner);
   for (const env of [
     {},
     { ...core, FORGEAX_DAWN_LIGHTWEIGHT: '0' },
@@ -158,7 +183,7 @@ test('memory-intensive GI owners keep exclusive admission and bounded workers in
     assert.equal(group?.nativeProcessSlots, 2);
     for (const concurrency of [1, 2]) {
       const bounded = dawnGroupEnvironment(group, environment, 2, concurrency);
-      assert.equal(bounded.LP_NUM_THREADS, id === 'gi-5' ? '1' : '4');
+      assert.equal(bounded.LP_NUM_THREADS, id === 'gi-5' ? '2' : '4');
       assert.equal(bounded.FORGEAX_SHADER_COMPILE_WORKERS, '1');
       assert.equal(
         dawnGroupEnvironment(group, { LP_NUM_THREADS: '1' }, 2, concurrency).LP_NUM_THREADS,

@@ -6,6 +6,8 @@ import { composeShader } from '@forgeax/engine-naga';
 import { expect, it } from 'vitest';
 import brdfSource from '../../../shader/src/brdf.wgsl?raw';
 import { directDfgLutBytes } from '../../../shader/src/direct-dfg-lut-data';
+import anisotropySource from '../../../shader/src/material/physical/anisotropy.wgsl?raw';
+import sheenSource from '../../../shader/src/material/physical/sheen.wgsl?raw';
 import { referenceBytes, referenceFit } from './direct-dfg-reference';
 
 // Centers, interpolation and clamp edges exercise the actual compiled providers.
@@ -132,7 +134,11 @@ const coordinates = array<vec2<f32>, ${samples.length}>(
 #endif
 }
 `,
-      { 'forgeax_pbr::brdf': brdfSource },
+      {
+        'forgeax_pbr::brdf': brdfSource,
+        'forgeax_pbr::anisotropy': anisotropySource,
+        'forgeax_pbr::sheen': sheenSource,
+      },
       mode === 'lut' ? { DIRECT_DFG_LUT_AVAILABLE: true } : {},
     );
     // Observe the source actually given to this canvas's GL driver; forward

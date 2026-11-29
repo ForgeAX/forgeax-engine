@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { availableRunnerMemory } from '../lib/available-runner-memory.mjs';
 
 import {
   appBuildConcurrency,
@@ -131,4 +132,30 @@ test('parallel compiler owners share container resources and retain smaller over
   assert.equal(shaderCompileWorkers(container, '2', 2), 2);
   assert.equal(shaderCompileWorkers(container, '7', 1), 7);
   assert.equal(shaderCompileWorkers({ ...container, memoryBytes: 6 * 1024 ** 3 }, '7', 2), 1);
+});
+
+test('live cgroup headroom discounts inactive file cache and keeps an unknown controller static', () => {
+  const resources = { containerized: true, memoryBytes: 16_000_000_000 };
+  for (const [root, limit, current, inactive] of [
+    ['/sys/fs/cgroup', 'memory.max', 'memory.current', 'inactive_file'],
+    [
+      '/sys/fs/cgroup/memory',
+      'memory.limit_in_bytes',
+      'memory.usage_in_bytes',
+      'total_inactive_file',
+    ],
+  ]) {
+    const files = new Map([
+      [`${root}/${limit}`, '16000000000'],
+      [`${root}/${current}`, '14000000000'],
+      [`${root}/memory.stat`, `active_file 800000000\n${inactive} 500000000\n`],
+    ]);
+    const read = (key) => {
+      if (!files.has(key)) throw new Error('unavailable');
+      return files.get(key);
+    };
+    assert.equal(availableRunnerMemory(resources, read), 2_500_000_000);
+    files.set(`${root}/${limit}`, 'max');
+    assert.equal(availableRunnerMemory(resources, read), resources.memoryBytes);
+  }
 });

@@ -112,7 +112,7 @@ export function resolveLighting(
     reverse: 1,
     texel: input.link ?? 1,
     epoch: input.linkEpoch ?? 3,
-    model: input.linkModel ?? 3,
+    ...(input.linkModel === undefined ? {} : { model: input.linkModel }),
   });
   const guard = source.match(/if\((probeState\[probe\]\.x[^;]+?)\)\{continue;\}/)?.[1];
   if (!guard) throw Error('Actual probe qualification gate missing');

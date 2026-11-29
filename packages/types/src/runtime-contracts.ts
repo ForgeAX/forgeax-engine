@@ -19,11 +19,7 @@ export type FilterMode = GPUFilterMode;
 export type AddressMode = GPUAddressMode;
 
 /** GPU primitive topology ('point-list' / 'line-list' / 'line-strip' / 'triangle-list' / 'triangle-strip'). */
-export {
-  isStripTopology,
-  isTriangleTopology,
-  type PrimitiveTopology,
-} from './primitive-topology.js';
+export * from './primitive-topology.js';
 
 // === Shader pipeline trio SSOT (feat-20260508-shader-pipeline-mvp) =================
 //
@@ -2022,11 +2018,7 @@ export {
   parseConservativeAnimatedBounds,
   readConservativeAnimatedBounds,
 } from './import.js';
-export {
-  MAX_SHADOW_CAPSULES_PER_SKELETON,
-  parseShadowCapsuleSet,
-  SHADOW_CAPSULE_STRIDE,
-} from './shadow-capsules.js';
+export * from './shadow-capsules.js';
 // === EngineMetrics contract SSOT (feat-20260705-runtime-tier2-decomposition M1 / w2, D-3) ===
 //
 // Decision anchors:

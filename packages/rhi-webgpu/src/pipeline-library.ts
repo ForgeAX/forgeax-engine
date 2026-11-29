@@ -38,6 +38,9 @@ import { compatiblePipelineRenderTargets } from './pipeline-library-render-targe
 import { PipelineResourceIndex, pipelineResource } from './pipeline-resource-index';
 
 type Recipe = PipelineLibraryRender | PipelineLibraryCompute;
+type PendingPipelineInspection = NonNullable<
+  PipelineLibraryInspection['pending']
+>['pipelines'][number];
 interface ShaderRecord {
   descriptor: GPUShaderModuleDescriptor;
   source: ShaderSource;
@@ -148,11 +151,10 @@ function interleaveManifestOrder<T>(render: readonly T[], compute: readonly T[])
 function failure(cause: unknown): RhiError {
   return cause instanceof RhiError
     ? cause
-    : new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'a complete current WebGPU pipeline library',
-        hint: cause instanceof Error ? cause.message : String(cause),
-      });
+    : RhiError.invalidDescriptor(
+        'a complete current WebGPU pipeline library',
+        cause instanceof Error ? cause.message : String(cause),
+      );
 }
 
 let realmPipelineCreations = 0;
@@ -823,30 +825,35 @@ export class WebGpuPipelineLibrary implements PipelineLibrary {
     );
   }
   inspect(options?: { readonly runtimeRequests?: boolean }): PipelineLibraryInspection {
+    let shaders = 0;
+    let sourceBytes = 0;
+    for (const row of this.shaders.values()) {
+      shaders++;
+      sourceBytes += row.source.length * 2;
+    }
+    let renderPipelines = 0;
+    let computePipelines = 0;
+    for (const program of this.programs.values()) {
+      if (program.kind === 'render') renderPipelines++;
+      else computePipelines++;
+    }
     return {
       state: this.closed ? 'disposed' : 'active',
-      shaders: this.shaders.length,
-      renderPipelines: [...this.programs.values()].filter((p) => p.kind === 'render').length,
-      computePipelines: [...this.programs.values()].filter((p) => p.kind === 'compute').length,
+      shaders,
+      renderPipelines,
+      computePipelines,
       ...this.counts,
       ...(this.skippedRenderTargetRecipes === 0
         ? {}
         : { skippedRenderTargetRecipes: this.skippedRenderTargetRecipes }),
-      sourceBytes: [...this.shaders.values()].reduce((sum, row) => sum + row.source.length * 2, 0),
+      sourceBytes,
       ...(options?.runtimeRequests === true
         ? {
             runtimeRequests: this.compilationRecords.inspect((program) =>
               this.inspectRuntimeRecipe(program),
             ),
           }
-        : {
-            pending: {
-              unidentified: this.unidentifiedPending,
-              pipelines: [...this.programs.values()]
-                .filter((program) => program.pending !== undefined)
-                .map((program) => this.inspectCompilation(program)),
-            },
-          }),
+        : { pending: this.inspectPending() }),
       warmup: { ...this.warmup },
       backgroundWarmup: { ...this.backgroundWarmup },
     };
@@ -932,9 +939,14 @@ export class WebGpuPipelineLibrary implements PipelineLibrary {
       startedAtMs: mode === 'sync' ? now : (program?.startedAt ?? null),
     });
   }
-  private inspectCompilation(
-    program: Program,
-  ): NonNullable<PipelineLibraryInspection['pending']>['pipelines'][number] {
+  private inspectPending(): NonNullable<PipelineLibraryInspection['pending']> {
+    const pipelines: PendingPipelineInspection[] = [];
+    for (const program of this.programs.values()) {
+      if (program.pending !== undefined) pipelines.push(this.inspectCompilation(program));
+    }
+    return { unidentified: this.unidentifiedPending, pipelines };
+  }
+  private inspectCompilation(program: Program): PendingPipelineInspection {
     const recipe = program.recipe;
     const modules =
       'vertex' in recipe

@@ -501,8 +501,8 @@ describe('GpuScene', () => {
     };
     const source = Materials.standard({
       baseColor: [1, 1, 1, 1],
-      subsurfaceRadius: [9, 6, 3],
-      subsurfaceWeight: 1,
+      profileShapeMm: [9, 6, 3],
+      scatterMask: 1,
     });
     freeze(source);
     const handle = assets.create(source).unwrap();
@@ -541,12 +541,12 @@ describe('GpuScene', () => {
         throw new Error('expected numeric material schema');
       expect(first.renderables.at(0)?.material).toBe(first.renderables.at(1)?.material);
       const radiusField = derive(firstMaterial.materialParamSchema).numericMembers.find(
-        (field) => field.name === 'subsurfaceRadius',
+        (field) => field.name === 'profileShapeMm',
       );
       if (radiusField === undefined) throw new Error('expected radius layout');
       for (const r of [0, 3, 6, 12]) {
         queue.writes.length = 0;
-        assets.update(handle, { values: { subsurfaceRadius: [r, (r * 2) / 3, r / 3] } }).unwrap();
+        assets.update(handle, { values: { profileShapeMm: [r, (r * 2) / 3, r / 3] } }).unwrap();
         world.update(0).unwrap();
         const frame = draw();
         const rows = frame.renderables.filter((row) =>
@@ -554,7 +554,7 @@ describe('GpuScene', () => {
         );
         expect(rows).toHaveLength(2);
         for (const row of rows) {
-          expect(row.material.snapshot.paramSnapshot?.subsurfaceRadius).toEqual([
+          expect(row.material.snapshot.paramSnapshot?.profileShapeMm).toEqual([
             r,
             (r * 2) / 3,
             r / 3,
@@ -580,28 +580,22 @@ describe('GpuScene', () => {
           ).toEqual([r, (r * 2) / 3, r / 3]);
         }
       }
-      assets.update(handle, { values: { subsurfaceWeight: 0 } }).unwrap();
+      assets.update(handle, { values: { scatterMask: 0 } }).unwrap();
       world.update(0).unwrap();
       expect(
-        draw().renderables.every(
-          (row) => row.material.snapshot.paramSnapshot?.subsurfaceWeight === 0,
-        ),
+        draw().renderables.every((row) => row.material.snapshot.paramSnapshot?.scatterMask === 0),
       ).toBe(true);
-      assets
-        .update(handle, { values: { subsurfaceRadius: [9, 6, 3], subsurfaceWeight: 1 } })
-        .unwrap();
+      assets.update(handle, { values: { profileShapeMm: [9, 6, 3], scatterMask: 1 } }).unwrap();
       world.update(0).unwrap();
       const restored = draw();
       expect(
         restored.renderables.every(
           (row) =>
-            JSON.stringify(row.material.snapshot.paramSnapshot?.subsurfaceRadius) === '[9,6,3]',
+            JSON.stringify(row.material.snapshot.paramSnapshot?.profileShapeMm) === '[9,6,3]',
         ),
       ).toBe(true);
       expect(
-        restored.renderables.every(
-          (row) => row.material.snapshot.paramSnapshot?.subsurfaceWeight === 1,
-        ),
+        restored.renderables.every((row) => row.material.snapshot.paramSnapshot?.scatterMask === 1),
       ).toBe(true);
     } finally {
       lease.dispose();
@@ -621,8 +615,8 @@ describe('GpuScene', () => {
     const sphere = assets.create(BUILTIN_SPHERE).unwrap();
     const material = Materials.standard({
       baseColor: [1, 1, 1, 1],
-      subsurfaceRadius: [9, 6, 3],
-      subsurfaceWeight: 1,
+      profileShapeMm: [9, 6, 3],
+      scatterMask: 1,
     });
     const handle = assets.create(material).unwrap();
     const entity = world
@@ -653,27 +647,27 @@ describe('GpuScene', () => {
     try {
       expect(
         draw().renderables.find((row) => row.entityKey === entity)?.material.snapshot.paramSnapshot
-          ?.subsurfaceRadius,
+          ?.profileShapeMm,
       ).toEqual([9, 6, 3]);
       let radius = [0, 0, 0];
       const systemToken1 = defineSystem({
         name: 'update-material',
         queries: [],
         fn: () => {
-          assets.update(handle, { values: { subsurfaceRadius: radius } }).unwrap();
+          assets.update(handle, { values: { profileShapeMm: radius } }).unwrap();
         },
       });
       world.addSystem(Update, systemToken1);
       world.update(0).unwrap();
       expect(
         draw().renderables.find((row) => row.entityKey === entity)?.material.snapshot.paramSnapshot
-          ?.subsurfaceRadius,
+          ?.profileShapeMm,
       ).toEqual([0, 0, 0]);
       radius = [3, 2, 1];
       world.update(0).unwrap();
       expect(
         draw().renderables.find((row) => row.entityKey === entity)?.material.snapshot.paramSnapshot
-          ?.subsurfaceRadius,
+          ?.profileShapeMm,
       ).toEqual([3, 2, 1]);
     } finally {
       lease.dispose();

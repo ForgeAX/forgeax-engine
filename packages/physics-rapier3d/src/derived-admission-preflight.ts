@@ -10,7 +10,7 @@ import {
   type PhysicsQuaternion,
   type PhysicsVector,
 } from '@forgeax/engine-physics';
-import { err, type Result } from '@forgeax/engine-types';
+import type { Result } from '@forgeax/engine-types';
 import type { RigidBody } from '../pkg/rapier.mjs';
 import type {
   DerivedBodyRecord,
@@ -169,12 +169,10 @@ export function queueGuardedDerivedAdmission(
   records: ReadonlyMap<string, DerivedCandidateRecord>,
 ): Result<readonly DerivedPhysicsCandidate[], DerivedPhysicsError> {
   if (typeof guard !== 'function')
-    return err(
-      new DerivedPhysicsError(
-        'derived-candidate-invalid',
-        'a synchronous admission guard is a function',
-        'provide a synchronous read-only predicate',
-      ),
+    return DerivedPhysicsError.failure(
+      'derived-candidate-invalid',
+      'a synchronous admission guard is a function',
+      'provide a synchronous read-only predicate',
     );
   const result = queue();
   if (!result.ok || result.value.length === 0) return result;

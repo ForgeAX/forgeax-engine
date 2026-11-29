@@ -1,6 +1,6 @@
 import { halfFloat } from '@forgeax/engine-math';
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugError } from './errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { debugFailure, type RhiDebugError } from './errors';
 import type { ReplayReadbackResult, ReplaySession } from './replay/session';
 
 /** `f16` reads IEEE half floats (packed `vec2<f16>` / `pack2x16float` payloads). */
@@ -139,5 +139,5 @@ function readScalar(view: DataView, offset: number, type: BufferFieldType): numb
 }
 
 function failure(cause: string): Result<never, RhiDebugError> {
-  return err(createRhiDebugError('readback-failed', { stage: 'readback', cause }));
+  return debugFailure('readback-failed', { stage: 'readback', cause });
 }

@@ -138,7 +138,7 @@ export async function ciContext(event, repository, request) {
     }
     if (artifacts.total_count > 100 || artifacts.total_count !== artifacts.artifacts.length)
       throw new Error('CI repair requires complete build artifact history');
-    const matching = artifacts.artifacts.filter(artifact => artifact.name === 'paired-shader-inputs');
+    const matching = artifacts.artifacts.filter(artifact => artifact.name === 'paired-browser-inputs-v2');
     if (matching.length === 1 && matching[0].expired === false && matching[0].size_in_bytes > 0 &&
       matching[0].workflow_run?.id === Number(originalRun) && matching[0].workflow_run.head_sha === originalSource)
       result.build_artifact_run = originalRun;

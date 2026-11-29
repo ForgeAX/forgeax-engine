@@ -9,31 +9,20 @@ import {
   Time,
   type World,
 } from '@forgeax/engine-ecs';
+import { type Vec3, vec3 } from '@forgeax/engine-math';
 import {
+  addCollisionPair,
   type BodyMassProperties,
   type BodyMotion,
   CharacterController,
   type CharacterControllerData,
   type CharacterSynchronization,
+  Collider,
   ColliderShapeValue,
   type ColliderSnapshot,
-  cloneDerivedPhysicsInput,
-  clonePhysicsConstraintInput,
+  colliderShapeFromF32,
   createTerrainHeightfieldSync,
-  DERIVED_PHYSICS_LIMITS,
-  type DerivedBodyTypeCandidateInput,
-  type DerivedPhysicsAdmissionGuard,
-  type DerivedPhysicsCandidate,
-  type DerivedPhysicsCandidateInput,
-  type DerivedPhysicsCollisionReceipt,
   DerivedPhysicsError,
-  type DerivedPhysicsFailure,
-  type DerivedPhysicsMotion,
-  type DerivedPhysicsPublication,
-  type DerivedPhysicsSnapshot,
-  type DerivedPhysicsSourceTransform,
-  type DerivedShapeInput,
-  type DerivedShapeState,
   finitePhysicsVector,
   type ManagedJointBinding,
   type ManagedJointInput,
@@ -44,154 +33,64 @@ import {
   PairIsolationError,
   type PairIsolationInput,
   type PairIsolationLease,
-  PHYSICS_ERROR_HINTS,
-  type PhysicsBodyDynamics,
   type PhysicsBodyForceInput,
-  type PhysicsBodyObbQuery,
   type PhysicsBodyTorqueInput,
-  type PhysicsColliderPrimitives,
-  type PhysicsConstraintInput,
   type PhysicsContactNeighborsSnapshot,
   type PhysicsContactNormalFilter,
   type PhysicsContactObservation,
   type PhysicsContactSnapshot,
   PhysicsError,
-  PhysicsFixedError,
-  type PhysicsMassProperties,
+  type PhysicsFixedError,
   type PhysicsOptions,
   type PhysicsQuaternion,
   PhysicsQueryError,
   type PhysicsQueryFailure,
   type PhysicsSensorOverlap,
   type PhysicsSensorOverlaps,
-  type PhysicsSweepError,
   type PhysicsSweepQuery,
   type PhysicsVector,
   type PhysicsWorld,
   PhysicsWorldResource,
-  type RaycastHit,
-  type RaycastOptions,
   RigidBody,
   RigidBodyTypeValue,
+  rigidBodyTypeFromF32,
   type ShapeSweepQuery,
   type ShapeSweepResult,
-  type SphereSweepHit,
   type SphereSweepQuery,
   type SphereSweepResult,
   type SweepShape,
+  snapshotCollisionPairs,
   unitPhysicsQuaternion,
+  validateAdditionalSolverIterations,
   validateAsyncResultsInterpolation,
+  validateManagedJoints,
   validateProfileNativeStepTimings,
   validateShapeSweepQuery,
   validateSolverIterations,
   validateSphereSweepQuery,
+  writebackCollisionPairs,
 } from '@forgeax/engine-physics';
+import { err, ok, type Result, type RigidBodyType, unpackSlot } from '@forgeax/engine-types';
 import type { ColliderDesc, Collider as RapierCollider } from '../pkg/rapier.mjs';
-import {
-  cleanupAuthoredBody,
-  runComputeMove,
-  runEnsureBody,
-  runReconcilePhysicsEntity,
-  runSyncAuthoredEcsMutation,
-  runSyncAuthoredPose,
-} from './authored-entity-operations.js';
+import { authoredColliderDescription } from './authored-collider-description.js';
+import { authoredColliderChanged } from './authored-entity-operations.js';
 import {
   type BodyActivationCommand,
   changeBodyActivation,
   readBodyConstraintCount,
 } from './body-activation.js';
+import { validateBodyAxes } from './body-axis-locks.js';
 import { getBodyMassProperties, getBodyPointVelocity } from './body-mass-query.js';
-import { BodyMotionReadback, type BodyMotionWriteback } from './body-motion-readback.js';
-import { readContactObservation } from './contact-observation.js';
-import {
-  captureDerivedBodyState,
-  type DerivedAdmissionUndo,
-  derivedBodyStateRestored,
-} from './derived-admission-undo.js';
-import {
-  runAdmitDerivedShapeCandidateInternal,
-  runAdmitDerivedShapeCandidates,
-  runApplyDerivedMass,
-  runCancelDerivedShapeCandidate,
-  runCreateDerivedCollider,
-  runCreateManagedJoints,
-  runCreateNativeConstraint,
-  runFailDerivedGroup,
-  runGetDerivedCollisionReceipt,
-  runInstallDerivedConstraint,
-  runProcessDerivedCandidates,
-  runRestoreCommittedMass,
-  runRestoreDerivedPhysicsState,
-  runStageDerivedRecord,
-  runValidateConstraintDependencies,
-  runValidateDerivedAdmission,
-} from './derived-candidate-operations.js';
-import {
-  type DerivedAdmissionBatch,
-  type DerivedAdmissionProjection,
-  type DerivedBodyRecord,
-  type DerivedBodySource,
-  type DerivedCandidateRecord,
-  type DerivedConstraintRecord,
-  type DerivedShapeRecord,
-  derivedShapeHandles,
-} from './derived-candidate-records.js';
-import { validateConstraintInput } from './derived-constraint.js';
-import { restoreDerivedDensities } from './derived-density.js';
-import {
-  type DerivedShapePreparationOwner,
-  prepareDerivedShapeCandidate,
-  prepareDerivedShapeCandidates,
-} from './derived-shape-preparation.js';
-import { GroupedContactEvents } from './grouped-contact-events.js';
-import {
-  restoreStaticContactObservations,
-  StaticContactTransitions,
-} from './native-body-contacts.js';
-import {
-  type CompletedSensorStep,
-  runAdmitFixedForce,
-  runAuthoredColliderDesc,
-  runBodiesShareCollision,
-  runDerivedRecordRejection,
-  runDrainRapierCollisionEvents,
-  runGetCommittedBodyDynamics,
-  runGetCommittedColliderPrimitives,
-  runGetSensorOverlaps,
-  runIntersectsCommittedBodyObb,
-  runPreparePairIsolation,
-  runPublishNativeStepTiming,
-  runPublishSensorOverlaps,
-  runRaycast,
-  runRememberSourceOwnedTypeRefusal,
-  runRemoveEntity,
-  runSweepSphereAll,
-  runSynchronizeCharacter,
-} from './native-query-operations.js';
-import { sweepNativeShape } from './shape-sweep-query.js';
-import { SolverParticipants } from './solver-participants.js';
-import { SolverWorkerDriver } from './solver-worker-driver.js';
-import {
-  StaticPhysicsResidency,
-  StaticResidencyError,
-  type StaticResidentMember,
-} from './static-residency.js';
-// Three-phase pipeline (plan-strategy D-1):
-//   1. syncBackend: reconcile authored bodies and kinematic positions.
-//   2. stepSimulation: call rapierWorld.step(eventQueue).
-//   3. writeback: read Rapier body positions (dynamic only).
-//
-// Despawn cleanup (plan-strategy D-5): removeEntity() removes the Rapier body
-// and colliders from the physics world.
-
-import { type Vec3, vec3 } from '@forgeax/engine-math';
-
-import { err, ok, type Result, type RigidBodyType, unpackSlot } from '@forgeax/engine-types';
-import { allowedBodyVelocity } from './body-axis-locks.js';
 import { writeNativeBodyMotion } from './body-motion.js';
+import type { BodyMotionWriteback } from './body-motion-readback.js';
 import { localPositionForWorld3D, translateAttachedColliders3D } from './body-pose.js';
-import { rapierBodyTypeToString } from './body-type.js';
-import { characterMovementDeltaTime } from './character-motion.js';
+import { applyKccTuning } from './character-controller-tuning.js';
+import {
+  characterMovementDeltaTime,
+  characterSynchronizationSource,
+  requireCharacterBody,
+} from './character-motion.js';
+import { readContactObservation } from './contact-observation.js';
 import {
   currentContactOwner,
   queryContactManifolds,
@@ -199,22 +98,23 @@ import {
   readContactNeighborsBatch,
   readContactQuery,
 } from './contact-query.js';
+import { type DerivedBodyRecord, derivedShapeHandles } from './derived-candidate-records.js';
+import { RapierDerivedWorld } from './derived-world.js';
+import { createManagedJointData } from './managed-joint-data.js';
 import {
-  copyDerivedShapeInputs,
-  currentDerivedAdmission,
-  describeDerivedConstraints,
-  describeDerivedShapes,
-  preflightDerivedBatch,
-  projectPendingDerivedSources,
-  queueGuardedDerivedAdmission,
-  readNativeDerivedMotion,
-  revalidatePendingDerivedCandidates,
-} from './derived-admission-preflight.js';
-import { prepareDerivedBodyTypes } from './derived-body-type.js';
+  restoreStaticContactObservations,
+  StaticContactTransitions,
+} from './native-body-contacts.js';
+import {
+  type CompletedSensorStep,
+  EMPTY_OVERLAPS,
+  fixedFailure,
+  publishSensorExits,
+  retireRemovedPhysicsEntity,
+} from './native-query-operations.js';
 import {
   type IsolatedPair,
   isolationKey,
-  type PhysicsEntityRecord,
   type Rapier3DCollisionEvent,
   type Rapier3DKinematicControllerState,
   type RapierEventQueue,
@@ -225,47 +125,43 @@ import {
   createPhysicsSyncState,
   PHYSICS_DT_MAX,
   type PhysicsSyncDescriptor,
+  type PhysicsSyncQueryRow,
   type PhysicsSyncState,
   type PhysicsTransform3D,
+  physicsRowIsStatic,
   physicsSourcePoseKey,
+  readPhysicsSyncDescriptor,
+  sameColliderScale,
+  samePhysicsValue,
 } from './physics-sync-descriptor.js';
+import { sweepNativeShape } from './shape-sweep-query.js';
 import { SharedCollisionGeometry } from './shared-collision-geometry.js';
+import { SolverParticipants } from './solver-participants.js';
+import { SolverWorkerDriver } from './solver-worker-driver.js';
+import type { SourceOwnedTypeRejection } from './source-owned-shape.js';
+import {
+  StaticPhysicsResidency,
+  StaticResidencyError,
+  type StaticResidentMember,
+} from './static-residency.js';
 import type { Rapier3DModule } from './wasm-loader.js';
 
 const EMPTY_CONTACT_OBSERVATIONS: readonly PhysicsContactObservation[] = Object.freeze([]);
 
-interface SourceOwnedTypeRejection {
-  readonly entity: EntityHandle;
-  readonly candidateId: string;
-  readonly revision: number;
-  readonly requestedType: number;
-}
-
-export class RapierPhysicsWorld3D implements PhysicsWorld {
+export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsWorld {
   /** Rapier 3D World instance owning all bodies, colliders, and pipeline. */
   raw: RapierWorld;
 
-  private readonly rapierModule: Rapier3DModule;
+  protected readonly rapierModule: Rapier3DModule;
   private readonly nativeStepTimingEnabled: boolean;
   private readonly nativeStepTimingListeners = new Set<(timing: NativePhysicsStepTiming) => void>();
   private nativeStepTimingIndex = 0;
-
-  private readonly entityMap = new Map<number, PhysicsEntityRecord>();
-  private readonly dirtyPairPolicies = new Map<number, PhysicsEntityRecord>();
-  private readonly isolatedPairs = new Map<string, IsolatedPair>();
   private isolationLeaseCount = 0;
-  /** Native collider identity prepared by its owner; callbacks never reenter native or ECS. */
-  private readonly isolationColliderOwners = new Map<number, number>();
-  private nativeExecuting = false;
-  private activeDerivedPreflight = false;
-  private derivedCandidateInputReadDepth = 0;
   private readonly pairHooks = {
     filterContactPair: (a: number, b: number) =>
       this.colliderPairIsolated(a, b) ? null : this.rapierModule.SolverFlags.COMPUTE_IMPULSE,
     filterIntersectionPair: (a: number, b: number) => !this.colliderPairIsolated(a, b),
   };
-
-  private readonly motionReadback = new BodyMotionReadback();
 
   onBodyMotionChange(listener: (entity: number) => void): () => void {
     this.assertActive('onBodyMotionChange');
@@ -274,48 +170,8 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
 
   private eventQueue: RapierEventQueue;
 
-  /**
-   * Active overlap set per entity, maintained by draining the event queue each
-   * step. `started` events add the pair both ways; `stopped` events remove it.
-   * Read out into each entity's `CollidingEntities` component by
-   * `writebackCollidingEntities`. Covers both solid contacts and sensor
-   * intersections (Rapier emits CollisionEvent for both).
-   */
-  private readonly collisionPairs = new Map<number, Set<number>>();
-
   /** Removed authored handles remain event-resolvable until the next native drain. */
   private readonly retiredColliderOwners = new Map<number, number>();
-
-  private readonly pendingCollisionEvents: Rapier3DCollisionEvent[] = [];
-
-  private readonly collisionEventHistory: Rapier3DCollisionEvent[] = [];
-
-  /** One backend owns every derived shape; these maps are not a second world. */
-  private readonly derivedBodies = new Map<number, DerivedBodyRecord>();
-  private readonly derivedCollisionReceipts = new WeakMap<
-    DerivedBodyRecord,
-    DerivedPhysicsCollisionReceipt
-  >();
-  private readonly derivedCandidates = new Map<string, DerivedCandidateRecord>();
-  private readonly pendingDerivedCandidates = new Set<string>();
-  private readonly retiredDerivedBodies: DerivedBodyRecord[] = [];
-  private readonly derivedColliderToShape = new Map<
-    number,
-    { entity: number; id: string; grouped?: boolean; groupIndex?: number }
-  >();
-  private readonly groupedContactEvents = new GroupedContactEvents();
-  private readonly derivedConstraints = new Map<string, DerivedConstraintRecord>();
-  private readonly derivedBodySources = new Map<number, DerivedBodySource>();
-  private readonly derivedPublications = new Map<number, DerivedPhysicsPublication>();
-  private readonly derivedFailures = new Map<number, DerivedPhysicsFailure>();
-  private readonly derivedContacts: PhysicsContactObservation[] = [];
-  private derivedContactPublication: readonly PhysicsContactObservation[] | undefined;
-  private readonly derivedPoisonedEntities = new Set<number>();
-  private readonly physicsOwner = {};
-  private candidateSequence = 0;
-  private derivedCandidateBytes = 0;
-  private backendGeneration = 1;
-  private fixedStep = 0;
   private solverTimeSeconds = 0;
   private solverHostTimeAnchorSeconds = 0;
   private readonly asyncResultsInterpolation: boolean;
@@ -325,22 +181,15 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
   private solverWorker: SolverWorkerDriver | undefined;
   private solverWorkerUrl: string | undefined;
   private solverSequence = 0;
-  private solverPending = false;
-  private solverCompletion: Promise<void> | undefined;
-  private readonly solverRetiredEntities = new Set<number>();
+  protected readonly solverRetiredEntities = new Set<number>();
   private readonly solverRetiredJoints = new Set<number>();
   private readonly solverAuthoredPoseChanges = new Set<number>();
   private solverSourcePoses = new Map<number, string>();
   private bodyGeneration = 0;
   private colliderGeneration = 0;
-  private readonly sensorColliderIdentities = new Map<number, PhysicsSensorOverlap>();
-  private readonly completedSensorRosters = new Map<number, PhysicsSensorOverlaps>();
-  private completedSensorStep: CompletedSensorStep | undefined;
+  protected readonly completedSensorRosters = new Map<number, PhysicsSensorOverlaps>();
+  protected completedSensorStep: CompletedSensorStep | undefined;
   private readonly forceAccumulatorBodies = new Set<number>();
-  private contactDeltaTime = 0;
-  private derivedPublicationPending = false;
-  private worldIdentity: World | undefined;
-  private activeDerivedAdmission: DerivedCandidateRecord | undefined;
 
   private currentGravity: { x: number; y: number; z: number };
 
@@ -364,13 +213,10 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
    */
   private moveContext: { world: World; transform: Component } | undefined;
 
-  /** Persistent ECS query + projection cursor for incremental backend sync. */
-  private syncState: PhysicsSyncState | undefined;
-
   private readonly staticContactTransitions = new StaticContactTransitions((entity) =>
     this.bodyForEntity(entity),
   );
-  private readonly staticResidency = new StaticPhysicsResidency({
+  protected readonly staticResidency = new StaticPhysicsResidency({
     check: () => this.assertActive('staticResidency'),
     exclusive: (run) => {
       this.nativeExecuting = true;
@@ -437,9 +283,8 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
     };
   }
 
-  private disposed = false;
-
   constructor(rapier: Rapier3DModule, options: PhysicsOptions = {}) {
+    super();
     const solverIterations = validateSolverIterations(options.solverIterations);
     this.nativeStepTimingEnabled = validateProfileNativeStepTimings(
       options.profileNativeStepTimings,
@@ -473,15 +318,45 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
   }
 
   private publishNativeStepTiming(deltaSeconds: number, nativeStepIndex: number): void {
-    runPublishNativeStepTiming(
-      this.nativeStepTimingEnabled,
-      this.nativeStepTimingListeners,
-      () => this.raw,
-      () => this.syncState,
-      () => this.fixedStep,
-      deltaSeconds,
-      nativeStepIndex,
-    );
+    if (!this.nativeStepTimingEnabled || this.nativeStepTimingListeners.size === 0) return;
+    const raw = this.raw;
+    let timing: NativePhysicsStepTiming;
+    try {
+      timing = Object.freeze({
+        nativeStepIndex,
+        fixedStep: this.syncState?.world.getResource(FixedTime).tick ?? this.fixedStep + 1,
+        deltaSeconds,
+        timingMs: Object.freeze({
+          step: raw.timingStep(),
+          userChanges: raw.timingUserChanges(),
+          islandConstruction: raw.timingIslandConstruction(),
+          broadPhase: raw.timingBroadPhase(),
+          narrowPhase: raw.timingNarrowPhase(),
+          collisionDetection: raw.timingCollisionDetection(),
+          solver: raw.timingSolver(),
+          velocityAssembly: raw.timingVelocityAssembly(),
+          velocityResolution: raw.timingVelocityResolution(),
+          velocityUpdate: raw.timingVelocityUpdate(),
+          velocityWriteback: raw.timingVelocityWriteback(),
+          ccd: raw.timingCcd(),
+          ccdToiComputation: raw.timingCcdToiComputation(),
+          ccdBroadPhase: raw.timingCcdBroadPhase(),
+          ccdNarrowPhase: raw.timingCcdNarrowPhase(),
+          ccdSolver: raw.timingCcdSolver(),
+        }),
+      });
+    } catch {
+      // A broken diagnostic getter cannot turn an already successful native step into failure.
+      return;
+    }
+    const listeners = [...this.nativeStepTimingListeners];
+    for (const listener of listeners) {
+      try {
+        listener(timing);
+      } catch {
+        // Diagnostics must never fail or poison an otherwise completed solve.
+      }
+    }
   }
 
   // ─── PhysicsWorld interface ────────────────────────────────────────────
@@ -535,7 +410,7 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
           this.syncState.world.getResource(FixedTime).catchUp !== 'substeps')) ||
       (this.solverWorkerUrl !== undefined && this.solverWorkerUrl !== input.workerUrl)
     )
-      return this.fixedFailure(
+      return fixedFailure(
         0,
         'fixed-operation-unavailable',
         'choose one solver processor and a module Worker with an attached substep World',
@@ -700,43 +575,38 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
     this.worldIdentity = world;
   }
 
-  private markPairPolicyDirty(entity: number, record: PhysicsEntityRecord): void {
-    // A released stale lease must not overwrite a replacement Body's work.
-    if (this.entityMap.get(entity) === record) this.dirtyPairPolicies.set(entity, record);
-  }
-
   private preparePairIsolation(refreshContacts: boolean): void {
-    runPreparePairIsolation(
-      () => this.worldIdentity,
-      this.isolatedPairs,
-      () => this.backendGeneration,
-      this.entityMap,
-      (key, pair) => this.retireIsolatedPair(key, pair),
-      this.dirtyPairPolicies,
-      () => this.raw,
-      (body) => this.bodyColliders(body),
-      (collider, entity) => this.syncIsolationCollider(collider, entity),
-      refreshContacts,
-    );
-  }
-
-  private syncIsolationCollider(collider: RapierCollider, entity: number): void {
-    this.isolationColliderOwners.set(collider.handle, entity);
-    const record = this.entityMap.get(entity);
-    const mask =
-      this.rapierModule.ActiveHooks.FILTER_CONTACT_PAIRS |
-      this.rapierModule.ActiveHooks.FILTER_INTERSECTION_PAIRS;
-    let hooks = collider.activeHooks() & ~mask;
-    for (const pair of this.isolatedPairs.values()) {
-      if (pair.bodyA === record || pair.bodyB === record) {
-        hooks |= mask;
-        break;
-      }
+    const world = this.worldIdentity;
+    for (const [key, pair] of this.isolatedPairs) {
+      if (
+        pair.input.worldIdentity !== world ||
+        pair.generation !== this.backendGeneration ||
+        this.entityMap.get(pair.input.entityA) !== pair.bodyA ||
+        this.entityMap.get(pair.input.entityB) !== pair.bodyB ||
+        world === undefined ||
+        !world.hasComponent(pair.input.entityA as EntityHandle, Entity) ||
+        !world.hasComponent(pair.input.entityB as EntityHandle, Entity)
+      )
+        this.retireIsolatedPair(key, pair);
     }
-    // Rapier disables native contact recycling even when flagged hooks have no callback.
-    if (collider.activeHooks() !== hooks) {
-      collider.setActiveHooks(hooks);
-      if (record !== undefined) this.markPairPolicyDirty(entity, record);
+    if (!refreshContacts) return;
+    for (const [entity, record] of this.dirtyPairPolicies) {
+      if (this.entityMap.get(entity) !== record) {
+        this.dirtyPairPolicies.delete(entity);
+        continue;
+      }
+      const body = this.raw.getRigidBody(record.bodyHandle);
+      if (body === undefined || body === null) continue;
+      for (const collider of this.bodyColliders(body)) {
+        this.syncIsolationCollider(collider, entity);
+        if (collider.isEnabled()) {
+          // Mark position dirty without changing geometry or authored groups.
+          // Rapier reruns narrow-phase filters for this collider on the next step.
+          collider.setTranslation(collider.translation());
+        }
+      }
+      body.wakeUp();
+      if (this.dirtyPairPolicies.get(entity) === record) this.dirtyPairPolicies.delete(entity);
     }
   }
 
@@ -766,78 +636,33 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
     return vec3.create(x, y, z);
   }
 
-  raycast(
-    origin: Vec3,
-    direction: Vec3,
-    maxDist: number,
-    filterMask?: number,
-    options?: RaycastOptions,
-  ): RaycastHit | undefined {
-    return runRaycast(
-      (operation) => this.assertCommittedReadable(operation),
-      () => this.recoveryBlocked(),
-      this.rapierModule,
-      () => this.raw,
-      origin,
-      direction,
-      maxDist,
-      filterMask,
-      options,
-    );
-  }
-
-  sweepSphereAll(
-    startM: Vec3,
-    endM: Vec3,
-    radiusM: number,
-    filterMask?: number,
-  ): Result<readonly SphereSweepHit[], PhysicsSweepError> {
-    return runSweepSphereAll(
-      () => this.disposed,
-      () => this.recoveryBlocked(),
-      () => this.nativeExecuting,
-      () => this.solverPending,
-      () => this.activeDerivedAdmission,
-      this.rapierModule,
-      () => this.raw,
-      startM,
-      endM,
-      radiusM,
-      filterMask,
-    );
-  }
-
   teleport(entity: number, position: Vec3): void {
     this.assertActive('teleport');
     const body = this.bodyForEntity(entity);
     const record = this.entityMap.get(entity);
     if (!body || record === undefined) {
-      throw new PhysicsError({
+      throw PhysicsError.fromDetail('a registered Rapier body for this entity', {
         code: 'body-not-found',
-        expected: 'a registered Rapier body for this entity',
-        hint: PHYSICS_ERROR_HINTS['body-not-found'],
-        detail: { code: 'body-not-found', entity },
+        entity,
       });
     }
     if (position.length !== 3 || !Array.from(position).every(Number.isFinite)) {
-      throw new PhysicsError({
+      throw PhysicsError.fromDetail('a finite 3D teleport position', {
         code: 'invalid-body-config',
-        expected: 'a finite 3D teleport position',
-        hint: PHYSICS_ERROR_HINTS['invalid-body-config'],
-        detail: { code: 'invalid-body-config', field: 'position', value: Array.from(position) },
+        field: 'position',
+        value: Array.from(position),
       });
     }
     if (this.derivedBodies.get(entity)?.sourceTransform !== undefined) {
-      throw new PhysicsError({
-        code: 'invalid-body-config',
-        expected: 'a source-owned body pose remains controlled by its accepted Scene matrix',
-        hint: 'retire or replace the accepted source-owned geometry before transferring pose ownership',
-        detail: {
+      throw PhysicsError.fromDetail(
+        'a source-owned body pose remains controlled by its accepted Scene matrix',
+        {
           code: 'invalid-body-config',
           field: 'sourceTransform',
           value: { entity, operation: 'teleport' },
         },
-      });
+        'retire or replace the accepted source-owned geometry before transferring pose ownership',
+      );
     }
     const target = { x: position[0] ?? 0, y: position[1] ?? 0, z: position[2] ?? 0 };
     const before = body.translation();
@@ -864,20 +689,41 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
   }
 
   synchronizeCharacter(entity: number, character: CharacterSynchronization): void {
-    runSynchronizeCharacter(
-      (operation) => this.assertActive(operation),
-      (entity) => this.bodyForEntity(entity),
-      () => this.syncState,
-      this.rapierModule,
-      (state, entity, previous, sourceOwnedTypeRejections) =>
-        this.reconcilePhysicsEntity(state, entity, previous, sourceOwnedTypeRejections),
-      this.derivedBodies,
-      (entity, committed, requestedType, normalizationFailure) =>
-        this.rememberSourceOwnedTypeRefusal(entity, committed, requestedType, normalizationFailure),
-      (entity, position) => this.teleport(entity, position),
+    this.assertActive('synchronizeCharacter');
+    const { state, handle, index, previous } = characterSynchronizationSource(
       entity,
       character,
+      this.bodyForEntity(entity),
+      this.syncState,
+      this.rapierModule,
     );
+    // Reuse the same single-entity owner as PhysicsSyncBackend. Do not accept
+    // its global projection: other pending bodies still belong to normal sync.
+    const sourceOwnedTypeRejections: SourceOwnedTypeRejection[] = [];
+    const descriptor = this.reconcilePhysicsEntity(
+      state,
+      handle,
+      previous,
+      sourceOwnedTypeRejections,
+    );
+    for (const rejection of sourceOwnedTypeRejections) {
+      const normalized = state.world.set(rejection.entity, RigidBody, {
+        type: RigidBodyTypeValue.static,
+      });
+      if (!normalized.ok) {
+        const committed = this.derivedBodies.get(rejection.entity);
+        if (committed?.candidateId === rejection.candidateId)
+          this.rememberSourceOwnedTypeRefusal(
+            rejection.entity,
+            committed,
+            rejection.requestedType,
+            normalized.error,
+          );
+      }
+    }
+    if (descriptor) state.accepted.set(index, descriptor);
+    this.teleport(entity, character.position);
+    state.world.set(handle, CharacterController, { grounded: character.grounded }).unwrap();
   }
 
   step(deltaTime: number): void {
@@ -1059,31 +905,7 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
     this.solverParticipants.complete(this.fixedStep);
   }
 
-  private fixedFailure(
-    entity: number,
-    code: PhysicsFixedError['code'],
-    reason: string,
-    extra: {
-      expected?: number;
-      actual?: number;
-      recovery?: NonNullable<PhysicsFixedError['detail']['recovery']>;
-    } = {},
-  ) {
-    return err(new PhysicsFixedError(code, { entity, reason, ...extra }));
-  }
-
-  private fixedOperationAvailable(access: 'read' | 'write' = 'write'): boolean {
-    return !(
-      this.disposed ||
-      this.recoveryBlocked() ||
-      (this.nativeExecuting && (access === 'write' || !this.solverPending)) ||
-      this.activeDerivedPreflight ||
-      this.activeDerivedAdmission !== undefined ||
-      this.derivedPublicationPending
-    );
-  }
-
-  private awaitingNativeBodySynchronization(entity: number): boolean {
+  protected awaitingNativeBodySynchronization(entity: number): boolean {
     const state = this.syncState;
     const authored = entity as EntityHandle;
     if (state === undefined) {
@@ -1103,38 +925,7 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
     );
   }
 
-  getCommittedBodyDynamics(entity: number): Result<PhysicsBodyDynamics, PhysicsFixedError> {
-    return runGetCommittedBodyDynamics(
-      (access) => this.fixedOperationAvailable(access),
-      (entity, code, reason, extra) => this.fixedFailure(entity, code, reason, extra),
-      this.entityMap,
-      (entity) => this.bodyForEntity(entity),
-      this.solverRetiredEntities,
-      (entity) => this.awaitingNativeBodySynchronization(entity),
-      () => this.fixedStep,
-      () => this.syncState,
-      entity,
-    );
-  }
-
-  getCommittedColliderPrimitives(
-    entity: number,
-    filterMask = 0xffffffff,
-  ): Result<PhysicsColliderPrimitives, PhysicsFixedError> {
-    return runGetCommittedColliderPrimitives(
-      (entity) => this.getCommittedBodyDynamics(entity),
-      (entity, code, reason, extra) => this.fixedFailure(entity, code, reason, extra),
-      (entity) => this.bodyForEntity(entity),
-      this.entityMap,
-      (entity, body) => this.acceptedBodyColliders(entity, body),
-      this.rapierModule,
-      (collider) => this.sensorIdentity(collider),
-      entity,
-      filterMask,
-    );
-  }
-
-  private acceptedBodyColliders(entity: number, body: RapierRigidBody): RapierCollider[] {
+  protected acceptedBodyColliders(entity: number, body: RapierRigidBody): RapierCollider[] {
     const shapes = this.derivedBodies.get(entity)?.shapes;
     return this.bodyColliders(body).filter(
       (collider) =>
@@ -1143,37 +934,9 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
     ) as RapierCollider[];
   }
 
-  intersectsCommittedBodyObb(input: PhysicsBodyObbQuery): Result<boolean, PhysicsFixedError> {
-    return runIntersectsCommittedBodyObb(
-      (entity) => this.getCommittedBodyDynamics(entity),
-      (entity, code, reason, extra) => this.fixedFailure(entity, code, reason, extra),
-      this.entityMap,
-      (entity) => this.bodyForEntity(entity),
-      this.rapierModule,
-      (entity, body) => this.acceptedBodyColliders(entity, body),
-      input,
-    );
-  }
-
-  private admitFixedForce(input: {
-    entity: number;
-    generation: number;
-    fixedStep: number;
-  }): Result<RapierRigidBody, PhysicsFixedError> {
-    return runAdmitFixedForce(
-      (access) => this.fixedOperationAvailable(access),
-      (entity, code, reason, extra) => this.fixedFailure(entity, code, reason, extra),
-      this.entityMap,
-      (entity) => this.bodyForEntity(entity),
-      () => this.syncState,
-      () => this.fixedStep,
-      input,
-    );
-  }
-
   applyBodyForceAtPoint(input: PhysicsBodyForceInput): Result<void, PhysicsFixedError> {
     if (!finitePhysicsVector(input.forceN, 3) || !finitePhysicsVector(input.pointM, 3))
-      return this.fixedFailure(
+      return fixedFailure(
         input.entity,
         'fixed-input-invalid',
         'force and application point must be finite three-component SI vectors',
@@ -1190,7 +953,7 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
       return ok(undefined);
     } catch (cause) {
       this.derivedPoisonedEntities.add(input.entity);
-      return this.fixedFailure(input.entity, 'fixed-backend-failed', String(cause), {
+      return fixedFailure(input.entity, 'fixed-backend-failed', String(cause), {
         recovery: 'rebuild-required',
       });
     }
@@ -1198,11 +961,7 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
 
   applyBodyTorque(input: PhysicsBodyTorqueInput): Result<void, PhysicsFixedError> {
     if (!finitePhysicsVector(input.torqueNm, 3))
-      return this.fixedFailure(
-        input.entity,
-        'fixed-input-invalid',
-        'torque must be a finite SI vector',
-      );
+      return fixedFailure(input.entity, 'fixed-input-invalid', 'torque must be a finite SI vector');
     const admitted = this.admitFixedForce(input);
     if (!admitted.ok) return admitted;
     try {
@@ -1214,13 +973,13 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
       return ok(undefined);
     } catch (cause) {
       this.derivedPoisonedEntities.add(input.entity);
-      return this.fixedFailure(input.entity, 'fixed-backend-failed', String(cause), {
+      return fixedFailure(input.entity, 'fixed-backend-failed', String(cause), {
         recovery: 'rebuild-required',
       });
     }
   }
 
-  private sensorIdentity(collider: RapierWorld): PhysicsSensorOverlap | undefined {
+  protected sensorIdentity(collider: RapierWorld): PhysicsSensorOverlap | undefined {
     const entity = this.colliderHandleToEntity(collider.handle),
       record = entity === undefined ? undefined : this.entityMap.get(entity);
     if (entity === undefined || !record || !collider.isEnabled()) return undefined;
@@ -1244,33 +1003,65 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
   }
 
   private publishSensorOverlaps(): void {
-    runPublishSensorOverlaps(
-      () => this.raw,
-      (collider) => this.sensorIdentity(collider),
-      this.sensorColliderIdentities,
-      this.entityMap,
-      (entity) => this.bodyForEntity(entity),
-      (body) => this.bodyColliders(body),
-      this.completedSensorRosters,
-      this.fixedStep,
-    );
+    this.collectCompletedSensorOverlaps();
     this.completedSensorStep = { step: this.fixedStep, throughGeneration: this.bodyGeneration };
   }
 
-  getSensorOverlaps(
-    rootEntity: number,
-    filterMask = 0xffffffff,
-  ): Result<PhysicsSensorOverlaps, PhysicsFixedError> {
-    return runGetSensorOverlaps(
-      (access) => this.fixedOperationAvailable(access),
-      (entity, code, reason, extra) => this.fixedFailure(entity, code, reason, extra),
-      this.entityMap,
-      this.completedSensorRosters,
-      this.sensorColliderIdentities,
-      this.completedSensorStep,
-      rootEntity,
-      filterMask,
-    );
+  private collectCompletedSensorOverlaps(): void {
+    const step = this.fixedStep;
+    const raw = this.raw;
+    let hasSensors = false;
+    raw.forEachCollider((collider: RapierWorld) => {
+      hasSensors ||= collider.isSensor();
+    });
+    // Only identities already observed by a consumer need refreshing. A new
+    // identity is captured when its actual overlap or primitive is requested.
+    for (const handle of this.sensorColliderIdentities.keys()) {
+      const collider = raw.getCollider(handle);
+      if (collider == null || this.sensorIdentity(collider) === undefined)
+        this.sensorColliderIdentities.delete(handle);
+    }
+    if (!hasSensors) {
+      publishSensorExits(this.entityMap, this.completedSensorRosters, step);
+      return;
+    }
+    for (const [entity, record] of this.entityMap) {
+      const found = new Map<string, PhysicsSensorOverlap>();
+      const body = this.bodyForEntity(entity);
+      if (!body) continue;
+      for (const root of this.bodyColliders(body))
+        raw.intersectionPairsWith(root, (other: RapierWorld) => {
+          if (!(root.isSensor() || other.isSensor()) || !raw.intersectionPair(root, other)) return;
+          const identity = this.sensorIdentity(other);
+          if (identity && identity.entity !== entity) found.set(identity.colliderId, identity);
+        });
+      const previous = this.completedSensorRosters.get(entity);
+      const prior =
+        previous?.rootGeneration === record.generation ? previous.current : EMPTY_OVERLAPS;
+      if (prior.length === 0 && found.size === 0) {
+        this.completedSensorRosters.delete(entity);
+        continue;
+      }
+      const oldIds = new Set(prior.map((value) => value.colliderId));
+      const current = Object.freeze([
+        ...prior.filter((value) => found.has(value.colliderId)),
+        ...[...found.values()].filter((value) => !oldIds.has(value.colliderId)),
+      ]);
+      this.completedSensorRosters.set(
+        entity,
+        Object.freeze({
+          rootEntity: entity,
+          rootGeneration: record.generation,
+          completedStep: step,
+          current,
+          entered: Object.freeze(current.filter((value) => !oldIds.has(value.colliderId))),
+          exited: Object.freeze(prior.filter((value) => !found.has(value.colliderId))),
+          stale: Object.freeze([]),
+        }),
+      );
+    }
+    for (const entity of this.completedSensorRosters.keys())
+      if (!this.entityMap.has(entity)) this.completedSensorRosters.delete(entity);
   }
 
   /**
@@ -1283,30 +1074,72 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
   private drainRapierCollisionEvents(
     workerEvents?: readonly (readonly [number, number, boolean])[],
   ): void {
-    runDrainRapierCollisionEvents(
-      (colliderHandle) => this.colliderHandleToEntity(colliderHandle),
-      this.derivedColliderToShape,
-      this.groupedContactEvents,
-      (observation, handleA, handleB) =>
-        this.recordContactObservation(observation, handleA, handleB),
-      () => this.fixedStep,
-      (a, b) => this.addPair(a, b),
-      this.collisionPairs,
-      (entityA, entityB) => this.bodiesShareCollision(entityA, entityB),
-      (a, b) => this.removePair(a, b),
-      (event) => this.pushCollisionEvent(event),
-      () => this.eventQueue,
-      this.retiredColliderOwners,
-      workerEvents,
-    );
+    this.collectNativeCollisionEvents(workerEvents);
     restoreStaticContactObservations(
       this.staticContactTransitions,
       this.raw,
       this.fixedStep,
-      (a, b) => this.addPair(a, b),
+      (a, b) => addCollisionPair(this.collisionPairs, a, b),
       (handle) => this.derivedColliderToShape.get(handle)?.id,
       (observation, first, second) => this.recordContactObservation(observation, first, second),
       (event) => this.pushCollisionEvent(event),
+    );
+    this.retiredColliderOwners.clear();
+  }
+
+  private collectNativeCollisionEvents(
+    workerEvents?: readonly (readonly [number, number, boolean])[],
+  ): void {
+    const addPair: (a: number, b: number) => boolean = (a, b) =>
+      addCollisionPair(this.collisionPairs, a, b);
+    const consume = (handle1: number, handle2: number, started: boolean) => {
+      const a = this.colliderHandleToEntity(handle1);
+      const b = this.colliderHandleToEntity(handle2);
+      const shapeA = this.derivedColliderToShape.get(handle1);
+      const shapeB = this.derivedColliderToShape.get(handle2);
+      const grouped =
+        this.groupedContactEvents.active || shapeA?.grouped || shapeB?.grouped
+          ? this.groupedContactEvents.consume(
+              handle1,
+              handle2,
+              started,
+              a === undefined ? undefined : { entity: a, ...shapeA },
+              b === undefined ? undefined : { entity: b, ...shapeB },
+            )
+          : false;
+      if (a === undefined || b === undefined) return;
+      if (!grouped)
+        this.recordContactObservation(
+          {
+            phase: started ? 'started' : 'stopped',
+            fixedStep: this.fixedStep,
+            entityA: a,
+            entityB: b,
+            ...(shapeA === undefined ? {} : { shapeA: shapeA.id }),
+            ...(shapeB === undefined ? {} : { shapeB: shapeB.id }),
+          },
+          handle1,
+          handle2,
+        );
+      const changed = started
+        ? addPair(a, b)
+        : this.collisionPairs.get(a)?.has(b) === true &&
+          !this.bodiesShareCollision(a, b) &&
+          this.removePair(a, b);
+      if (!changed) return;
+      this.pushCollisionEvent({
+        type: started ? 'started' : 'stopped',
+        entityA: a,
+        entityB: b,
+        fixedStep: this.fixedStep,
+        ...(shapeA === undefined ? {} : { shapeA: shapeA.id }),
+        ...(shapeB === undefined ? {} : { shapeB: shapeB.id }),
+      });
+    };
+    if (workerEvents === undefined) this.eventQueue.drainCollisionEvents(consume);
+    else for (const [a, b, started] of workerEvents) consume(a, b, started);
+    this.groupedContactEvents.drain(this.fixedStep, (observation, a, b) =>
+      this.recordContactObservation(observation, a, b),
     );
     this.retiredColliderOwners.clear();
   }
@@ -1377,7 +1210,7 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
     );
   }
 
-  private colliderHandleToEntity(colliderHandle: number): number | undefined {
+  protected colliderHandleToEntity(colliderHandle: number): number | undefined {
     // getCollider(handle).parent() returns the owning RigidBody (compat build),
     // whose userData holds the ECS entity raw value (set in ensureBody).
     // biome-ignore lint/suspicious/noExplicitAny: Rapier World.getCollider from dynamic module
@@ -1394,40 +1227,6 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
     return body.userData;
   }
 
-  private addPair(a: number, b: number): boolean {
-    let setA = this.collisionPairs.get(a);
-    if (!setA) {
-      setA = new Set<number>();
-      this.collisionPairs.set(a, setA);
-    }
-    if (setA.has(b)) return false;
-    setA.add(b);
-    let setB = this.collisionPairs.get(b);
-    if (!setB) {
-      setB = new Set<number>();
-      this.collisionPairs.set(b, setB);
-    }
-    setB.add(a);
-    return true;
-  }
-
-  private removePair(a: number, b: number): boolean {
-    const removedA = this.collisionPairs.get(a)?.delete(b) ?? false;
-    const removedB = this.collisionPairs.get(b)?.delete(a) ?? false;
-    return removedA || removedB;
-  }
-
-  private bodiesShareCollision(entityA: number, entityB: number): boolean {
-    return runBodiesShareCollision(
-      (entity) => this.bodyForEntity(entity),
-      () => this.raw,
-      (body) => this.bodyColliders(body),
-      (colliderHandle) => this.colliderHandleToEntity(colliderHandle),
-      entityA,
-      entityB,
-    );
-  }
-
   private retireRemovedColliderPairs(entity: number): void {
     for (const other of [...(this.collisionPairs.get(entity) ?? [])]) {
       if (this.bodiesShareCollision(entity, other)) continue;
@@ -1435,22 +1234,6 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
         this.pushCollisionEvent({ type: 'stopped', entityA: entity, entityB: other });
       }
     }
-  }
-
-  private pushCollisionEvent(event: Rapier3DCollisionEvent): void {
-    const ordered =
-      event.entityA <= event.entityB
-        ? event
-        : {
-            type: event.type,
-            entityA: event.entityB,
-            entityB: event.entityA,
-            ...(event.fixedStep === undefined ? {} : { fixedStep: event.fixedStep }),
-            ...(event.shapeB === undefined ? {} : { shapeA: event.shapeB }),
-            ...(event.shapeA === undefined ? {} : { shapeB: event.shapeA }),
-          };
-    this.pendingCollisionEvents.push(ordered);
-    this.collisionEventHistory.push(ordered);
   }
 
   /**
@@ -1461,11 +1244,7 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
    * a CollidingEntities component are written (others are skipped).
    */
   writebackCollidingEntities(world: World, collidingComponent: Component): void {
-    for (const [entity, others] of this.collisionPairs) {
-      const handle = entity as EntityHandle;
-      if (!world.hasComponent(handle, collidingComponent)) continue;
-      world.set(handle, collidingComponent, { entities: [...others] });
-    }
+    writebackCollisionPairs(this.collisionPairs, world, collidingComponent);
   }
 
   drainCollisionEvents(): Rapier3DCollisionEvent[] {
@@ -1473,7 +1252,7 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
   }
 
   getCollisionPairs(): Map<number, Set<number>> {
-    return new Map([...this.collisionPairs].map(([entity, others]) => [entity, new Set(others)]));
+    return snapshotCollisionPairs(this.collisionPairs);
   }
 
   getCollisionEventHistory(): readonly Rapier3DCollisionEvent[] {
@@ -1621,873 +1400,69 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
     if (result.ok) this.motionReadback.notify(entity);
     return result;
   }
-  /** Prepare disabled native shapes for one entity without changing queries. */
-  prepareDerivedShapeCandidate(
-    input: DerivedPhysicsCandidateInput,
-  ): ReturnType<NonNullable<PhysicsWorld['prepareDerivedShapeCandidate']>> {
-    const pending = this.pendingDerivedMutation('prepareDerivedShapeCandidate');
-    if (pending) return err(pending);
-    this.assertActive('prepareDerivedShapeCandidate');
-    return this.prepareDerivedShapeCandidateInternal(input);
-  }
-
-  /** Prepare one indivisible roster using the existing disabled-native owner. */
-  prepareDerivedShapeCandidates(
-    inputs: readonly DerivedPhysicsCandidateInput[],
-  ): ReturnType<NonNullable<PhysicsWorld['prepareDerivedShapeCandidates']>> {
-    return prepareDerivedShapeCandidates(this.shapePreparationOwner(), inputs);
-  }
-
-  prepareDerivedBodyTypeCandidates(
-    inputs: readonly DerivedBodyTypeCandidateInput[],
-  ): ReturnType<NonNullable<PhysicsWorld['prepareDerivedBodyTypeCandidates']>> {
-    const pending = this.pendingDerivedMutation('prepareDerivedBodyTypeCandidates');
-    if (pending) return err(pending);
-    this.assertActive('prepareDerivedBodyTypeCandidates');
-    this.nativeExecuting = true;
-    try {
-      return prepareDerivedBodyTypes(
-        {
-          identity: this.physicsOwner,
-          generation: this.backendGeneration,
-          healthy: !this.recoveryBlocked(),
-          bodies: this.derivedBodies,
-          publications: this.derivedPublications,
-          candidates: this.derivedCandidates,
-          pending: this.pendingDerivedCandidates,
-          hasBody: (entity) => this.bodyForEntity(entity) !== undefined,
-          nextId: (entity, revision) =>
-            `derived:${this.backendGeneration}:${entity}:${++this.candidateSequence}:${revision}`,
-          retain: (record) => {
-            if (
-              this.derivedCandidateBytes + record.bytes >
-              DERIVED_PHYSICS_LIMITS.maxCandidateBytes
-            )
-              return err(
-                new DerivedPhysicsError(
-                  'derived-candidate-budget-exceeded',
-                  'type-only tokens share the existing candidate byte budget',
-                  'publish or cancel another preparation',
-                  { reason: 'in-flight' },
-                ),
-              );
-            this.derivedCandidates.set(record.token.candidateId, record);
-            this.derivedCandidateBytes += record.bytes;
-            return ok(undefined);
-          },
-          release: (id) => this.releaseDerivedCandidate(id),
-        },
-        inputs,
-      );
-    } finally {
-      this.nativeExecuting = false;
-    }
-  }
-
-  private shapePreparationOwner(): DerivedShapePreparationOwner {
-    const backend = this;
-    return {
-      get worldIdentity() {
-        return backend.worldIdentity;
-      },
-      entityMap: this.entityMap,
-      derivedPoisonedEntities: this.derivedPoisonedEntities,
-      derivedBodies: this.derivedBodies,
-      pendingDerivedCandidates: this.pendingDerivedCandidates,
-      derivedCandidates: this.derivedCandidates,
-      derivedColliderToShape: this.derivedColliderToShape,
-      get raw() {
-        return backend.raw;
-      },
-      get backendGeneration() {
-        return backend.backendGeneration;
-      },
-      physicsOwner: this.physicsOwner,
-      get nativeExecuting() {
-        return backend.nativeExecuting;
-      },
-      set nativeExecuting(value) {
-        backend.nativeExecuting = value;
-      },
-      get candidateSequence() {
-        return backend.candidateSequence;
-      },
-      set candidateSequence(value) {
-        backend.candidateSequence = value;
-      },
-      get derivedCandidateBytes() {
-        return backend.derivedCandidateBytes;
-      },
-      set derivedCandidateBytes(value) {
-        backend.derivedCandidateBytes = value;
-      },
-      copyInput: (input) => {
-        this.derivedCandidateInputReadDepth++;
-        try {
-          return cloneDerivedPhysicsInput(input);
-        } finally {
-          this.derivedCandidateInputReadDepth--;
-        }
-      },
-      bodyForEntity: (entity) => this.bodyForEntity(entity),
-      pendingDerivedMutation: (operation) => this.pendingDerivedMutation(operation),
-      assertActive: (operation) => this.assertActive(operation),
-      prepareDerivedShapeCandidateInternal: (input, batch) =>
-        this.prepareDerivedShapeCandidateInternal(input, batch),
-      releaseDerivedCandidate: (id) => this.releaseDerivedCandidate(id),
-      removeNativeCollider: (handle) => this.removeNativeCollider(handle),
-      createDerivedCollider: (body, shape, previous, allowGroups, sourceTransform) =>
-        this.createDerivedCollider(body, shape, previous, allowGroups, sourceTransform),
-    };
-  }
-
-  private prepareDerivedShapeCandidateInternal(
-    input: DerivedPhysicsCandidateInput,
-    batch?: DerivedAdmissionBatch,
-  ): ReturnType<NonNullable<PhysicsWorld['prepareDerivedShapeCandidate']>> {
-    return prepareDerivedShapeCandidate(this.shapePreparationOwner(), input, batch);
-  }
-
-  /** Queue a prepared candidate for the next call to `step()`. */
-  admitDerivedShapeCandidate(
-    candidate: DerivedPhysicsCandidate,
-    commitGeometry?: () => Result<void, Error>,
-  ): ReturnType<NonNullable<PhysicsWorld['admitDerivedShapeCandidate']>> {
-    const pending = this.pendingDerivedMutation('admitDerivedShapeCandidate');
-    if (pending) return err(pending);
-    this.assertActive('admitDerivedShapeCandidate');
-    const prepared = this.derivedCandidates.get(candidate.candidateId);
-    if (prepared?.batch !== undefined && candidate.owner === this.physicsOwner)
-      return err(
-        new DerivedPhysicsError(
-          'derived-candidate-invalid',
-          'a declared preparation is admitted as one complete group',
-          'pass every returned member to admitDerivedShapeCandidates',
-        ),
-      );
-    const admitted = this.admitDerivedShapeCandidateInternal(candidate);
-    if (admitted.ok && commitGeometry !== undefined) {
-      const record = this.derivedCandidates.get(candidate.candidateId);
-      if (record !== undefined) record.commitGeometry = commitGeometry;
-    }
-    return admitted;
-  }
-
-  /**
-   * Queue the union of complete declared preparation groups as one bounded
-   * replacement. Each group is exactly the roster of one
-   * prepareDerivedShapeCandidates call, so a caller can spread native shape
-   * preparation over several ticks and still admit, commit and roll back the
-   * whole replacement atomically.
-   */
-  admitDerivedShapeCandidateGroups(
-    groups: readonly (readonly DerivedPhysicsCandidate[])[],
-    commitGeometry?: () => Result<void, Error>,
-  ): ReturnType<NonNullable<PhysicsWorld['admitDerivedShapeCandidateGroups']>> {
-    const pending = this.pendingDerivedMutation('admitDerivedShapeCandidateGroups');
-    if (pending) return err(pending);
-    this.assertActive('admitDerivedShapeCandidateGroups');
-    const candidates: DerivedPhysicsCandidate[] = [];
-    for (const group of Array.isArray(groups) ? groups : []) {
-      if (!Array.isArray(group) || group.length === 0)
-        return err(
-          new DerivedPhysicsError(
-            'derived-candidate-invalid',
-            'every admitted preparation group is one nonempty returned roster',
-            'pass each prepareDerivedShapeCandidates result as one group',
-          ),
-        );
-      candidates.push(...group);
-    }
-    return this.admitDerivedShapeCandidates(candidates, commitGeometry, true);
-  }
-
-  /**
-   * Queue one complete declared preparation group (or up to maxCandidates
-   * individually prepared candidates). `unionOfGroups` is the internal mode
-   * of admitDerivedShapeCandidateGroups.
-   */
-  admitDerivedShapeCandidates(
-    candidates: readonly DerivedPhysicsCandidate[],
-    commitGeometry?: () => Result<void, Error>,
-    unionOfGroups = false,
-  ): ReturnType<NonNullable<PhysicsWorld['admitDerivedShapeCandidates']>> {
-    return runAdmitDerivedShapeCandidates(
-      (operation) => this.pendingDerivedMutation(operation),
-      (operation) => this.assertActive(operation),
-      this.derivedCandidates,
-      this.physicsOwner,
-      () => this.backendGeneration,
-      () => this.pendingDerivedSources(),
-      (candidate, projection, validateOnly) =>
-        this.admitDerivedShapeCandidateInternal(candidate, projection, validateOnly),
-      (record, error) => this.rejectPreparedCandidate(record, error),
-      (admitted) => this.revalidatePendingDerivedCandidates(admitted),
-      candidates,
-      commitGeometry,
-      unionOfGroups,
-    );
-  }
-
-  admitDerivedShapeCandidatesGuarded(
-    candidates: readonly DerivedPhysicsCandidate[],
-    guard: DerivedPhysicsAdmissionGuard,
-    commitGeometry?: () => Result<void, Error>,
-  ): ReturnType<NonNullable<PhysicsWorld['admitDerivedShapeCandidatesGuarded']>> {
-    const pending = this.pendingDerivedMutation('admitDerivedShapeCandidatesGuarded');
-    if (pending) return err(pending);
-    this.assertActive('admitDerivedShapeCandidatesGuarded');
-    return queueGuardedDerivedAdmission(
-      guard,
-      () => this.admitDerivedShapeCandidates(candidates, commitGeometry),
-      this.derivedCandidates,
-    );
-  }
-  private preflightDerivedBatch(
-    group: readonly DerivedCandidateRecord[],
-  ): DerivedPhysicsError | undefined {
-    const guard = group[0]?.batch?.preflight;
-    if (guard === undefined) return;
-    return preflightDerivedBatch(group, {
-      generation: this.backendGeneration,
-      bodies: this.derivedBodies,
-      records: this.derivedCandidates,
-      pending: this.pendingDerivedCandidates,
-      body: (entity) => this.bodyForEntity(entity),
-      execute: (states) => {
-        this.activeDerivedPreflight = true;
-        this.nativeExecuting = true;
-        try {
-          return guard(states);
-        } finally {
-          this.activeDerivedPreflight = false;
-          this.nativeExecuting = false;
-        }
-      },
-      validate: (record) =>
-        this.validateDerivedAdmission(record.input, this.pendingDerivedSources()),
-    });
-  }
-  getDerivedAdmission(
-    entity?: number,
-  ):
-    | { readonly entity: number; readonly revision: number; readonly fixedStep: number }
-    | undefined {
-    return currentDerivedAdmission(
-      this.activeDerivedAdmission,
-      entity,
-      () => this.syncState?.world.getResource(FixedTime).tick ?? this.fixedStep + 1,
-    );
-  }
-
-  private admitDerivedShapeCandidateInternal(
-    candidate: DerivedPhysicsCandidate,
-    projection?: DerivedAdmissionProjection,
-    validateOnly = false,
-  ): ReturnType<NonNullable<PhysicsWorld['admitDerivedShapeCandidate']>> {
-    return runAdmitDerivedShapeCandidateInternal(
-      (operation) => this.assertActive(operation),
-      this.derivedCandidates,
-      this.physicsOwner,
-      () => this.backendGeneration,
-      this.derivedPoisonedEntities,
-      () => this.pendingDerivedSources(),
-      (input, sourceOverrides) => this.validateDerivedAdmission(input, sourceOverrides),
-      (record, error) => this.rejectPreparedCandidate(record, error),
-      this.derivedBodies,
-      this.pendingDerivedCandidates,
-      (admitted) => this.revalidatePendingDerivedCandidates(admitted),
-      candidate,
-      projection,
-      validateOnly,
-    );
-  }
-
-  private revalidatePendingDerivedCandidates(
-    admitted: DerivedCandidateRecord,
-  ): DerivedPhysicsError | undefined {
-    return revalidatePendingDerivedCandidates(
-      this.pendingDerivedCandidates,
-      this.derivedCandidates,
-      admitted,
-      (record, sources) => this.validateDerivedAdmission(record.input, sources),
-      (record, error) => this.rejectPreparedCandidate(record, error),
-    );
-  }
-
-  /** Cancel candidate-native resources; the committed state remains untouched. */
-  cancelDerivedShapeCandidate(
-    candidate: DerivedPhysicsCandidate,
-  ): ReturnType<NonNullable<PhysicsWorld['cancelDerivedShapeCandidate']>> {
-    return runCancelDerivedShapeCandidate(
-      (operation) => this.pendingDerivedMutation(operation),
-      (operation) => this.assertActive(operation),
-      this.derivedCandidates,
-      this.physicsOwner,
-      this.derivedBodies,
-      this.pendingDerivedCandidates,
-      (handle) => this.removeNativeCollider(handle),
-      (candidateId) => this.releaseDerivedCandidate(candidateId),
-      candidate,
-    );
-  }
-
-  /** Reject all in-flight derived work while preserving the last publication. */
-  invalidateDerivedShapeCandidates(reason = 'consumer-invalidated'): void {
-    if (this.derivedCandidateInputReadDepth > 0 && this.nativeExecuting) {
-      if (this.solverPending || this.activeDerivedAdmission !== undefined || this.disposed)
-        this.assertActive('invalidateDerivedShapeCandidates');
-    } else this.assertActive('invalidateDerivedShapeCandidates');
-    const committedCandidateIds = new Set(
-      [...this.derivedBodies.values()].map((body) => body.candidateId),
-    );
-    for (const [id, record] of this.derivedCandidates) {
-      if (record.state === 'published' || committedCandidateIds.has(id)) continue;
-      record.state = 'invalidated';
-      for (const collider of record.nativeColliders) this.removeNativeCollider(collider.handle);
-      this.releaseDerivedCandidate(id);
-    }
-    this.pendingDerivedCandidates.clear();
-    void reason;
-  }
-
-  getTerrainAssetVersion(
-    entity: number,
-  ): { readonly asset: number; readonly version: number } | undefined {
-    this.assertCommittedReadable('getTerrainAssetVersion');
-    if (this.recoveryBlocked()) return undefined;
-    const binding = this.terrainColliders.get(entity);
-    const version = binding === undefined ? undefined : this.sharedGeometry?.version(binding.asset);
-    return binding === undefined || version === undefined
-      ? undefined
-      : { asset: binding.asset, version };
-  }
-
-  getDerivedPublication(entity: number): DerivedPhysicsPublication | undefined {
-    this.assertCommittedReadable('getDerivedPublication');
-    if (this.recoveryBlocked()) return undefined;
-    return this.derivedPublications.get(entity);
-  }
-
-  async retireDerivedSource(
-    credential: DerivedPhysicsPublication | DerivedPhysicsCandidate,
-  ): Promise<Result<void, DerivedPhysicsError>> {
-    const readRetiringSourceCredential = () => {
-      const candidate =
-        'owner' in credential ? this.derivedCandidates.get(credential.candidateId) : undefined;
-      const entity = 'owner' in credential ? credential.input.entity : credential.entity;
-      const publication = this.derivedPublications.get(entity);
-      const body = this.derivedBodies.get(entity);
-      const record = this.entityMap.get(entity);
-      return { candidate, entity, publication, body, record };
-    };
-    const { candidate, entity, publication, body, record } = readRetiringSourceCredential();
-    const stale = () =>
-      err(
-        new DerivedPhysicsError(
-          'derived-candidate-stale',
-          'an exact current backend-owned source credential',
-          'read the current publication or retain its admitted candidate before retirement',
-          { entity, candidateId: credential.candidateId },
-        ),
-      );
-    if (
-      this.disposed ||
-      !record ||
-      credential.generation !== this.backendGeneration ||
-      ('owner' in credential
-        ? credential.owner !== this.physicsOwner ||
-          candidate?.token !== credential ||
-          (candidate.state !== 'ready' && candidate.state !== 'queued')
-        : publication !== credential || body?.candidateId !== credential.candidateId)
-    )
-      return stale();
-
-    if (candidate === undefined && body === undefined) return stale();
-    const sourceKey = candidate?.input.sourceKey ?? body?.sourceKey;
-    if (sourceKey === undefined) return stale();
-    const expectedBody = body?.candidateId === credential.candidateId ? body : undefined;
-    try {
-      while (this.solverPending) await this.solverCompletion;
-    } catch (cause) {
-      if (this.disposed) return ok(undefined);
-      return err(
-        new DerivedPhysicsError(
-          'derived-backend-failed',
-          'the source native reader acknowledges retirement',
-          'dispose or rebuild the failed PhysicsWorld before releasing its native lifetime',
-          { entity, reason: String(cause) },
-          { cause },
-        ),
-      );
-    }
-    if (this.disposed) return ok(undefined);
-    const current = this.derivedBodies.get(entity);
-    const validateRetiringSourceCredential = () => {
-      if (
-        this.entityMap.get(entity) !== record ||
-        (expectedBody === undefined
-          ? this.derivedCandidates.get(credential.candidateId) !== candidate ||
-            (current !== body && current?.candidateId !== credential.candidateId)
-          : current !== expectedBody || current.sourceKey !== sourceKey) ||
-        (!('owner' in credential) && this.derivedPublications.get(entity) !== credential)
-      )
-        return stale();
-      return undefined;
-    };
-    const credentialFailure = validateRetiringSourceCredential();
-    if (credentialFailure !== undefined) return credentialFailure;
-    const completeRetiringSource = () => {
-      const busy = this.pendingDerivedMutation('retireDerivedSource');
-      if (busy) return err(busy);
-      try {
-        this.assertActive('retireDerivedSource');
-        const cancelRetiringSourceCandidates = () => {
-          for (const pending of [...this.derivedCandidates.values()]) {
-            if (
-              pending.input.entity !== entity ||
-              pending.input.sourceKey !== sourceKey ||
-              pending.token.candidateId === current?.candidateId
-            )
-              continue;
-            const cancelled = this.cancelDerivedShapeCandidate(pending.token);
-            if (!cancelled.ok) return cancelled;
-          }
-          return undefined;
-        };
-        const cancellation = cancelRetiringSourceCandidates();
-        if (cancellation !== undefined) return cancellation;
-        if (current?.candidateId !== credential.candidateId) {
-          if (candidate && this.derivedCandidates.get(candidate.token.candidateId) === candidate)
-            return this.cancelDerivedShapeCandidate(candidate.token);
-          return ok(undefined);
-        }
-        const retired = this.retiredDerivedBodies.filter(
-          (previous) => previous.entity === entity && previous.sourceKey === sourceKey,
-        );
-        const shapeIds = new Set(
-          [current, ...retired].flatMap((owned) => owned.shapes.map((shape) => shape.input.id)),
-        );
-        const retireOwnedSourceShapes = () => {
-          for (const owned of [current, ...retired]) {
-            for (const handle of owned.shapes.flatMap(derivedShapeHandles)) {
-              this.removeNativeCollider(handle);
-              if (this.raw.colliders.contains(handle))
-                throw new Error('Native collider retirement failed');
-            }
-            this.pendingDerivedCandidates.delete(owned.candidateId);
-            this.releaseDerivedCandidate(owned.candidateId);
-            const index = this.retiredDerivedBodies.indexOf(owned);
-            if (index >= 0) this.retiredDerivedBodies.splice(index, 1);
-          }
-        };
-        retireOwnedSourceShapes();
-        const retireOwnedSourceConstraints = () => {
-          for (const [id, constraint] of this.derivedConstraints) {
-            const input = constraint.input;
-            if (
-              (input.bodyA === entity && input.bodyASource.sourceKey === sourceKey) ||
-              (input.bodyB === entity && input.bodyBSource.sourceKey === sourceKey)
-            ) {
-              this.removeNativeConstraint(constraint.handle);
-              if (this.raw.getImpulseJoint(constraint.handle))
-                throw new Error('Native constraint retirement failed');
-              this.derivedConstraints.delete(id);
-            }
-          }
-        };
-        retireOwnedSourceConstraints();
-        const retireOwnedSourceContacts = () => {
-          for (let index = this.derivedContacts.length - 1; index >= 0; index--) {
-            const contact = this.derivedContacts[index];
-            if (contact === undefined) throw new Error('Derived contact roster invariant failed');
-            if (
-              (contact.entityA === entity &&
-                contact.shapeA !== undefined &&
-                shapeIds.has(contact.shapeA)) ||
-              (contact.entityB === entity &&
-                contact.shapeB !== undefined &&
-                shapeIds.has(contact.shapeB))
-            )
-              this.derivedContacts.splice(index, 1);
-          }
-        };
-        retireOwnedSourceContacts();
-        this.derivedContactPublication = undefined;
-        this.groupedContactEvents.removeShapes(entity, shapeIds);
-        const retireOwnedSourceEvents = () => {
-          for (const events of [this.pendingCollisionEvents, this.collisionEventHistory]) {
-            for (let index = events.length - 1; index >= 0; index--) {
-              const event = events[index];
-              if (event === undefined) throw new Error('Collision event roster invariant failed');
-              if (
-                (event.entityA === entity &&
-                  event.shapeA !== undefined &&
-                  shapeIds.has(event.shapeA)) ||
-                (event.entityB === entity &&
-                  event.shapeB !== undefined &&
-                  shapeIds.has(event.shapeB))
-              )
-                events.splice(index, 1);
-            }
-          }
-        };
-        retireOwnedSourceEvents();
-        this.derivedCollisionReceipts.delete(current);
-        this.derivedBodies.delete(entity);
-        this.derivedPublications.delete(entity);
-        this.derivedBodySources.delete(entity);
-        this.derivedFailures.delete(entity);
-        const restoreRetiredSourceBody = () => {
-          const nativeBody = this.bodyForEntity(entity);
-          if (nativeBody) {
-            restoreDerivedDensities(
-              this.bodyColliders(nativeBody),
-              undefined,
-              record.authoredDensity ?? 1,
-              [],
-              [],
-              this.derivedColliderToShape,
-            );
-            this.restoreAutomaticMass(nativeBody, record.additionalMass);
-            record.automaticAdditionalMass = record.additionalMass;
-          }
-          for (const other of [...(this.collisionPairs.get(entity) ?? [])]) {
-            if (!this.bodiesShareCollision(entity, other) && this.removePair(entity, other))
-              this.pushCollisionEvent({
-                type: 'stopped',
-                entityA: entity,
-                entityB: other,
-                fixedStep: this.fixedStep,
-              });
-          }
-        };
-        restoreRetiredSourceBody();
-        return ok(undefined);
-      } catch (cause) {
-        this.derivedPoisonedEntities.add(entity);
-        return err(
-          new DerivedPhysicsError(
-            'derived-backend-failed',
-            'all exact-source native resources retire together',
-            'dispose or rebuild the PhysicsWorld after failed native retirement',
-            { entity, reason: String(cause) },
-            { cause },
-          ),
-        );
-      }
-    };
-    return completeRetiringSource();
-  }
-
-  getDerivedCollisionReceipt(entity: number): DerivedPhysicsCollisionReceipt | undefined {
-    return runGetDerivedCollisionReceipt(
-      (operation) => this.assertCommittedReadable(operation),
-      () => this.recoveryBlocked(),
-      this.derivedBodies,
-      this.derivedPublications,
-      this.derivedCollisionReceipts,
-      entity,
-    );
-  }
-
-  getDerivedFailure(entity: number): DerivedPhysicsFailure | undefined {
-    const failure = this.derivedFailures.get(entity);
-    return failure === undefined ? undefined : { ...failure };
-  }
-
-  getDerivedBodyType(entity: number): RigidBodyType | undefined {
-    this.assertCommittedReadable('getDerivedBodyType');
-    if (this.recoveryBlocked()) return undefined;
-    const body = this.bodyForEntity(entity);
-    if (body === undefined) return undefined;
-    return rapierBodyTypeToString(this.rapierModule, body.bodyType());
-  }
-
-  getDerivedBodyMass(entity: number): number | undefined {
-    this.assertCommittedReadable('getDerivedBodyMass');
-    if (this.recoveryBlocked()) return undefined;
-    const body = this.bodyForEntity(entity);
-    return body === undefined ? undefined : body.mass();
-  }
-
-  getDerivedMotion(entity: number): DerivedPhysicsMotion | undefined {
-    this.assertCommittedReadable('getDerivedMotion');
-    if (this.recoveryBlocked() || !this.derivedBodies.has(entity)) return undefined;
-    const body = this.bodyForEntity(entity);
-    if (body === undefined) return undefined;
-    return readNativeDerivedMotion(body);
-  }
-
-  applyDerivedImpulse(
-    input: Parameters<NonNullable<PhysicsWorld['applyDerivedImpulse']>>[0],
-  ): Result<void, DerivedPhysicsError> {
-    const pending = this.pendingDerivedMutation('applyDerivedImpulse');
-    if (pending) return err(pending);
-    this.assertActive('applyDerivedImpulse');
-    const refuse = (code: DerivedPhysicsError['code'], expected: string) =>
-      err(
-        new DerivedPhysicsError(
-          code,
-          expected,
-          'read the committed dynamic body and submit a finite impulse outside pending admission',
-          { entity: input.entity },
-        ),
-      );
-    if (this.recoveryBlocked())
-      return refuse('derived-recovery-invalid', 'PhysicsWorld is healthy');
-    const record = this.derivedBodies.get(input.entity);
-    const body = this.bodyForEntity(input.entity);
-    if (record === undefined || body === undefined)
-      return refuse('derived-body-not-found', 'a committed derived body exists');
-    if (record.sourceKey !== input.sourceKey || record.revision !== input.revision)
-      return refuse(
-        'derived-candidate-stale',
-        'impulse identity matches the committed body revision',
-      );
-    if (
-      this.derivedPublicationPending ||
-      [...this.pendingDerivedCandidates].some(
-        (id) => this.derivedCandidates.get(id)?.input.entity === input.entity,
-      )
-    )
-      return refuse('derived-candidate-pending', 'the body has no unpublished native mutation');
-    if (
-      rapierBodyTypeToString(this.rapierModule, body.bodyType()) !== 'dynamic' ||
-      ![input.impulse, input.point].every(
-        (vector) =>
-          Array.isArray(vector) &&
-          vector.length === 3 &&
-          vector.every((value) => Number.isFinite(value) && Number.isFinite(Math.fround(value))),
-      )
-    )
-      return refuse(
-        'derived-candidate-invalid',
-        'a dynamic body receives finite Float32 world vectors',
-      );
-    try {
-      this.contactDeltaTime = 0;
-      body.applyImpulseAtPoint(
-        { x: input.impulse[0], y: input.impulse[1], z: input.impulse[2] },
-        { x: input.point[0], y: input.point[1], z: input.point[2] },
-        true,
-      );
-      const linear = body.linvel(),
-        angular = body.angvel();
-      if (![linear.x, linear.y, linear.z, angular.x, angular.y, angular.z].every(Number.isFinite))
-        throw new Error('native impulse produced non-finite motion');
-      return ok(undefined);
-    } catch (cause) {
-      this.derivedPoisonedEntities.add(input.entity);
-      return err(
-        new DerivedPhysicsError(
-          'derived-backend-failed',
-          'native impulse completes with finite motion',
-          'rebuild the World from a previously committed snapshot',
-          { entity: input.entity, reason: cause instanceof Error ? cause.message : String(cause) },
-        ),
-      );
-    }
-  }
-
-  getDerivedRecoveryState(): 'ready' | 'rebuild-required' {
-    return this.recoveryBlocked() ? 'rebuild-required' : 'ready';
-  }
-
-  getDerivedShapes(entity: number): readonly DerivedShapeState[] {
-    this.assertCommittedReadable('getDerivedShapes');
-    if (this.recoveryBlocked()) return [];
-    const body = this.derivedBodies.get(entity);
-    if (body === undefined) return [];
-    return describeDerivedShapes(body, entity);
-  }
-
-  getDerivedConstraintStates(): readonly Pick<
-    PhysicsConstraintInput,
-    'id' | 'revision' | 'bodyA' | 'bodyB'
-  >[] {
-    this.assertCommittedReadable('getDerivedConstraintStates');
-    return describeDerivedConstraints(this.derivedConstraints);
-  }
-
-  captureDerivedPhysicsState(): DerivedPhysicsSnapshot {
-    this.assertCommittedReadable('captureDerivedPhysicsState');
-    return Object.freeze({
-      generation: this.backendGeneration,
-      fixedStep: this.fixedStep,
-      bodies: Object.freeze(
-        [...this.derivedBodies.values()].map((body) => ({
-          entity: body.entity,
-          revision: body.revision,
-          sourceKey: body.sourceKey,
-          ...(body.bodyType === undefined ? {} : { bodyType: body.bodyType }),
-          ...(body.velocityPolicy === undefined ? {} : { velocityPolicy: body.velocityPolicy }),
-          ...(body.sourceTransform === undefined ? {} : { sourceTransform: body.sourceTransform }),
-          shapes: copyDerivedShapeInputs(body),
-          ...(body.massProperties === undefined ? {} : { massProperties: body.massProperties }),
-          ...(body.sourceTransform !== undefined
-            ? {}
-            : (() => {
-                const motion = this.getDerivedMotion(body.entity);
-                return motion === undefined ? {} : { motion };
-              })()),
-          constraints: Object.freeze(this.constraintsForBody(body.entity)),
-        })),
-      ),
-    });
-  }
-
-  restoreDerivedPhysicsState(
-    snapshot: DerivedPhysicsSnapshot,
-  ): ReturnType<NonNullable<PhysicsWorld['restoreDerivedPhysicsState']>> {
-    return runRestoreDerivedPhysicsState(
-      (operation) => this.pendingDerivedMutation(operation),
-      (operation) => this.assertActive(operation),
-      (input) => this.prepareDerivedShapeCandidate(input),
-      (candidate) => this.cancelDerivedShapeCandidate(candidate),
-      (candidates, commitGeometry, unionOfGroups) =>
-        this.admitDerivedShapeCandidates(candidates, commitGeometry, unionOfGroups),
-      snapshot,
-    );
-  }
-
-  createDerivedConstraint(
-    input: PhysicsConstraintInput,
-  ): ReturnType<NonNullable<PhysicsWorld['createDerivedConstraint']>> {
-    return this.installDerivedConstraint(input, false);
-  }
-
-  updateDerivedConstraint(
-    input: PhysicsConstraintInput,
-  ): ReturnType<NonNullable<PhysicsWorld['updateDerivedConstraint']>> {
-    return this.installDerivedConstraint(input, true);
-  }
-
-  removeDerivedConstraint(
-    id: string,
-  ): ReturnType<NonNullable<PhysicsWorld['removeDerivedConstraint']>> {
-    const pending = this.pendingDerivedMutation('removeDerivedConstraint');
-    if (pending) return err(pending);
-    this.assertActive('removeDerivedConstraint');
-    const existing = this.derivedConstraints.get(id);
-    if (existing === undefined) {
-      return err(
-        new DerivedPhysicsError(
-          'derived-constraint-not-found',
-          'constraint identity is currently committed',
-          'ignore repeated cleanup or reconcile the owning constraint set',
-          { constraintId: id },
-        ),
-      );
-    }
-    this.removeNativeConstraint(existing.handle);
-    this.derivedConstraints.delete(id);
-    return ok(undefined);
-  }
-
-  setDerivedHingeMotor(
-    id: string,
-    revision: number,
-    motor: {
-      readonly targetVelocity: number;
-      readonly damping: number;
-      readonly maxForce: number;
-    } | null,
-  ): ReturnType<NonNullable<PhysicsWorld['setDerivedHingeMotor']>> {
-    this.assertActive('setDerivedHingeMotor');
-    const record = this.derivedConstraints.get(id);
-    if (!record || record.input.kind !== 'hinge')
-      return err(
-        new DerivedPhysicsError(
-          'derived-constraint-not-found',
-          'a live owned hinge',
-          'create the hinge before controlling its motor',
-          { constraintId: id },
-        ),
-      );
-    if (record.input.revision !== revision)
-      return err(
-        new DerivedPhysicsError(
-          'derived-constraint-stale',
-          'the committed constraint revision',
-          'refresh the owning hinge binding',
-          { constraintId: id, actual: revision, expected: String(record.input.revision) },
-        ),
-      );
-    const pendingReplacement = () => {
-      for (const candidate of this.derivedCandidates.values()) {
-        if (candidate.state !== 'ready' && candidate.state !== 'queued') continue;
-        if (
-          candidate.input.entity === record.input.bodyA ||
-          candidate.input.entity === record.input.bodyB ||
-          candidate.input.constraints?.some((constraint) => constraint.id === id)
-        )
-          return err(
-            new DerivedPhysicsError(
-              'derived-candidate-pending',
-              'hinge endpoints have no prepared or queued replacement',
-              'publish or cancel the owning candidate before changing its motor',
-              { constraintId: id },
-            ),
-          );
-      }
-      return undefined;
-    };
-    const pendingFailure = pendingReplacement();
-    if (pendingFailure !== undefined) return pendingFailure;
-    const { motor: previous, ...base } = record.input;
-    const input = { ...base, ...(motor === null ? {} : { motor: { ...motor } }) };
-    const checked = validateConstraintInput(input);
-    if (!checked.ok) return checked;
-    try {
-      const joint = this.raw.getImpulseJoint(record.handle);
-      if (!joint) throw Error('Native hinge is unavailable');
-      joint.configureMotorVelocity(motor?.targetVelocity ?? 0, motor?.damping ?? 0);
-      joint.setMotorMaxForce(motor?.maxForce ?? 0);
-      this.derivedConstraints.set(id, {
-        input: clonePhysicsConstraintInput(input),
-        handle: record.handle,
-      });
-      this.bodyForEntity(input.bodyA)?.wakeUp();
-      this.bodyForEntity(input.bodyB)?.wakeUp();
-      return ok(undefined);
-    } catch (cause) {
-      let reason = cause instanceof Error ? cause.message : String(cause);
-      try {
-        const joint = this.raw.getImpulseJoint(record.handle);
-        if (joint) {
-          joint.configureMotorVelocity(previous?.targetVelocity ?? 0, previous?.damping ?? 0);
-          joint.setMotorMaxForce(previous?.maxForce ?? 0);
-        }
-      } catch (rollback) {
-        reason += `; motor rollback failed: ${String(rollback)}`;
-      }
-      return err(
-        new DerivedPhysicsError(
-          'derived-backend-failed',
-          'native hinge velocity motor control',
-          'inspect the active hinge and backend state',
-          { constraintId: id, reason },
-        ),
-      );
-    }
-  }
 
   createManagedJoints(
     inputs: readonly ManagedJointInput[],
   ): Result<ManagedJointBinding, ManagedPhysicsFailure> {
-    return runCreateManagedJoints(
-      (operation) => this.pendingManagedMutation(operation),
-      (operation) => this.assertActive(operation),
-      (entity) => this.bodyForEntity(entity),
-      (handle) => this.removeNativeConstraint(handle),
-      () => this.raw,
-      this.rapierModule,
-      () => this.disposed,
-      () => this.solverPending,
-      this.solverRetiredJoints,
-      inputs,
-    );
+    const pending = this.pendingManagedMutation('createManagedJoints');
+    if (pending) return err(pending);
+    this.assertActive('createManagedJoints');
+    const valid = validateManagedJoints(inputs);
+    if (!valid.ok) return valid;
+    for (const input of inputs)
+      for (const entity of [input.bodyA, input.bodyB]) {
+        if (this.bodyForEntity(entity) === undefined)
+          return err(new ManagedPhysicsError('managed-body-missing', { entity }));
+      }
+    const handles: number[] = [];
+    const release = (): boolean => {
+      for (const handle of handles) this.removeNativeConstraint(handle);
+      return handles.every((handle) => this.raw.getImpulseJoint(handle) == null);
+    };
+    try {
+      for (const input of inputs) {
+        const data = createManagedJointData(this.rapierModule, input);
+        const joint = this.raw.createImpulseJoint(
+          data,
+          this.bodyForEntity(input.bodyA),
+          this.bodyForEntity(input.bodyB),
+          true,
+        );
+        handles.push(joint.handle);
+        joint.setContactsEnabled(input.contactsEnabled ?? false);
+        if (input.kind === 'hinge') joint.setLimits(input.limits[0], input.limits[1]);
+      }
+      let active = true;
+      return ok({
+        dispose: () => {
+          if (!active) return;
+          if (this.disposed) {
+            active = false;
+            return;
+          }
+          if (this.solverPending) {
+            active = false;
+            for (const handle of handles) this.solverRetiredJoints.add(handle);
+            return;
+          }
+          this.assertActive('disposeManagedJoints');
+          active = false;
+          if (!release())
+            throw new ManagedPhysicsError('managed-physics-failed', {
+              reason: 'native managed joint cleanup failed',
+              recovery: 'rebuild-required',
+            });
+        },
+      });
+    } catch (cause) {
+      const released = release();
+      return err(
+        new ManagedPhysicsError('managed-physics-failed', {
+          reason: cause instanceof Error ? cause.message : String(cause),
+          recovery: released ? 'old-state-retained' : 'rebuild-required',
+        }),
+      );
+    }
   }
 
   getJointCount(): number {
@@ -2529,12 +1504,8 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
     if (body === undefined || record === undefined)
       return err(new ManagedPhysicsError('managed-body-missing', { entity }));
     if (this.derivedBodies.get(entity)?.sourceTransform !== undefined)
-      return err(
-        new ManagedPhysicsError('managed-joint-invalid', {
-          index: -1,
-          reason:
-            'source-owned body pose remains controlled by its accepted Scene matrix; retire or replace the source before setBodyMotion',
-        }),
+      return ManagedPhysicsError.invalidMotion(
+        'source-owned body pose remains controlled by its accepted Scene matrix; retire or replace the source before setBodyMotion',
       );
     if (
       !finitePhysicsVector(motion.position, 3) ||
@@ -2542,12 +1513,7 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
       !finitePhysicsVector(motion.linearVelocity, 3) ||
       !finitePhysicsVector(motion.angularVelocity, 3)
     )
-      return err(
-        new ManagedPhysicsError('managed-joint-invalid', {
-          index: -1,
-          reason: 'finite pose/velocities and unit rotation required',
-        }),
-      );
+      return ManagedPhysicsError.invalidMotion('finite pose/velocities and unit rotation required');
     try {
       this.contactDeltaTime = 0;
       record.motionDiscontinuity++;
@@ -2563,12 +1529,7 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
       this.motionReadback.notify(entity);
       return ok(undefined);
     } catch (cause) {
-      return err(
-        new ManagedPhysicsError('managed-physics-failed', {
-          reason: String(cause),
-          recovery: 'rebuild-required',
-        }),
-      );
+      return ManagedPhysicsError.nativeFailure(cause);
     }
   }
 
@@ -2579,24 +1540,14 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
     const body = this.bodyForEntity(entity);
     if (body === undefined) return err(new ManagedPhysicsError('managed-body-missing', { entity }));
     if (!body.isDynamic() || !finitePhysicsVector(impulse, 3))
-      return err(
-        new ManagedPhysicsError('managed-joint-invalid', {
-          index: -1,
-          reason: 'finite impulse and dynamic body required',
-        }),
-      );
+      return ManagedPhysicsError.invalidMotion('finite impulse and dynamic body required');
     try {
       this.contactDeltaTime = 0;
       body.applyImpulse({ x: impulse[0], y: impulse[1], z: impulse[2] }, true);
       this.motionReadback.notify(entity);
       return ok(undefined);
     } catch (cause) {
-      return err(
-        new ManagedPhysicsError('managed-physics-failed', {
-          reason: String(cause),
-          recovery: 'rebuild-required',
-        }),
-      );
+      return ManagedPhysicsError.nativeFailure(cause);
     }
   }
 
@@ -2609,11 +1560,8 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
     const body = this.bodyForEntity(entity);
     if (body === undefined) return err(new ManagedPhysicsError('managed-body-missing', { entity }));
     if (!body.isDynamic() || !finitePhysicsVector(impulse, 3) || !finitePhysicsVector(point, 3))
-      return err(
-        new ManagedPhysicsError('managed-joint-invalid', {
-          index: -1,
-          reason: 'finite impulse, finite world-space point and dynamic body required',
-        }),
+      return ManagedPhysicsError.invalidMotion(
+        'finite impulse, finite world-space point and dynamic body required',
       );
     try {
       this.contactDeltaTime = 0;
@@ -2625,12 +1573,7 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
       this.motionReadback.notify(entity);
       return ok(undefined);
     } catch (cause) {
-      return err(
-        new ManagedPhysicsError('managed-physics-failed', {
-          reason: String(cause),
-          recovery: 'rebuild-required',
-        }),
-      );
+      return ManagedPhysicsError.nativeFailure(cause);
     }
   }
 
@@ -2642,691 +1585,14 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
     const body = this.bodyForEntity(entity);
     if (body === undefined) return err(new ManagedPhysicsError('managed-body-missing', { entity }));
     if (!body.isDynamic() || !finitePhysicsVector(impulse, 3))
-      return err(
-        new ManagedPhysicsError('managed-joint-invalid', {
-          index: -1,
-          reason: 'finite angular impulse and dynamic body required',
-        }),
-      );
+      return ManagedPhysicsError.invalidMotion('finite angular impulse and dynamic body required');
     try {
       this.contactDeltaTime = 0;
       body.applyTorqueImpulse({ x: impulse[0], y: impulse[1], z: impulse[2] }, true);
       this.motionReadback.notify(entity);
       return ok(undefined);
     } catch (cause) {
-      return err(
-        new ManagedPhysicsError('managed-physics-failed', {
-          reason: String(cause),
-          recovery: 'rebuild-required',
-        }),
-      );
-    }
-  }
-
-  private createDerivedCollider(
-    body: RapierRigidBody,
-    shape: DerivedShapeInput,
-    previous?: DerivedShapeRecord,
-    allowGroups = false,
-    sourceTransform?: DerivedPhysicsSourceTransform,
-  ): { readonly handle: number; readonly colliderHandles?: readonly number[] } {
-    return runCreateDerivedCollider(
-      this.rapierModule,
-      () => this.raw,
-      (collider, entity) => this.syncIsolationCollider(collider, entity),
-      this.derivedColliderToShape,
-      (reason) => this.colliderFailure(reason),
-      (handle) => this.removeNativeCollider(handle),
-      body,
-      shape,
-      previous,
-      allowGroups,
-      sourceTransform,
-    );
-  }
-
-  private removeNativeCollider(handle: number): void {
-    this.sensorColliderIdentities.delete(handle);
-    this.isolationColliderOwners.delete(handle);
-    this.derivedColliderToShape.delete(handle);
-    if (!this.raw.colliders.contains(handle)) return;
-    try {
-      const collider = (this.raw as RapierWorld).getCollider(handle);
-      if (collider !== null && collider !== undefined && collider.handle === handle) {
-        (this.raw as RapierWorld).removeCollider(collider, false);
-      }
-    } catch {
-      // Native removal is idempotent from the Engine lifecycle perspective.
-    }
-  }
-
-  private createNativeConstraint(
-    input: PhysicsConstraintInput,
-  ): Result<{ readonly handle: number }, DerivedPhysicsError> {
-    return runCreateNativeConstraint(
-      (entity) => this.bodyForEntity(entity),
-      this.rapierModule,
-      () => this.raw,
-      (handle) => this.removeNativeConstraint(handle),
-      input,
-    );
-  }
-
-  private rememberDerivedFailure(
-    record: DerivedCandidateRecord,
-    error: DerivedPhysicsError,
-    recovery: DerivedPhysicsFailure['recovery'],
-  ): void {
-    record.state = 'failed';
-    this.pendingDerivedCandidates.delete(record.token.candidateId);
-    this.derivedFailures.set(
-      record.input.entity,
-      Object.freeze({
-        candidateId: record.token.candidateId,
-        entity: record.input.entity,
-        revision: record.input.revision,
-        fixedStep: this.fixedStep,
-        error,
-        recovery,
-      }),
-    );
-    this.releaseDerivedCandidate(record.token.candidateId);
-  }
-
-  private rejectPreparedCandidate(
-    record: DerivedCandidateRecord,
-    error: DerivedPhysicsError,
-  ): void {
-    for (const member of record.batch?.records ?? [record]) {
-      if (!this.derivedCandidates.has(member.token.candidateId)) continue;
-      for (const collider of member.nativeColliders) this.removeNativeCollider(collider.handle);
-      this.rememberDerivedFailure(member, error, 'old-state-retained');
-    }
-  }
-
-  private processDerivedCandidates(): boolean {
-    return runProcessDerivedCandidates(
-      this.pendingDerivedCandidates,
-      this.derivedCandidates,
-      (record, error) => this.rejectPreparedCandidate(record, error),
-      this.derivedPoisonedEntities,
-      (group) => this.derivedGroupRejection(group),
-      (group) => this.preflightDerivedBatch(group),
-      (group) => this.admitDerivedGroup(group),
-    );
-  }
-
-  private derivedGroupRejection(
-    group: readonly DerivedCandidateRecord[],
-  ): DerivedPhysicsError | undefined {
-    const sources = this.pendingDerivedSources();
-    for (const record of group) {
-      const rejected = this.derivedRecordRejection(record, sources);
-      if (rejected !== undefined) return rejected;
-    }
-    return undefined;
-  }
-
-  private derivedRecordRejection(
-    record: DerivedCandidateRecord,
-    sources: ReadonlyMap<number, DerivedBodySource>,
-  ): DerivedPhysicsError | undefined {
-    return runDerivedRecordRejection(
-      this.derivedBodies,
-      () => this.raw,
-      (entity) => this.bodyForEntity(entity),
-      this.derivedPoisonedEntities,
-      (input, sourceOverrides) => this.validateDerivedAdmission(input, sourceOverrides),
-      record,
-      sources,
-    );
-  }
-
-  /** Commits every member or rolls back the whole group; returns whether geometry was accepted. */
-  private admitDerivedGroup(group: readonly DerivedCandidateRecord[]): boolean {
-    let geometryCommitted = false;
-    const undos: DerivedAdmissionUndo[] = [];
-    for (const record of group) {
-      const undo = this.captureDerivedAdmissionUndo(record);
-      try {
-        const committed = this.stageDerivedRecord(undo);
-        if (this.acceptDerivedGeometry(undo, group)) geometryCommitted = true;
-        this.adoptDerivedRecord(record, committed);
-        undos.push(undo);
-      } catch (cause) {
-        this.failDerivedGroup(group, undo, undos, cause);
-        break;
-      }
-    }
-    return geometryCommitted;
-  }
-
-  private captureDerivedAdmissionUndo(record: DerivedCandidateRecord): DerivedAdmissionUndo {
-    const entity = record.input.entity;
-    const old = this.derivedBodies.get(entity);
-    const body = this.bodyForEntity(entity);
-    return {
-      record,
-      body,
-      bodyState: captureDerivedBodyState(body),
-      old,
-      automaticAdditionalMass: this.entityMap.get(entity)?.automaticAdditionalMass ?? 0,
-      automaticRecordMass: this.entityMap.get(entity)?.automaticAdditionalMass,
-      entityScale: this.entityMap.get(entity)?.scale,
-      source: this.derivedBodySources.get(entity),
-      publication: this.derivedPublications.get(entity),
-      colliders: this.bodyColliders(body).map((collider) => ({
-        collider,
-        density: typeof collider.density === 'function' ? collider.density() : undefined,
-        enabled: typeof collider.isEnabled === 'function' ? collider.isEnabled() : true,
-      })),
-      constraints: new Map(this.derivedConstraints),
-      stagedConstraints: new Map<string, DerivedConstraintRecord>(),
-      geometryCommitUncertain: false,
-    };
-  }
-
-  /** Applies the candidate natively and returns the body record it will own once accepted. */
-  private stageDerivedRecord(undo: DerivedAdmissionUndo): DerivedBodyRecord {
-    const committed = runStageDerivedRecord(
-      this.motionReadback,
-      () => this.raw,
-      this.derivedColliderToShape,
-      this.groupedContactEvents,
-      (record, staged) => this.stageDerivedConstraints(record, staged),
-      this.rapierModule,
-      (record) => this.enableCandidateColliders(record),
-      (record, old) => this.retireReplacedDerivedShapes(record, old),
-      this.entityMap,
-      (
-        body,
-        properties,
-        previousWorldCom,
-        velocityPolicy,
-        authoredAdditionalMass,
-        entity,
-        candidateShapes,
-        candidateColliders,
-      ) =>
-        this.applyDerivedMass(
-          body,
-          properties,
-          previousWorldCom,
-          velocityPolicy,
-          authoredAdditionalMass,
-          entity,
-          candidateShapes,
-          candidateColliders,
-        ),
-      this.derivedConstraints,
-      (record) => this.retireSupersededConstraints(record),
-      (record, staged) => this.adoptStagedConstraints(record, staged),
-      () => this.backendGeneration,
-      undo,
-    );
-    const policy = this.entityMap.get(undo.record.input.entity);
-    const body = undo.body;
-    if (policy && body)
-      this.syncBodyAxes(
-        undo.record.input.entity,
-        body,
-        policy.lockRotation,
-        policy.translationAxes,
-        policy.rotationAxes,
-      );
-    return committed;
-  }
-
-  private stageDerivedConstraints(
-    record: DerivedCandidateRecord,
-    staged: Map<string, DerivedConstraintRecord>,
-  ): void {
-    for (const constraint of record.input.constraints ?? []) {
-      const created = this.createNativeConstraint(constraint);
-      if (!created.ok) throw created.error;
-      staged.set(constraint.id, {
-        input: clonePhysicsConstraintInput(constraint),
-        handle: created.value.handle,
-      });
-    }
-  }
-
-  private enableCandidateColliders(record: DerivedCandidateRecord): void {
-    for (const native of record.nativeColliders) {
-      const collider = (this.raw as RapierWorld).getCollider(native.handle);
-      if (collider === null || collider === undefined)
-        throw new Error('candidate collider disappeared');
-      collider.setEnabled(true);
-    }
-  }
-
-  private retireSupersededConstraints(record: DerivedCandidateRecord): void {
-    // Project this endpoint only; sourceForEntity reads other committed sources.
-    const committedSources = new Map([
-      [record.input.entity, { sourceKey: record.input.sourceKey, revision: record.input.revision }],
-    ]);
-    const replacementConstraintIds = new Set(
-      (record.input.constraints ?? []).map((constraint) => constraint.id),
-    );
-    for (const [constraintId, current] of [...this.derivedConstraints]) {
-      if (
-        replacementConstraintIds.has(constraintId) ||
-        this.constraintDependenciesMatch(current.input, committedSources)
-      )
-        continue;
-      this.removeNativeConstraint(current.handle);
-      this.derivedConstraints.delete(constraintId);
-    }
-  }
-
-  private retireReplacedDerivedShapes(
-    record: DerivedCandidateRecord,
-    old: DerivedBodyRecord,
-  ): void {
-    const retained = new Set(record.sharedGeometry?.shapes.flatMap(derivedShapeHandles));
-    for (const handle of old.shapes.flatMap(derivedShapeHandles)) {
-      if (retained.has(handle)) continue;
-      const collider = (this.raw as RapierWorld).getCollider(handle);
-      if (collider !== null && collider !== undefined) collider.setEnabled(false);
-    }
-    this.retiredDerivedBodies.push(old);
-  }
-
-  private adoptStagedConstraints(
-    record: DerivedCandidateRecord,
-    staged: ReadonlyMap<string, DerivedConstraintRecord>,
-  ): void {
-    for (const constraint of record.input.constraints ?? []) {
-      const previous = this.derivedConstraints.get(constraint.id);
-      if (previous !== undefined) this.removeNativeConstraint(previous.handle);
-      const adopted = staged.get(constraint.id);
-      if (adopted !== undefined) this.derivedConstraints.set(constraint.id, adopted);
-    }
-  }
-
-  /** The last group member runs the consumer geometry commit; returns whether it ran. */
-  private acceptDerivedGeometry(
-    undo: DerivedAdmissionUndo,
-    group: readonly DerivedCandidateRecord[],
-  ): boolean {
-    const record = undo.record;
-    // No native mutation may follow geometry acceptance before recording ownership.
-    const commitGeometry =
-      record === group[group.length - 1]
-        ? (record.batch?.commitGeometry ?? record.commitGeometry)
-        : undefined;
-    if (commitGeometry === undefined) return false;
-    this.activeDerivedAdmission = record;
-    try {
-      undo.geometryCommitUncertain = true;
-      const geometry = commitGeometry();
-      undo.geometryCommitUncertain = false;
-      if (!geometry.ok) throw geometry.error;
-    } finally {
-      this.activeDerivedAdmission = undefined;
-    }
-    delete record.commitGeometry;
-    return true;
-  }
-
-  private adoptDerivedRecord(record: DerivedCandidateRecord, committed: DerivedBodyRecord): void {
-    this.derivedBodies.set(record.input.entity, committed);
-    const entityRecord = this.entityMap.get(record.input.entity);
-    if (entityRecord !== undefined) {
-      entityRecord.automaticAdditionalMass =
-        record.input.massProperties?.mode === 'explicit' ? 0 : entityRecord.additionalMass;
-    }
-    this.derivedBodySources.set(record.input.entity, {
-      sourceKey: record.input.sourceKey,
-      revision: record.input.revision,
-    });
-    this.derivedFailures.delete(record.input.entity);
-    record.state = 'queued';
-    this.pendingDerivedCandidates.delete(record.token.candidateId);
-  }
-
-  private failDerivedGroup(
-    group: readonly DerivedCandidateRecord[],
-    failed: DerivedAdmissionUndo,
-    committed: DerivedAdmissionUndo[],
-    cause: unknown,
-  ): void {
-    runFailDerivedGroup(
-      (undo) => this.tryRollbackDerivedAdmission(undo),
-      this.derivedPoisonedEntities,
-      this.derivedBodies,
-      this.derivedPublications,
-      (record, error, recovery) => this.rememberDerivedFailure(record, error, recovery),
-      group,
-      failed,
-      committed,
-      cause,
-    );
-  }
-
-  private tryRollbackDerivedAdmission(undo: DerivedAdmissionUndo): boolean {
-    try {
-      return this.rollbackDerivedAdmission(undo);
-    } catch {
-      return false;
-    }
-  }
-
-  private rollbackDerivedAdmission(undo: DerivedAdmissionUndo): boolean {
-    for (const staged of undo.stagedConstraints.values())
-      this.removeNativeConstraint(staged.handle);
-    // A partial commit may have replaced joints. Recreate old native joints
-    // after restoring bodies instead of retaining stale JS handles.
-    for (const current of this.derivedConstraints.values())
-      this.removeNativeConstraint(current.handle);
-    this.derivedConstraints.clear();
-    if (undo.old !== undefined) this.reinstateDerivedBody(undo.record.input.entity, undo.old);
-    this.discardCandidateColliders(undo);
-    const restored = this.restoreDerivedNativeBody(undo);
-    this.restoreDerivedOwnership(undo);
-    return restored;
-  }
-
-  private reinstateDerivedBody(entity: number, old: DerivedBodyRecord): void {
-    for (const handle of old.shapes.flatMap(derivedShapeHandles)) {
-      const collider = (this.raw as RapierWorld).getCollider(handle);
-      if (collider !== null && collider !== undefined) collider.setEnabled(true);
-    }
-    const retiredIndex = this.retiredDerivedBodies.indexOf(old);
-    if (retiredIndex >= 0) this.retiredDerivedBodies.splice(retiredIndex, 1);
-    this.derivedBodies.set(entity, old);
-    this.derivedBodySources.set(entity, { sourceKey: old.sourceKey, revision: old.revision });
-  }
-
-  /** Removes staged colliders and restores the prior colliders' density and enablement. */
-  private discardCandidateColliders(undo: DerivedAdmissionUndo): void {
-    for (const native of undo.record.nativeColliders) {
-      const collider = (this.raw as RapierWorld).getCollider(native.handle);
-      if (collider !== null && collider !== undefined) collider.setEnabled(false);
-    }
-    // Remove staged colliders before Rapier's deferred mass recomputation.
-    for (const native of undo.record.nativeColliders) this.removeNativeCollider(native.handle);
-    for (const { collider, density, enabled } of undo.colliders) {
-      if (this.raw.getCollider(collider.handle) === null) continue;
-      if (density !== undefined && typeof collider.setDensity === 'function')
-        collider.setDensity(density);
-      if (typeof collider.setEnabled === 'function') collider.setEnabled(enabled);
-    }
-  }
-
-  private restoreDerivedNativeBody(undo: DerivedAdmissionUndo): boolean {
-    const { body, bodyState: state } = undo;
-    try {
-      body.setBodyType(state.bodyType, true);
-      this.restoreCommittedMass(body, undo.old, undo.automaticAdditionalMass);
-      body.setTranslation(state.translation, true);
-      body.setRotation(state.rotation, true);
-      body.setLinvel(state.linearVelocity, true);
-      body.setAngvel(state.angularVelocity, true);
-      body.setEnabled(state.enabled);
-    } catch {
-      return false;
-    }
-    if (!this.restoreNativeConstraints(undo.constraints)) return false;
-    return derivedBodyStateRestored(body, state);
-  }
-
-  private restoreDerivedOwnership(undo: DerivedAdmissionUndo): void {
-    const entity = undo.record.input.entity;
-    if (undo.old === undefined) this.derivedBodies.delete(entity);
-    else this.derivedBodies.set(entity, undo.old);
-    if (undo.source === undefined) this.derivedBodySources.delete(entity);
-    else this.derivedBodySources.set(entity, undo.source);
-    if (undo.publication === undefined) this.derivedPublications.delete(entity);
-    else this.derivedPublications.set(entity, undo.publication);
-    const entityRecord = this.entityMap.get(entity);
-    if (entityRecord !== undefined) {
-      if (undo.automaticRecordMass !== undefined)
-        entityRecord.automaticAdditionalMass = undo.automaticRecordMass;
-      if (undo.entityScale !== undefined) entityRecord.scale = undo.entityScale;
-    }
-  }
-
-  private publishDerivedCandidates(): void {
-    // Publish queued preparation slots that still own their Body.
-    for (const candidate of this.derivedCandidates.values()) {
-      if (candidate.state !== 'queued') continue;
-      const body = this.derivedBodies.get(candidate.input.entity);
-      if (body?.candidateId !== candidate.token.candidateId) continue;
-      this.derivedPublications.set(
-        body.entity,
-        Object.freeze({
-          candidateId: body.candidateId,
-          entity: body.entity,
-          revision: body.revision,
-          fixedStep: this.fixedStep,
-          shapeIds: Object.freeze(body.shapes.map((shape) => shape.input.id)),
-          generation: body.generation,
-          inputDigest: body.inputDigest,
-        }),
-      );
-      // The committed body/publication now own native colliders and identity.
-      // Release the private preparation copy and its transient slot.
-      this.releaseDerivedCandidate(body.candidateId);
-    }
-  }
-
-  private retireDerivedBodies(): void {
-    for (const body of this.retiredDerivedBodies.splice(0)) {
-      const retained = new Set(
-        this.derivedBodies.get(body.entity)?.shapes.flatMap(derivedShapeHandles),
-      );
-      for (const handle of body.shapes.flatMap(derivedShapeHandles))
-        if (!retained.has(handle)) this.removeNativeCollider(handle);
-      this.releaseDerivedCandidate(body.candidateId);
-    }
-  }
-
-  private applyDerivedMass(
-    body: RapierRigidBody,
-    properties: PhysicsMassProperties | undefined,
-    previousWorldCom: { x: number; y: number; z: number },
-    velocityPolicy: 'preserve' | 'reset',
-    authoredAdditionalMass: number,
-    entity: number,
-    candidateShapes: readonly DerivedShapeInput[],
-    candidateColliders: readonly { readonly handle: number }[],
-  ): void {
-    runApplyDerivedMass(
-      this.entityMap,
-      (entity, body) => this.rememberAuthoredDensity(entity, body),
-      (body) => this.bodyColliders(body),
-      this.derivedColliderToShape,
-      (body, additionalMass) => this.restoreAutomaticMass(body, additionalMass),
-      body,
-      properties,
-      previousWorldCom,
-      velocityPolicy,
-      authoredAdditionalMass,
-      entity,
-      candidateShapes,
-      candidateColliders,
-    );
-  }
-
-  /** Restore the complete committed mass policy after a failed admission. */
-  private restoreCommittedMass(
-    body: RapierRigidBody,
-    previous: DerivedBodyRecord | undefined,
-    automaticAdditionalMass: number,
-  ): void {
-    runRestoreCommittedMass(
-      (body, additionalMass) => this.restoreAutomaticMass(body, additionalMass),
-      body,
-      previous,
-      automaticAdditionalMass,
-    );
-  }
-
-  /**
-   * Rapier keeps `setAdditionalMassProperties` as native state even after a
-   * collider recompute. Clear that override explicitly before recomputing so
-   * automatic candidates and rollback really return to the authored policy.
-   */
-  private restoreAutomaticMass(body: RapierRigidBody, additionalMass: number): void {
-    body.setAdditionalMass(Math.max(0, additionalMass), true);
-    body.recomputeMassPropertiesFromColliders();
-  }
-
-  private rememberAuthoredDensity(entity: number, body: RapierRigidBody): void {
-    const record = this.entityMap.get(entity);
-    if (record === undefined || record.authoredDensity !== undefined) return;
-    const authored = this.bodyColliders(body).find(
-      (collider) =>
-        !this.derivedColliderToShape.has(collider.handle) &&
-        this.terrainColliders.get(entity)?.collider !== collider.handle,
-    );
-    const density =
-      authored !== undefined && typeof authored.density === 'function'
-        ? authored.density()
-        : undefined;
-    if (density !== undefined && Number.isFinite(density) && density >= 0)
-      record.authoredDensity = density;
-  }
-
-  private restoreNativeConstraints(
-    previous: ReadonlyMap<string, DerivedConstraintRecord>,
-  ): boolean {
-    for (const [constraintId, record] of previous) {
-      const recreated = this.createNativeConstraint(record.input);
-      if (!recreated.ok) {
-        for (const current of this.derivedConstraints.values())
-          this.removeNativeConstraint(current.handle);
-        this.derivedConstraints.clear();
-        return false;
-      }
-      this.derivedConstraints.set(constraintId, {
-        input: { ...record.input },
-        handle: recreated.value.handle,
-      });
-    }
-    return true;
-  }
-
-  private bodyColliders(body: RapierRigidBody): RapierWorld[] {
-    const result: RapierWorld[] = [];
-    for (let index = 0; index < body.numColliders(); index += 1) {
-      const collider = body.collider(index);
-      if (collider !== null && collider !== undefined) result.push(collider);
-    }
-    return result;
-  }
-
-  private releaseDerivedCandidate(candidateId: string): void {
-    const record = this.derivedCandidates.get(candidateId);
-    if (record === undefined) return;
-    this.derivedCandidateBytes = Math.max(0, this.derivedCandidateBytes - record.bytes);
-    this.derivedCandidates.delete(candidateId);
-  }
-
-  private sourceForEntity(entity: number): DerivedBodySource {
-    return (
-      this.derivedBodySources.get(entity) ?? {
-        sourceKey: `entity:${entity}`,
-        revision: 0,
-      }
-    );
-  }
-
-  /**
-   * Project the final source revision of every queued body. Constraint
-   * dependencies are checked against this projection, not against whichever
-   * queued candidate happens to be processed first.
-   */
-  private pendingDerivedSources(): Map<number, DerivedBodySource> {
-    return projectPendingDerivedSources(this.pendingDerivedCandidates, this.derivedCandidates);
-  }
-
-  private recoveryBlocked(): boolean {
-    return (
-      this.staticResidency.faulted ||
-      this.derivedPoisonedEntities.size > 0 ||
-      this.syncState?.world.execution.health === 'poisoned'
-    );
-  }
-
-  private validateConstraintDependencies(
-    input: PhysicsConstraintInput,
-    candidate?: DerivedPhysicsCandidateInput,
-    sourceOverrides?: ReadonlyMap<number, DerivedBodySource>,
-  ): DerivedPhysicsError | undefined {
-    return runValidateConstraintDependencies(
-      this.derivedPoisonedEntities,
-      this.entityMap,
-      (entity) => this.sourceForEntity(entity),
-      input,
-      candidate,
-      sourceOverrides,
-    );
-  }
-
-  private constraintDependenciesMatch(
-    input: PhysicsConstraintInput,
-    sourceOverrides: ReadonlyMap<number, DerivedBodySource>,
-  ): boolean {
-    for (const [entity, dependency] of [
-      [input.bodyA, input.bodyASource],
-      [input.bodyB, input.bodyBSource],
-    ] as const) {
-      if (!this.entityMap.has(entity)) return false;
-      const expected = sourceOverrides.get(entity) ?? this.sourceForEntity(entity);
-      if (dependency.sourceKey !== expected.sourceKey || dependency.revision !== expected.revision)
-        return false;
-    }
-    return true;
-  }
-
-  private validateDerivedAdmission(
-    input: DerivedPhysicsCandidateInput,
-    sourceOverrides?: ReadonlyMap<number, DerivedBodySource>,
-  ): DerivedPhysicsError | undefined {
-    return runValidateDerivedAdmission(
-      (input, candidate, sourceOverrides) =>
-        this.validateConstraintDependencies(input, candidate, sourceOverrides),
-      this.derivedConstraints,
-      input,
-      sourceOverrides,
-    );
-  }
-
-  private constraintsForBody(entity: number): readonly PhysicsConstraintInput[] {
-    return [...this.derivedConstraints.values()]
-      .filter(
-        (constraint) => constraint.input.bodyA === entity || constraint.input.bodyB === entity,
-      )
-      .map((constraint) => clonePhysicsConstraintInput(constraint.input));
-  }
-
-  private installDerivedConstraint(
-    input: PhysicsConstraintInput,
-    updating: boolean,
-  ): ReturnType<NonNullable<PhysicsWorld['createDerivedConstraint']>> {
-    return runInstallDerivedConstraint(
-      (operation) => this.pendingDerivedMutation(operation),
-      (operation) => this.assertActive(operation),
-      (input, candidate, sourceOverrides) =>
-        this.validateConstraintDependencies(input, candidate, sourceOverrides),
-      () => this.pendingDerivedSources(),
-      this.derivedConstraints,
-      (input) => this.createNativeConstraint(input),
-      (handle) => this.removeNativeConstraint(handle),
-      input,
-      updating,
-    );
-  }
-
-  private removeNativeConstraint(handle: number): void {
-    try {
-      const joint = (this.raw as RapierWorld).getImpulseJoint(handle);
-      if (joint !== null && joint !== undefined)
-        (this.raw as RapierWorld).removeImpulseJoint(joint, true);
-    } catch {
-      // Cleanup is idempotent across backend teardown and entity removal.
+      return ManagedPhysicsError.nativeFailure(cause);
     }
   }
 
@@ -3440,16 +1706,6 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
     }
   }
 
-  private pendingDerivedMutation(operation: string): DerivedPhysicsError | undefined {
-    if (!this.solverPending) return undefined;
-    return new DerivedPhysicsError(
-      'derived-candidate-pending',
-      'derived native mutation starts between completed solver snapshots',
-      'retry at the next fixed-step admission boundary; retain the accepted generation',
-      { reason: operation },
-    );
-  }
-
   private pendingManagedMutation(
     operation: string,
   ): ManagedPhysicsError<'managed-physics-unavailable'> | undefined {
@@ -3457,31 +1713,6 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
     return new ManagedPhysicsError('managed-physics-unavailable', {
       reason: `${operation} requires a completed solver snapshot before native mutation`,
     });
-  }
-
-  private assertCommittedReadable(operation: string): void {
-    // A Worker owns detached bytes; the main realm retains the last completed world.
-    if (this.nativeExecuting && !this.solverPending)
-      throw new Error(`RapierPhysicsWorld3D.${operation} cannot reenter native execution`);
-    if (this.activeDerivedAdmission !== undefined) {
-      throw new DerivedPhysicsError(
-        'derived-candidate-pending',
-        'physics queries and mutations observe only complete fixed-step states',
-        'finish the paired geometry commit before querying or mutating physics',
-        { entity: this.activeDerivedAdmission.input.entity, reason: operation },
-      );
-    }
-    if (this.disposed) {
-      throw new Error(`RapierPhysicsWorld3D.${operation} cannot run on a disposed instance`);
-    }
-  }
-
-  private assertActive(operation: string): void {
-    if (this.solverPending)
-      throw new Error(
-        `RapierPhysicsWorld3D.${operation} cannot mutate an in-flight solver snapshot`,
-      );
-    this.assertCommittedReadable(operation);
   }
 
   /**
@@ -3497,20 +1728,70 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
     options: MoveAndSlideOptions | undefined,
     deltaTime: number | undefined,
   ): Vec3 {
-    return runComputeMove(
-      this.rapierModule,
-      (entity) => this.bodyForEntity(entity),
-      (entity) => this.readCharacterController(entity),
-      (entity, offset) => this.ensureKcc(entity, offset),
-      () => this.raw,
-      this.isolationColliderOwners,
-      (a, b) => this.colliderPairIsolated(a, b),
-      () => this.moveContext,
-      entity,
-      desiredDelta,
-      options,
-      deltaTime,
-    );
+    const RAPIER = this.rapierModule;
+    const body = requireCharacterBody(entity, this.bodyForEntity(entity), RAPIER);
+    const collider = body.collider(0); // D-4: zero-schema reverse lookup
+
+    // ── Read CharacterController tuning + lazily build/configure the KCC ──
+    const cc = this.readCharacterController(entity);
+    const ctrl = this.ensureKcc(entity, cc.offset);
+    applyKccTuning(ctrl, cc);
+    if (deltaTime === 0 || options?.applyImpulsesToDynamicBodies === false)
+      ctrl.setApplyImpulsesToDynamicBodies(false);
+
+    const delta = { x: desiredDelta[0] ?? 0, y: desiredDelta[1] ?? 0, z: desiredDelta[2] ?? 0 };
+    // The KCC consumes producer time synchronously under the native-execution
+    // guard. Default live calls leave its World timestep untouched.
+    const timestep = deltaTime === undefined ? 0 : this.raw.timestep;
+    try {
+      if (deltaTime !== undefined) this.raw.timestep = deltaTime;
+      ctrl.computeColliderMovement(
+        collider,
+        delta,
+        RAPIER.QueryFilterFlags.EXCLUDE_SENSORS,
+        collider.collisionGroups(),
+        // biome-ignore lint/suspicious/noExplicitAny: Rapier Collider in filter predicate
+        (other: any) =>
+          this.isolationColliderOwners.get(other.handle) !== entity &&
+          !this.colliderPairIsolated(collider.handle, other.handle),
+      );
+    } finally {
+      if (deltaTime !== undefined) this.raw.timestep = timestep;
+    }
+
+    // ── Step 2/3: read corrected movement + grounded ──
+    const movement = ctrl.computedMovement() as { x: number; y: number; z: number };
+    const grounded = ctrl.computedGrounded() as boolean;
+
+    // ── Write back: push the kinematic body + ECS Transform + grounded ──
+    const t = body.translation();
+    const next = { x: t.x + movement.x, y: t.y + movement.y, z: t.z + movement.z };
+    // setNextKinematicTranslation feeds the physics step pipeline; setTranslation
+    // advances the body + its collider immediately so consecutive moveAndSlide
+    // calls (without an intervening world.step) see the updated pose for the next
+    // collision solve + grounded check. The query structures are refreshed so the
+    // next computeColliderMovement reads the new position.
+    body.setNextKinematicTranslation(next);
+    body.setTranslation(next, true);
+    // Translation-only KCC motion preserves each collider's parent-local pose.
+    // Update this body's colliders directly instead of repeatedly propagating
+    // the accumulating modified-body roster for every character in the frame.
+    translateAttachedColliders3D(body, movement);
+
+    const ctx = this.moveContext;
+    if (ctx) {
+      // D-6: writeback Result ignored — entry checks already guard liveness.
+      ctx.world
+        .set(entity as EntityHandle, ctx.transform, {
+          pos: localPositionForWorld3D(ctx.world, entity as EntityHandle, next),
+        })
+        .unwrap();
+      // An unchanged flag skips the checked write; the row already holds `grounded`.
+      if (cc.grounded !== grounded)
+        ctx.world.set(entity as EntityHandle, CharacterController, { grounded });
+    }
+
+    return vec3.create(movement.x, movement.y, movement.z);
   }
 
   /**
@@ -3543,22 +1824,7 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
       if (!active.has(entity) && !this.staticResidency.owns(entity)) this.removeEntity(entity);
     }
   }
-
-  private sharedGeometry: SharedCollisionGeometry | undefined;
   private terrainSync: { readonly world: World; readonly sync: () => void } | undefined;
-  private readonly terrainColliders = new Map<
-    number,
-    { asset: number; collider: number; body: number }
-  >();
-
-  private colliderFailure(reason: string): never {
-    throw new PhysicsError({
-      code: 'invalid-body-config',
-      expected: 'a supported finite collider and a cooked static mesh collision product',
-      hint: 'Repair Collider or cook meshCollision through the source producer; retry the same entity.',
-      detail: { code: 'invalid-body-config', field: 'Collider', value: reason },
-    });
-  }
 
   private meshGeometry(collider: ColliderSnapshot) {
     if (this.worldIdentity === undefined || Number(collider.mesh) === 0)
@@ -3592,21 +1858,14 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
     collider: ColliderSnapshot,
     bodyType: RigidBodyType,
   ): ColliderDesc | undefined {
-    return runAuthoredColliderDesc(
+    return authoredColliderDescription(
       this.rapierModule,
-      (reason) => this.colliderFailure(reason),
-      (collider) => this.meshGeometry(collider),
       transform,
       collider,
       bodyType,
+      (input) => this.meshGeometry(input).native,
+      (reason) => this.colliderFailure(reason),
     );
-  }
-
-  private bodyForEntity(entity: number): RapierRigidBody | undefined {
-    const record = this.entityMap.get(entity);
-    if (!record) return undefined;
-    // biome-ignore lint/suspicious/noExplicitAny: Rapier bodies API needs any-cast
-    return ((this.raw as any).bodies.get(record.bodyHandle) as RapierRigidBody | null) ?? undefined;
   }
 
   private reconcilePhysicsEntity(
@@ -3615,70 +1874,273 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
     previous: PhysicsSyncDescriptor | undefined,
     sourceOwnedTypeRejections: SourceOwnedTypeRejection[],
   ): PhysicsSyncDescriptor | undefined {
-    return runReconcilePhysicsEntity(
-      (entity) => this.removeEntity(entity),
-      this.rapierModule.RigidBodyType.Fixed,
-      (entity) => this.hasBody(entity),
-      (entity, descriptor, sourceOwnedTypeRejections) =>
-        this.syncAuthoredEcsMutation(entity, descriptor, sourceOwnedTypeRejections),
-      (entity, transform, rigidBody, collider) =>
-        this.ensureBody(entity, transform, rigidBody, collider),
-      this.kccOffsets,
-      this.kccCache,
-      (entity) => this.removeKccController(entity),
-      (entity, offset) => this.ensureKcc(entity, offset),
-      this.derivedBodies,
-      (entity, transform, collider, bodyType) =>
-        this.syncAuthoredPose(entity, transform, collider, bodyType),
-      this.solverAuthoredPoseChanges,
-      (entity) => this.bodyForEntity(entity),
-      this.motionReadback,
-      state,
-      entity,
-      previous,
-      sourceOwnedTypeRejections,
-    );
+    const fixedBodyType = this.rapierModule.RigidBodyType.Fixed;
+    let row: PhysicsSyncQueryRow | undefined;
+    for (const query of state.queries) {
+      row = query.at(entity);
+      if (row !== undefined) break;
+    }
+    if (row === undefined) {
+      this.removeEntity(entity);
+      return;
+    }
+    if (!row.has(state.transformComponent)) {
+      // A lifecycle mutation cannot be applied without a pose. Keep only the
+      // narrow migration case where Transform alone disappeared from an already
+      // committed fixed body; never create or reshape a Transform-less row.
+      if (
+        state.projection.changed(entity, Collider) ||
+        state.projection.changed(entity, RigidBody)
+      ) {
+        this.removeEntity(entity);
+        return;
+      }
+      if (!physicsRowIsStatic(row) || this.bodyForEntity(entity)?.bodyType() !== fixedBodyType) {
+        this.removeEntity(entity);
+      } else {
+        // Keep the fixed collider receipt while retiring its character controller.
+        this.removeKccController(entity);
+      }
+      return this.hasBody(entity) ? previous : undefined;
+    }
+
+    let descriptor = readPhysicsSyncDescriptor(row, state, previous);
+    if (descriptor === undefined) {
+      this.removeEntity(entity);
+      return;
+    }
+
+    // Keep the accepted native scale as the tolerance baseline. A sequence of
+    // small authored edits must accumulate until it changes actual geometry.
+    if (
+      previous !== undefined &&
+      (descriptor.collider?.shape === ColliderShapeValue.convexHull ||
+        descriptor.collider?.shape === ColliderShapeValue.trimesh) &&
+      sameColliderScale(previous.transform.scale, descriptor.transform.scale)
+    ) {
+      descriptor = {
+        ...descriptor,
+        transform: { ...descriptor.transform, scale: previous.transform.scale },
+      };
+    }
+
+    if (
+      this.hasBody(entity) &&
+      (authoredColliderChanged(previous, descriptor, this.derivedBodies) ||
+        !samePhysicsValue(previous?.rigidBody, descriptor.rigidBody))
+    ) {
+      // Authored properties share one native-body mutation path with derived
+      // shapes, preserving motion and joint identity through ordinary edits.
+      descriptor = this.syncAuthoredEcsMutation(entity, descriptor, sourceOwnedTypeRejections);
+    }
+    if (!this.hasBody(entity)) {
+      this.ensureBody(entity, descriptor.transform, descriptor.rigidBody, descriptor.collider);
+      return descriptor;
+    }
+
+    return this.reconcileExistingBody(entity, previous, descriptor);
   }
+
+  private reconcileExistingBody(
+    entity: EntityHandle,
+    previous: PhysicsSyncDescriptor | undefined,
+    descriptor: PhysicsSyncDescriptor,
+  ): PhysicsSyncDescriptor {
+    if (
+      previous?.characterControllerOffset !== descriptor.characterControllerOffset ||
+      previous?.hasCharacterController !== descriptor.hasCharacterController
+    ) {
+      const cachedOffset = this.kccOffsets.get(entity);
+      const hadCachedReceipt = this.kccCache.has(entity);
+      const finalOffset = descriptor.characterControllerOffset;
+      if (!descriptor.hasCharacterController) {
+        this.removeKccController(entity);
+      } else if (
+        hadCachedReceipt &&
+        (finalOffset === undefined || !Object.is(cachedOffset, finalOffset))
+      ) {
+        // Component removal is structural and reaches the full reconcile path.
+        // A value change only rebuilds the receipt when its effective offset changed.
+        this.removeKccController(entity);
+        if (finalOffset !== undefined) this.ensureKcc(entity, finalOffset);
+      }
+    }
+    if (
+      samePhysicsValue(previous?.transform, descriptor.transform) &&
+      !(previous?.hasCharacterController && !descriptor.hasCharacterController)
+    ) {
+      return descriptor;
+    }
+
+    // Translation and rotation do not change primitive geometry. Rewriting the
+    // dimensions marks Rapier's shape dirty and discards retained contact work.
+    const scaledCollider = samePhysicsValue(previous?.transform.scale, descriptor.transform.scale)
+      ? undefined
+      : descriptor.collider;
+    const bodyType =
+      this.derivedBodies.get(entity)?.bodyType ?? rigidBodyTypeFromF32(descriptor.rigidBody.type);
+    if (bodyType === 'static') {
+      if (this.derivedBodies.get(entity)?.sourceTransform === undefined)
+        this.syncAuthoredPose(entity, descriptor.transform, scaledCollider, 'static');
+    } else if (bodyType === 'kinematic' && !descriptor.hasCharacterController) {
+      this.syncAuthoredPose(entity, descriptor.transform, scaledCollider, 'kinematic');
+    } else if (bodyType === 'dynamic') {
+      if (this.solverAuthoredPoseChanges.delete(entity)) {
+        const body = this.bodyForEntity(entity);
+        body?.setTranslation(descriptor.transform.position, true);
+        body?.setRotation(descriptor.transform.rotation, true);
+      }
+      this.motionReadback.enroll(entity);
+    }
+    return descriptor;
+  }
+
+  private cleanupCreatedBody(
+    entity: number,
+    body: RapierRigidBody | undefined,
+    collider: ColliderSnapshot | undefined,
+  ): void {
+    if (body !== undefined) {
+      if (this.entityMap.get(entity)?.bodyHandle === body.handle) this.removeEntity(entity);
+      else if (this.raw.getRigidBody(body.handle) != null) this.raw.removeRigidBody(body);
+    }
+    if (
+      collider?.shape === ColliderShapeValue.trimesh ||
+      collider?.shape === ColliderShapeValue.convexHull
+    )
+      this.sharedGeometry?.releaseUnused(Number(collider.mesh));
+  }
+
   private syncAuthoredEcsMutation(
     entity: number,
     descriptor: PhysicsSyncDescriptor,
     sourceOwnedTypeRejections: SourceOwnedTypeRejection[],
   ): PhysicsSyncDescriptor {
-    return runSyncAuthoredEcsMutation(
-      (entity) => this.bodyForEntity(entity),
-      this.rapierModule,
-      this.derivedBodies,
-      (entity, committed, requestedType, normalizationFailure) =>
-        this.rememberSourceOwnedTypeRefusal(entity, committed, requestedType, normalizationFailure),
-      (transform, collider, bodyType) => this.authoredColliderDesc(transform, collider, bodyType),
-      (body) => this.bodyColliders(body),
-      (desc, body, collider) => this.createAuthoredCollider(desc, body, collider),
-      (collider, entity) => this.syncIsolationCollider(collider, entity),
-      this.derivedColliderToShape,
-      this.terrainColliders,
-      this.retiredColliderOwners,
-      this.isolationColliderOwners,
-      () => this.raw,
-      () => this.sharedGeometry,
-      this.entityMap,
-      (entity) => this.retireRemovedColliderPairs(entity),
-      (entity, transform, collider, bodyType) =>
-        this.syncAuthoredPose(entity, transform, collider, bodyType),
-      (body, additionalMass) => this.restoreAutomaticMass(body, additionalMass),
-      (entity, body, locked) =>
-        this.syncBodyAxes(
-          entity,
-          body,
-          locked,
-          descriptor.rigidBody.translationAxes ?? 7,
-          descriptor.rigidBody.rotationAxes ?? 7,
-        ),
-      (body, previous, automaticAdditionalMass) =>
-        this.restoreCommittedMass(body, previous, automaticAdditionalMass),
+    const syncRotationLock: (entity: number, body: RapierRigidBody, locked: boolean) => void = (
       entity,
-      descriptor,
-      sourceOwnedTypeRejections,
-    );
+      body,
+      locked,
+    ) =>
+      this.syncBodyAxes(
+        entity,
+        body,
+        locked,
+        descriptor.rigidBody.translationAxes ?? 7,
+        descriptor.rigidBody.rotationAxes ?? 7,
+      );
+    const body = this.bodyForEntity(entity);
+    if (body === undefined) return descriptor;
+    const RAPIER = this.rapierModule as RapierWorld;
+    const committed = this.derivedBodies.get(entity);
+    const requestedBodyType = rigidBodyTypeFromF32(descriptor.rigidBody.type);
+    const bodyType = committed?.bodyType ?? requestedBodyType;
+    if (committed?.sourceTransform !== undefined && requestedBodyType !== 'static') {
+      body.setBodyType(RAPIER.RigidBodyType.Fixed, true);
+      sourceOwnedTypeRejections.push({
+        entity: entity as EntityHandle,
+        candidateId: committed.candidateId,
+        revision: committed.revision,
+        requestedType: descriptor.rigidBody.type,
+      });
+      this.rememberSourceOwnedTypeRefusal(entity, committed, descriptor.rigidBody.type);
+      // The rest of this sync pass must use the accepted pose owner too. In
+      // particular, a simultaneous Transform write cannot enqueue a kinematic
+      // target or make the fixed source body eligible for dynamic writeback.
+      return {
+        ...descriptor,
+        rigidBody: { ...descriptor.rigidBody, type: RigidBodyTypeValue.static },
+      };
+    }
+    const validateAuthoredDynamics = () => {
+      const sleepPolicy = this.entityMap.get(entity)?.canSleep;
+      if (sleepPolicy !== undefined && sleepPolicy !== (descriptor.rigidBody.canSleep ?? true))
+        throw new TypeError(
+          'RigidBody.canSleep is a creation policy; retire and respawn the body to change it.',
+        );
+      validateBodyAxes(descriptor.rigidBody.translationAxes ?? 7, 'translationAxes');
+      validateBodyAxes(descriptor.rigidBody.rotationAxes ?? 7, 'rotationAxes');
+      return validateAdditionalSolverIterations(
+        descriptor.rigidBody.additionalSolverIterations ?? 0,
+      );
+    };
+    const solverIterations = validateAuthoredDynamics();
+    const prepared =
+      descriptor.collider === undefined
+        ? undefined
+        : this.authoredColliderDesc(descriptor.transform, descriptor.collider, bodyType);
+    const activeCollider = prepared === undefined ? undefined : descriptor.collider;
+    // The native body is shared, but authored and derived colliders have
+    // distinct owners. Never address an authored collider by array position.
+    const oldColliders = this.bodyColliders(body);
+    if (prepared !== undefined && activeCollider !== undefined) {
+      const collider = this.createAuthoredCollider(
+        prepared.setDensity(
+          committed?.massProperties?.mode === 'explicit' ? 0 : activeCollider.density,
+        ),
+        body,
+        activeCollider,
+      );
+      this.syncIsolationCollider(collider, entity);
+    }
+    const retireAuthoredColliders = () => {
+      let removedAuthoredCollider = false;
+      for (const collider of oldColliders) {
+        if (
+          !this.derivedColliderToShape.has(collider.handle) &&
+          this.terrainColliders.get(entity)?.collider !== collider.handle
+        ) {
+          this.retiredColliderOwners.set(collider.handle, entity);
+          this.isolationColliderOwners.delete(collider.handle);
+          (this.raw as RapierWorld).removeCollider(collider, true);
+          this.sharedGeometry?.detach(collider.handle);
+          removedAuthoredCollider = true;
+        }
+      }
+      return removedAuthoredCollider;
+    };
+    const removedAuthoredCollider = retireAuthoredColliders();
+    const record = this.entityMap.get(entity);
+    if (record !== undefined) record.authoredDensity = activeCollider?.density;
+    if (activeCollider === undefined && removedAuthoredCollider) {
+      this.retireRemovedColliderPairs(entity);
+    }
+    const synchronizeAuthoredBodyType = () => {
+      if (bodyType === 'static') {
+        body.setBodyType(RAPIER.RigidBodyType.Fixed, true);
+        if (committed?.sourceTransform === undefined)
+          this.syncAuthoredPose(entity, descriptor.transform, activeCollider, 'static');
+      } else if (bodyType === 'kinematic') {
+        body.setBodyType(RAPIER.RigidBodyType.KinematicPositionBased, true);
+        this.syncAuthoredPose(entity, descriptor.transform, activeCollider, 'kinematic');
+      } else {
+        body.setBodyType(RAPIER.RigidBodyType.Dynamic, true);
+        if (record !== undefined) record.additionalMass = Math.max(0, descriptor.rigidBody.mass);
+        if (committed?.massProperties?.mode !== 'explicit') {
+          this.restoreAutomaticMass(body, record?.additionalMass ?? 0);
+          if (record !== undefined) record.automaticAdditionalMass = record.additionalMass;
+        }
+        body.setGravityScale(descriptor.rigidBody.gravityScale, true);
+        body.setLinearDamping(descriptor.rigidBody.linearDamping);
+        body.setAngularDamping(descriptor.rigidBody.angularDamping);
+      }
+    };
+    synchronizeAuthoredBodyType();
+    body.setGravityScale(descriptor.rigidBody.gravityScale, true);
+    body.setLinearDamping(descriptor.rigidBody.linearDamping);
+    body.setAngularDamping(descriptor.rigidBody.angularDamping);
+    body.setAdditionalSolverIterations(solverIterations);
+    body.enableCcd(Boolean(descriptor.rigidBody.ccdEnabled));
+    syncRotationLock(entity, body, Boolean(descriptor.rigidBody.lockRotation));
+    if (committed?.massProperties?.mode === 'explicit') {
+      this.restoreCommittedMass(body, committed, 0);
+    }
+    if (record !== undefined && committed?.sourceTransform === undefined)
+      record.scale = Object.freeze([
+        Math.abs(descriptor.transform.scale.x),
+        Math.abs(descriptor.transform.scale.y),
+        Math.abs(descriptor.transform.scale.z),
+      ]);
+    return descriptor;
   }
 
   private rememberSourceOwnedTypeRefusal(
@@ -3687,46 +2149,36 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
     requestedType: number,
     normalizationFailure?: unknown,
   ): void {
-    runRememberSourceOwnedTypeRefusal(
-      this.derivedFailures,
-      () => this.fixedStep,
-      entity,
-      committed,
-      requestedType,
-      normalizationFailure,
+    const error = new DerivedPhysicsError(
+      'derived-candidate-invalid',
+      'an accepted source-owned body stays static until a complete replacement transfers pose ownership',
+      'keep its ECS RigidBody static, or first retire the source with an empty static candidate',
+      {
+        entity,
+        candidateId: committed.candidateId,
+        actual: requestedType,
+        ...(normalizationFailure === undefined
+          ? {}
+          : {
+              reason:
+                normalizationFailure instanceof Error
+                  ? normalizationFailure.message
+                  : String(normalizationFailure),
+            }),
+      },
+      normalizationFailure === undefined ? undefined : { cause: normalizationFailure },
     );
-  }
-
-  private syncBodyAxes(
-    entity: number,
-    body: RapierRigidBody,
-    locked: boolean,
-    translationAxes: number,
-    authoredRotationAxes: number,
-  ): void {
-    const record = this.entityMap.get(entity);
-    if (record === undefined) return;
-    const rotationAxes = locked ? 0 : authoredRotationAxes;
-    if (record.translationAxes !== translationAxes)
-      body.setEnabledTranslations(
-        Boolean(translationAxes & 1),
-        Boolean(translationAxes & 2),
-        Boolean(translationAxes & 4),
-        true,
-      );
-    if (record.rotationAxes !== rotationAxes)
-      body.setEnabledRotations(
-        Boolean(rotationAxes & 1),
-        Boolean(rotationAxes & 2),
-        Boolean(rotationAxes & 4),
-        true,
-      );
-    if (translationAxes !== 7)
-      body.setLinvel(allowedBodyVelocity(body.linvel(), translationAxes), true);
-    if (rotationAxes !== 7) body.setAngvel(allowedBodyVelocity(body.angvel(), rotationAxes), true);
-    record.lockRotation = locked;
-    record.translationAxes = translationAxes;
-    record.rotationAxes = rotationAxes;
+    this.derivedFailures.set(
+      entity,
+      Object.freeze({
+        candidateId: committed.candidateId,
+        entity,
+        revision: committed.revision,
+        fixedStep: this.fixedStep,
+        error,
+        recovery: 'old-state-retained',
+      }),
+    );
   }
 
   private geometryOwner(): SharedCollisionGeometry {
@@ -3903,42 +2355,138 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
     collider: ColliderSnapshot | undefined,
     enabled = true,
   ): void {
-    runEnsureBody(
-      (operation) => this.assertActive(operation),
-      this.entityMap,
-      this.rapierModule,
-      (transform, collider, bodyType) => this.authoredColliderDesc(transform, collider, bodyType),
-      () => this.raw,
-      (entity, bodyHandle, additionalMass, authoredDensity) =>
-        this.registerBody(entity, bodyHandle, additionalMass, authoredDensity),
-      (entity, body, locked) =>
-        this.syncBodyAxes(
-          entity,
-          body,
-          locked,
-          rigidBody.translationAxes ?? 7,
-          rigidBody.rotationAxes ?? 7,
-        ),
-      (desc, body, collider) => this.createAuthoredCollider(desc, body, collider),
-      (collider, entity) => this.syncIsolationCollider(collider, entity),
-      (entity) => this.removeEntity(entity),
-      (body, additionalMass) => this.restoreAutomaticMass(body, additionalMass),
+    const syncRotationLock: (entity: number, body: RapierRigidBody, locked: boolean) => void = (
       entity,
-      transform,
-      rigidBody,
-      collider,
-      enabled,
-      (body) =>
-        cleanupAuthoredBody(
-          entity,
-          body,
-          collider,
-          this.entityMap,
-          this.raw,
-          (entity) => this.removeEntity(entity),
-          this.sharedGeometry,
-        ),
+      body,
+      locked,
+    ) =>
+      this.syncBodyAxes(
+        entity,
+        body,
+        locked,
+        rigidBody.translationAxes ?? 7,
+        rigidBody.rotationAxes ?? 7,
+      );
+    this.assertActive('ensureBody');
+    validateBodyAxes(rigidBody.translationAxes ?? 7, 'translationAxes');
+    validateBodyAxes(rigidBody.rotationAxes ?? 7, 'rotationAxes');
+    const solverIterations = validateAdditionalSolverIterations(
+      rigidBody.additionalSolverIterations ?? 0,
     );
+    if (this.entityMap.has(entity)) return; // M1 idempotent guard (D-2)
+    const RAPIER = this.rapierModule;
+    // ── Create RigidBodyDesc ──
+    const rbType = rigidBodyTypeFromF32(rigidBody.type);
+    const prepared =
+      collider === undefined ? undefined : this.authoredColliderDesc(transform, collider, rbType);
+    prepared?.setEnabled(enabled);
+    let createdBody: RapierRigidBody | undefined;
+    try {
+      const createNativeBody = () => {
+        let body: RapierRigidBody;
+        switch (rbType) {
+          case 'dynamic': {
+            // biome-ignore lint/suspicious/noExplicitAny: Rapier RigidBodyDesc
+            const desc = (RAPIER as any).RigidBodyDesc.dynamic()
+              .setTranslation(transform.position.x, transform.position.y, transform.position.z)
+              .setRotation(transform.rotation)
+              .setLinearDamping(rigidBody.linearDamping)
+              .setAngularDamping(rigidBody.angularDamping)
+              .setGravityScale(rigidBody.gravityScale)
+              .setCanSleep(rigidBody.canSleep ?? true);
+            if (rigidBody.mass > 0) {
+              desc.setAdditionalMass(rigidBody.mass);
+            }
+            if (rigidBody.ccdEnabled) {
+              desc.setCcdEnabled(true);
+            }
+            // biome-ignore lint/suspicious/noExplicitAny: Rapier World.createRigidBody
+            body = (this.raw as any).createRigidBody(desc);
+            break;
+          }
+          case 'static': {
+            // biome-ignore lint/suspicious/noExplicitAny: Rapier RigidBodyDesc
+            const desc = (RAPIER as any).RigidBodyDesc.fixed()
+              .setEnabled(enabled)
+              .setTranslation(transform.position.x, transform.position.y, transform.position.z)
+              .setRotation(transform.rotation)
+              .setCanSleep(rigidBody.canSleep ?? true);
+            // biome-ignore lint/suspicious/noExplicitAny: Rapier World.createRigidBody
+            body = (this.raw as any).createRigidBody(desc);
+            break;
+          }
+          case 'kinematic': {
+            // biome-ignore lint/suspicious/noExplicitAny: Rapier RigidBodyDesc
+            const desc = (RAPIER as any).RigidBodyDesc.kinematicPositionBased()
+              .setTranslation(transform.position.x, transform.position.y, transform.position.z)
+              .setRotation(transform.rotation)
+              .setCanSleep(rigidBody.canSleep ?? true);
+            // CCD sweeps the collider along its per-step kinematic translation so a
+            // fast mover (player, bullet) reliably contacts dynamics instead of
+            // tunneling through them on discrete steps.
+            if (rigidBody.ccdEnabled) {
+              desc.setCcdEnabled(true);
+            }
+            // biome-ignore lint/suspicious/noExplicitAny: Rapier World.createRigidBody
+            body = (this.raw as any).createRigidBody(desc);
+            break;
+          }
+          // No default — rigidBodyTypeFromF32 ensures only 3 arms; TS guards completeness.
+        }
+        return body;
+      };
+      const body = createNativeBody();
+      createdBody = body;
+      body.setAdditionalSolverIterations(solverIterations);
+      if (rbType !== 'dynamic') {
+        body.setGravityScale(rigidBody.gravityScale, true);
+        body.setLinearDamping(rigidBody.linearDamping);
+        body.setAngularDamping(rigidBody.angularDamping);
+      }
+      body.enableCcd(Boolean(rigidBody.ccdEnabled));
+      body.userData = entity;
+      this.registerBody(
+        entity,
+        body.handle,
+        rbType === 'dynamic' ? Math.max(0, rigidBody.mass) : 0,
+        prepared === undefined ? undefined : collider?.density,
+      );
+      const createdRecord = this.entityMap.get(entity);
+      if (createdRecord) createdRecord.canSleep = rigidBody.canSleep ?? true;
+      syncRotationLock(entity, body, Boolean(rigidBody.lockRotation));
+      if (prepared !== undefined && collider !== undefined) {
+        try {
+          const nativeCollider = this.createAuthoredCollider(prepared, body, collider);
+          this.syncIsolationCollider(nativeCollider, entity);
+        } catch (cause) {
+          this.removeEntity(entity);
+          throw cause;
+        }
+      }
+      // Rapier defers descriptor additional mass, including when a collider is
+      // already attached. Same-step impulses and derived admission must both see
+      // the complete authored mass as soon as synchronization publishes the body.
+      const record = this.entityMap.get(entity);
+      this.restoreAutomaticMass(body, record?.additionalMass ?? 0);
+      if (record !== undefined) {
+        record.automaticAdditionalMass = record.additionalMass;
+        record.scale = Object.freeze([
+          Math.abs(transform.scale.x),
+          Math.abs(transform.scale.y),
+          Math.abs(transform.scale.z),
+        ]);
+      }
+    } catch (cause) {
+      try {
+        this.cleanupCreatedBody(entity, createdBody, collider);
+      } catch (cleanup) {
+        throw new AggregateError(
+          [cause, cleanup],
+          'native body creation and cleanup require rebuild',
+        );
+      }
+      throw cause;
+    }
   }
   /**
    * Synchronize a static or kinematic body's Rapier pose and collider shape from
@@ -3950,19 +2498,61 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
     collider: ColliderSnapshot | undefined,
     bodyType: 'static' | 'kinematic',
   ): void {
-    runSyncAuthoredPose(
-      (operation) => this.assertActive(operation),
-      this.entityMap,
-      () => this.raw,
-      this.motionReadback,
-      (body) => this.bodyColliders(body),
-      this.derivedColliderToShape,
-      this.terrainColliders,
-      entity,
-      transform,
-      collider,
-      bodyType,
+    this.assertActive('syncAuthoredPose');
+    const record = this.entityMap.get(entity);
+    if (!record) return;
+    // biome-ignore lint/suspicious/noExplicitAny: Rapier bodies API needs any-cast
+    const body = (this.raw as any).bodies.get(record.bodyHandle) as RapierRigidBody | null;
+    if (!body) return;
+    if (bodyType === 'static') {
+      body.setTranslation(transform.position, true);
+      body.setRotation(transform.rotation, true);
+    } else {
+      body.setNextKinematicTranslation(transform.position);
+      body.setNextKinematicRotation(transform.rotation);
+    }
+    this.motionReadback.enroll(entity, true);
+    this.motionReadback.notify(entity);
+    const scaleX = Math.abs(transform.scale.x);
+    const scaleY = Math.abs(transform.scale.y);
+    const scaleZ = Math.abs(transform.scale.z);
+    record.scale = Object.freeze([scaleX, scaleY, scaleZ]);
+    if (collider === undefined) return;
+    const rapierCollider = this.bodyColliders(body).find(
+      (shape) =>
+        !this.derivedColliderToShape.has(shape.handle) &&
+        this.terrainColliders.get(entity)?.collider !== shape.handle,
     );
+    if (!rapierCollider) return;
+    switch (colliderShapeFromF32(collider.shape)) {
+      case 'cuboid': {
+        const x = Math.fround(collider.halfExtents[0] * scaleX);
+        const y = Math.fround(collider.halfExtents[1] * scaleY);
+        const z = Math.fround(collider.halfExtents[2] * scaleZ);
+        const current = rapierCollider.halfExtents();
+        if (current?.x !== x || current.y !== y || current.z !== z)
+          rapierCollider.setHalfExtents({ x, y, z });
+        break;
+      }
+      case 'sphere': {
+        const radius = Math.fround(collider.radius * Math.max(scaleX, scaleY, scaleZ));
+        if (rapierCollider.radius() !== radius) rapierCollider.setRadius(radius);
+        break;
+      }
+      case 'cone':
+      case 'cylinder':
+      case 'capsule': {
+        const halfHeight = Math.fround(collider.halfHeight * scaleY);
+        const radius = Math.fround(collider.radius * Math.max(scaleX, scaleZ));
+        if (rapierCollider.halfHeight() !== halfHeight) rapierCollider.setHalfHeight(halfHeight);
+        if (rapierCollider.radius() !== radius) rapierCollider.setRadius(radius);
+        break;
+      }
+      case 'convexHull':
+      case 'trimesh':
+        // Source and scale changes use the same staged authored replacement above.
+        break;
+    }
   }
   // ─── ECS integration helpers ───────────────────────────────────────────
   /**
@@ -4035,18 +2625,45 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
 
   removeEntity(entity: number): void {
     this.staticContactTransitions.forget(entity);
-    runRemoveEntity(
-      () => this.solverPending,
-      this.solverRetiredEntities,
-      this.groupedContactEvents,
-      this.isolatedPairs,
-      (key, pair) => this.retireIsolatedPair(key, pair),
+
+    if (this.solverPending) {
+      this.solverRetiredEntities.add(entity);
+      return;
+    }
+    this.groupedContactEvents.removeEntity(entity);
+    for (const [key, pair] of this.isolatedPairs) {
+      if (pair.input.entityA === entity || pair.input.entityB === entity)
+        this.retireIsolatedPair(key, pair);
+    }
+    const record = this.entityMap.get(entity);
+    if (!record) return;
+    const removedBody = this.bodyForEntity(entity);
+    const removedColliders = removedBody === undefined ? [] : this.bodyColliders(removedBody);
+    if (removedBody !== undefined)
+      for (const collider of removedColliders) this.isolationColliderOwners.delete(collider.handle);
+    const rejectRemovedBodyCandidates = () => {
+      for (const candidate of this.derivedCandidates.values()) {
+        if (
+          candidate.input.entity !== entity ||
+          candidate.batch === undefined ||
+          (candidate.state !== 'ready' && candidate.state !== 'queued')
+        )
+          continue;
+        this.rejectPreparedCandidate(
+          candidate,
+          new DerivedPhysicsError(
+            'derived-body-not-found',
+            'all grouped bodies remain live until admission',
+            'prepare a new complete group after entity reconciliation',
+            { entity },
+          ),
+        );
+      }
+    };
+    rejectRemovedBodyCandidates();
+    retireRemovedPhysicsEntity(
       this.entityMap,
-      (entity) => this.bodyForEntity(entity),
-      (body) => this.bodyColliders(body),
-      this.isolationColliderOwners,
       this.derivedCandidates,
-      (record, error) => this.rejectPreparedCandidate(record, error),
       this.derivedBodies,
       (handle) => this.removeNativeCollider(handle),
       this.derivedPublications,
@@ -4067,6 +2684,8 @@ export class RapierPhysicsWorld3D implements PhysicsWorld {
       this.derivedBodySources,
       this.motionReadback,
       entity,
+      record,
+      removedColliders,
     );
   }
 }

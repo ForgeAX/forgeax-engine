@@ -1,6 +1,7 @@
 import {
   type AnimatedBoundsMesh,
   deriveConservativeAnimatedBounds,
+  morphPositionExtent,
 } from '@forgeax/engine-animation/animated-bounds';
 import { deriveAnimationTargetId } from '@forgeax/engine-animation/target-id';
 import type { AnimationClipPod, SkeletonPod } from '@forgeax/engine-types';
@@ -61,18 +62,21 @@ export function deriveFbxAnimatedBounds(
         if (channel.property === 'weights')
           for (const weight of channel.sampler.output)
             maxMorphWeight = Math.max(maxMorphWeight, Math.abs(weight));
-    const morphExtent = Float32Array.from(
-      rawMesh.vertices.map((_, index) =>
-        (rawMesh.morphTargets ?? []).reduce(
-          (sum, target) => sum + Math.abs(target.position?.[index] ?? 0) * maxMorphWeight,
-          0,
-        ),
-      ),
+    const morphExtent = morphPositionExtent(
+      rawMesh.vertices.length,
+      rawMesh.morphTargets,
+      maxMorphWeight,
     );
     let found = false;
     for (let index = 0; index < rawNodes.length; index++)
       if (rawNodes[index]?.meshIndex === skin.meshSourceIndex) {
-        meshes.push({ node: index, positions: rawMesh.vertices, joints, weights, morphExtent });
+        meshes.push({
+          node: index,
+          positions: rawMesh.vertices,
+          joints,
+          weights,
+          morphExtent,
+        });
         found = true;
       }
     if (!found) return skeleton;

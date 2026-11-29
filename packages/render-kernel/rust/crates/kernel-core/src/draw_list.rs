@@ -48,7 +48,7 @@ pub struct DrawListStats {
 }
 
 #[derive(Clone, Copy)]
-struct DrawItem {
+pub(crate) struct DrawItem {
     sort_key: u64,
     row: u32,
     pso_slot: u32,
@@ -73,12 +73,13 @@ fn quantize_dist_sq_u16(dx: f32, dy: f32, dz: f32) -> u16 {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn emit_draw_renderers(
+pub(crate) fn emit_draw_renderers(
     scene: &RetainedRenderScene,
     cull: &CullRecord,
     args: &DrawRenderersArgs,
     pso_table: &mut PsoTable,
     arena: &mut FrameBumpArena,
+    items: &mut Vec<DrawItem>,
     out_phys_cmds: &mut Vec<u32>,
     out_submitted_bitmap: &mut [u32],
     out_instance_rows: &mut Vec<u32>,
@@ -89,8 +90,8 @@ pub fn emit_draw_renderers(
     let shadow_only = (args.draw_flags & DRAW_FLAG_SHADOW_CASTER_ONLY) != 0;
     let enable_instancing = (args.draw_flags & DRAW_FLAG_INSTANCING) != 0;
 
-    // Collect filtered candidates (reuse Vec capacity from arena bytes or local bounded stack)
-    let mut items: Vec<DrawItem> = Vec::with_capacity(cull.visible_rows_len);
+    items.clear();
+    items.reserve(cull.visible_rows_len);
 
     for idx in visible_start..visible_end {
         let row = arena.u32_words[idx] as usize;

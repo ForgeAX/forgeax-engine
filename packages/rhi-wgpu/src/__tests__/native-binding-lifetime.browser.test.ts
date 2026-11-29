@@ -66,6 +66,63 @@ async function fixture() {
   };
 }
 
+it('releases pipeline descriptor storage after native creation', async () => {
+  const f = await fixture();
+  const shader = f.device.createShaderModule({
+    code: `@vertex fn vs() -> @builtin(position) vec4f { return vec4f(0,0,0,1); }
+@fragment fn fs() -> @location(0) vec4f { return vec4f(1,1,1,1); }`,
+  });
+  const descriptor = {
+    label: 'pipeline-lifetime-'.repeat(8192),
+    vertex: { module: shader, entryPoint: 'vs', buffers: [] },
+    fragment: { module: shader, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] },
+    primitive: { topology: 'triangle-list' },
+  };
+  const heap: number[] = [];
+  try {
+    for (let batch = 0; batch < 3; batch++) {
+      for (let frame = 0; frame < 60; frame++) {
+        f.device.createRenderPipeline(descriptor).free();
+        await f.complete();
+      }
+      heap.push(f.memory.buffer.byteLength);
+    }
+    expect(heap[2]).toBe(heap[1]);
+  } finally {
+    shader.free();
+    f.dispose();
+  }
+});
+
+it('retires pipeline layout and shader tokens with their wrappers', async () => {
+  const f = await fixture();
+  try {
+    const module = f.device.createShaderModule({
+      code: `@vertex fn vs() -> @builtin(position) vec4f { return vec4f(0,0,0,1); }
+@fragment fn fs() -> @location(0) vec4f { return vec4f(1,1,1,1); }`,
+    });
+    const layout = f.device.createPipelineLayout({ bindGroupLayouts: [] });
+    const retiredLayout = { forgeaxToken: layout.forgeaxToken };
+    const retiredModule = { forgeaxToken: module.forgeaxToken };
+    try {
+      const vertex = { module, entryPoint: 'vs' };
+      const fragment = { module, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] };
+      f.device.createRenderPipeline({ vertex, fragment, layout }).free();
+      layout.free();
+      expect(() =>
+        f.device.createRenderPipeline({ vertex, fragment, layout: retiredLayout }),
+      ).toThrow('not in registry');
+    } finally {
+      module.free();
+    }
+    expect(() => f.device.createRenderPipeline({ vertex: { module: retiredModule } })).toThrow(
+      'not in registry',
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
 it.each([
   'views',
   'groups',

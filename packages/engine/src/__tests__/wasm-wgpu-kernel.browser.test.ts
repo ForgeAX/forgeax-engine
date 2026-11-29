@@ -104,6 +104,8 @@ it('renders identical pixels on WebGL2 via WasmWgpuRenderKernel and beats JS rhi
   const cleanups: Array<() => void> = [];
   let runClosed: ((frameId: number) => unknown) | undefined;
   let runDirect: (() => void) | undefined;
+  let drainClosed: () => Promise<undefined>;
+  let drainDirect: () => Promise<undefined>;
   try {
     // -------------------------------------------------------------------------
     // 1. In-WASM closure (single crossing per frame)
@@ -114,6 +116,7 @@ it('renders identical pixels on WebGL2 via WasmWgpuRenderKernel and beats JS rhi
       const canvasA = createCanvas(w, h);
       const adapterA = (await requestAdapter(undefined, canvasA)).unwrap();
       const deviceA = (await adapterA.requestDevice()).unwrap();
+      drainClosed = () => deviceA.queue.onSubmittedWorkDone();
       const ctxA = rhi.acquireCanvasContext(canvasA).unwrap();
       ctxA
         .configure({ device: deviceA, format: 'rgba8unorm', usage: 0x10, alphaMode: 'opaque' })
@@ -297,6 +300,7 @@ it('renders identical pixels on WebGL2 via WasmWgpuRenderKernel and beats JS rhi
       const canvasB = createCanvas(w, h);
       const adapterB = (await requestAdapter(undefined, canvasB)).unwrap();
       const deviceB = (await adapterB.requestDevice()).unwrap();
+      drainDirect = () => deviceB.queue.onSubmittedWorkDone();
       const ctxB = rhi.acquireCanvasContext(canvasB).unwrap();
       ctxB
         .configure({ device: deviceB, format: 'rgba8unorm', usage: 0x10, alphaMode: 'opaque' })
@@ -432,25 +436,29 @@ it('renders identical pixels on WebGL2 via WasmWgpuRenderKernel and beats JS rhi
       closed(frameId++);
       direct();
     }
+    // A later CPU batch must not inherit unfinished GPU work from either path.
+    await Promise.all([drainClosed(), drainDirect()]);
     const closedSamples: number[] = [];
     const directSamples: number[] = [];
-    const timeClosed = () => {
+    const timeClosed = async () => {
       const start = performance.now();
       for (let i = 0; i < BATCH; i++) closed(frameId++);
       closedSamples.push(performance.now() - start);
+      await drainClosed();
     };
-    const timeDirect = () => {
+    const timeDirect = async () => {
       const start = performance.now();
       for (let i = 0; i < BATCH; i++) direct();
       directSamples.push(performance.now() - start);
+      await drainDirect();
     };
     for (let round = 0; round < ROUNDS; round++) {
       if (round % 2 === 0) {
-        timeClosed();
-        timeDirect();
+        await timeClosed();
+        await timeDirect();
       } else {
-        timeDirect();
-        timeClosed();
+        await timeDirect();
+        await timeClosed();
       }
     }
     const median = (values: number[]) => [...values].sort((a, b) => a - b)[values.length >> 1] ?? 0;
@@ -458,7 +466,7 @@ it('renders identical pixels on WebGL2 via WasmWgpuRenderKernel and beats JS rhi
     directMs = median(directSamples);
 
     expect(pxA).toEqual(pxB);
-    expect(closedMs).toBeLessThan(directMs);
+    expect(closedMs, JSON.stringify({ closedSamples, directSamples })).toBeLessThan(directMs);
   } finally {
     for (const cleanup of cleanups.reverse()) cleanup();
   }

@@ -38,7 +38,6 @@ import type {
 } from '@forgeax/engine-types';
 import {
   canonicalizeSourceOverrides,
-  IMPORT_ERROR_HINTS,
   ImportError,
   validateSourceOverrideMap,
 } from '@forgeax/engine-types';
@@ -332,7 +331,6 @@ function validateOutputSourceKeys(meta: RunImportMeta): ImportErrorType | undefi
   return new ImportError({
     code: 'source-validation-failed',
     expected: 'every writable imported output to declare a unique non-empty sourceKey',
-    hint: IMPORT_ERROR_HINTS['source-validation-failed'],
     detail: { diagnostics },
   });
 }
@@ -352,12 +350,10 @@ function importInputFingerprint(
 
 function finalizationFailure(e: unknown, meta: RunImportMeta): ImportErrorType {
   const reason = e instanceof Error ? e.message : String(e);
-  return new ImportError({
-    code: 'import-internal-error',
-    expected: `importer "${meta.importer}" finalization to produce complete CookProduct digests`,
-    hint: IMPORT_ERROR_HINTS['import-internal-error'],
-    detail: { reason: `finalization/digest: ${reason}` },
-  });
+  return ImportError.internal(
+    `importer "${meta.importer}" finalization to produce complete CookProduct digests`,
+    { reason: `finalization/digest: ${reason}` },
+  );
 }
 
 type ImportStep<T> = { readonly ok: true; readonly value: T } | ReturnType<typeof errResult>;
@@ -369,7 +365,6 @@ function sourceOverrideFailure(
   const failure = new ImportError({
     code: error.code,
     expected: error.expected,
-    hint: IMPORT_ERROR_HINTS[error.code],
     detail: {
       sourceKey: error.actual,
       declaredSourceKeys,
@@ -416,11 +411,8 @@ function admitImporterResult(imported: unknown, meta: RunImportMeta): ImportStep
     if (result.error === undefined) throw new Error('importer returned an invalid failure result');
     if (result.error instanceof ImportError) return errResult(result.error);
     return errResult(
-      new ImportError({
-        code: 'import-internal-error',
-        expected: `importer "${meta.importer}" to return a structured ImportError`,
-        hint: IMPORT_ERROR_HINTS['import-internal-error'],
-        detail: { reason: String(result.error) },
+      ImportError.internal(`importer "${meta.importer}" to return a structured ImportError`, {
+        reason: String(result.error),
       }),
     );
   }
@@ -459,19 +451,15 @@ function importerThrowFailure(e: unknown, meta: RunImportMeta): ImportErrorType 
   // rides `.detail.reason`. Same `import-internal-error` code (no new closed
   // union member); AI users branch on the `.detail` shape.
   if (isModuleLoadFailure(e)) {
-    return new ImportError({
-      code: 'import-internal-error',
-      expected: `importer module "${meta.importer}" to load (module + native addon present)`,
-      hint: IMPORT_ERROR_HINTS['import-internal-error'],
-      detail: { loadError: message },
-    });
+    return ImportError.internal(
+      `importer module "${meta.importer}" to load (module + native addon present)`,
+      { loadError: message },
+    );
   }
-  return new ImportError({
-    code: 'import-internal-error',
-    expected: `importer "${meta.importer}" to convert the source without throwing`,
-    hint: IMPORT_ERROR_HINTS['import-internal-error'],
-    detail: { reason: message },
-  });
+  return ImportError.internal(
+    `importer "${meta.importer}" to convert the source without throwing`,
+    { reason: message },
+  );
 }
 
 type ProducedAsset = ImportProduct['assets'][number];
@@ -508,7 +496,6 @@ function meshLodFailure(asset: ProducedAsset, meta: RunImportMeta): ImportErrorT
   return new ImportError({
     code: validated.error.code,
     expected: 'MeshAsset LOD facts to satisfy the shared contract',
-    hint: IMPORT_ERROR_HINTS[validated.error.code],
     detail: {
       meshLodSourceKey: declarationsSourceKey(meta.subAssets, asset.guid),
       reason: validated.error.reason,
@@ -536,7 +523,6 @@ function producedGuidFailure(
     return new ImportError({
       code: 'guid-mismatch',
       expected: 'every produced GUID to be declared in meta.subAssets[]',
-      hint: IMPORT_ERROR_HINTS['guid-mismatch'],
       detail: { unexpectedGuids },
     });
   }
@@ -549,19 +535,17 @@ function producedGuidFailure(
       produced.length === 0
         ? 'the importer to produce at least one ImportedAsset'
         : 'the produced GUID set to be a superset of meta.subAssets[]',
-    hint: IMPORT_ERROR_HINTS['import-produced-no-assets'],
     detail: { missingGuids },
   });
 }
 
 function materialCookFailure(error: unknown): ImportErrorType {
   if (error instanceof ImportError) return error;
-  return new ImportError({
-    code: 'import-internal-error',
-    expected: 'the registered material cooker to finish before source publication',
-    hint: 'repair the imported material or its cooker and rebuild the source package',
-    detail: { reason: error instanceof Error ? error.message : String(error) },
-  });
+  return ImportError.internal(
+    'the registered material cooker to finish before source publication',
+    { reason: error instanceof Error ? error.message : String(error) },
+    'repair the imported material or its cooker and rebuild the source package',
+  );
 }
 
 /**
@@ -598,7 +582,6 @@ export async function runImport(
       new ImportError({
         code: 'importer-not-registered',
         expected: `an importer registered for meta.importer "${meta.importer}"`,
-        hint: IMPORT_ERROR_HINTS['importer-not-registered'],
         detail: {
           importer: meta.importer,
           registeredImporters: registry.registeredImporters(),
@@ -642,15 +625,11 @@ export async function runImport(
     }
     return {
       ok: false,
-      error: new ImportError({
-        code: 'source-read-failed',
-        expected: `readable sibling file "${uri}" co-located with meta.source "${meta.source}"`,
-        hint: IMPORT_ERROR_HINTS['source-read-failed'],
-        detail: {
-          source: uri,
-          reason: sourceReadFailureReason(inner.error),
-        },
-      }),
+      error: ImportError.readFailed(
+        `readable sibling file "${uri}" co-located with meta.source "${meta.source}"`,
+        uri,
+        sourceReadFailureReason(inner.error),
+      ),
     };
   };
 
@@ -674,15 +653,11 @@ export async function runImport(
   const sourceProbe = await readSource(meta.source);
   if (!sourceProbe.ok) {
     return errResult(
-      new ImportError({
-        code: 'source-read-failed',
-        expected: `readable source file at meta.source "${meta.source}"`,
-        hint: IMPORT_ERROR_HINTS['source-read-failed'],
-        detail: {
-          source: meta.source,
-          reason: sourceReadFailureReason(sourceProbe.error),
-        },
-      }),
+      ImportError.readFailed(
+        `readable source file at meta.source "${meta.source}"`,
+        meta.source,
+        sourceReadFailureReason(sourceProbe.error),
+      ),
     );
   }
 
@@ -743,12 +718,11 @@ export async function runImport(
   });
   if (!terminalProduct.ok) {
     return errResult(
-      new ImportError({
-        code: 'import-internal-error',
-        expected: 'the import product to retain complete terminal producer facts',
-        hint: 'preserve source identity and producer evidence when returning the import product',
-        detail: { reason: terminalProduct.error.detail.field },
-      }),
+      ImportError.internal(
+        'the import product to retain complete terminal producer facts',
+        { reason: terminalProduct.error.detail.field },
+        'preserve source identity and producer evidence when returning the import product',
+      ),
     );
   }
   return { ok: true, value: { product: terminalProduct.value, cookProducts } };

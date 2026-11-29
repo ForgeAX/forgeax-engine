@@ -11,6 +11,7 @@ pub mod scene;
 
 use crate::arena::FrameBumpArena;
 use crate::cull::{execute_cull, CullParams, CullRecord};
+use crate::draw_list::DrawItem;
 use crate::handles::HandleError;
 use crate::planner::{plan_and_lower_frame, PlanError, PlanResultStats, TransientTexturePool};
 use crate::pso::PsoTable;
@@ -53,6 +54,7 @@ pub struct RenderKernelCore {
     pub resolved_phys_cmds: Vec<u32>,
     pub submitted_bitmap: Vec<u32>,
     pub draw_instance_rows: Vec<u32>,
+    pub(crate) draw_items_scratch: Vec<DrawItem>,
     pub active_frame_id: Option<u64>,
     pub surface_width: u32,
     pub surface_height: u32,
@@ -76,6 +78,7 @@ impl RenderKernelCore {
             resolved_phys_cmds: Vec::with_capacity(8192),
             submitted_bitmap: Vec::with_capacity(128),
             draw_instance_rows: Vec::with_capacity(4096),
+            draw_items_scratch: Vec::with_capacity(2048),
             active_frame_id: None,
             surface_width: 1,
             surface_height: 1,
@@ -217,6 +220,7 @@ impl RenderKernelCore {
             &mut self.pso_table,
             &mut self.rt_pool,
             &mut self.arena,
+            &mut self.draw_items_scratch,
             &mut self.resolved_phys_cmds,
             &mut self.submitted_bitmap,
             &mut self.draw_instance_rows,

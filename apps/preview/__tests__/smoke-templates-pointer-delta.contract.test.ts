@@ -190,12 +190,18 @@ describe('template smoke locked pointer delta', () => {
       smokeSource.indexOf('async function smokeGame3dCollision'),
       smokeSource.indexOf('async function smokeGame3d(evidence)'),
     );
+    const readyScene = collisionSmokeSource.indexOf('{ requireReadyPresentation: true }');
+    expect(readyScene).toBeGreaterThan(-1);
+    expect(collisionSmokeSource.indexOf("page.keyboard.down('KeyW')")).toBeGreaterThan(readyScene);
     const continuedSimulation = collisionSmokeSource.indexOf('game-3d collision continued simulation');
     const releaseForwardInput = collisionSmokeSource.indexOf("await page.keyboard.up('KeyW')");
     const settlingSimulation = collisionSmokeSource.indexOf('game-3d collision settling simulation');
 
     expect(smokeSource).toContain('GAME3D_COLLISION_SPHERE_CENTER_Z = 2.4');
     expect(collisionSmokeSource).toContain('collisionForwardClearance < 0.25');
+    const ready = collisionSmokeSource.indexOf("await waitForTemplateReady({ requiredPresentation: 'ready' })");
+    expect(ready).toBeGreaterThan(-1);
+    expect(ready).toBeLessThan(collisionSmokeSource.indexOf("await page.keyboard.down('KeyW')"));
     expect(continuedSimulation).toBeGreaterThan(-1);
     expect(releaseForwardInput).toBeGreaterThan(continuedSimulation);
     expect(settlingSimulation).toBeGreaterThan(releaseForwardInput);
@@ -230,15 +236,6 @@ describe('template smoke locked pointer delta', () => {
 });
 
 describe('template smoke server readiness', () => {
-  it('uses a bounded configurable startup budget instead of the old fixed timeout', () => {
-    expect(smokeSource).toContain('DEFAULT_SERVER_STARTUP_TIMEOUT_MS = 90_000');
-    expect(smokeSource).toContain('MAX_SERVER_STARTUP_TIMEOUT_MS = 180_000');
-    expect(smokeSource).toContain('FORGEAX_TEMPLATE_SMOKE_SERVER_STARTUP_TIMEOUT_MS');
-    expect(smokeSource).toContain('Math.min(configuredServerStartupTimeoutMs, MAX_SERVER_STARTUP_TIMEOUT_MS)');
-    expect(smokeSource).toContain('await waitForServerReady()');
-    expect(smokeSource).not.toContain('const serverDeadline = Date.now() + 30_000');
-  });
-
   it('keeps process and response diagnostics on every startup failure path', () => {
     expect(smokeSource).toContain('server.on(\'error\', (error) => { serverSpawnError = error; });');
     expect(smokeSource).toContain('server.on(\'exit\', (code, signal) => { serverExit = { code, signal }; });');
@@ -267,7 +264,7 @@ describe('template startup asset ownership', () => {
     expect(viteConfigSource).toContain(
       "...(selectedTemplateSlugs.length > 0 || process.env.FORGEAX_TEMPLATE_SMOKE === '1'",
     );
-    expect(viteConfigSource).toContain(': [surfaceEvidencePackRoot, ...waterRecipePackRoots, previewUiAuthoringMetaPath])');
+    expect(viteConfigSource).toContain(': [surfaceEvidencePackRoot, ...studioPacks, ...waterRecipePackRoots, previewUiAuthoringMetaPath])');
     expect(smokeSource).toContain('for (const template of templates)');
   });
 });

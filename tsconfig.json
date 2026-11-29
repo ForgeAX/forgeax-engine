@@ -30,9 +30,6 @@
       "path": "./packages/modeling-kernel"
     },
     {
-      "path": "./packages/modeling-kernel-three"
-    },
-    {
       "path": "./packages/geometry"
     },
     {
@@ -178,9 +175,6 @@
     },
     {
       "path": "./packages/profiler"
-    },
-    {
-      "path": "./packages/interaction"
     },
     {
       "path": "./packages/mesh-io"

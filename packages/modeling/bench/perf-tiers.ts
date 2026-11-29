@@ -491,6 +491,10 @@ function threadCpuMs(): number {
 
 export const GATE_CLOCK: GateClock = threadCpuUsage === undefined ? 'wall' : 'thread-cpu';
 
+export function gateTimeMs(): number {
+  return GATE_CLOCK === 'thread-cpu' ? threadCpuMs() : performance.now();
+}
+
 /** Largest factor a loaded host may stretch the absolute budgets by. */
 export const LOAD_SCALE_CAP = 3;
 
@@ -509,11 +513,9 @@ function calibrationRound(): void {
 }
 
 function calibrationSample(): number {
-  const cpu = threadCpuMs();
-  const started = performance.now();
+  const started = gateTimeMs();
   for (let i = 0; i < 60; i++) calibrationRound();
-  const wall = performance.now() - started;
-  return GATE_CLOCK === 'thread-cpu' ? threadCpuMs() - cpu : wall;
+  return gateTimeMs() - started;
 }
 
 /**

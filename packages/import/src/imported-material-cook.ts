@@ -16,12 +16,11 @@ import type { RunImportMeta } from './import-runner.js';
 import { projectNativeMaterial } from './scriptable-pack-output-producers.js';
 
 function failure(guid: string, reason: string): never {
-  throw new ImportError({
-    code: 'import-internal-error',
-    expected: `the material cooker to publish a complete imported material ${guid}`,
-    hint: 'repair the material source or registered cooker and rebuild the source package',
-    detail: { reason },
-  });
+  throw ImportError.internal(
+    `the material cooker to publish a complete imported material ${guid}`,
+    { reason },
+    'repair the material source or registered cooker and rebuild the source package',
+  );
 }
 
 /** Importer values use refs indices; the shared material cooker consumes GUIDs. */

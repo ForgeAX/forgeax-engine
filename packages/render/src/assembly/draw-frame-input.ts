@@ -38,6 +38,33 @@ export function sceneFreeFrameInputError(): RendererOperationError<'frame-input-
   });
 }
 
+/** A display composition names a finite clear color and an integer pixel scissor. */
+export function displayCompositionError(
+  request: RenderFrameInput | undefined,
+): RendererOperationError<'frame-input-invalid'> | undefined {
+  const display = request?.displayComposition;
+  if (display === undefined) return undefined;
+  const { clearColor, scissor } = display;
+  const valid =
+    request?.targetWrite === undefined &&
+    (clearColor === undefined ||
+      (clearColor.length === 4 &&
+        clearColor.every((value) => Number.isFinite(value) && value >= 0 && value <= 1))) &&
+    (scissor === undefined ||
+      (scissor.length === 4 &&
+        scissor.every((value) => Number.isSafeInteger(value) && value >= 0) &&
+        (scissor[2] ?? 0) > 0 &&
+        (scissor[3] ?? 0) > 0));
+  if (valid) return undefined;
+  return new RendererOperationError('frame-input-invalid', {
+    operation: 'draw',
+    cause: new RendererContractFailureError(
+      'draw',
+      'a display composition needs a display frame, a clear color of four values in [0, 1] and a scissor of four non-negative integers with a positive extent',
+    ),
+  });
+}
+
 export function unattachedFrameLeaseError(): RendererOperationError<'world-lease-invalid'> {
   return new RendererOperationError('world-lease-invalid', {
     operation: 'draw',
@@ -58,6 +85,9 @@ export function frameDrawOptions(frameRequest: RenderFrameInput): DrawOptions {
     ...(frameRequest.targetWrite === undefined
       ? {}
       : { targetWrite: { ...frameRequest.targetWrite } }),
+    ...(frameRequest.displayComposition === undefined
+      ? {}
+      : { displayComposition: { ...frameRequest.displayComposition } }),
   };
   // Read and detach the borrowed token at its original spread position. Keeping
   // this in the same result object avoids probing the request a second time or

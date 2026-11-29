@@ -2,11 +2,13 @@ import { evaluateMeshOracle, type MeshOracleInput } from '../evidence/oracle.js'
 import { canonicalPresentation, createCanonicalPreviewRecipe } from '../kit/canonical.js';
 import { isRecord } from '../request-schema.js';
 import {
+  invalidSubjectField,
   type ResourcePreviewArgs,
   type ResourcePreviewInput,
   type ResourceSubject,
   readResourceSubject,
   subjectFailure,
+  subjectKindMismatch,
 } from './subject.js';
 
 interface MeshSubjectInspection {
@@ -45,14 +47,7 @@ function observedAabb(
 
 export function inspectMeshSubject(input: ResourceSubject): InspectionResult {
   if (!isRecord(input.asset) || input.asset.kind !== 'mesh') {
-    return subjectFailure('resource-preview-kind-mismatch', 'a MeshAsset with kind mesh', {
-      phase: 'subject',
-      guid: input.guid,
-      actualKind:
-        isRecord(input.asset) && typeof input.asset.kind === 'string'
-          ? input.asset.kind
-          : 'unknown',
-    });
+    return subjectKindMismatch(input, 'a MeshAsset with kind mesh');
   }
   const aabbValue = input.asset.aabb;
   const aabb =
@@ -61,55 +56,31 @@ export function inspectMeshSubject(input: ResourceSubject): InspectionResult {
     aabb.length !== 6 ||
     aabb.some((value) => typeof value !== 'number' || !Number.isFinite(value))
   ) {
-    return subjectFailure('resource-preview-subject-invalid', 'a finite six-value MeshAsset AABB', {
-      phase: 'subject',
-      guid: input.guid,
-      field: 'aabb',
-    });
+    return invalidSubjectField(input.guid, 'aabb', 'a finite six-value MeshAsset AABB');
   }
   const [minX, minY, minZ, maxX, maxY, maxZ] = aabb;
   if (minX > maxX || minY > maxY || minZ > maxZ) {
-    return subjectFailure('resource-preview-subject-invalid', 'a non-empty MeshAsset AABB', {
-      phase: 'subject',
-      guid: input.guid,
-      field: 'aabb',
-    });
+    return invalidSubjectField(input.guid, 'aabb', 'a non-empty MeshAsset AABB');
   }
   const slots = input.asset.materialSlots;
   const submeshes = input.asset.submeshes;
   if (!Array.isArray(slots) || slots.length === 0) {
-    return subjectFailure(
-      'resource-preview-subject-invalid',
+    return invalidSubjectField(
+      input.guid,
+      'materialSlots',
       'every mesh submesh to have a material slot',
-      {
-        phase: 'subject',
-        guid: input.guid,
-        field: 'materialSlots',
-      },
     );
   }
   if (!Array.isArray(submeshes) || submeshes.length === 0) {
-    return subjectFailure(
-      'resource-preview-subject-invalid',
+    return invalidSubjectField(
+      input.guid,
+      'submeshes',
       'every MeshAsset to declare at least one submesh',
-      {
-        phase: 'subject',
-        guid: input.guid,
-        field: 'submeshes',
-      },
     );
   }
   for (const submesh of submeshes) {
     if (!isRecord(submesh)) {
-      return subjectFailure(
-        'resource-preview-subject-invalid',
-        'each mesh submesh to be structured',
-        {
-          phase: 'subject',
-          guid: input.guid,
-          field: 'submeshes',
-        },
-      );
+      return invalidSubjectField(input.guid, 'submeshes', 'each mesh submesh to be structured');
     }
     const materialSlot = submesh.materialSlot;
     const indexOffset = submesh.indexOffset;
@@ -123,14 +94,10 @@ export function inspectMeshSubject(input: ResourceSubject): InspectionResult {
       indexOffset < 0 ||
       indexCount <= 0
     ) {
-      return subjectFailure(
-        'resource-preview-subject-invalid',
+      return invalidSubjectField(
+        input.guid,
+        'submeshes',
         'every submesh range and material slot to be valid',
-        {
-          phase: 'subject',
-          guid: input.guid,
-          field: 'submeshes',
-        },
       );
     }
   }
@@ -148,10 +115,10 @@ export function inspectMeshSubject(input: ResourceSubject): InspectionResult {
     submeshDigest === undefined ||
     aabbDigest === undefined
   ) {
-    return subjectFailure(
-      'resource-preview-subject-invalid',
+    return invalidSubjectField(
+      input.guid,
+      'ownerFacts',
       'the MeshAsset owner to publish vertex, index, submesh, AABB, and subject digests',
-      { phase: 'subject', guid: input.guid, field: 'ownerFacts' },
     );
   }
   return {

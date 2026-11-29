@@ -210,14 +210,12 @@ export class NativeRecordingResources<Frame extends RenderGraphFrame>
         }
         if (!live()) return err(this.preparationInvalid());
       } catch (cause) {
-        return err(
-          new RenderGraphError({
-            code: 'pass-preparation-failed',
-            expected: `pass '${pass.name}' prepares native resources without encoding`,
-            hint: 'inspect the original native owner failure in detail.cause',
-            detail: { passName: pass.name, passKind: pass.kind, cause },
-          }),
-        );
+        return RenderGraphError.failure({
+          code: 'pass-preparation-failed',
+          expected: `pass '${pass.name}' prepares native resources without encoding`,
+          hint: 'inspect the original native owner failure in detail.cause',
+          detail: { passName: pass.name, passKind: pass.kind, cause },
+        });
       }
     }
     return live() ? ok(undefined) : err(this.preparationInvalid());

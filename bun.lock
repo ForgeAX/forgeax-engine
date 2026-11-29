@@ -3931,33 +3931,6 @@
         "vite": "8.3.5",
       },
     },
-    "apps/hello/transform-gizmo": {
-      "name": "@forgeax/hello-transform-gizmo",
-      "version": "0.0.0",
-      "dependencies": {
-        "@forgeax/engine-app": "workspace:*",
-        "@forgeax/engine-assets-runtime": "workspace:*",
-        "@forgeax/engine-ecs": "workspace:*",
-        "@forgeax/engine-geometry": "workspace:*",
-        "@forgeax/engine-interaction": "workspace:*",
-        "@forgeax/engine-math": "workspace:*",
-        "@forgeax/engine-picking": "workspace:*",
-        "@forgeax/engine-render": "workspace:*",
-        "@forgeax/engine-runtime": "workspace:*",
-        "@forgeax/engine-scene": "workspace:*",
-        "@forgeax/engine-types": "workspace:*",
-      },
-      "devDependencies": {
-        "@forgeax/engine-dawn-node": "workspace:*",
-        "@forgeax/engine-image": "workspace:*",
-        "@forgeax/engine-rhi-debug": "workspace:*",
-        "@forgeax/engine-vite-plugin-rhi-debug": "workspace:*",
-        "@forgeax/engine-vite-plugin-shader": "workspace:*",
-        "@webgpu/types": "^0.1.74",
-        "pngjs": "^7.0.0",
-        "vite": "8.3.5",
-      },
-    },
     "apps/hello/transform-hierarchy": {
       "name": "@forgeax/hello-transform-hierarchy",
       "version": "0.0.0",
@@ -6091,7 +6064,6 @@
         "@forgeax/engine-image": "workspace:*",
         "@forgeax/engine-import": "workspace:*",
         "@forgeax/engine-input": "workspace:*",
-        "@forgeax/engine-interaction": "workspace:*",
         "@forgeax/engine-math": "workspace:*",
         "@forgeax/engine-mesh-io": "workspace:*",
         "@forgeax/engine-modeling": "workspace:*",
@@ -6301,20 +6273,6 @@
         "@forgeax/engine-plugin": "workspace:*",
       },
     },
-    "packages/interaction": {
-      "name": "@forgeax/engine-interaction",
-      "version": "0.0.0",
-      "dependencies": {
-        "@forgeax/engine-assets-runtime": "workspace:*",
-        "@forgeax/engine-ecs": "workspace:*",
-        "@forgeax/engine-geometry": "workspace:*",
-        "@forgeax/engine-math": "workspace:*",
-        "@forgeax/engine-picking": "workspace:*",
-        "@forgeax/engine-render": "workspace:*",
-        "@forgeax/engine-scene": "workspace:*",
-        "@forgeax/engine-types": "workspace:*",
-      },
-    },
     "packages/math": {
       "name": "@forgeax/engine-math",
       "version": "0.0.0",
@@ -6378,21 +6336,6 @@
         "tsup": "^9.0.0",
         "typescript": "^6.0.0",
         "vitest": "^4.1.12",
-      },
-    },
-    "packages/modeling-kernel-three": {
-      "name": "@forgeax/modeling-kernel-three",
-      "version": "0.1.0",
-      "dependencies": {
-        "@forgeax/modeling-kernel": "workspace:*",
-      },
-      "devDependencies": {
-        "tsup": "^9.0.0",
-        "typescript": "^6.0.0",
-        "vitest": "^4.1.12",
-      },
-      "peerDependencies": {
-        "three": ">=0.160.0",
       },
     },
     "packages/modeling-kernel-wasm": {
@@ -6941,6 +6884,7 @@
         "@forgeax/engine-pack": "workspace:*",
         "@forgeax/engine-physics": "workspace:*",
         "@forgeax/engine-render": "workspace:*",
+        "@forgeax/engine-render-kernel": "workspace:*",
         "@forgeax/engine-rhi-debug": "workspace:*",
         "@forgeax/engine-rhi-webgpu": "workspace:*",
         "@forgeax/engine-runtime": "workspace:*",
@@ -8111,7 +8055,6 @@
 
     "@forgeax/engine-input": ["@forgeax/engine-input@workspace:packages/input"],
 
-    "@forgeax/engine-interaction": ["@forgeax/engine-interaction@workspace:packages/interaction"],
 
     "@forgeax/engine-math": ["@forgeax/engine-math@workspace:packages/math"],
 
@@ -8341,7 +8284,6 @@
 
     "@forgeax/hello-topology": ["@forgeax/hello-topology@workspace:apps/hello/topology"],
 
-    "@forgeax/hello-transform-gizmo": ["@forgeax/hello-transform-gizmo@workspace:apps/hello/transform-gizmo"],
 
     "@forgeax/hello-transform-hierarchy": ["@forgeax/hello-transform-hierarchy@workspace:apps/hello/transform-hierarchy"],
 
@@ -8357,7 +8299,6 @@
 
     "@forgeax/modeling-kernel": ["@forgeax/modeling-kernel@workspace:packages/modeling-kernel"],
 
-    "@forgeax/modeling-kernel-three": ["@forgeax/modeling-kernel-three@workspace:packages/modeling-kernel-three"],
 
     "@forgeax/modeling-kernel-wasm": ["@forgeax/modeling-kernel-wasm@workspace:packages/modeling-kernel-wasm"],
 

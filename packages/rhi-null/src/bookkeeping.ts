@@ -135,11 +135,10 @@ export class Bookkeeper {
       this.records.get(record.id) !== handle
     ) {
       return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: 'handle was issued by this RhiNull device',
-          hint: 'do not pass a handle created on a different RhiNull device into this device; create resources on the device they are used with',
-        }),
+        RhiError.unavailable(
+          'handle was issued by this RhiNull device',
+          'do not pass a handle created on a different RhiNull device into this device; create resources on the device they are used with',
+        ),
       );
     }
     return ok(record);
@@ -151,11 +150,10 @@ export class Bookkeeper {
     if (!owned.ok) return owned;
     if (kind !== undefined && owned.value.kind !== kind) {
       return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: `a live ${kind} issued by this device`,
-          hint: `received ${owned.value.kind}; use the corresponding device creation method`,
-        }),
+        RhiError.invalidDescriptor(
+          `a live ${kind} issued by this device`,
+          `received ${owned.value.kind}; use the corresponding device creation method`,
+        ),
       );
     }
     const live = isHandleDestroyed(handle);
@@ -215,11 +213,10 @@ export function readRecord(handle: unknown): HandleRecord | undefined {
 export function isHandleDestroyed(handle: unknown): Result<void, RhiErrorType> {
   if (readRecord(handle)?.destroyed === true) {
     return err(
-      new RhiError({
-        code: 'destroy-after-destroy',
-        expected: 'GPU buffer/texture handle has not been destroyed yet',
-        hint: 'object already destroyed; track lifecycle in caller or check isDestroyed before re-destroy',
-      }),
+      RhiError.alreadyDestroyed(
+        'GPU buffer/texture handle has not been destroyed yet',
+        'object already destroyed; track lifecycle in caller or check isDestroyed before re-destroy',
+      ),
     );
   }
   return ok(undefined);

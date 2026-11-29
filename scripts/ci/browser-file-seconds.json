@@ -2,7 +2,8 @@
   "sourceRuns": [
     38320931831, 38325569733, 39444004385, 39450499871, 39565639578, 39566289907, 39553651697,
     41725978104, 42298226755, 42300870201, 43810781689, 43830647933, 44634135861, 44652430186,
-    44905218358, 44935148512, 45032304339, 45065791584, 45493037437, 45611019864, 45751481098
+    44905218358, 44935148512, 45032304339, 45065791584, 45493037437, 45611019864, 45751481098,
+    46118192131, 46122712495
   ],
   "files": {
     "apps/game-capability-lab/__tests__/hud-ui.browser.test.ts": 6.599,
@@ -386,9 +387,15 @@
     "packages/three/src/__tests__/shadow-updates.browser.test.ts": 152.561,
     "packages/three/src/__tests__/shared-texture-storage.browser.test.ts": 24.122,
     "packages/three/src/__tests__/special-lights.browser.test.ts": 11.196,
+    "packages/three/src/__tests__/targets-environment.browser.test.ts": 26.239,
     "packages/three/src/__tests__/texture.browser.test.ts": 174.922,
     "packages/three/src/__tests__/transmission-output.browser.test.ts": 74.278,
     "packages/three/src/__tests__/transparent-order.browser.test.ts": 21.165,
+    "packages/three/src/__tests__/hooked-material.browser.test.ts": 39.486,
+    "packages/three/src/__tests__/webgl-renderer.browser.test.ts": 3.865,
+    "packages/three/src/__tests__/shader-material.browser.test.ts": 6.842,
+    "packages/three/src/__tests__/shader-pass.browser.test.ts": 6.47,
+    "packages/three/src/__tests__/target-mips.browser.test.ts": 7.367,
     "packages/three/src/__tests__/xml-scene-addons.browser.test.ts": 24.086,
     "packages/ui-blitz/src/__tests__/accent-color.browser.test.ts": 1.821,
     "packages/ui-blitz/src/__tests__/browser-extension.browser.test.ts": 3.308,
@@ -431,7 +438,7 @@
   },
   "localSource": "2026-10-20, Node 22.22.3: five Three feature browser files, complete successful singleton children of run-split-vitest-browser.mjs --group-size=1 --group-concurrency=1. These entries replace the former combined-file cost; all include startup and cleanup.",
   "coreProfile": {
-    "sourceRuns": [44136739089, 44905218358],
+    "sourceRuns": [44136739089, 44905218358, 46226237109],
     "executionPolicy": {
       "profile": "pull-request-core-lightweight",
       "groupConcurrency": 2,

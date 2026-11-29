@@ -14,9 +14,12 @@ export interface KernelGraphCacheStats {
   readonly activeKey: string | undefined;
 }
 
+const MAX_CACHED_GRAPHS = 16;
+
 export class KernelGraphCache<Frame> {
   private activeKey: string | undefined;
   private cached: CompiledKernelGraph<Frame> | undefined;
+  private readonly entries = new Map<string, CompiledKernelGraph<Frame>>();
   private compilations = 0;
   private cacheHits = 0;
 
@@ -27,17 +30,50 @@ export class KernelGraphCache<Frame> {
     height: number,
     topologyKey: string,
   ): Result<CompiledKernelGraph<Frame>, KernelError> {
+    return this.getOrCompileLazy(
+      pipeline.name,
+      () => pipeline,
+      features,
+      width,
+      height,
+      topologyKey,
+    );
+  }
+
+  getOrCompileLazy(
+    pipelineName: string,
+    createPipeline: () => KernelRenderPipeline<Frame>,
+    features: readonly KernelRenderFeature<Frame>[],
+    width: number,
+    height: number,
+    topologyKey: string,
+  ): Result<CompiledKernelGraph<Frame>, KernelError> {
     const w = Math.max(1, width | 0);
     const h = Math.max(1, height | 0);
-    const key = `${pipeline.name}|${w}x${h}|${topologyKey}`;
+    const key = `${pipelineName}|${w}x${h}|${topologyKey}`;
     if (this.cached !== undefined && this.activeKey === key) {
       this.cacheHits += 1;
       return ok(this.cached);
     }
-    const res = compileKernelRenderPipeline(pipeline, features, {
+    const existing = this.entries.get(key);
+    if (existing !== undefined) {
+      // Refresh LRU order.
+      this.entries.delete(key);
+      this.entries.set(key, existing);
+      this.activeKey = key;
+      this.cached = existing;
+      this.cacheHits += 1;
+      return ok(existing);
+    }
+    const res = compileKernelRenderPipeline(createPipeline(), features, {
       surfaceSize: { width: w, height: h },
     });
     if (!res.ok) return res;
+    if (this.entries.size >= MAX_CACHED_GRAPHS) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey !== undefined) this.entries.delete(oldestKey);
+    }
+    this.entries.set(key, res.value);
     this.activeKey = key;
     this.cached = res.value;
     this.compilations += 1;
@@ -59,5 +95,6 @@ export class KernelGraphCache<Frame> {
   invalidate(): void {
     this.activeKey = undefined;
     this.cached = undefined;
+    this.entries.clear();
   }
 }

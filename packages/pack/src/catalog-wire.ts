@@ -1,5 +1,4 @@
 import {
-  ASSET_ERROR_HINTS,
   AssetError,
   type AssetPublicationEnvelope,
   type CatalogEntry,
@@ -90,7 +89,6 @@ function navigationError(expected: string): Result<never, AssetError> {
     new AssetError({
       code: 'asset-parse-failed',
       expected,
-      hint: ASSET_ERROR_HINTS['asset-parse-failed'],
     }),
   );
 }

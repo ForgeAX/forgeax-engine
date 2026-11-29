@@ -14,18 +14,27 @@ fn sdfInstanceFloatUsable(word:u32) -> bool {
  let magnitude=word&0x7fffffffu;
  return magnitude==0u || (magnitude>=0x00800000u && magnitude<=0x7f7fffffu);
 }
+fn sdfInstanceQuad(row:u32,quad:u32)->vec4u {
+ let word=quad*4u;
+ return vec4u(sdfInstanceWord(row,word),sdfInstanceWord(row,word+1u),
+  sdfInstanceWord(row,word+2u),sdfInstanceWord(row,word+3u));
+}
+fn sdfInstanceWordsUsable(words:vec4u)->bool {
+ let m=words&vec4u(0x7fffffffu);
+ return all((m==vec4u(0u))|((m>=vec4u(0x00800000u))&(m<=vec4u(0x7f7fffffu))));
+}
 fn sdfInstanceValid(row:u32) -> bool {
- if(row>=sdfInstanceRowCount() || sdfInstanceRowCount()>1024u){return false;}
- if(sdfInstanceMask(row)>255u){return false;}
- for(var word=0u;word<36u;word++){
-  if(word>=16u && word<24u){continue;}
-  if(!sdfInstanceFloatUsable(sdfInstanceWord(row,word))){return false;}
- }
- if((sdfInstanceWord(row,3u)&0x7fffffffu)!=0u ||
-    (sdfInstanceWord(row,7u)&0x7fffffffu)!=0u ||
-    (sdfInstanceWord(row,11u)&0x7fffffffu)!=0u || sdfInstanceWord(row,15u)!=0x3f800000u){return false;}
- let mode=sdfInstanceWord(row,35u);
- return mode==0u || mode==0x3f800000u || mode==0x40000000u;
+ if(row>=sdfInstanceRowCount() || sdfInstanceRowCount()>1024u || sdfInstanceMask(row)>255u){return false;}
+ let a=sdfInstanceQuad(row,0u);let b=sdfInstanceQuad(row,1u);
+ let c=sdfInstanceQuad(row,2u);let d=sdfInstanceQuad(row,3u);
+ let last=sdfInstanceQuad(row,8u);
+ // The inverse occupies four quads. Quads four and five carry integer metadata.
+ if(((a.w|b.w|c.w)&0x7fffffffu)!=0u || d.w!=0x3f800000u){return false;}
+ if(last.w!=0u && last.w!=0x3f800000u && last.w!=0x40000000u){return false;}
+ return sdfInstanceWordsUsable(a) && sdfInstanceWordsUsable(b) &&
+  sdfInstanceWordsUsable(c) && sdfInstanceWordsUsable(d) &&
+  sdfInstanceWordsUsable(sdfInstanceQuad(row,6u)) && sdfInstanceWordsUsable(sdfInstanceQuad(row,7u)) &&
+  sdfInstanceWordsUsable(last);
 }
 
 fn sdfInstanceAt(row:u32) -> Instance {

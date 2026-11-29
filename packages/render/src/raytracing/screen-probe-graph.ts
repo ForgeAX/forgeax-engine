@@ -57,7 +57,7 @@ export function screenProbeGraphShape(prepared: PreparedScreenProbe) {
 
 type Handle = KernelGraphHandle;
 type ProbeWork =
-  | ((value: PreparedScreenProbe) => number)
+  | ((value: PreparedScreenProbe) => number | readonly [number, number])
   | { readonly args: GraphBuffer; readonly offset: number };
 
 type WorldPassInstaller = (
@@ -176,11 +176,26 @@ function radianceAtlasExtent(probes: number) {
 function selectScreenProbeIntegrateStage(
   hasPixelMoving: boolean,
   useBentNormal: boolean,
+  fuseRough: boolean,
 ):
   | 'integrateScreenProbes'
   | 'integrateScreenSpaceScreenProbesBent'
   | 'integrateScreenSpaceScreenProbesWithMotion'
-  | 'integrateScreenSpaceScreenProbesBentWithMotion' {
+  | 'integrateScreenSpaceScreenProbesBentWithMotion'
+  | 'integrateScreenSpaceScreenProbesWithRough'
+  | 'integrateScreenSpaceScreenProbesBentWithRough'
+  | 'integrateScreenSpaceScreenProbesWithMotionRough'
+  | 'integrateScreenSpaceScreenProbesBentWithMotionRough' {
+  if (fuseRough) {
+    if (hasPixelMoving) {
+      return useBentNormal
+        ? 'integrateScreenSpaceScreenProbesBentWithMotionRough'
+        : 'integrateScreenSpaceScreenProbesWithMotionRough';
+    }
+    return useBentNormal
+      ? 'integrateScreenSpaceScreenProbesBentWithRough'
+      : 'integrateScreenSpaceScreenProbesWithRough';
+  }
   if (hasPixelMoving) {
     return useBentNormal
       ? 'integrateScreenSpaceScreenProbesBentWithMotion'
@@ -189,11 +204,107 @@ function selectScreenProbeIntegrateStage(
   return useBentNormal ? 'integrateScreenSpaceScreenProbesBent' : 'integrateScreenProbes';
 }
 
+function importRoughHistory(
+  graph: RenderGraphBuilder<RenderPipelineFrame>,
+  current: () => PreparedScreenProbe,
+  extent: ScreenProbeExtent,
+  imported: (
+    name: string,
+    size: number,
+    resolve: (extent: ScreenProbeExtent, parity: 0 | 1) => Buffer,
+  ) => GraphBuffer,
+) {
+  if (
+    extent.roughOutput === undefined ||
+    extent.roughHistoryTexA === undefined ||
+    extent.roughHistoryTexB === undefined
+  )
+    return undefined;
+  const resolveTex = (parity: 0 | 1, out: boolean) => {
+    const value = current().extent();
+    const pair = (parity === 0) !== out ? value.roughHistoryTexA : value.roughHistoryTexB;
+    if (pair === undefined) throw new Error('screen-probe rough specular history retired');
+    return pair;
+  };
+  const texInHandle = graph
+    .importTexture(
+      'screen-probe.rough-history-tex-in',
+      extent.roughHistoryTexA.descriptor,
+      () => resolveTex(current().parity(), false).texture,
+    )
+    .unwrap();
+  const texOutHandle = graph
+    .importTexture(
+      'screen-probe.rough-history-tex-out',
+      extent.roughHistoryTexB.descriptor,
+      () => resolveTex(current().parity(), true).texture,
+    )
+    .unwrap();
+  return {
+    output: imported('rough-output', extent.roughOutput.size, (value) => {
+      if (value.roughOutput === undefined)
+        throw new Error('screen-probe rough specular output retired');
+      return value.roughOutput.buffer;
+    }),
+    texIn: graph
+      .importView(
+        texInHandle,
+        { dimension: '2d' },
+        () => resolveTex(current().parity(), false).view,
+      )
+      .unwrap(),
+    texOut: graph
+      .importView(
+        texOutHandle,
+        { dimension: '2d' },
+        () => resolveTex(current().parity(), true).view,
+      )
+      .unwrap(),
+  };
+}
+
+function isWriteOnlyScreenProbeStage(
+  stage: ScreenProbeStage | ScreenProbeTraceStage | ScreenProbePreintegration,
+): boolean {
+  return (
+    stage === 'beginTraceResolve' ||
+    stage === 'scatterProbeTraces' ||
+    stage === 'scatterProbeTracesWithMotion' ||
+    stage === 'integrateScreenSpaceScreenProbesBent' ||
+    stage === 'integrateScreenSpaceScreenProbesWithMotion' ||
+    stage === 'integrateScreenSpaceScreenProbesBentWithMotion' ||
+    stage === 'integrateScreenSpaceScreenProbesWithRough' ||
+    stage === 'integrateScreenSpaceScreenProbesBentWithRough' ||
+    stage === 'integrateScreenSpaceScreenProbesWithMotionRough' ||
+    stage === 'integrateScreenSpaceScreenProbesBentWithMotionRough' ||
+    stage === 'resetTraceList' ||
+    stage === 'prepareScreenProbeReceiverMotion' ||
+    stage === 'computeScreenProbeShortRangeAo' ||
+    stage === 'packProbeDirectionalRadiance'
+  );
+}
+
 function selectScreenProbeTemporalStage(
   hasPixelMoving: boolean,
   hasMotionWithDepth: boolean,
   accumulateAo: boolean,
+  fuseRough: boolean,
 ) {
+  if (fuseRough) {
+    if (hasPixelMoving) {
+      return accumulateAo
+        ? 'temporalScreenProbesWithAoAndMotionWithRough'
+        : 'temporalScreenProbesWithMotionWithRough';
+    }
+    if (!hasMotionWithDepth) {
+      return accumulateAo
+        ? 'temporalScreenProbesWithAoWithRough'
+        : 'temporalScreenProbesTileWithRough';
+    }
+    return accumulateAo
+      ? 'temporalScreenProbesWithAoAndVelocityWithRough'
+      : 'temporalScreenProbesWithVelocityWithRough';
+  }
   if (hasPixelMoving) {
     return accumulateAo ? 'temporalScreenProbesWithAoAndMotion' : 'temporalScreenProbesWithMotion';
   }
@@ -203,6 +314,120 @@ function selectScreenProbeTemporalStage(
   return accumulateAo
     ? 'temporalScreenProbesWithAoAndVelocity'
     : 'temporalScreenProbesWithVelocity';
+}
+
+function isTiledTemporalStage(stage: ScreenProbeStage | ScreenProbeTraceStage): boolean {
+  return (
+    stage === 'temporalScreenProbesWithAoAndVelocity' ||
+    stage === 'temporalScreenProbesWithAoAndMotion' ||
+    stage === 'temporalScreenProbesTileWithRough' ||
+    stage === 'temporalScreenProbesWithVelocityWithRough' ||
+    stage === 'temporalScreenProbesWithMotionWithRough' ||
+    stage === 'temporalScreenProbesWithAoWithRough' ||
+    stage === 'temporalScreenProbesWithAoAndVelocityWithRough' ||
+    stage === 'temporalScreenProbesWithAoAndMotionWithRough'
+  );
+}
+
+function createRoughSpecularTextures(
+  graph: RenderGraphBuilder<RenderPipelineFrame>,
+  layout: ScreenProbeExtent['layout'],
+  enabled: boolean,
+) {
+  if (!enabled) return undefined;
+  return {
+    atlas: graph
+      .view(
+        graph
+          .createTexture('screen-probe.rough-atlas', {
+            format: 'rgba16float',
+            size: {
+              width: 1280,
+              height: Math.max(1, Math.ceil(layout.probeCount / 128)) * 10,
+            },
+          })
+          .unwrap(),
+      )
+      .unwrap(),
+    integrated: graph
+      .view(
+        graph
+          .createTexture('screen-probe.rough-integrated', {
+            format: 'rgba16float',
+            size: { width: layout.width, height: layout.height },
+          })
+          .unwrap(),
+      )
+      .unwrap(),
+  };
+}
+
+function roughIntegrateOverrides(
+  radiance: GraphBuffer,
+  roughTextures: ReturnType<typeof createRoughSpecularTextures>,
+): Partial<Record<ScreenProbeSlot, Handle>> {
+  return roughTextures === undefined
+    ? { probeRadiance: radiance }
+    : {
+        probeRadiance: radiance,
+        roughAtlasIn: roughTextures.atlas,
+        roughIntegratedOut: roughTextures.integrated,
+      };
+}
+
+function canFuseRoughSpecular(
+  screenSpaceIntegrate: boolean,
+  target: RayDiffuseTargets,
+  roughHistory: ReturnType<typeof importRoughHistory>,
+  prepared: PreparedScreenProbe,
+): boolean {
+  return (
+    screenSpaceIntegrate &&
+    target.reflection !== undefined &&
+    roughHistory !== undefined &&
+    prepared.kernels.packProbeDirectionalRadiance !== undefined
+  );
+}
+
+function optionalPackRoughStep<T>(
+  roughTextures: ReturnType<typeof createRoughSpecularTextures>,
+  addPass: (atlas: GraphTextureView) => T,
+): readonly (() => T)[] {
+  return roughTextures === undefined ? [] : [() => addPass(roughTextures.atlas)];
+}
+
+function integratePassLabel(screenSpaceIntegrate: boolean): string {
+  return screenSpaceIntegrate ? 'integrate-screen-space' : 'integrate';
+}
+
+function integratePassWork(
+  screenSpaceIntegrate: boolean,
+  pixelTiles8: ProbeWork,
+  pixels: ProbeWork,
+): ProbeWork {
+  return screenSpaceIntegrate ? pixelTiles8 : pixels;
+}
+
+function roughTemporalWork(
+  temporalStage: ScreenProbeStage | ScreenProbeTraceStage,
+  pixelTiles8: ProbeWork,
+  pixels: ProbeWork,
+): ProbeWork {
+  return isTiledTemporalStage(temporalStage) ? pixelTiles8 : pixels;
+}
+
+function roughTemporalOverrides(
+  roughTextures: ReturnType<typeof createRoughSpecularTextures>,
+  roughHistory: ReturnType<typeof importRoughHistory>,
+): Partial<Record<ScreenProbeSlot, Handle>> {
+  return roughTextures === undefined || roughHistory === undefined
+    ? {}
+    : {
+        roughIntegratedIn: roughTextures.integrated,
+        roughHistoryTexIn: roughHistory.texIn,
+        roughHistoryTexOut: roughHistory.texOut,
+        roughBufferOut: roughHistory.output,
+      };
 }
 
 function addProbePasses(
@@ -328,6 +553,7 @@ function addProbePasses(
   const metaOut = imported('meta-out', b.metaB.size, (value, parity) =>
     parity === 0 ? value.buffers.metaB.buffer : value.buffers.metaA.buffer,
   );
+  const roughHistory = importRoughHistory(graph, current, extent, imported);
   const frame = graph
     .importBuffer(
       'screen-probe.frame',
@@ -457,18 +683,7 @@ function addProbePasses(
       (!isPreintegration &&
         (stage !== 'integrateScreenProbes' ||
           prepared.profile.probes.integration !== 'screen-space'));
-    const storage =
-      stage === 'beginTraceResolve' ||
-      stage === 'scatterProbeTraces' ||
-      stage === 'scatterProbeTracesWithMotion' ||
-      stage === 'integrateScreenSpaceScreenProbesBent' ||
-      stage === 'integrateScreenSpaceScreenProbesWithMotion' ||
-      stage === 'integrateScreenSpaceScreenProbesBentWithMotion' ||
-      stage === 'resetTraceList' ||
-      stage === 'prepareScreenProbeReceiverMotion' ||
-      stage === 'computeScreenProbeShortRangeAo'
-        ? 'storage-write'
-        : 'storage-read-write';
+    const storage = isWriteOnlyScreenProbeStage(stage) ? 'storage-write' : 'storage-read-write';
     return graph.addComputePass(`screen-probe.${label}`, {
       accesses: [
         ...slots.map((slot) =>
@@ -506,6 +721,10 @@ function addProbePasses(
   const probeCount = (value: PreparedScreenProbe) => value.extent().layout.probeCount;
   const pixels = (value: PreparedScreenProbe) =>
     value.extent().layout.width * value.extent().layout.height;
+  const pixelTiles8 = (value: PreparedScreenProbe): readonly [number, number] => [
+    Math.ceil(value.extent().layout.width / 8),
+    Math.ceil(value.extent().layout.height / 8),
+  ];
   const liveProbeWork: ProbeWork =
     trace === undefined ? probeCount : { args: trace.dispatch, offset: 0 };
   function addProbePlacement() {
@@ -732,6 +951,7 @@ function addProbePasses(
     if (!filtered.ok) return filtered;
     radiance = out;
   }
+  const filteredOctRadiance = radiance;
   const preintegration = trace === undefined ? 'preintegrate' : 'preintegrateScattered';
   if (prepared.kernels[preintegration] !== undefined) {
     const scratch = radiance === radianceA ? radianceB : radianceA;
@@ -748,26 +968,43 @@ function addProbePasses(
   }
   const accumulateAo =
     shortRangeAo !== undefined && prepared.profile.probes.history?.pixel !== false;
+  const screenSpaceIntegrate = prepared.profile.probes.integration === 'screen-space';
+  const fuseRough = canFuseRoughSpecular(screenSpaceIntegrate, target, roughHistory, prepared);
+  const roughTextures = createRoughSpecularTextures(graph, layout, fuseRough);
   const temporalStage = selectScreenProbeTemporalStage(
     pixelMoving !== undefined,
     target.motionWithDepth !== undefined,
     accumulateAo,
+    fuseRough,
   );
   const integrateStage = selectScreenProbeIntegrateStage(
     pixelMoving !== undefined,
-    aoMode === 'full-bent' && prepared.profile.probes.integration === 'screen-space',
+    aoMode === 'full-bent' && screenSpaceIntegrate,
+    fuseRough,
   );
+  const integrateLabel = integratePassLabel(screenSpaceIntegrate);
+  const integrateWork = integratePassWork(screenSpaceIntegrate, pixelTiles8, pixels);
   const later: (() => ReturnType<typeof stagePass>)[] = [
+    ...optionalPackRoughStep(roughTextures, (atlas) =>
+      stagePass('pack-rough-radiance', 'packProbeDirectionalRadiance', liveProbeWork, {
+        probeRadiance: filteredOctRadiance,
+        roughAtlasOut: atlas,
+      }),
+    ),
     () =>
       stagePass(
-        prepared.profile.probes.integration === 'screen-space'
-          ? 'integrate-screen-space'
-          : 'integrate',
+        integrateLabel,
         integrateStage,
-        pixels,
-        { probeRadiance: radiance },
+        integrateWork,
+        roughIntegrateOverrides(radiance, roughTextures),
       ),
-    () => stagePass('temporal', temporalStage, pixels),
+    () =>
+      stagePass(
+        'temporal',
+        temporalStage,
+        roughTemporalWork(temporalStage, pixelTiles8, pixels),
+        roughTemporalOverrides(roughTextures, roughHistory),
+      ),
   ];
   function addShortRangeAoPasses() {
     if (shortRangeAo === undefined) return ok(undefined);
@@ -816,12 +1053,13 @@ function addProbePasses(
       const copied = stagePass('scene-history', historyStage, pixels);
       if (!copied.ok) return copied;
     }
+    const diffuseOutput = shortRangeAo === undefined ? historyOut : integrated;
     const composited = addRayDiffuseCompositePass(
       graph,
       'screen-probe.composite',
       () => current().field.composite,
       target,
-      shortRangeAo === undefined ? historyOut : integrated,
+      diffuseOutput,
       pixelCount,
     );
     if (!composited.ok) return composited;
@@ -835,7 +1073,7 @@ function addProbePasses(
       const copied = stagePass('screen-depth-history', 'copyScreenTraceDepth', pixels);
       if (!copied.ok) return copied;
     }
-    return ok(undefined);
+    return ok(fuseRough && roughHistory !== undefined ? roughHistory.output : undefined);
   }
   return addProbeOutput();
 }

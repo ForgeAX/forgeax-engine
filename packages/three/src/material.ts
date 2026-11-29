@@ -30,6 +30,7 @@ import {
   NotEqualDepth,
   ObjectSpaceNormalMap,
   type PointsMaterial,
+  type ShaderMaterial,
   type SpriteMaterial,
   type Texture,
   VideoTexture,
@@ -37,6 +38,8 @@ import {
 import { projectBlending } from './blending';
 import { defaultMatcap } from './default-matcap';
 import { invalid, migration, ThreeCompatibilityError, unsupported } from './errors';
+import { isShaderMaterial, shaderMaterialSamplers } from './glsl-material';
+import { hasCompileHook, hookedShader, stockSamplers } from './glsl-stock';
 import {
   isBasicMaterial,
   isLambertMaterial,
@@ -108,6 +111,10 @@ export const TEXTURE_SLOTS = {
 const textureFields = Object.entries(TEXTURE_SLOTS);
 
 export function materialTextures(material: SupportedMaterial): (readonly [string, Texture])[] {
+  if (isShaderMaterial(material)) return shaderMaterialSamplers(material);
+  // A hooked standard material samples what its r187 program samples.
+  const hooked = hasCompileHook(material) ? hookedShader(material) : undefined;
+  if (hooked !== undefined) return stockSamplers(hooked);
   const result: (readonly [string, Texture])[] = [];
   for (const [field, parameter] of textureFields) {
     if (replacesTexture(material, field)) continue;
@@ -501,7 +508,9 @@ function projectFog(material: Material): { readonly fog?: false } {
   return 'fog' in material && material.fog === false ? { fog: false } : {};
 }
 
-function projectSurfaceState(material: SupportedMaterial): Result<MaterialRenderState, Error> {
+export function projectSurfaceState(
+  material: SupportedMaterial | ShaderMaterial,
+): Result<MaterialRenderState, Error> {
   const comparisons: Readonly<Record<number, GPUCompareFunction>> = {
     [NeverDepth]: 'never',
     [AlwaysDepth]: 'always',
@@ -572,7 +581,8 @@ function projectSurface(
       isSpriteMaterial(material)
     )
       return ok(
-        hasSurfaceBinding(material)
+        // A cooked expression or an `onBeforeCompile` hook draws as a Standard Surface.
+        hasSurfaceBinding(material) || hasCompileHook(material)
           ? Materials.standard({ ...opts, baseColor: values.baseColor, specular: 0, ...textures })
           : Materials.unlit(values.baseColor, { ...opts, ...textures }),
       );

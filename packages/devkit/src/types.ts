@@ -134,7 +134,7 @@ export interface BuildOptions extends ProjectCommandOptions {
 export interface PackageOptions extends ProjectCommandOptions {
   readonly output?: string;
   readonly format?: PackageFormat;
-  /** Destination platform. Native packages support Windows x64 and macOS arm64. */
+  /** Destination platform. Native packages support windows x64, macos arm64, android arm64, and ios arm64. */
   readonly platform?: TauriPlatform;
   readonly arch?: 'x64' | 'arm64';
   readonly publisher?: string;

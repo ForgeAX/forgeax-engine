@@ -29,11 +29,7 @@ export {
   fbxImporter,
   sourceKeyForFbxOutput,
 } from './fbx-importer.js';
-export {
-  type FbxLodGroupInput,
-  type FbxLodGroupPod,
-  parseFbxLodGroup,
-} from './lod/parse-lod-group.js';
+export * from './lod/parse-lod-group.js';
 export {
   type FbxRawAnimDoc,
   type FbxRawClip,
@@ -49,12 +45,6 @@ export {
 export { type FbxRawSkeletonDoc, parseSkeleton } from './parse-skeleton.js';
 export { type FbxRawSkinDoc, parseSkin } from './parse-skin.js';
 export { type FbxRawTexture, type FbxRawTextures, parseTextures } from './parse-texture.js';
-export {
-  type FbxTextureCandidate,
-  type FbxTexturePathRequest,
-  type FbxTextureResolution,
-  type FbxTextureResolutionStrategy,
-  resolveFbxTexturePath,
-} from './resolve-texture-path.js';
+export * from './resolve-texture-path.js';
 export { toAssetPack } from './to-asset-pack.js';
 export { initFbxWasm, isFbxWasmReady, parseFbx, parseFbxToObject } from './wasm.js';

@@ -7,7 +7,11 @@ import { buildPipelineForMaterialShader } from '../pipeline-builder';
 import { type PublishedRenderFrameInput, RenderPublicationError } from '../publication/contract';
 import type { RenderFrameInput } from '../render-contract';
 import { retireAfterSubmission } from '../world/submission-systems';
-import { sceneFreeFrameInputError, unattachedFrameLeaseError } from './draw-frame-input';
+import {
+  displayCompositionError,
+  sceneFreeFrameInputError,
+  unattachedFrameLeaseError,
+} from './draw-frame-input';
 import { buildPipelineColorFormats } from './material-shader-policy';
 import { completeFrameFailure } from './renderer-frame-transaction';
 import { HDR_COLOR_ATTACHMENT_FORMAT } from './webgpu-ready-contract';
@@ -47,6 +51,8 @@ export function runCompileMaterialPipeline(
     pipelineLayout: import('@forgeax/engine-rhi').PipelineLayout;
   },
 ) {
+  const primaryColorFormat =
+    attachments.colorFormats[0] ?? (isHdr ? HDR_COLOR_ATTACHMENT_FORMAT : ldrColorFormat);
   const built = buildPipelineForMaterialShader(
     cacheKey,
     // The catalog entry is projected into the material-shader entry shape.
@@ -63,11 +69,12 @@ export function runCompileMaterialPipeline(
         prepared === undefined
           ? undefined
           : (descriptor) => prepared.request(cacheKey, preparedSource, descriptor),
-      colorFormat: isHdr ? HDR_COLOR_ATTACHMENT_FORMAT : ldrColorFormat,
+      // The spec's attachments are the format authority: a render target keeps its own.
+      colorFormat: primaryColorFormat,
       colorFormats: buildPipelineColorFormats(
         attachments.colorFormats.length === 0,
         attachments.colorFormats.slice(1),
-        renderState?.outputs?.[0]?.format ?? (isHdr ? HDR_COLOR_ATTACHMENT_FORMAT : ldrColorFormat),
+        renderState?.outputs?.[0]?.format ?? primaryColorFormat,
       ),
       depthFormat: attachments.depthFormat,
       coverageOnly,
@@ -203,6 +210,8 @@ export function runDrawRequestError(
   if (sceneAbsent && (frameRequest.camera !== undefined || ui === undefined)) {
     return sceneFreeFrameInputError();
   }
+  const display = displayCompositionError(frameRequest);
+  if (display !== undefined) return display;
   if (publicationRequest !== undefined) {
     if (publicationReceiver === undefined)
       return new RenderPublicationError({

@@ -333,6 +333,8 @@ export {
   visibilityStateFromU32,
 } from './components/visibility.js';
 export { ProjectedDecal, ProjectedDecalInvalidError } from './decals/component';
+export { Cloth, clothPoseWriter, SoftBody, softBodyPoseWriter } from './deformation/component';
+export { createClothFeature, createSoftBodyFeature } from './deformation/feature';
 export {
   installRenderAblationDevtools,
   parseRenderAblation,
@@ -656,6 +658,8 @@ export {
   type MaterialColorTuple4,
   Materials,
   MaterialTransmissionContractError,
+  type ShadingModel,
+  type SurfaceMaterialOptions,
   srgb,
 } from './materials.js';
 export {
@@ -685,6 +689,7 @@ export {
   type OutputColorSpaceFallback,
   type OutputColorSpaceFallbackObservation,
   type OutputColorSpaceReport,
+  type SurfaceAlphaMode,
 } from './output-color-space.js';
 export type { DynamicResolutionInspection } from './pipeline/dynamic-resolution';
 export type { RenderExtent } from './pipeline/render-extent.js';
@@ -885,6 +890,7 @@ export {
   validateReflectionProbeInput,
 } from './reflection/projection.js';
 export type {
+  DisplayComposition,
   RenderTargetEnvironmentCapture,
   RenderTargetEnvironmentFace,
   RenderTargetWrite,

@@ -4,14 +4,26 @@ Part of the [`@forgeax/engine/modeling` reference](../README.md).
 
 ## Procedural materials, textures and text
 
-**Slot naming convention.** A mesh slot name, the model material name and the Pack output key
-agree: `assign(faces, 'paint')` makes the mesh slot `paint`, and the Pack emits
-`'material/paint': Materials.standard({...})`. The slot name is the only join key (slot
-indexes are not stable, because `finish` keeps used slots only). Texture references inside a
-material are GUID strings from `AssetGuid.format(AssetGuid.derive(packageId, 'texture/<key>'))`
-with the texture emitted as `'texture/<key>'`. A slot with no `material/<slot>` output keeps the
-renderer's palette color; a `material/*` output with no slot is ignored, so one Pack can serve
-several meshes. `highlight` and `xray` are render-owned slot names; do not use them.
+**Bind materials when finishing a game mesh.** Assign faces to stable slot names, then pass
+the Pack's `packageId` and a palette of Engine materials to `finish`.
+
+```ts
+const materials = {
+  paint: Materials.surface({ shadingModel: 'clear-coat', baseColor: '#126969' }),
+  trim: Materials.surface({ shadingModel: 'default-lit', baseColor: '#d3a059', metallic: 0.8 }),
+};
+return m.finish({ key: 'housing', packageId, materials });
+```
+
+This emits `mesh/housing` and one `material/<slot>` asset per used slot, with its GUID
+bound to the mesh as `defaultMaterial`. A scene can instantiate it with `MeshRenderer: {}`.
+To bind an existing Pack output by reference, use a source key as in
+`rig.finish`, for example `{ trim: 'material/shared-metal' }`. Several slots or meshes can
+use the same material GUID. Extra entries are skipped, and missing entries
+return the name of the unbound slot. Publish referenced textures and profiles as separate Pack
+outputs. The mesh-only overload `finish({ key })` leaves material selection to the consumer.
+Group faces that share a finish under one slot. Each additional material section can require
+another draw in each applicable pass. `highlight` and `xray` are render-owned slot names; do not use them.
 `runCapture` (and so `model.render`) returns the build's own outputs in the optional report field
 `materials` for `render` and `replay` captures: `{ materials: { [slotName]: MaterialAsset },
 textures: { [guid]: TextureAsset } }`, taken from the same build as the captured mesh and absent when
@@ -20,13 +32,35 @@ the build has no `material/*` output. Deferred `PackCookSource` entries stay in
 TextureAssets. The render host resolves them through the project's registered
 NativeCookers before binding the material, preserving the same build provenance.
 
-Surfaces get their finish without image files. `proceduralMaterials` returns options for
-the Engine's `Materials.standard`; every texture it needs is generated in TypeScript and
-handed to a `texture(key, asset)` sink, which stores it (a Pack output, a runtime asset)
-and returns its reference:
+Choose the shading response with the renderer's `Materials.surface`. The
+[orchid station](../examples/orchid-station/orchid.pack.ts) exercises all seven models on one
+mesh. Its `specialized=0` control keeps the geometry, dyes and weave for a matched lighting
+comparison. Load `scene/station` to include its camera, lighting and HDR environment.
+For its screen-space subsurface profile, configure the native viewer before starting it:
+
+```ts
+app.renderer.setProfile({
+  ...app.renderer.inspect().profile, renderPath: 'deferred', gbufferFormat: 'default',
+}).unwrap();
+```
+
+For custom lit surfaces, put a WGSL module under a project asset root scanned by the
+material cooker. Give it a `#define_import_path` and implement
+`evaluate_surface(input: SurfaceInput) -> SurfaceData`. Pass that identifier as
+`surfaceModule` to `Materials.surface`, alongside the shading model, parameter
+schema and values. Bind the resulting material in the usual slot. See the orchid
+station's [petal pigment](../examples/orchid-station/shaders/petal.wgsl) and
+[oxidized brass](../examples/orchid-station/shaders/brass.wgsl).
+Keep `specialized=1` and toggle `customSurfaces` between 1 and 0 to compare both
+modules against their stock shading models on the same mesh.
+
+`proceduralMaterials.wovenCloth` returns cloth options for `Materials.surface`.
+The other recipes below return `Materials.standard` options. Texture-producing recipes
+send each generated image to a `texture(key, asset)` sink that returns its reference.
 
 | Recipe | Look | Generated textures |
 |:--|:--|:--|
+| `wovenCloth({ ground, stripe, texture, placement? })` | striped over-under weave with cloth sheen | sRGB color, tangent-space normal |
 | `carPaint({ color, metallic?, roughness?, flake?, clearcoatRoughness? })` | metallic base with flake normals under a clear coat | flake normal map (uv0, 5 cm tile) |
 | `carbonFiber({ tow?, weave?: 'twill' \| 'plain' })` | woven tows with alternating anisotropic highlights, lacquered | albedo, normal, anisotropy direction |
 | `metal({ finish: 'chrome' \| 'brushed' \| 'satin', direction? })` | mirror chrome, anisotropic brushed or satin metal | streak or grain normal map (brushed, satin) |

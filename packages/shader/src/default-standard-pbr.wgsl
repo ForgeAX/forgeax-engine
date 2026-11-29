@@ -1,4 +1,11 @@
 #import forgeax_geometry::tangent_frame32::{decodeTangentFrame32}
+#ifdef EYE_SHADING_MODEL
+#import forgeax_pbr::brdf::{irisLighting, prepareIris}
+#endif
+#ifdef HAIR_SHADING_MODEL
+#import forgeax_pbr::brdf::{hairFiber, prepareHairFiber, hairUnit, hairScattering}
+#import forgeax_pbr::standard_lighting::{StandardEnvironment}
+#endif
 #import forgeax_view::common::{forwardScreenSurface}
 #import forgeax_cloud::layer::{viewLinearSampler}
 
@@ -18,12 +25,12 @@ enable primitive_index;
 #import forgeax_material::terrain_vertex::{terrainVertex, terrainNormal, terrainGeometryNormal, terrainShadowLayerBase}
 #endif
 #pragma material_slot surface
-#import forgeax_material::standard_physical_inputs::{PhysicalMaterialUvs, finiteScalar, finiteColor, evaluateStandardSpecular, evaluateStandardAnisotropy, evaluateStandardIridescence, evaluateStandardTransmission, evaluateStandardDiffuseTransmission, evaluateStandardSheen, evaluateStandardClearcoat, evaluateStandardClearcoatNormal}
+#import forgeax_material::standard_physical_inputs::{evaluateSubsurfaceProfile, PhysicalMaterialUvs, finiteScalar, finiteColor, evaluateStandardSpecular, evaluateStandardAnisotropy, evaluateStandardIridescence, evaluateStandardTransmission, evaluateStandardDiffuseTransmission, evaluateStandardSheen, evaluateStandardClearcoat, evaluateStandardClearcoatNormal}
 #import forgeax_material::displacement::{evaluateStandardVertexPosition, standardDisplacementTriangleNormal, standardDisplacementSurfaceNormal, evaluateStandardParallax}
 #import forgeax_material::standard_surface_maps::{evaluateStandardTemporalAlpha, evaluateStandardCoverageOnly}
 #import forgeax_clipping::planes::{applyViewClipping, viewClippingRejected, applyLocalClipping, viewClippingCap}
 #import forgeax_material::oit::{OitOutput, oitAccumulate}
-#import forgeax_pbr::standard_lighting::{SkylightUniforms, evaluateStandardClearcoatReflection, sampleStandardDiffuseIrradiance, evaluateStandardEnvironment, evaluateStandardDirect}
+#import forgeax_pbr::standard_lighting::{prepareSubsurfaceSolar, SkylightUniforms, evaluateStandardClearcoatReflection, sampleStandardDiffuseIrradiance, evaluateStandardEnvironment, evaluateStandardDirect}
 #ifdef PROBE_BLEND_AVAILABLE
 #import forgeax_pbr::lighting_probe::{applyStandardProbeIrradiance}
 #endif
@@ -31,7 +38,7 @@ enable primitive_index;
 #import forgeax_pbr::gbuffer::{encodeStandardNormalRoughness, encodeStandardReceiverNormal}
 
 #import forgeax_material::slot::surface::{evaluate_surface, evaluate_standard_surface}
-#import forgeax_material::surface_v1::{SurfaceInput, SurfaceData, surfaceGeometryNormal}
+#import forgeax_material::surface_v1::{SurfaceInput, SurfaceData, SurfaceLighting, SurfaceVertexInput, SurfaceVertex, surfaceGeometryNormal}
 #import forgeax_view::common::{viewDirectionToCamera, lightingChannelsMatch, applyLodCoverage, meshMotionValid, meshGBufferObjectFlags, View, Mesh, InstanceData, view, shadowMap, shadowSampler, transformNormal}
 #if WATER_WAVES_AVAILABLE == true
 #import forgeax_material::water_waves::{waterMaterialDrawData, waterMeshCoverageContains, waterDynamicBoundsContains, waterMeshWireColor, waterMeshTileVertex, waterMeshSourceBodyIndex, waterMeshInstanceTransformIndex}
@@ -53,6 +60,10 @@ enable primitive_index;
 #import forgeax_view::fog::{forward_fog, forward_vertex_fog}
 #endif
 #import forgeax_view::fog::{vertex_height_fog}
+#ifdef THIN_TRANSLUCENT
+#import forgeax_material::thin_translucent::{thinSheetTransmission, thinSheetRadiance, thinSheetFilterBlend, thinSheetRadianceBlend}
+#import forgeax_view::fog::{thin_sheet_fog}
+#endif
 #ifdef EXTENDED_LIGHTING_AVAILABLE
 #import forgeax_ssr::forward::{forwardSsrOpaque}
 #import forgeax_view::common::{spotModifierSampler, iesProfileTexture, cookieTexture, cookieMatrices}
@@ -63,7 +74,8 @@ enable primitive_index;
 #endif
 #endif
 #import forgeax_pbr::temporal::{applyPbrTemporalCoverage, packStandardTemporalCoverage, resolvePbrTemporalReactive, surfaceTemporalReactive}
-#import forgeax_pbr::brdf::{standardOpaqueF0FromDielectric, standardDielectricF0, f_schlick, v_smith, d_ggx}
+#import forgeax_pbr::gbuffer::{COMPACT_PREINTEGRATED_SKIN, STANDARD_GBUFFER_PREINTEGRATED_SKIN_BIT, COMPACT_SUBSURFACE, COMPACT_DEFAULT_LIT, COMPACT_SUBSURFACE_PROFILE, COMPACT_TWO_SIDED_FOLIAGE, STANDARD_GBUFFER_SUBSURFACE_BIT, encodeSubsurfaceMaterial}
+#import forgeax_pbr::brdf::{setSubsurfaceMaterial, standardOpaqueF0FromDielectric, standardDielectricF0, f_schlick, v_smith, d_ggx}
 #import forgeax_pbr::ibl_shared::{standardSpecularOcclusion}
 #import forgeax_pbr::specular_aa::{geometricNormalSpread, shadingNormalSpread, specularAntiAliasedRoughness}
 #import forgeax_pbr::ibl_sampling::{projectSpecularRadiance}
@@ -71,7 +83,7 @@ enable primitive_index;
 #import forgeax_pbr::clearcoat::{evaluateClearcoatLayer, evaluateClearcoatFresnel}
 #endif
 #ifdef ANISOTROPY_AVAILABLE
-#import forgeax_pbr::anisotropy::{evaluateAnisotropicNormal}
+#import forgeax_pbr::anisotropy::{AnisotropicLobe, prepareAnisotropicLobe, anisotropicReflectionNormal}
 #endif
 #ifdef SHEEN_AVAILABLE
 #import forgeax_pbr::sheen::{evaluateSheenLayer}
@@ -549,6 +561,46 @@ fn standardVertexPosition(in : VsIn) -> vec3<f32> {
 #endif
 }
 
+fn standardSurfaceVertex(authored : VsIn) -> VsIn {
+#ifdef SURFACE_VERTEX_AVAILABLE
+  var in = authored;
+  var input : SurfaceVertexInput;
+  input.positionOS = in.pos;
+  input.normalOS = in.normal;
+  input.frameTime = view.fogHeightOpacity.w;
+#ifndef STANDARD_UV_INPUT_UNUSED
+  input.uv0 = in.uv;
+#ifndef STANDARD_SINGLE_UV_SET
+  input.uv1 = in.uv1;
+  input.uv2 = in.uv2;
+  input.uv3 = in.uv3;
+  input.uv4 = in.uv4;
+  input.uv5 = in.uv5;
+  input.uv6 = in.uv6;
+  input.uv7 = in.uv7;
+#endif
+#endif
+  let moved = deform_vertex(input);
+  in.pos = moved.positionOS;
+  in.normal = moved.normalOS;
+#ifndef STANDARD_UV_INPUT_UNUSED
+  in.uv = moved.uv0;
+#ifndef STANDARD_SINGLE_UV_SET
+  in.uv1 = moved.uv1;
+  in.uv2 = moved.uv2;
+  in.uv3 = moved.uv3;
+  in.uv4 = moved.uv4;
+  in.uv5 = moved.uv5;
+  in.uv6 = moved.uv6;
+  in.uv7 = moved.uv7;
+#endif
+#endif
+  return in;
+#else
+  return authored;
+#endif
+}
+
 fn standardSetLightingChannels(out : ptr<function, VsOut>, channels : u32) {
 #if WATER_WAVES_AVAILABLE == true
   (*out).surfaceData.z = channels;
@@ -581,7 +633,8 @@ fn standardRasterClip(world : vec4<f32>) -> vec4<f32> {
   return view.worldViewProj * world;
 }
 
-fn vs_main_impl(in : VsIn, localToWorld : mat4x4<f32>, previousLocalToWorld : mat4x4<f32>, materialAddress : vec4<u32>, temporal : vec3<f32>, meshInstanceIndex : u32) -> VsOut {
+fn vs_main_impl(authored : VsIn, localToWorld : mat4x4<f32>, previousLocalToWorld : mat4x4<f32>, materialAddress : vec4<u32>, temporal : vec3<f32>, meshInstanceIndex : u32) -> VsOut {
+  let in = standardSurfaceVertex(authored);
 #if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true
 #ifndef STANDARD_VERTEX_MATERIAL_UNUSED
   material = selectedMaterial(materialAddress.x);
@@ -1079,7 +1132,7 @@ fn standardSurfaceInput(in : VsOut, frontFacing : bool, geometricNormal : vec3<f
 #ifdef MATERIAL_CLIPPING_AVAILABLE
   applyLocalClipping(standardPositionWS, false, array<vec4<f32>, 6>(material.clippingPlaneA, material.clippingPlaneB, material.clippingPlaneC, material.clippingPlaneD, material.clippingPlaneE, material.clippingPlaneF), material.clippingControl);
 #endif
-#ifdef STANDARD_STOCK_SURFACE_AVAILABLE
+#ifdef STANDARD_VIEW_DIRECTION_UNUSED
   let viewDirectionWS = vec3<f32>(0.0);
 #else
   let viewDirectionWS = viewDirectionToCamera(standardPositionWS);
@@ -1257,10 +1310,20 @@ fn standardVertexFog(in : VsOut) -> f32 {
 }
 
 fn standardForwardFogged(in : VsOut, lit : StandardForwardLit) -> StandardPbrOutput {
+#ifdef THIN_TRANSLUCENT
+  let fog = thin_sheet_fog(view, standardPositionWS, standardVertexFog(in));
+#ifdef THIN_FILTER
+  let rgb = thinSheetFilterBlend(lit.color, lit.alpha, fog.transmittance);
+#else
+  let rgb = thinSheetRadianceBlend(lit.color, lit.alpha, fog.transmittance, fog.inscatter);
+#endif
+  return standardForwardOutput(lit, rgb);
+#else
 #ifdef TRANSMISSION_AVAILABLE
   return standardForwardOutput(lit, forward_fog_transmission(view, standardPositionWS, standardVertexFog(in), lit.color, lit.alpha, lit.transmittedContribution, lit.transmittedCoefficient));
 #else
   return standardForwardOutput(lit, forward_fog(view, standardPositionWS, standardVertexFog(in), lit.color, lit.alpha));
+#endif
 #endif
 }
 
@@ -1309,6 +1372,10 @@ struct StandardForwardSurface {
   geometricNormal : vec3<f32>,
   normalSpread : f32,
   useDirectDfgLut : bool,
+#ifdef SURFACE_FINISH_AVAILABLE
+  // The input the Surface was evaluated with, for its finish_surface.
+  input : SurfaceInput,
+#endif
 };
 
 fn readStandardForwardDecals() -> array<vec4<f32>, 3> {
@@ -1352,7 +1419,12 @@ fn prepareStandardForwardSurface(in : VsOut, frontFacing : bool, screenReceiver 
 #ifdef DIRECT_DFG_LUT_AVAILABLE
   useDirectDfgLut = material.directMultiscatteringLut != 0u;
 #endif
+#ifdef SURFACE_FINISH_AVAILABLE
+  return StandardForwardSurface(surface, rawGeometry, receiverNormal, geometricNormal, normalSpread, useDirectDfgLut,
+    standardSurfaceInput(in, frontFacing, geometricNormal));
+#else
   return StandardForwardSurface(surface, rawGeometry, receiverNormal, geometricNormal, normalSpread, useDirectDfgLut);
+#endif
 }
 
 fn standardForwardShadingNormal(surfaceNormal : vec3<f32>) -> vec3<f32> {
@@ -1365,26 +1437,8 @@ fn standardForwardShadingNormal(surfaceNormal : vec3<f32>) -> vec3<f32> {
   return n;
 }
 
-fn standardForwardPhysicalNormal(in : VsOut, surfaceNormal : vec3<f32>) -> vec3<f32> {
-  let n = standardForwardShadingNormal(surfaceNormal);
-  var physicalNormal = n;
-#ifdef ANISOTROPY_AVAILABLE
-  let anisotropy = evaluateStandardAnisotropy(physicalMaterialUvs(in));
-#ifndef STANDARD_TANGENT_INPUT_UNUSED
-  physicalNormal = evaluateAnisotropicNormal(
-    n,
-    in.worldTangent,
-    anisotropy.z,
-    anisotropy.w,
-    anisotropy.xy,
-  );
-#endif
-#endif
-  return physicalNormal;
-}
-
 fn standardRawDirectionalVisibility(in : VsOut, frontFacing : bool, screenReceiver : bool,
-    prepared : StandardForwardSurface, physicalNormal : vec3<f32>) -> f32 {
+    prepared : StandardForwardSurface, n : vec3<f32>) -> f32 {
   let receiverNormal = prepared.receiverNormal;
   var directionalShadowNormal = receiverNormal;
 #ifdef DIFFUSE_TRANSMISSION_AVAILABLE
@@ -1402,7 +1456,10 @@ fn standardRawDirectionalVisibility(in : VsOut, frontFacing : bool, screenReceiv
 #endif
   var directionalShadow = 1.0;
   // Keep the receiver path unless the final shading normal proves zero direct response.
-  var needsDirectionalShadow = !(dot(physicalNormal, normalize(-view.lightDir)) <= 0.0);
+  var needsDirectionalShadow = !(dot(n, normalize(-view.lightDir)) <= 0.0);
+#ifdef PREINTEGRATED_SKIN_SHADING_MODEL
+  needsDirectionalShadow = true;
+#endif
 #ifdef CLEARCOAT_AVAILABLE
   needsDirectionalShadow = true;
 #endif
@@ -1414,7 +1471,7 @@ fn standardRawDirectionalVisibility(in : VsOut, frontFacing : bool, screenReceiv
 #endif
   if (receiveShadows && needsDirectionalShadow) {
     directionalShadow = evalDirectionalShadowFactorAtPixel(
-      select(directionalShadowNormal, physicalNormal, view.splitPlanes[0].w > 0.5),
+      select(directionalShadowNormal, n, view.splitPlanes[0].w > 0.5),
       standardPositionWS,
       standardViewZ(in),
       directionalLayerBase,
@@ -1429,8 +1486,18 @@ fn standardRawDirectionalVisibility(in : VsOut, frontFacing : bool, screenReceiv
   return directionalShadow;
 }
 
-fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : StandardForwardSurface, physicalNormal : vec3<f32>, directionalShadow : f32, screenAo : f32) -> StandardForwardLit {
+fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : StandardForwardSurface, n : vec3<f32>, directionalShadow : f32, screenAo : f32) -> StandardForwardLit {
   let surface = prepared.surface;
+#ifdef THIN_FILTER
+  var lit : StandardForwardLit;
+#ifdef MATERIAL_FRAGMENT_OUTPUT_AVAILABLE
+  lit.fragmentOutput = material.fragmentOutput;
+#endif
+  let coating = clamp(material.coatingOpacity, 0.0, 1.0);
+  lit.alpha = clamp(material.surfaceCoverage * surface.thinSheet.a * surface.opacity, 0.0, 1.0);
+  lit.color = thinSheetTransmission(material.transmittanceColor * surface.thinSheet.rgb, coating, dot(n, viewDirectionToCamera(standardPositionWS)), max(finiteScalar(material.ior, 1.5), 1.0));
+  return lit;
+#else
   let geometricNormal = prepared.geometricNormal;
   let normalSpread = prepared.normalSpread;
   let useDirectDfgLut = prepared.useDirectDfgLut;
@@ -1440,12 +1507,20 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
   let iblRoughness = specularAntiAliasedRoughness(
     clamp(finiteScalar(surface.roughness, 0.5), 0.04, 1.0), normalSpread);
   let a = iblRoughness * iblRoughness;
-  let n = standardForwardShadingNormal(surface.normalWS);
-
   let v = viewDirectionToCamera(standardPositionWS);
   let safeIor = max(finiteScalar(material.ior, 1.5), 1.0);
   let dielectricF0 = standardDielectricF0(safeIor);
   let physicalUvs = physicalMaterialUvs(in);
+  var reflectionNormal = n;
+#ifdef ANISOTROPY_AVAILABLE
+#ifdef STANDARD_TANGENT_INPUT_UNUSED
+  let anisotropic = AnisotropicLobe();
+#else
+  let anisotropy = evaluateStandardAnisotropy(physicalUvs);
+  let anisotropic = prepareAnisotropicLobe(n, in.worldTangent, v, a, anisotropy.xy, anisotropy.z, anisotropy.w);
+  reflectionNormal = anisotropicReflectionNormal(n, v, iblRoughness, anisotropic);
+#endif
+#endif
   let surfaceSpecular = evaluateStandardSpecular(physicalUvs, metallic, dielectricF0);
   var dielectricSpecular = surfaceSpecular;
   var metallicF0 = albedo;
@@ -1462,6 +1537,15 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
     iridescence.x, iridescence.y, iridescence.z), dielectricSpecular.a);
   metallicF0 = evaluateIridescenceFresnel(metallicF0,
     iridescence.x, iridescence.y, iridescence.z);
+#endif
+#ifdef SUBSURFACE_SHADING_MODEL
+  setSubsurfaceMaterial(material.subsurfaceColor * surface.subsurface.rgb, material.subsurfaceOpacity * surface.subsurface.a, surface.occlusion,
+#ifdef PREINTEGRATED_SKIN_SHADING_MODEL
+    true
+#else
+    false
+#endif
+  );
 #endif
   var diffuseAlbedo = albedo;
 #ifdef TRANSMISSION_AVAILABLE
@@ -1496,15 +1580,22 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
 #ifdef TRANSMISSION_AVAILABLE
   transmissionAlbedo = transmissionAlbedo * (1.0 - transmittedEnergy);
 #endif
+#ifndef TWO_SIDED_FOLIAGE
   diffuseAlbedo = diffuseAlbedo * (1.0 - diffuseTransmission.w);
 #endif
-  // Shared base lighting is also consumed by the deferred resolve.
-  var coatF = vec3<f32>(0.0);
-#ifdef CLEARCOAT_AVAILABLE
-  coatF = f_schlick(max(dot(physicalNormal, v), 0.0), vec3<f32>(0.04)) *
-    clamp(finiteScalar(material.clearcoat, 0.0), 0.0, 1.0);
 #endif
-  let skyIrradiance = sampleStandardDiffuseIrradiance(viewSkylight, physicalNormal, transmissionAlbedo, skySh);
+  // Shared base lighting is also consumed by the deferred resolve.
+#ifdef EYE_SHADING_MODEL
+  irisLighting = prepareIris(surface.iris, n, material.irisDepth);
+#endif
+#ifdef HAIR_SHADING_MODEL
+  hairFiber = prepareHairFiber(surface.hairTangentWS, in.worldTangent.xyz, in.uvPair0.xy,
+    standardPositionWS, albedo, surface.roughness, material.backlit);
+  let environmentDir = hairUnit(v - hairFiber.axis * dot(hairFiber.axis, v), n);
+#else
+  let environmentDir = n;
+#endif
+  let skyIrradiance = sampleStandardDiffuseIrradiance(viewSkylight, environmentDir, transmissionAlbedo, skySh);
 #ifdef PROBE_BLEND_AVAILABLE
   var probeShPreblend : array<vec4<f32>, 9>;
   var probeLocalBlendFraction = 0.0;
@@ -1529,35 +1620,46 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
       probeBlendRecords[probeBase + 7u], probeBlendRecords[probeBase + 8u], probeBlendRecords[probeBase + 9u],
     );
   }
-  let irradiance = applyStandardProbeIrradiance(skyIrradiance, physicalNormal, transmissionAlbedo, probeShPreblend, probeLocalBlendFraction);
+  let irradiance = applyStandardProbeIrradiance(skyIrradiance, environmentDir, transmissionAlbedo, probeShPreblend, probeLocalBlendFraction);
 #else
   let irradiance = skyIrradiance;
 #endif
-  var environment = evaluateStandardEnvironment(standardPositionWS, physicalNormal, v,
+#ifdef HAIR_SHADING_MODEL
+  let skyFiber = hairScattering(hairFiber, v, environmentDir);
+  var environment = StandardEnvironment();
+  environment.diffuse = (irradiance.front + viewSkylight.ambientIrradiance.xyz) * 0.318309886 *
+    min(vec3f(1.0), sqrt(hairFiber.pigment) + skyFiber.reflection + skyFiber.internalReflection);
+#else
+  var environment = evaluateStandardEnvironment(standardPositionWS, n, v, reflectionNormal,
     diffuseAlbedo, transmissionAlbedo, metallic, iblRoughness, f0, dielectricSpecular, metallicF0, skylight, viewSkylight.ambientIrradiance.xyz, irradiance,
     prefilterMap, prefilterSampler,
 #ifdef ENV_BRDF_LUT
     brdfLut, viewLinearSampler,
 #endif
   );
+#endif
 #ifdef PLANAR_REFLECTION_AVAILABLE
   let planar = samplePlanarReflection(standardPlanarReflection, standardPlanarReflectionTexture,
-    viewLinearSampler, standardPositionWS, physicalNormal, v, iblRoughness);
+    viewLinearSampler, standardPositionWS, n, v, iblRoughness);
   environment.specular = planar.rgb * environment.response.rgb + environment.specular * (1.0 - planar.a);
 #endif
   let ao = surface.occlusion;
-  let specularAo = standardSpecularOcclusion(max(dot(physicalNormal, v), 0.0), ao * screenAo, iblRoughness);
-  let materialSpecularAo = standardSpecularOcclusion(max(dot(physicalNormal, v), 0.0), ao, iblRoughness);
-  var ambient = (environment.diffuse * ao * screenAo + environment.specular * specularAo) * (vec3<f32>(1.0) - coatF);
-  var reflectionFallback = environment.specular * (vec3<f32>(1.0) - coatF) * specularAo;
+  let specularAo = standardSpecularOcclusion(max(dot(n, v), 0.0), ao * screenAo, iblRoughness);
+  let materialSpecularAo = standardSpecularOcclusion(max(dot(n, v), 0.0), ao, iblRoughness);
+  var ambient = environment.diffuse * ao * screenAo + environment.specular * specularAo;
+#ifdef SHEEN_AVAILABLE
+  let sheen = evaluateStandardSheen(physicalUvs, finiteScalar(material.sheenRoughness, 0.0));
+  ambient = evaluateSheenLayer(ambient, sheen, dot(n, v), (irradiance.front + viewSkylight.ambientIrradiance.xyz * 0.318309886) * ao * screenAo);
+#endif
+  var reflectionFallback = environment.specular * specularAo;
 #ifdef REFLECTION_FALLBACK_AVAILABLE
-  var reflectionResponse = environment.response.rgb * (vec3<f32>(1.0) - coatF) * materialSpecularAo;
+  var reflectionResponse = environment.response.rgb * materialSpecularAo;
 #endif
 #ifdef FORWARD_INLINE_SSR
   if (standardSsrCoverage() > 0.0 && standardAlphaMode() < 2.0) {
     let reflection = forwardSsrOpaque(forwardHiZ, forwardSsrColor, view, standardPositionWS,
-      physicalNormal, v, iblRoughness);
-    let response = environment.response.rgb * (1.0 - coatF) * materialSpecularAo;
+      n, v, iblRoughness);
+    let response = environment.response.rgb * materialSpecularAo;
     ambient += reflection.rgb * response - reflection.a * reflectionFallback;
   }
 #endif
@@ -1655,23 +1757,30 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
   color+=transmittedContribution;
 #endif
   let receiveShadows = standardReceivesShadows(in);
-  var directRadiance = evaluateStandardDirect(standardPositionWS, standardFragmentNdc(in), standardViewZ(in), in.clip.xy,
-    physicalNormal, v, diffuseAlbedo, transmissionAlbedo, metallic, a, f0, directionalShadow,
+#ifdef SUBSURFACE_SHADING_MODEL
+  prepareSubsurfaceSolar(standardPositionWS, standardViewZ(in), 0u, standardReceivesShadows(in));
+#endif
+  let directLighting = evaluateStandardDirect(standardPositionWS, standardFragmentNdc(in), standardViewZ(in), in.clip.xy,
+    n, v, diffuseAlbedo, transmissionAlbedo, metallic, a, f0, directionalShadow,
     receiveShadows, standardLightingChannels(in),
     useDirectDfgLut,
+#ifdef ANISOTROPY_AVAILABLE
+    anisotropic,
+#endif
+#ifdef SHEEN_AVAILABLE
+    sheen,
+#endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, viewLinearSampler,
 #endif
-  ).radiance;
+  );
+  var directRadiance = directLighting.radiance;
   color += directRadiance;
 // CLUSTER_FORWARD_AVAILABLE
   // Emissive is part of the lower-energy stack and is attenuated by the
   // topcoat just like diffuse/specular radiance.
   color = color + surface.emissive;
-#ifdef SHEEN_AVAILABLE
-  let sheen = evaluateStandardSheen(physicalUvs, finiteScalar(material.sheenRoughness, 0.0));
-  color = evaluateSheenLayer(color, sheen.rgb, sheen.a, dot(n, v));
-#endif
+
 #ifdef CLEARCOAT_AVAILABLE
   let clearcoat = evaluateStandardClearcoat(physicalUvs);
   let clearcoatFactor = clearcoat.x;
@@ -1715,7 +1824,8 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
   let clearcoatNoV = max(dot(clearcoatNormalValue, v), 0.0);
   let clearcoatEnvironment = clearcoatIbl *
     standardSpecularOcclusion(clearcoatNoV, ao * screenAo, clearcoatRoughnessValue);
-  let baseAttenuation=1.0-evaluateClearcoatFresnel(dot(clearcoatNormalValue,v),clearcoatFactor);
+  // Apply the sampled topcoat once to the base color and its auxiliary outputs.
+  let baseAttenuation = 1.0 - evaluateClearcoatFresnel(clearcoatNoV, clearcoatFactor);
 #ifdef TRANSMISSION_AVAILABLE
   transmittedContribution*=baseAttenuation;
   transmittedCoefficient*=baseAttenuation;
@@ -1726,7 +1836,7 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
     dot(clearcoatNormalValue, v),
     clearcoatFactor,
   );
-  reflectionFallback = reflectionFallback + clearcoatEnvironment * clearcoatFactor;
+  reflectionFallback = reflectionFallback * baseAttenuation + clearcoatEnvironment * clearcoatFactor;
 #ifdef REFLECTION_FALLBACK_AVAILABLE
   let coatResponse = projectSpecularRadiance(vec3<f32>(1.0), clearcoatNormalValue, v,
     clearcoatRoughnessValue, vec3<f32>(0.04),
@@ -1734,15 +1844,40 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
     brdfLut, viewLinearSampler,
 #endif
   ) * standardSpecularOcclusion(clearcoatNoV, ao, clearcoatRoughnessValue);
-  reflectionResponse += coatResponse * clearcoatFactor;
+  reflectionResponse = reflectionResponse * baseAttenuation + coatResponse * clearcoatFactor;
+#endif
+#endif
+#ifdef THIN_TRANSLUCENT
+  let coating = clamp(material.coatingOpacity, 0.0, 1.0);
+  let indirectSheetDiffuse = environment.diffuse * ao * screenAo;
+  let sheetDiffuse = directLighting.diffuse + indirectSheetDiffuse;
+  color = thinSheetRadiance(directLighting.radiance + ambient - sheetDiffuse, sheetDiffuse + surface.emissive, coating);
+#ifdef SURFACE_FINISH_AVAILABLE
+  color = finish_surface(prepared.input, surface, SurfaceLighting(color, coating * directLighting.diffuse,
+    directLighting.radiance - directLighting.diffuse, coating * indirectSheetDiffuse, ambient - indirectSheetDiffuse, coating * surface.emissive));
+#endif
+#else
+#ifdef SURFACE_FINISH_AVAILABLE
+  // The Surface's own last word on the lit color, ahead of alpha, fog and output.
+  var indirectDiffuse = environment.diffuse * ao * screenAo;
+#ifdef CLEARCOAT_AVAILABLE
+  indirectDiffuse *= baseAttenuation;
+#endif
+  color = finish_surface(prepared.input, surface, SurfaceLighting(color, directLighting.diffuse,
+    directLighting.radiance - directLighting.diffuse, indirectDiffuse, ambient - indirectDiffuse, surface.emissive));
 #endif
 #endif
   var lit : StandardForwardLit;
 #ifdef MATERIAL_FRAGMENT_OUTPUT_AVAILABLE
   lit.fragmentOutput = material.fragmentOutput;
 #endif
+#ifdef THIN_TRANSLUCENT
+  lit.alpha = clamp(material.surfaceCoverage * surface.thinSheet.a * surface.opacity, 0.0, 1.0);
+  lit.color = color;
+#else
   lit.color = materialOutputColor(color, alpha, standardAlphaMode());
   lit.alpha = alpha;
+#endif
 #ifdef TRANSMISSION_AVAILABLE
   lit.transmittedContribution = transmittedContribution;
   lit.transmittedCoefficient = transmittedCoefficient;
@@ -1750,9 +1885,10 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
 #ifdef REFLECTION_FALLBACK_AVAILABLE
   lit.reflectionFallback = vec4<f32>(reflectionFallback, standardSsrCoverage());
   lit.reflectionResponse = vec4<f32>(reflectionResponse, environment.response.a);
-  lit.reflectionSurface = vec4<f32>(physicalNormal, iblRoughness);
+  lit.reflectionSurface = vec4<f32>(n, iblRoughness);
 #endif
   return lit;
+#endif
 }
 
 @fragment
@@ -1794,9 +1930,13 @@ fn readStandardForwardAo() -> f32 {
 
 fn standardForwardRawLitSurface(in : VsOut, frontFacing : bool, screenReceiver : bool,
     prepared : StandardForwardSurface) -> StandardForwardLit {
-  let normal = standardForwardPhysicalNormal(in, prepared.surface.normalWS);
+  let normal = standardForwardShadingNormal(prepared.surface.normalWS);
+#ifdef THIN_FILTER
+  return standardForwardLitSurface(in, frontFacing, prepared, normal, 1.0, 1.0);
+#else
   let visibility = standardRawDirectionalVisibility(in, frontFacing, screenReceiver, prepared, normal);
   return standardForwardLitSurface(in, frontFacing, prepared, normal, visibility, readStandardForwardAo());
+#endif
 }
 
 @fragment
@@ -1895,7 +2035,7 @@ fn fs_forward_sun_shadow(in : VsOut, @builtin(front_facing) frontFacing : bool) 
 
 fn standardForwardProjectedShadow(in : VsOut, capped : VsOut, facing : bool,
     prepared : StandardForwardSurface) -> StandardPbrOutput {
-  let normal = standardForwardPhysicalNormal(capped, prepared.surface.normalWS);
+  let normal = standardForwardShadingNormal(prepared.surface.normalWS);
   var visibility = 1.0;
   let screenVisibility = textureLoad(forwardScreenSurface, vec2<i32>(in.clip.xy), 0);
 #ifdef FORWARD_SCREEN_SHADOW_RECEIVER
@@ -2057,7 +2197,7 @@ fn standardGBuffer(in : VsOut, frontFacing : bool, compact : bool
 #endif
   var subsurface = vec4<f32>(0.0);
 #ifdef SUBSURFACE_DIFFUSION_AVAILABLE
-  subsurface = vec4<f32>(material.subsurfaceRadius, material.subsurfaceWeight);
+  subsurface = evaluateSubsurfaceProfile(physicalMaterialUvs(in));
 #endif
   let specular = evaluateStandardSpecular(physicalMaterialUvs(in), clamp(finiteScalar(surface.metallic, 0.0), 0.0, 1.0), standardDielectricF0(max(finiteScalar(material.ior, 1.5), 1.0)));
   var hasDiffuseTransmission = false;
@@ -2085,14 +2225,25 @@ fn standardGBuffer(in : VsOut, frontFacing : bool, compact : bool
 #endif
   if (compact) {
     var customData = 0u;
+    var model = select(COMPACT_DEFAULT_LIT, COMPACT_TWO_SIDED_FOLIAGE, hasDiffuseTransmission);
+#ifdef SUBSURFACE_SHADING_MODEL
+#ifdef PREINTEGRATED_SKIN_SHADING_MODEL
+    model = COMPACT_PREINTEGRATED_SKIN;
+#else
+    model = COMPACT_SUBSURFACE;
+#endif
+    customData = encodeSubsurfaceMaterial(material.subsurfaceColor * surface.subsurface.rgb, material.subsurfaceOpacity * surface.subsurface.a);
+#else
 #ifdef SUBSURFACE_DIFFUSION_AVAILABLE
     customData = compactSubsurfaceCustomData(subsurface, view.subsurfaceProfiles);
+    if (customData != 0u) { model = COMPACT_SUBSURFACE_PROFILE; }
+#endif
 #endif
     output.compact = encodeCompactStandardGBuffer(surface.normalWS, roughness, surface.baseColor,
       metallic, specular.x, surface.occlusion, surface.emissive, opacity,
       vec4<u32>(standardLightingChannels(in), encodeStandardReceiverContext(
         u32(skylight.diffuseScale.w), probeRow, standardReceivesShadows(in)),
-        encodeStandardReceiverNormal(receiverNormal) | 0x00800000u | (directionalLayerBase << 24u), 0u), customData, standardGBufferObjectFlags(in), hasDiffuseTransmission);
+        encodeStandardReceiverNormal(receiverNormal) | 0x00800000u | (directionalLayerBase << 24u), 0u), customData, standardGBufferObjectFlags(in), model);
 #ifdef VISIBLE_SURFACE_AVAILABLE
     output.compact.visible_surface = identity;
 #endif
@@ -2103,6 +2254,15 @@ fn standardGBuffer(in : VsOut, frontFacing : bool, compact : bool
       surface.occlusion, surface.emissive, opacity, u32(skylight.diffuseScale.w), probeRow,
       standardReceivesShadows(in), standardLightingChannels(in), subsurface,
       useDirectDfgLut, hasDiffuseTransmission);
+#ifdef SUBSURFACE_SHADING_MODEL
+  output.full.normal_roughness.y |= STANDARD_GBUFFER_SUBSURFACE_BIT;
+#ifdef PREINTEGRATED_SKIN_SHADING_MODEL
+  output.full.normal_roughness.y |= STANDARD_GBUFFER_PREINTEGRATED_SKIN_BIT;
+#endif
+  let customData = encodeSubsurfaceMaterial(material.subsurfaceColor * surface.subsurface.rgb, material.subsurfaceOpacity * surface.subsurface.a);
+  // Colored models put their payload in R, matching compact GBuffer D.
+  output.full.lighting_context = vec2u(customData, output.full.lighting_context.x);
+#endif
   output.full.receiver_geometry.x |= directionalLayerBase << 24u;
 #if WATER_WAVES_AVAILABLE == true
   let temporal = unpackSceneTemporalV1(vec4<f32>(0.0, 0.0, 0.0, bitcast<f32>(in.surfaceData.y)));
@@ -2221,12 +2381,13 @@ fn vs_temporal_impl_entry(source : VsIn, idx : u32, vertex : u32) -> TemporalVsO
 #if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true
   let visible = visibleItems[idx];
   material = selectedMaterial(visible.y);
-  var in = source;
-  in.pos = sceneIndexMorphPosition(visible.x, vertex, in.pos);
-  in.normal = sceneIndexMorphNormal(visible.x, vertex, in.normal);
+  var authored = source;
+  authored.pos = sceneIndexMorphPosition(visible.x, vertex, authored.pos);
+  authored.normal = sceneIndexMorphNormal(visible.x, vertex, authored.normal);
 #else
-  let in = source;
+  let authored = source;
 #endif
+  let in = standardSurfaceVertex(authored);
   var localPosition = standardVertexPosition(in);
   var temporalWaterCoverageXZ = vec2<f32>(0.0);
   var temporalWaterMeshInstanceIndex = 0u;

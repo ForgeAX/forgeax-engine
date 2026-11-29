@@ -2,7 +2,14 @@
 //! + native `wgpu 30` Metal/DX12/Vulkan executor on a dedicated OS thread) to Node.js.
 //! Every export uses `catch_unwind` so Rust errors convert cleanly into JS exceptions.
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod window;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[path = "window_mobile.rs"]
+mod window;
+mod canvas2d;
+mod codec_native;
+mod ui_blitz;
 
 use forgeax_render_kernel_wgpu::{
     DedicatedNativeRenderThread, NativeBufferDesc, NativeColorTargetDesc, NativeCullRequest,
@@ -288,11 +295,35 @@ pub struct JsThreadStats {
     pub surface_format: Option<String>,
     pub adapter_name: String,
     pub backend_name: String,
+    pub texture_compression_bc: bool,
+    pub texture_compression_etc2: bool,
+    pub texture_compression_astc: bool,
 }
 
 #[napi]
 pub fn native_kernel_version() -> String {
     "forgeax-render-kernel-wgpu/30.0.1".to_owned()
+}
+
+#[napi(object)]
+pub struct JsDecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub data: Buffer,
+}
+
+/// Decodes PNG or JPEG bytes to tightly packed RGBA8 pixels in Rust (zero WASM, works on iOS `--jitless`).
+#[napi(catch_unwind)]
+pub fn decode_image_rgba(bytes: Uint8Array) -> Result<JsDecodedImage> {
+    let img = image::load_from_memory(bytes.as_ref())
+        .map_err(|e| Error::from_reason(format!("decode_image_rgba failed: {e}")))?;
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Ok(JsDecodedImage {
+        width,
+        height,
+        data: Buffer::from(rgba.into_raw()),
+    })
 }
 
 #[napi]
@@ -308,6 +339,64 @@ impl NativeRenderKernelHandle {
         self.thread
             .as_ref()
             .ok_or_else(|| Error::from_reason("NativeRenderKernelHandle has been disposed"))
+    }
+
+    pub(crate) fn upload_ui_rgba(
+        &self,
+        id: u32,
+        revision: u32,
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+    ) -> Result<bool> {
+        self.rt()?
+            .upload_dynamic_texture(id, revision, width, height, bytes)
+            .map_err(map_err)
+    }
+
+    pub(crate) fn init_vello_gpu_pool(
+        &self,
+        width: u32,
+        height: u32,
+        slots: usize,
+    ) -> Result<
+        Vec<(
+            forgeax_ui_blitz::vello_gpu::Scene,
+            forgeax_ui_blitz::vello_gpu::Resources,
+        )>,
+    > {
+        self.rt()?
+            .init_vello_gpu_pool(width, height, slots)
+            .map_err(map_err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn queue_ui_vello_gpu(
+        &self,
+        id: u32,
+        revision: u32,
+        width: u32,
+        height: u32,
+        scene: forgeax_ui_blitz::vello_gpu::Scene,
+        resources: forgeax_ui_blitz::vello_gpu::Resources,
+        ext_images: Vec<(u32, u64, u32, u32, Vec<u8>)>,
+        recycle_tx: std::sync::mpsc::Sender<(
+            forgeax_ui_blitz::vello_gpu::Scene,
+            forgeax_ui_blitz::vello_gpu::Resources,
+        )>,
+    ) -> Result<()> {
+        self.rt()?
+            .queue_vello_gpu_ui(
+                id,
+                revision,
+                width,
+                height,
+                scene,
+                resources,
+                ext_images,
+                recycle_tx,
+            )
+            .map_err(map_err)
     }
 }
 
@@ -342,7 +431,11 @@ impl NativeRenderKernelHandle {
         let Some(win) = self.window.as_ref() else {
             return Ok(Vec::new());
         };
-        let events = win.poll_events()?;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let mut events = win.sync_surface_lifecycle(self.rt()?)?;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let mut events = Vec::new();
+        events.extend(win.poll_events()?);
         // Auto-reconfigure swapchain surface on the render thread when OS resizes the window.
         for ev in &events {
             if ev.kind == "resized" {
@@ -381,12 +474,7 @@ impl NativeRenderKernelHandle {
         self.window
             .as_ref()
             .map(|win| win.facts())
-            .unwrap_or(JsWindowFacts {
-                width: 0,
-                height: 0,
-                scale_factor: 1.0,
-                visible: false,
-            })
+            .unwrap_or_default()
     }
 
     #[napi(catch_unwind)]
@@ -885,6 +973,9 @@ impl NativeRenderKernelHandle {
             surface_format: s.surface_format,
             adapter_name: s.adapter_name,
             backend_name: s.backend_name,
+            texture_compression_bc: s.texture_compression_bc,
+            texture_compression_etc2: s.texture_compression_etc2,
+            texture_compression_astc: s.texture_compression_astc,
         })
     }
 

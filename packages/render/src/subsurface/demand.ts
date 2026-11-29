@@ -14,7 +14,7 @@ export function subsurfaceDemand(demand: SubsurfaceDemand): boolean {
   if (demand === 'invalid-values')
     throw new RhiError({
       code: 'rhi-descriptor-invalid',
-      expected: 'subsurfaceRadius RGB in [0,12] presentation pixels and weight in [0,1]',
+      expected: 'profileShapeMm RGB in [0,12] millimetres and mask in [0,1]',
       hint: 'repair the ordinary MaterialAsset values and re-cook the same GUID',
     });
   if (demand === 'invalid-surface')
@@ -40,7 +40,7 @@ export interface SubsurfaceView extends NonNullable<RenderPipelineTopology['subs
 export function subsurfaceTopology(
   demand: SubsurfaceDemand,
   profile: StandardProfile | undefined,
-  device: RhiDevice,
+  _device: RhiDevice,
   unsupportedView: boolean,
 ): SubsurfaceView | undefined {
   if (!subsurfaceDemand(demand) || typeof demand !== 'object') return undefined;
@@ -54,22 +54,6 @@ export function subsurfaceTopology(
       expected:
         'single-sample Deferred subsurface display/target view (GI requires the Default GBuffer)',
       hint: 'select the supported Standard profile and remove the unsupported combination',
-    });
-  }
-  if (
-    !device.caps.compute ||
-    !device.caps.storageTexture ||
-    !device.caps.storageBuffer ||
-    !device.caps.indirectDrawing ||
-    device.caps.rgba16floatStorage !== true ||
-    (device.limits.maxStorageTexturesPerShaderStage ?? 0) < 3 ||
-    (device.limits.maxStorageBuffersPerShaderStage ?? 0) < 3
-  ) {
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected:
-        'subsurface diffusion: RGBA16F storage targets, GPU indirect execution and three compute storage textures and buffers',
-      hint: 'select a device that supports the tiled HDR diffusion lane',
     });
   }
   return {

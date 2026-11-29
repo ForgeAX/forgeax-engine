@@ -38,6 +38,8 @@ fn traceWorldRayQuery(ray: Ray, maxSteps: u32, opaqueOccluderIsEnough: bool) -> 
  let opaqueFlags=select(RAY_FLAG_FORCE_OPAQUE,RAY_FLAG_FORCE_OPAQUE|RAY_FLAG_TERMINATE_ON_FIRST_HIT,opaqueOccluderIsEnough);
  rayQueryInitialize(&query,tlas,RayDesc(select(0u,opaqueFlags,forceOpaque),ray.mask.x&0xffu,first,last,ray.origin,ray.direction));
  var steps=0u;
+ var sawUnknown=false;
+ var minUnknownT=last;
  loop {
   if(steps>=maxSteps){result.state.x=4u;return result;}
   steps++;
@@ -54,9 +56,14 @@ fn traceWorldRayQuery(ray: Ray, maxSteps: u32, opaqueOccluderIsEnough: bool) -> 
    break;
   }
   let candidate=rayQueryGetCandidateIntersection(&query);
-  if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=ray.tMax && candidate.geometry_index==0u && worldRayQueryOpaque(candidate.instance_custom_data,candidate.primitive_index)){
-   rayQueryConfirmIntersection(&query);
-   if(opaqueOccluderIsEnough){rayQueryTerminate(&query);}
+  if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=ray.tMax){
+   if(candidate.geometry_index==0u && worldRayQueryOpaque(candidate.instance_custom_data,candidate.primitive_index)){
+    rayQueryConfirmIntersection(&query);
+    if(opaqueOccluderIsEnough){rayQueryTerminate(&query);}
+   }else{
+    sawUnknown=true;
+    minUnknownT=min(minUnknownT,candidate.t);
+   }
   }
  }
  let c=rayQueryGetCommittedIntersection(&query);
@@ -64,21 +71,34 @@ fn traceWorldRayQuery(ray: Ray, maxSteps: u32, opaqueOccluderIsEnough: bool) -> 
  // A shadow needs existence, not the closest hit. A qualified opaque hit
  // already proves zero visibility, even if a nearer MASK candidate is unknown.
  if(!allOpaque && !(opaqueOccluderIsEnough && c.kind==RAY_QUERY_INTERSECTION_TRIANGLE)){
-  // A second non-committing closed-prefix query prevents an opaque closest-hit
-  // tie from hiding an unknown candidate. Both queries share the original budget.
-  var prefix=ray.tMax;
-  if(c.kind==RAY_QUERY_INTERSECTION_TRIANGLE){prefix=min(prefix,c.t);}
-  var unresolved: ray_query;
-  rayQueryInitialize(&unresolved,tlas,RayDesc(0u,ray.mask.x&0xffu,first,bitcast<f32>(bitcast<u32>(prefix)+1u),ray.origin,ray.direction));
-  loop {
-   if(steps>=maxSteps){result.state.x=4u;return result;}
-   steps++;
-   if(!rayQueryProceed(&unresolved)){break;}
-   let candidate=rayQueryGetCandidateIntersection(&unresolved);
-   if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=prefix && (candidate.geometry_index!=0u || !worldRayQueryOpaque(candidate.instance_custom_data,candidate.primitive_index))){
+  // Query 1 visited every non-opaque candidate strictly nearer than any
+  // committed opaque hit (and every candidate in [tMin, tMax] on a miss).
+  // Only an exact closest-hit tie at c.t can be culled after confirming c.t.
+  if(c.kind!=RAY_QUERY_INTERSECTION_TRIANGLE){
+   if(sawUnknown){
     result.state.x=4u;
-    result.metrics.x=candidate.t;
+    result.metrics.x=minUnknownT;
     return result;
+   }
+  }else if(sawUnknown && minUnknownT<=c.t){
+   result.state.x=4u;
+   result.metrics.x=minUnknownT;
+   return result;
+  }else{
+   let tieMin=select(first,max(first,bitcast<f32>(bitcast<u32>(c.t)-1u)),c.t>0.0);
+   let tieMax=bitcast<f32>(bitcast<u32>(c.t)+1u);
+   var unresolved: ray_query;
+   rayQueryInitialize(&unresolved,tlas,RayDesc(0u,ray.mask.x&0xffu,tieMin,tieMax,ray.origin,ray.direction));
+   loop {
+    if(steps>=maxSteps){result.state.x=4u;return result;}
+    steps++;
+    if(!rayQueryProceed(&unresolved)){break;}
+    let candidate=rayQueryGetCandidateIntersection(&unresolved);
+    if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=c.t && (candidate.geometry_index!=0u || !worldRayQueryOpaque(candidate.instance_custom_data,candidate.primitive_index))){
+     result.state.x=4u;
+     result.metrics.x=candidate.t;
+     return result;
+    }
    }
   }
  }
@@ -122,6 +142,7 @@ fn worldSurfaceOrigin(position: vec3f, normal: vec3f, fieldBias: f32) -> vec3f {
 struct ReflectionRay { originWeight: vec4f, directionDistance: vec4f, fallback: vec4f }
 @group(0) @binding(7) var<storage,read_write> reflectionRays: array<ReflectionRay>;
 @group(0) @binding(8) var<storage,read_write> reflectionSignal: array<vec4f>;
+@group(0) @binding(16) var<storage,read> reflectionLists: array<u32>;
 @group(0) @binding(9) var<uniform> frame: Frame;
 @group(0) @binding(10) var<uniform> settings: vec4u;
 @group(0) @binding(11) var albedo: texture_2d<f32>;
@@ -273,26 +294,124 @@ fn worldCardRadiance(hit: Hit, projectionMargin: f32, pointSample: bool, ray: Ra
 }
 
 
+struct Light { positionKind: vec4f, radiance: vec4f, directionRange: vec4f, cone: vec4f }
+@group(0) @binding(17) var<uniform> lights: array<Light,32>;
+@group(0) @binding(18) var<storage,read> cardDirect: array<vec4f>;
+const HIT_INV_PI = 0.318309886183790671538;
+fn hitDistanceAttenuation(dSq: f32, invRangeSq: f32, decay: f32) -> f32 {
+ let safe=max(dSq,1e-4);
+ let w=clamp(1.0-(safe*invRangeSq)*(safe*invRangeSq),0.0,1.0);
+ if(decay==2.0){return w*w/safe;}
+ if(decay==0.0){return w*w;}
+ let ld=log2(safe);
+ if(ld<0.0&&decay>=2.0*log2(1e-4)/ld){return w*w/1e-4;}
+ if(ld>0.0&&decay>=254.0/ld){return 0.0;}
+ return w*w/max(pow(safe,0.5*decay),1e-4);
+}
+fn hitSpotAttenuation(light: Light, pos: vec3f) -> f32 {
+ let toL=light.positionKind.xyz-pos;let dSq=dot(toL,toL);
+ let enc=bitcast<u32>(light.radiance.w);let decay=select(bitcast<f32>(enc),2.0,enc==0u);
+ let dist=hitDistanceAttenuation(dSq,light.directionRange.w,decay);
+ let dir=normalize(select(vec3f(0,0,-1),toL,dSq>1e-4));
+ let c=dot(dir,-normalize(light.directionRange.xyz));
+ let cone=select(smoothstep(light.cone.y,light.cone.x,c),step(light.cone.y,c),light.cone.x<=light.cone.y);
+ return dist*cone;
+}
+// UE 5.8 LumenReflections Hit Lighting: evaluate direct analytic lights with
+// 1-hit hardware visibility at the exact HWRT hit point for crisp glossy hits,
+// combining with the Surface Cache indirect bounce (cardLit - cardDirect) plus
+// emission. Single call site avoids duplicating lookupCardPoint registers.
+fn worldReflectionHitRadiance(hit: Hit, projectionMargin: f32, ray: Ray, hitLight: bool) -> vec4f {
+ let candidates=worldHitCandidates(hit);
+ if(candidates.state.y!=0u||candidates.state.x==0u){return vec4f(0);}
+ let lookup=lookupCardPoint(hit.position.xyz,hit.normal.xyz,candidates.ids.x,projectionMargin,hit.state.x,settings.x,settings.y);
+ if(lookup.state.x!=1u){return vec4f(0,0,0,select(0.0,-1.0,settings.z!=0u));}
+ var litVal=vec3f(0);var directVal=vec3f(0);var directOk=true;var nearest=0u;
+ for(var t=0u;t<4u;t++){
+  if(lookup.texels[t]==0xffffffffu){continue;}
+  if(lookup.weights[t]>lookup.weights[nearest]){nearest=t;}
+  if(!(lookup.weights[t]>0.0)){continue;}
+  let lv=cardLit[lookup.texels[t]];
+  if(!(lv.w>0.0)){return vec4f(0,0,0,-1);}
+  litVal+=lv.xyz*lookup.weights[t];
+  if(hitLight){
+   let dv=cardDirect[lookup.texels[t]];
+   if(dv.w>0.0){directVal+=dv.xyz*lookup.weights[t];}else{directOk=false;}
+  }
+ }
+ if(!hitLight||!directOk||frame.cards.w==0u){return vec4f(litVal,1.0);}
+ let texel=lookup.texels[nearest];let width=textureDimensions(albedo).x;
+ let pixel=vec2i(i32(texel%width),i32(texel/width));
+ let authoredAlbedo=textureLoad(albedo,pixel,0);
+ let authoredEmission=textureLoad(emission,pixel,0);
+ let material=textureLoad(f0,pixel,0);
+ let cardShading=decodeCardNormal(textureLoad(normal,pixel,0).xy);
+ let shading=select(hit.normal.xyz,cardShading,dot(cardShading,hit.normal.xyz)>0.2);
+ let rho=authoredAlbedo.xyz*(1.0-authoredEmission.w)+0.45*material.xyz;
+ let origin=worldSurfaceOrigin(hit.position.xyz,hit.normal.xyz,frame.trace.y);
+ let bias=length(origin-hit.position.xyz);
+ var directIrr=vec3f(0);var complete=true;
+ for(var l=0u;l<frame.cards.w;l++){
+  let light=lights[l];let kind=u32(light.positionKind.w);
+  if(kind==0u||all(light.radiance.xyz==vec3f(0))){continue;}
+  var incoming=normalize(-light.directionRange.xyz);var tMax=frame.trace.x;var scale=1.0;
+  if(kind>=2u){
+   let delta=light.positionKind.xyz-hit.position.xyz;let d=length(delta);
+   if(light.directionRange.w>0.0&&d*d*light.directionRange.w>=1.0){continue;}
+   incoming=delta/max(d,1e-8);tMax=d-bias;
+   if(kind==3u){
+    if(dot(-incoming,normalize(light.directionRange.xyz))<light.cone.y){continue;}
+    scale=hitSpotAttenuation(light,hit.position.xyz);
+   }else{
+    scale=hitDistanceAttenuation(d*d,light.directionRange.w,light.radiance.w);
+   }
+  }
+  let ndl=dot(shading,incoming);
+  if(dot(hit.normal.xyz,incoming)<=0.0||ndl<=0.0){continue;}
+  if(tMax>0.0){
+   let vis=traceWorldVisibility(Ray(origin,0.0,incoming,tMax,vec4u(1u,0u,0u,0u)),frame.query.x,bitcast<f32>(frame.query.y));
+   if(vis.state.x==1u||vis.state.x==2u){continue;}
+   if(vis.state.x!=0u){complete=false;break;}
+  }
+  directIrr+=light.radiance.xyz*(scale*ndl);
+ }
+ if(!complete){return vec4f(litVal,1.0);}
+ let indirect=max(litVal-directVal,vec3f(0));
+ return vec4f(rho*directIrr*HIT_INV_PI+authoredEmission.xyz+indirect,1.0);
+}
+
 @compute @workgroup_size(64) fn traceReflections(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) groups: vec3u) {
- let i=linearId(gid,groups);
+ let t=linearId(gid,groups);
+ if(arrayLength(&reflectionLists)<5u){return;}
+ let rayCount=reflectionLists[2u];let tileCap=reflectionLists[3u];
+ if(t>=rayCount){return;}
+ let listIdx=4u+2u*tileCap+1u+t;
+ if(listIdx>=arrayLength(&reflectionLists)){return;}
+ let i=reflectionLists[listIdx];
  if(i>=arrayLength(&reflectionSignal)||i>=arrayLength(&reflectionRays)){return;}
  let ray=reflectionRays[i];let weight=ray.originWeight.w;
  if(!(weight>0.0)){return;}
- var radiance=ray.fallback.xyz;
  let direction=ray.directionDistance.xyz;
- let hit=traceWorld(Ray(ray.originWeight.xyz,0.0,direction,ray.directionDistance.w,vec4u(1u,0u,0u,0u)),frame.query.x,bitcast<f32>(frame.query.y));
+ let queryRay=Ray(ray.originWeight.xyz,0.0,direction,ray.directionDistance.w,vec4u(1u,0u,0u,0u));
+ let hit=traceWorld(queryRay,frame.query.x,bitcast<f32>(frame.query.y));
  let status=hit.state.x;
+ var radiance=vec3f(0.0);
  var distance=0.0;
+ var resolved=false;
  if(status==0u){
-  radiance=frame.environment.xyz;distance=-1.0;
+  radiance=frame.environment.xyz;distance=-1.0;resolved=true;
  } else if(status==1u){
   distance=max(hit.metrics.x,1e-4);
-  if(!worldHitBackface(hit,Ray(ray.originWeight.xyz,0.0,direction,ray.directionDistance.w,vec4u(1u,0u,0u,0u)))){
-   let card=worldCardRadiance(hit,frame.trace.w,false,Ray(ray.originWeight.xyz,0.0,direction,ray.directionDistance.w,vec4u(1u,0u,0u,0u)));
-   if(card.w==1.0){radiance=card.xyz;}
+  if(!worldHitBackface(hit,queryRay)){
+   let card=worldReflectionHitRadiance(hit,frame.trace.w,queryRay,weight>=0.85&&distance<10.0);
+   if(card.w==1.0){radiance=card.xyz;resolved=true;}
   }
  }
- reflectionRays[i].fallback.w=distance;
- let signal=reflectionSignal[i];
- reflectionSignal[i]=vec4f(signal.xyz+radiance*weight,signal.w);
+ if(resolved){
+  reflectionRays[i].fallback=vec4f(0.0,0.0,0.0,distance);
+  let signal=reflectionSignal[i];
+  reflectionSignal[i]=vec4f(signal.xyz+radiance*weight,signal.w);
+ } else {
+  reflectionRays[i].fallback=vec4f(1.0,0.0,0.0,distance);
+ }
 }

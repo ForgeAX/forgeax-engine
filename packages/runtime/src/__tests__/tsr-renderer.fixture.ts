@@ -66,35 +66,24 @@ function verifySeededTsrHistory(
 const TSR_HISTORY_BYTES = 40 + 2 * (8 + 8) + 2 * (8 + 8 + 4);
 
 function expectedTsrEntries(raster: boolean): readonly string[] {
-  if (raster) {
-    return [
-      'tsr_measure_opaque',
-      'tsr_dilate',
-      'tsr_analyze',
-      'tsr_resurrect_guide',
-      'tsr_moire_clamp',
-      'tsr_moire_measure',
-      'tsr_moire_update',
-      'tsr_moire_history',
-      'tsr_clamp',
-      'tsr_measure',
-      'tsr_clamp',
-      'tsr_resurrect_measure',
-      'tsr_reject',
-      'tsr_spatial',
-      'tsr_reconstruct',
-    ].map((entry) => `${entry}_fragment`);
-  }
-  return [
+  const entries = [
     'tsr_measure_opaque',
     'tsr_dilate',
     'tsr_analyze',
     'tsr_resurrect_guide',
-    'tsr_moire',
-    'tsr_reject_fused',
+    'tsr_moire_clamp',
+    'tsr_moire_measure',
+    'tsr_moire_update',
+    'tsr_moire_history',
+    'tsr_clamp',
+    'tsr_measure',
+    'tsr_clamp',
+    'tsr_resurrect_measure',
+    'tsr_reject',
     'tsr_spatial',
     'tsr_reconstruct',
   ];
+  return raster ? entries.map((entry) => `${entry}_fragment`) : entries;
 }
 
 export async function verifyTsrRenderer(
@@ -600,7 +589,7 @@ async function verifyTsrReplay(input: {
     | undefined;
   readonly save?: EvidenceWriter | undefined;
 }) {
-  const { tape, bytes, model, tsr, raster, live, temporal, backend, replayCanvas, save } = input;
+  const { tape, bytes, model, tsr, live, temporal, backend, replayCanvas, save } = input;
   const adapter = (await backend.rhi.requestAdapter({}, replayCanvas)).unwrap();
   const device = (
     await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
@@ -609,14 +598,10 @@ async function verifyTsrReplay(input: {
     await openReplay(tape, { device, createShaderModule: backend.createShaderModule })
   ).unwrap();
   try {
-    // Compute lane (8 passes): measure_opaque, dilate, analyze, resurrect_guide, moire,
-    // reject_fused, spatial, reconstruct.
-    // Raster lane (15 passes): measure_opaque, dilate, analyze, resurrect_guide, moire_clamp,
-    // moire_measure, moire_update, moire_history, clamp, measure, resurrect_clamp,
-    // resurrect_measure, reject, spatial, reconstruct.
-    const attachments = raster
-      ? [1, 2, 4, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 1, 3]
-      : [1, 2, 4, 1, 2, 2, 1, 3];
+    // Unified 15-pass TSR shading + reconstruction sequence: measure_opaque, dilate, analyze,
+    // resurrect_guide, moire_clamp, moire_measure, moire_update, moire_history, clamp, measure,
+    // resurrect_clamp, resurrect_measure, reject, spatial, reconstruct.
+    const attachments = [1, 2, 4, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 1, 3];
     const inspections = [];
     for (const [index, work] of tsr.entries()) {
       const inspected = (

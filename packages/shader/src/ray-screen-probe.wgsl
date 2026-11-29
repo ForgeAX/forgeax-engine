@@ -354,6 +354,14 @@ struct TraceCell { color: u32, stateDistance: u32 }
 @group(0) @binding(30) var<storage, read_write> traceDispatch: array<u32>;
 @group(0) @binding(31) var<storage, read_write> traceCells: array<TraceCell>;
 @group(0) @binding(32) var<storage, read> traceCellsIn: array<TraceCell>;
+@group(0) @binding(38) var probeLinearSampler: sampler;
+@group(0) @binding(51) var roughRadianceAtlasOut: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(52) var roughRadianceAtlasIn: texture_2d<f32>;
+@group(0) @binding(53) var roughIntegratedOut: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(54) var roughIntegratedIn: texture_2d<f32>;
+@group(0) @binding(55) var roughHistoryTexIn: texture_2d<f32>;
+@group(0) @binding(56) var roughHistoryTexOut: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(57) var<storage, read_write> roughBufferOut: array<vec4f>;
 
 fn spLinearId(gid: vec3u, groups: vec3u) -> u32 { return gid.x + gid.y * groups.x * 64u; }
 fn spGroupId(wid: vec3u, groups: vec3u) -> u32 { return wid.x + wid.y * groups.x; }
@@ -465,6 +473,23 @@ fn probeDirectionTileSample(tile: vec2u, frameIndex: u32) -> vec2f {
   let offset = seed.xy >> vec2u(16u);
   return vec2f(fract(f32(phase) / 8.0 + f32(offset.x) / 65536.0),
     f32((reverseBits(phase) >> 16u) ^ offset.y) / 65536.0);
+}
+
+// A digital shift in each angular cell preserves all eight binary strata
+// while decorrelating neighboring rays on a sharp light silhouette.
+fn probeCellJitter(tileJitter: vec2f, cell: u32) -> vec2f {
+  // The certified software field samples a voxel lattice. Mirroring adjacent
+  // BRDF cells breaks alignment with its boundaries. Triangle Ray Query has
+  // no voxel lattice, so retain the shared offset across its refined cells.
+  if (probeFrame.control.x != 0u && probeFrame.expectedSource.w == 0u) { return tileJitter; }
+  let bits = spHash(cell);
+  var shift = vec2u(bits & 65535u, bits >> 16u);
+  if (probeFrame.control.x != 0u) {
+    // Mirror the jitter across neighboring BRDF cells. Each 2x2 footprint
+    // stays centered in both axes, including phases that see a compact light.
+    shift = vec2u(cell & 1u, (cell >> 3u) & 1u) * 65535u;
+  }
+  return vec2f(vec2u(tileJitter * 65536.0) ^ shift) / 65536.0;
 }
 
 fn uniformProbeJitter(frameIndex: u32) -> vec2u {
@@ -684,9 +709,13 @@ var<workgroup> adaptiveBase: u32;
   let candidateCount = probeFrame.probes.x * adaptiveSlots();
   if (i < candidateCount) { tileAdaptive[adaptiveTileSlot(i)] = eligible; }
   workgroupBarrier();
+  if (lane < 32u) { adaptivePrefix[lane] += adaptivePrefix[lane + 32u]; } workgroupBarrier();
+  if (lane < 16u) { adaptivePrefix[lane] += adaptivePrefix[lane + 16u]; } workgroupBarrier();
+  if (lane < 8u) { adaptivePrefix[lane] += adaptivePrefix[lane + 8u]; } workgroupBarrier();
+  if (lane < 4u) { adaptivePrefix[lane] += adaptivePrefix[lane + 4u]; } workgroupBarrier();
+  if (lane < 2u) { adaptivePrefix[lane] += adaptivePrefix[lane + 2u]; } workgroupBarrier();
   if (lane == 0u && group < (candidateCount + 63u) / 64u) {
-    var count = 0u;
-    for (var j = 0u; j < 64u; j++) { count += adaptivePrefix[j]; }
+    let count = adaptivePrefix[0] + adaptivePrefix[1];
     atomicStore(&adaptiveCount[group + 1u], count);
     atomicAdd(&adaptiveCount[0], count);
   }
@@ -704,7 +733,6 @@ var<workgroup> adaptiveBase: u32;
   let candidateCount = probeFrame.probes.x * adaptiveSlots();
   if (i < candidateCount) { eligible = tileAdaptive[adaptiveTileSlot(i)]; }
   adaptivePrefix[lane] = eligible;
-  workgroupBarrier();
   let groupLimit = min(group, (candidateCount + 63u) / 64u);
   var partialBase = 0u;
   for (var g = lane; g < groupLimit; g += 64u) {
@@ -712,26 +740,25 @@ var<workgroup> adaptiveBase: u32;
   }
   adaptiveSumScratch[lane] = partialBase;
   workgroupBarrier();
-  for (var stride = 32u; stride > 0u; stride >>= 1u) {
-    if (lane < stride) {
-      adaptiveSumScratch[lane] += adaptiveSumScratch[lane + stride];
-    }
-    workgroupBarrier();
-  }
-  if (lane == 0u) {
-    adaptiveBase = adaptiveSumScratch[0];
-    var prefix = 0u;
-    for (var j = 0u; j < 64u; j++) {
-      let flag = adaptivePrefix[j];
-      adaptivePrefix[j] = prefix;
-      prefix += flag;
-    }
-  }
+  // Parallel Hillis-Steele inclusive scan for adaptivePrefix and parallel reduction for adaptiveBase.
+  var v = adaptivePrefix[lane];
+  if (lane >= 1u) { v += adaptivePrefix[lane - 1u]; } workgroupBarrier(); adaptivePrefix[lane] = v;
+  if (lane < 32u) { adaptiveSumScratch[lane] += adaptiveSumScratch[lane + 32u]; } workgroupBarrier();
+  if (lane >= 2u) { v += adaptivePrefix[lane - 2u]; } workgroupBarrier(); adaptivePrefix[lane] = v;
+  if (lane < 16u) { adaptiveSumScratch[lane] += adaptiveSumScratch[lane + 16u]; } workgroupBarrier();
+  if (lane >= 4u) { v += adaptivePrefix[lane - 4u]; } workgroupBarrier(); adaptivePrefix[lane] = v;
+  if (lane < 8u) { adaptiveSumScratch[lane] += adaptiveSumScratch[lane + 8u]; } workgroupBarrier();
+  if (lane >= 8u) { v += adaptivePrefix[lane - 8u]; } workgroupBarrier(); adaptivePrefix[lane] = v;
+  if (lane < 4u) { adaptiveSumScratch[lane] += adaptiveSumScratch[lane + 4u]; } workgroupBarrier();
+  if (lane >= 16u) { v += adaptivePrefix[lane - 16u]; } workgroupBarrier(); adaptivePrefix[lane] = v;
+  if (lane < 2u) { adaptiveSumScratch[lane] += adaptiveSumScratch[lane + 2u]; } workgroupBarrier();
+  if (lane >= 32u) { v += adaptivePrefix[lane - 32u]; } workgroupBarrier(); adaptivePrefix[lane] = v;
+  if (lane == 0u) { adaptiveBase = adaptiveSumScratch[0] + adaptiveSumScratch[1]; }
   workgroupBarrier();
   if (i >= candidateCount) { return; }
   let slot = adaptiveTileSlot(i);
   tileAdaptive[slot] = SCREEN_PROBE_NONE;
-  let ordinal = adaptiveBase + adaptivePrefix[lane];
+  let ordinal = adaptiveBase + (v - eligible);
   if (eligible == 0u || ordinal >= probeFrame.probes.y) { return; }
   let probe = probeFrame.probes.x + ordinal;
   probes[probe] = probeAt(adaptivePixel(i));
@@ -749,6 +776,13 @@ var<workgroup> texelPdf: array<f32, 64>;
 var<workgroup> texelSlots: array<u32, 64>;
 var<workgroup> rayProbeLive: bool;
 
+fn probeRayDirection(texel: u32, subcell: u32, refined: bool, jitter: vec2f) -> vec3f {
+  var xy = vec2f(f32(texel % 8u), f32(texel / 8u));
+  var size = 8.0;
+  if (refined) { xy = xy * 2.0 + vec2f(f32(subcell & 1u), f32(subcell >> 1u)); size = 16.0; }
+  return spOctDecode((xy + jitter) / size * 2.0 - vec2f(1.0));
+}
+
 // One workgroup per probe. All positive-cosine texels retain a base ray;
 // the unused back-facing budget refines the highest contribution into 2x2.
 fn generateProbeRaySlots(probe: u32, texel: u32, record: ScreenProbe, live: bool, priority: f32,
@@ -765,26 +799,36 @@ fn generateProbeRaySlots(probe: u32, texel: u32, record: ScreenProbe, live: bool
   }
   var culled = 0u;
   var rank = 0u;
-  for (var t = 0u; t < 64u; t++) {
-    let other = texelPdf[t];
-    if (other < 0.0) { culled++; continue; }
-    if (other > texelPdf[texel] || (other == texelPdf[texel] && t < texel)) { rank++; }
-  }
   let mine = texelPdf[texel];
+  for (var t = 0u; t < 64u; t += 4u) {
+    let o0 = texelPdf[t];
+    let o1 = texelPdf[t + 1u];
+    let o2 = texelPdf[t + 2u];
+    let o3 = texelPdf[t + 3u];
+    culled += select(0u, 1u, o0 < 0.0) + select(0u, 1u, o1 < 0.0) + select(0u, 1u, o2 < 0.0) + select(0u, 1u, o3 < 0.0);
+    rank += select(0u, 1u, o0 >= 0.0 && (o0 > mine || (o0 == mine && t < texel))) +
+      select(0u, 1u, o1 >= 0.0 && (o1 > mine || (o1 == mine && (t + 1u) < texel))) +
+      select(0u, 1u, o2 >= 0.0 && (o2 > mine || (o2 == mine && (t + 2u) < texel))) +
+      select(0u, 1u, o3 >= 0.0 && (o3 > mine || (o3 == mine && (t + 3u) < texel)));
+  }
   let refined = mine >= 0.0 && rank < culled / 3u;
-  texelSlots[texel] = select(select(1u, 4u, refined), 0u, mine < 0.0);
+  let count = select(select(1u, 4u, refined), 0u, mine < 0.0);
+  texelSlots[texel] = count;
   workgroupBarrier();
-  var first = 0u;
-  for (var t = 0u; t < texel; t++) { first += texelSlots[t]; }
-  var used = 0u;
-  for (var t = 0u; t < 64u; t++) { used += texelSlots[t]; }
-  let jitter = probeDirectionTileSample(unpackPixel(record.pixel) / probeFrame.probes.z, probeFrame.probes.w);
-  let count = texelSlots[texel];
+  // O(log 64) parallel Hillis-Steele inclusive prefix scan replaces two O(64) serial loops.
+  var scan = count;
+  if (texel >= 1u) { scan += texelSlots[texel - 1u]; } workgroupBarrier(); texelSlots[texel] = scan; workgroupBarrier();
+  if (texel >= 2u) { scan += texelSlots[texel - 2u]; } workgroupBarrier(); texelSlots[texel] = scan; workgroupBarrier();
+  if (texel >= 4u) { scan += texelSlots[texel - 4u]; } workgroupBarrier(); texelSlots[texel] = scan; workgroupBarrier();
+  if (texel >= 8u) { scan += texelSlots[texel - 8u]; } workgroupBarrier(); texelSlots[texel] = scan; workgroupBarrier();
+  if (texel >= 16u) { scan += texelSlots[texel - 16u]; } workgroupBarrier(); texelSlots[texel] = scan; workgroupBarrier();
+  if (texel >= 32u) { scan += texelSlots[texel - 32u]; } workgroupBarrier(); texelSlots[texel] = scan; workgroupBarrier();
+  let first = scan - count;
+  let used = texelSlots[63];
+  let tileJitter = probeDirectionTileSample(unpackPixel(record.pixel) / probeFrame.probes.z, probeFrame.probes.w);
+  let jitter = probeCellJitter(tileJitter, texel);
   for (var s = 0u; s < count; s++) {
-    var xy = vec2f(f32(texel % 8u), f32(texel / 8u));
-    var size = 8.0;
-    if (refined) { xy = xy * 2.0 + vec2f(f32(s & 1u), f32(s >> 1u)); size = 16.0; }
-    let direction = spOctDecode((xy + jitter) / size * 2.0 - vec2f(1.0));
+    let direction = probeRayDirection(texel, s, refined, jitter);
     let info = texel | (s << 6u) | select(0u, RAY_REFINED, refined) | RAY_USED | (STATUS_WORLD << 12u) | cacheLevelBits;
     // A WORLD slot can carry a proposed cache boundary until world trace consumes it.
     rays[base + first + s] = ProbeRay(direction, info, vec3f(0.0), cacheBoundary);
@@ -824,6 +868,25 @@ fn generateProbeRays
   }
   generateProbeRaySlots(probe, texel, record, live, priority, -1.0, 0u);
 }
+
+#ifdef IRRADIANCE_FIELD_PROBE_VISIBILITY_CACHE
+// Uniform sampling assigns one ray to each angular cell. It has no radiance
+// or visibility guide, including on the first frame after a field change.
+@compute @workgroup_size(64) fn generateUniformProbeRays(@builtin(workgroup_id) wid: vec3u,
+    @builtin(local_invocation_index) texel: u32, @builtin(num_workgroups) groups: vec3u) {
+  let probe = spGroupId(wid, groups);
+  if (probe >= probeFrame.probes.x + probeFrame.probes.y) { return; }
+  let slot = probe * 64u + texel;
+  if (!probeLive(probe)) {
+    rays[slot] = ProbeRay(vec3f(0.0, 0.0, 1.0), STATUS_CULLED << 12u, vec3f(0.0), -1.0);
+    return;
+  }
+  let tile = unpackPixel(probesIn[probe].pixel) / probeFrame.probes.z;
+  let jitter = probeCellJitter(probeDirectionTileSample(tile, probeFrame.probes.w), texel);
+  let direction = probeRayDirection(texel, 0u, false, jitter);
+  rays[slot] = ProbeRay(direction, texel | RAY_USED | (STATUS_WORLD << 12u), vec3f(0.0), -1.0);
+}
+#endif
 
 var<workgroup> guideHistoryIndices: vec4u;
 
@@ -1146,6 +1209,24 @@ fn screenHitVignette(uv: vec2f) -> f32 {
   return clamp(1.0 - dot(border, border), 0.0, 1.0);
 }
 
+// UE LumenScreenTracing.ush:17-26 (ApplyScreenSpaceRayBias): offset along the
+// surface normal by 2x the projected pixel footprint (floored at 1.5 cm and
+// capped by probeFrame.tuning.z) so HZB point-sampled depth neither
+// self-intersects camera-facing bricks/arches nor skips 0.35 m railings with the
+// coarse software SDF voxel bias.
+fn screenSpaceRayOrigin(probe: ScreenProbe) -> vec3f {
+  let pixel = unpackPixel(probe.pixel);
+  let z = textureLoad(gbufferDepth, vec2i(pixel), 0);
+  let maxBias = probeFrame.tuning.z;
+  if (!validDepth(z)) { return probe.position + probe.normal * maxBias; }
+  let cornerUv = (vec2f(pixel) + vec2f(1.0)) / vec2f(extentSize());
+  let cornerPos = worldPositionAtUv(cornerUv, z);
+  let delta = cornerPos - probe.position;
+  let pixelSpan = length(delta);
+  let autoBias = max(max(abs(dot(delta, probe.normal)) * 2.0, pixelSpan * 2.0), 0.015);
+  return probe.position + probe.normal * min(maxBias, autoBias);
+}
+
 fn hardwareScreenTraceHit(i: u32) -> ScreenTraceHit {
   if (i >= (probeFrame.probes.x + probeFrame.probes.y) * 64u) { return ScreenTraceHit(); }
   let ray = rays[i];
@@ -1155,7 +1236,7 @@ fn hardwareScreenTraceHit(i: u32) -> ScreenTraceHit {
   if (dot(probe.normal, ray.direction) <= 0.0) { return ScreenTraceHit(); }
   let maxDistance = select(probeFrame.environment.w, min(probeFrame.environment.w, ray.hitDistance),
     ray.hitDistance > 0.0);
-  return traceScreenHit(probe.position + probe.normal * probeFrame.tuning.z, ray.direction, maxDistance, true);
+  return traceScreenHit(screenSpaceRayOrigin(probe), ray.direction, maxDistance, true);
 }
 
 fn hardwareScreenTraceRadiance(i: u32, hit: ScreenTraceHit, previous: vec3f) -> vec4f {
@@ -1169,6 +1250,22 @@ fn hardwareScreenTraceRadiance(i: u32, hit: ScreenTraceHit, previous: vec3f) -> 
   let previousPixel = min(vec2u(previousUv * vec2f(extentSize())), extentSize() - vec2u(1u));
   let depth = previousScreenDepth[pixelIndex(previousPixel)];
   if (!validDepth(depth) || !(abs(depth - previous.z) < 0.005 * mix(0.5, 2.0, noise))) { return vec4f(0.0); }
+  // Perspective reverse-Z device-Z 0.005 widens to unbounded linear depth
+  // beyond ~5 m; also verify relative linear depth on perspective projections.
+  let prevPerspective = vec3f(
+    probeFrame.previousViewProj[0].w,
+    probeFrame.previousViewProj[1].w,
+    probeFrame.previousViewProj[2].w,
+  );
+  if (any(prevPerspective != vec3f(0.0))) {
+    let prevLinear = screenProbeDepthFromPreviousDeviceZ(previous.z);
+    let histLinear = screenProbeDepthFromPreviousDeviceZ(depth);
+    if (prevLinear > 0.0 && prevLinear < 1e30 &&
+        (!(histLinear > 0.0 && histLinear < 1e30) ||
+         !(abs(histLinear - prevLinear) < 0.05 * prevLinear * mix(0.5, 2.0, noise)))) {
+      return vec4f(0.0);
+    }
+  }
   return screenHistoryColor(previousPixel);
 }
 
@@ -1370,28 +1467,34 @@ fn traceResolveDispatch(offset: u32, count: u32) {
   atomicStore(&fallbackList.count, 0u);
 }
 
-var<workgroup> fallbackGroupCount: atomic<u32>;
+var<workgroup> fallbackGroupScan: array<u32, 64>;
 var<workgroup> fallbackGroupBase: u32;
 
 fn compactTraceList(probe: u32, lane: u32, status: u32) {
-  if (lane == 0u) { atomicStore(&fallbackGroupCount, 0u); }
-  workgroupBarrier();
   let slot = probe * 64u + lane;
-  var local = SCREEN_PROBE_NONE;
+  var keep = false;
   if (probe < traceResolveProbeCount() && probeLive(probe)) {
     let info = raysIn[slot].info;
     let actual = rayStatus(info);
     let cacheBoundary = status == STATUS_FALLBACK && actual == STATUS_CACHE_BOUNDARY;
-    if ((info & RAY_USED) != 0u && (actual == status || cacheBoundary)) {
-      local = atomicAdd(&fallbackGroupCount, 1u);
-    }
+    keep = (info & RAY_USED) != 0u && (actual == status || cacheBoundary);
   }
+  // 6-step parallel inclusive prefix scan preserves deterministic octahedral
+  // ray coherence while eliminating 64-way atomic contention and serial scans.
+  fallbackGroupScan[lane] = select(0u, 1u, keep);
   workgroupBarrier();
-  if (lane == 0u) {
-    fallbackGroupBase = atomicAdd(&fallbackList.count, atomicLoad(&fallbackGroupCount));
+  for (var stride = 1u; stride < 64u; stride <<= 1u) {
+    let add = select(0u, fallbackGroupScan[lane - stride], lane >= stride);
+    workgroupBarrier();
+    fallbackGroupScan[lane] += add;
+    workgroupBarrier();
+  }
+  if (lane == 63u) {
+    let total = fallbackGroupScan[63u];
+    fallbackGroupBase = select(0u, atomicAdd(&fallbackList.count, total), total > 0u);
   }
   let base = workgroupUniformLoad(&fallbackGroupBase);
-  if (local != SCREEN_PROBE_NONE) { fallbackList.slots[base + local] = slot; }
+  if (keep) { fallbackList.slots[base + fallbackGroupScan[lane] - 1u] = slot; }
 }
 
 @compute @workgroup_size(64)
@@ -1529,9 +1632,10 @@ fn lightProbeFallback(i: u32) {
   }
 }
 
-// As in Lumen's scatter, refinements contribute their octahedral area and
-// a stochastic choice of a bilinear tap. Fixed-point sums fit u32 even if
-// all 64 rays land in one cell at the firefly cap.
+// As in Lumen's scatter, refinements contribute their octahedral area and a
+// stochastic bilinear tap. Fixed-point sums fit u32 even if all 64 rays land
+// in one cell at the firefly cap (64 * 10 * 1048576 = 671M < 2^32 - 1), while
+// keeping unexposed sunlit-floor spikes bounded and preserving dark-crevice precision.
 const TRACE_SCATTER_SCALE = 1048576.0;
 const TRACE_SCATTER_MAX_RADIANCE = 10.0;
 const TRACE_SCATTER_MISSING_LIGHT = 1u;
@@ -1583,7 +1687,7 @@ fn scatterProbeTracesAt(probe: u32, lane: u32, gatherMoving: bool) -> f32 {
   if (live) {
     let ray = raysIn[probe * 64u + lane];
     if ((ray.info & RAY_USED) != 0u) {
-      let cell = scatterTraceCell(ray.info, traceDirectionJitter, traceScatterSample);
+      let cell = scatterTraceCell(ray.info, probeCellJitter(traceDirectionJitter, ray.info & 63u), traceScatterSample);
       let status = rayStatus(ray.info);
       if (status == STATUS_RESOLVED) {
         let refined = (ray.info & RAY_REFINED) != 0u;
@@ -1811,7 +1915,7 @@ fn accumulateProbeHistory(probe: u32, texel: u32, currentRecord: ProbeRadiance) 
     return;
   }
 
-  var inputs:array<ProbeRadiance,9>;var weights:array<f32,9>;var inputCount=0u;
+  var inputs:array<ProbeRadiance,5>;var weights:array<f32,5>;var inputCount=0u;
   var total = 0.0;
   var geometricSupport = 0.0;
   var youngest = f32(probeHistoryCap());
@@ -1873,7 +1977,7 @@ fn accumulateProbeHistory(probe: u32, texel: u32, currentRecord: ProbeRadiance) 
 
   inputs[inputCount]=currentRecord;weights[inputCount]=1.0/age;inputCount++;
   let depth=distributionDepth(currentRecord)+1u;
-  var merged=distributionMerge(&inputs,&weights,inputCount,probeMixturePhase(probe,texel,0x741c9u,depth),1.0,currentRecord.hitDistance,depth,texel);
+  var merged=distributionMerge5(&inputs,&weights,inputCount,probeMixturePhase(probe,texel,0x741c9u,depth),1.0,currentRecord.hitDistance,depth,texel);
   radianceOut[index]=merged;merged.support=age;
   probeHistoryOut[probe].radiance[texel]=merged;
 }
@@ -1883,6 +1987,7 @@ fn accumulateProbeHistory(probe: u32, texel: u32, currentRecord: ProbeRadiance) 
 // depth weight, and a fixed 10-degree radiance hit cone.
 var<workgroup> filterProbeIndices: array<u32, 4>;
 var<workgroup> filterProbeWeights: array<f32, 4>;
+var<workgroup> filterProbeDeltas: array<vec3f, 4>;
 
 #ifndef IRRADIANCE_FIELD_PROBE_VISIBILITY_CACHE
 fn spatialProbeViewDepth(position: vec3f) -> f32 {
@@ -1919,6 +2024,7 @@ fn spatialProbeHitWeight(delta: vec3f, texel: u32, center: f32, neighbor: f32) -
   if (texel < 4u) {
     filterProbeIndices[texel] = SCREEN_PROBE_NONE;
     filterProbeWeights[texel] = 0.0;
+    filterProbeDeltas[texel] = vec3f(0.0);
     if (probeLive(probe)) {
       let record = probesIn[probe];
       let tiles = tileCount();
@@ -1940,6 +2046,7 @@ fn spatialProbeHitWeight(delta: vec3f, texel: u32, center: f32, neighbor: f32) -
           if (agreement >= 0.05 && probeVisibility(candidate, record.position, record.normal) == 1.0) {
             filterProbeIndices[texel] = neighbor;
             filterProbeWeights[texel] = spatialProbePositionWeight(record.position, candidate.position);
+            filterProbeDeltas[texel] = candidate.position - record.position;
           }
         }
       }
@@ -1957,7 +2064,6 @@ fn spatialProbeHitWeight(delta: vec3f, texel: u32, center: f32, neighbor: f32) -
 
   if (empty) {
     let direction = texelDirection(texel);
-    let position = probesIn[probe].position;
     var projected = vec4f(0.0);
     var totalWeight = 0.0;
     for (var k = 0u; k < 4u; k++) {
@@ -1966,7 +2072,7 @@ fn spatialProbeHitWeight(delta: vec3f, texel: u32, center: f32, neighbor: f32) -
       let neighborIndex = filterProbeIndices[k];
       let neighbor = radianceIn[neighborIndex * 64u + texel];
       if (probeRadianceValue(neighbor).w != 1.0 || !(probeRadianceMeasure(neighbor) > 0.0)) { continue; }
-      weight *= spatialProbeHitWeight(probesIn[neighborIndex].position - position,
+      weight *= spatialProbeHitWeight(filterProbeDeltas[k],
         texel, centerRecord.hitDistance, neighbor.hitDistance);
       if (!(weight > 0.0)) { continue; }
 
@@ -1998,7 +2104,7 @@ fn spatialProbeHitWeight(delta: vec3f, texel: u32, center: f32, neighbor: f32) -
     return;
   }
 
-  var inputs:array<ProbeRadiance,9>;var weights:array<f32,9>;inputs[0]=centerRecord;weights[0]=1.0;var count=1u;
+  var inputs:array<ProbeRadiance,5>;var weights:array<f32,5>;inputs[0]=centerRecord;weights[0]=1.0;var count=1u;
   for (var k = 0u; k < 4u; k++) {
     var weight = filterProbeWeights[k];
     if (weight == 0.0) { continue; }
@@ -2006,13 +2112,13 @@ fn spatialProbeHitWeight(delta: vec3f, texel: u32, center: f32, neighbor: f32) -
     let value = probeRadianceValue(neighbor);
 
     if (value.w != 1.0 || !(probeRadianceMeasure(neighbor) > 0.0)) { continue; }
-    weight *= spatialProbeHitWeight(probesIn[filterProbeIndices[k]].position - probesIn[probe].position,
+    weight *= spatialProbeHitWeight(filterProbeDeltas[k],
       texel, centerRecord.hitDistance, neighbor.hitDistance);
     inputs[count]=neighbor;weights[count]=weight;count++;
   }
 
   let depth=distributionDepth(centerRecord)+1u;
-  radianceOut[index]=distributionMerge(&inputs,&weights,count,probeMixturePhase(probe,texel,0xf177eu,depth),1.0,centerRecord.hitDistance,depth,texel);
+  radianceOut[index]=distributionMerge5(&inputs,&weights,count,probeMixturePhase(probe,texel,0xf177eu,depth),1.0,centerRecord.hitDistance,depth,texel);
 }
 #endif
 
@@ -2167,9 +2273,6 @@ fn projectProbeSh3(probe: u32, coefficient: u32) -> vec4f {
   return projected;
 }
 
-// Scatter is stochastic and does not populate every destination each frame.
-// Empty and unresolved cells carry coverage debt but contribute no observed
-// radiance. An entirely unsupported hemisphere has no reconstruction signal.
 fn scatteredProbeSupportAt(probe: u32, direction: vec3f) -> vec4f {
   let receiver = probesIn[probe];
   if (!spReconstructionSource(receiver.receiverExpected, receiver.receiverControl, probeFrame.probes.w,
@@ -2191,7 +2294,6 @@ fn scatteredProbeSupportAt(probe: u32, direction: vec3f) -> vec4f {
     }
   }
   if (!(weighted.w > 0.0 && weighted.w < 1e30)) { return vec4f(0.0); }
-  // Spatial estimates can influence the conditional RGB while observed mass stays separate.
   let combined = weighted + inferred;
   return spReconstructionSignal(combined.xyz / combined.w, weighted.w / (weighted.w + missingMeasure));
 }
@@ -2239,34 +2341,40 @@ fn spIrradianceTexel(position: vec2i) -> u32 {
   return u32(p.y * n + p.x);
 }
 
+fn spLoadShCoeff(idx: u32) -> vec4f {
+  return bitcast<vec4f>(vec4u(filteredProbeRadiance[idx].samples[0], filteredProbeRadiance[idx].samples[1]));
+}
+
 fn samplePreintegratedIrradiance(probe: u32, direction: vec3f) -> vec4f {
   if (spUsesSh3()) {
-    let offset = probe * SP_IRRADIANCE_SH_COEFFICIENTS;
-    var irradiance = vec4f(0.0);
-    for (var i = 0u; i < SP_IRRADIANCE_SH_COEFFICIENTS; i++) {
-      let packet = filteredProbeRadiance[offset + i];
-      let coeff = bitcast<vec4f>(vec4u(packet.samples[0], packet.samples[1]));
-      // Cosine transfer divided by pi for the DC, linear and quadratic bands.
-      let transfer = select(select(0.25, 2.0 / 3.0, i < 4u), 1.0, i == 0u);
-      irradiance += coeff * (transfer * shBasis(i, direction));
-    }
-    if (!(irradiance.w > 1e-5) || !all(abs(irradiance) < vec4f(1e30))) { return vec4f(0.0); }
-    return spReconstructionSignal(max(irradiance.xyz / irradiance.w, vec3f(0.0)), min(irradiance.w, 1.0));
+    let o = probe * SP_IRRADIANCE_SH_COEFFICIENTS;
+    let d = direction;
+    var irr = spLoadShCoeff(o) * 0.2820947918;
+    irr += (spLoadShCoeff(o + 1u) * d.x + spLoadShCoeff(o + 2u) * d.y + spLoadShCoeff(o + 3u) * d.z) * (0.4886025119 * (2.0 / 3.0));
+    irr += (spLoadShCoeff(o + 4u) * (d.x * d.y) + spLoadShCoeff(o + 5u) * (d.y * d.z) + spLoadShCoeff(o + 7u) * (d.x * d.z)) * (1.0925484306 * 0.25);
+    irr += spLoadShCoeff(o + 6u) * ((3.0 * d.z * d.z - 1.0) * (0.3153915653 * 0.25));
+    irr += spLoadShCoeff(o + 8u) * ((d.x * d.x - d.y * d.y) * (0.5462742153 * 0.25));
+    if (!(irr.w > 1e-5) || !all(abs(irr) < vec4f(1e30))) { return vec4f(0.0); }
+    return spReconstructionSignal(max(irr.xyz / irr.w, vec3f(0.0)), min(irr.w, 1.0));
   }
   let uv = (spOctEncode(direction) * 0.5 + vec2f(0.5)) * f32(SP_IRRADIANCE_SIDE) - vec2f(0.5);
   let base = vec2i(floor(uv));
   let f = fract(uv);
+  let om = vec2f(1.0) - f;
   var integrated = vec4f(0.0);
-  for (var tap = 0u; tap < 4u; tap++) {
-    let corner = vec2u(tap & 1u, tap >> 1u);
-    let factors = select(vec2f(1.0) - f, f, corner != vec2u(0u));
-    let record = filteredProbeRadiance[probe * SP_IRRADIANCE_TEXELS + spIrradianceTexel(base + vec2i(corner))];
-    let value = bitcast<vec4f>(vec4u(record.samples[0], record.samples[1]));
-    let confidence = spReconstructionConfidence(value) * factors.x * factors.y;
-    if (confidence > 0.0) {
-      integrated += vec4f(value.xyz * confidence, confidence);
-    }
-  }
+  let pb = probe * SP_IRRADIANCE_TEXELS;
+  let v00 = spLoadShCoeff(pb + spIrradianceTexel(base));
+  let c00 = spReconstructionConfidence(v00) * om.x * om.y;
+  if (c00 > 0.0) { integrated += vec4f(v00.xyz * c00, c00); }
+  let v10 = spLoadShCoeff(pb + spIrradianceTexel(base + vec2i(1, 0)));
+  let c10 = spReconstructionConfidence(v10) * f.x * om.y;
+  if (c10 > 0.0) { integrated += vec4f(v10.xyz * c10, c10); }
+  let v01 = spLoadShCoeff(pb + spIrradianceTexel(base + vec2i(0, 1)));
+  let c01 = spReconstructionConfidence(v01) * om.x * f.y;
+  if (c01 > 0.0) { integrated += vec4f(v01.xyz * c01, c01); }
+  let v11 = spLoadShCoeff(pb + spIrradianceTexel(base + vec2i(1, 1)));
+  let c11 = spReconstructionConfidence(v11) * f.x * f.y;
+  if (c11 > 0.0) { integrated += vec4f(v11.xyz * c11, c11); }
   if (!(integrated.w > 0.0)) { return vec4f(0.0); }
   return spReconstructionSignal(integrated.xyz / integrated.w, min(integrated.w, 1.0));
 }
@@ -2338,8 +2446,6 @@ fn spAoSlicePrimitive(h: f32, normalAngle: f32) -> f32 {
 }
 
 // Analytical cosine-weighted bent-normal slice primitives (UE GTAO Algorithm 2):
-// d/dh [spAoBentCosPrimitive] = cos(h) * cos(h - normalAngle)
-// d/dh [spAoBentSinPrimitive] = sin(h) * cos(h - normalAngle)
 fn spAoBentCosPrimitive(h: f32, normalAngle: f32) -> f32 {
   return 0.5 * h * cos(normalAngle) + 0.25 * sin(2.0 * h - normalAngle);
 }
@@ -2347,8 +2453,8 @@ fn spAoBentSinPrimitive(h: f32, normalAngle: f32) -> f32 {
   return 0.5 * h * sin(normalAngle) - 0.25 * cos(2.0 * h - normalAngle);
 }
 
-// Two azimuthal slices and three jittered steps on each side. Integrate the visible
-// cosine arcs against their open-surface references to avoid grazing darkening.
+// Smooth analytical GTAO horizon integration with pre-projected clip-space slice
+// deltas (replaces 12 full mat4x4*vec4 projections per pixel with 1 + 2 linear adds).
 @compute @workgroup_size(64)
 fn computeScreenProbeShortRangeAo(@builtin(global_invocation_id) gid: vec3u,
     @builtin(num_workgroups) groups: vec3u) {
@@ -2376,25 +2482,30 @@ fn computeScreenProbeShortRangeAo(@builtin(global_invocation_id) gid: vec3u,
   let rotation = aoBlueNoise.x * 1.57079632679;
   let radialJitter = aoBlueNoise.y;
   let projection = view.worldViewProj;
+  let clipP = projection * vec4f(p, 1.0);
   let eyeAxis = vec3f(projection[0].w, projection[1].w, projection[2].w);
   let perspective = any(eyeAxis != vec3f(0.0));
   var depthAxis = eyeAxis;
-  var sceneDepth = (projection * vec4f(p, 1.0)).w;
+  var sceneDepth = clipP.w;
   if (!perspective) {
     depthAxis = -normalize(vec3f(projection[0].z, projection[1].z, projection[2].z));
     sceneDepth = dot(p - view.cameraPos, depthAxis);
   }
   if (!(sceneDepth > 1e-5 && sceneDepth < 1e30)) { return; }
   let invForegroundDistance = 1.0 / (0.3 * sceneDepth);
-  // The normalized 10-bit G-buffer normal can deviate by twice the
-  // Euclidean half-quantization step. Such a sample may still be coplanar.
+  let invRadius = 1.0 / max(radius, 1e-5);
+  let maxSpanSq = (radius * 1.5) * (radius * 1.5);
   let normalUncertainty = 2.0 * sqrt(3.0) / 1023.0;
+  let fullExtentF = vec2f(extentSize());
+  let aoFactor = spAoFactor();
+  let pixelCell = pixel / aoFactor;
   var visible = 0.0;
   var open = 0.0;
   var bent = vec3f(0.0);
+  let cosR = cos(rotation);
+  let sinR = sin(rotation);
   for (var slice = 0u; slice < 2u; slice++) {
-    let angle = rotation + f32(slice) * 1.57079632679;
-    let t = right * cos(angle) + up * sin(angle);
+    let t = select(right * cosR + up * sinR, -right * sinR + up * cosR, slice == 1u);
     let n2 = vec2f(dot(n, v), dot(n, t));
     let projected = length(n2);
     if (!(projected > 1e-5)) { continue; }
@@ -2402,29 +2513,30 @@ fn computeScreenProbeShortRangeAo(@builtin(global_invocation_id) gid: vec3u,
     let bounds = vec2f(normalAngle - 1.57079632679, normalAngle + 1.57079632679);
     let low = cos(bounds);
     var horizon = low;
+    let clipSlice = projection * vec4f(t * radius, 0.0);
     for (var side = 0u; side < 2u; side++) {
-      let direction = t * select(-1.0, 1.0, side == 1u);
+      let sideSign = select(-1.0, 1.0, side == 1u);
       let sideJitter = fract(radialJitter + f32(slice) * 0.5 + f32(side) * 0.25);
       for (var step = 1u; step <= 3u; step++) {
-        let fraction = (f32(step) - 0.5 + sideJitter * 0.5) / 3.0;
-        let samplePoint = p + direction * (radius * fraction * fraction);
-        let clip = view.worldViewProj * vec4f(samplePoint, 1.0);
+        let fraction = (f32(step) - 0.5 + sideJitter * 0.5) * (1.0 / 3.0);
+        let clip = clipP + clipSlice * (sideSign * fraction * fraction);
         if (!(clip.w > 0.0)) { continue; }
         let uv = clip.xy / clip.w * vec2f(0.5, -0.5) + vec2f(0.5);
         if (any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0))) { continue; }
-        let q = vec2u(uv * vec2f(extentSize()));
-        if (all(q / spAoFactor() == pixel / spAoFactor())) { continue; }
+        let q = vec2u(uv * fullExtentF);
+        if (all(q / aoFactor == pixelCell)) { continue; }
         let z = spAoDepth(q);
         if (!validDepth(z)) { continue; }
         let delta = worldPositionAtUv(uv, z) - p;
-        let span = length(delta);
-        if (!(span > 1e-5 && span <= radius * 1.5)) { continue; }
+        let spanSq = dot(delta, delta);
+        if (!(spanSq > 1e-10 && spanSq <= maxSpanSq)) { continue; }
+        let invSpan = inverseSqrt(spanSq);
+        let span = spanSq * invSpan;
         if (dot(n, delta) <= span * normalUncertainty) { continue; }
         let toward = dot(delta, v);
         let reject = saturate(abs(dot(delta, depthAxis)) * invForegroundDistance);
-        // Full weight through the inner radius, smoothly reject beyond it.
-        let fade = max(reject, clamp((span / radius - 0.5) * 1.0, 0.0, 1.0));
-        horizon[side] = max(horizon[side], mix(clamp(toward / span, -1.0, 1.0), low[side], fade));
+        let fade = max(reject, clamp(span * invRadius - 0.5, 0.0, 1.0));
+        horizon[side] = max(horizon[side], mix(clamp(toward * invSpan, -1.0, 1.0), low[side], fade));
       }
     }
     let h = vec2f(-acos(horizon.x), acos(horizon.y));
@@ -2438,7 +2550,7 @@ fn computeScreenProbeShortRangeAo(@builtin(global_invocation_id) gid: vec3u,
   let ao = select(1.0, clamp(visible / max(open, 1e-5), 0.03, 1.0), open > 1e-5);
   let direction = normalize(n * 1e-4 + bent);
   shortRangeAoOut[i] = vec4f(select(n, direction,
-    spAoFactor() == 1u && ao < 0.999 && dot(direction, n) > 0.0), ao);
+    aoFactor == 1u && ao < 0.999 && dot(direction, n) > 0.0), ao);
 }
 
 fn loadScreenProbeShortRangeAo(i: u32, extent: vec2u) -> f32 {
@@ -2649,8 +2761,10 @@ fn integrateScreenProbePixel(i: u32, preintegrated: bool) {
       }
     }
   }
-  if(reconstruct&&footprint>0.0){
-    if(total>1e-3){integratedOut[i]=spReconstructionSignal(sum/total*near.occlusion,clamp(total/footprint,0.0,1.0));}
+  // A visible tap can still carry no measured radiance at a silhouette.
+  // Ask the independently qualified World field when the screen has no estimate.
+  if (reconstruct && footprint > 0.0 && total > 1e-3) {
+    integratedOut[i] = spReconstructionSignal(sum / total * near.occlusion, clamp(total / footprint, 0.0, 1.0));
     return;
   }
   if (incomplete) { return; }
@@ -2683,16 +2797,15 @@ struct ScreenSpaceProbeContribution {
   fallback: vec4f,
 }
 
-fn screenSpaceProbeWeights(probe: ScreenProbe, position: vec3f, normal: vec3f,
-    viewDepth: f32) -> vec2f {
-  if (probe.pixel == SCREEN_PROBE_NONE || !(viewDepth > 0.0)) { return vec2f(0.0); }
-  let plane = dot(probe.position - position, normal) / viewDepth;
+fn screenSpaceProbeWeights(probePixel: u32, probePosition: vec3f, position: vec3f,
+    normal: vec3f, viewDepth: f32) -> vec2f {
+  if (probePixel == SCREEN_PROBE_NONE || !(viewDepth > 0.0)) { return vec2f(0.0); }
+  let plane = dot(probePosition - position, normal) / viewDepth;
   return exp2(vec2f(-10000.0, -1000.0) * (plane * plane));
 }
 
-fn screenSpaceProbeContribution(index: u32, position: vec3f, normal: vec3f,
-    viewDistance: f32, direction: vec3f) -> ScreenSpaceProbeContribution {
-  let weights = screenSpaceProbeWeights(probesIn[index], position, normal, viewDistance);
+fn screenSpaceProbeContributionWithWeights(index: u32, weights: vec2f,
+    direction: vec3f) -> ScreenSpaceProbeContribution {
   if (!(weights.y > 1e-4)) { return ScreenSpaceProbeContribution(); }
   let signal = samplePreintegratedIrradiance(index, direction);
   let coverage = spReconstructionConfidence(signal);
@@ -2701,113 +2814,120 @@ fn screenSpaceProbeContribution(index: u32, position: vec3f, normal: vec3f,
   return ScreenSpaceProbeContribution(value * weights.x, value * weights.y);
 }
 
-// Choose from the receiver's normalized preferred weights before fetching
-// irradiance. An adaptive candidate or uncertain directional coverage requires
-// the ordinary supported blend rather than a single black or partial sample.
-struct ScreenSpaceProbeSample {
-  signal: vec4f,
-  probe: u32,
-}
-
-fn stochasticScreenSpaceProbe(pixel: vec2u, base: vec2u, f: vec2f, position: vec3f,
-    normal: vec3f, distance: f32, direction: vec3f) -> ScreenSpaceProbeSample {
-  let tiles = tileCount();
-  var indices = vec4u(0u);
-  var weights = vec4f(0.0);
-  for (var tap = 0u; tap < 4u; tap++) {
-    let offset = vec2u(tap & 1u, tap >> 1u);
-    let factor = select(vec2f(1.0) - f, f, offset != vec2u(0u));
-    let weight = factor.x * factor.y;
-    if (!(weight > 0.0)) { continue; }
-    let tile = min(base + offset, tiles - vec2u(1u));
-    if (probeFrame.probes.y > 0u &&
-        tileAdaptiveIn[adaptiveSlotForPixel(tile, pixel)] != SCREEN_PROBE_NONE) {
-      return ScreenSpaceProbeSample();
-    }
-    let index = tile.y * tiles.x + tile.x;
-    indices[tap] = index;
-    weights[tap] = weight * screenSpaceProbeWeights(probesIn[index], position, normal, distance).x;
-  }
-  let sum = dot(weights, vec4f(1.0));
-  if (sum < SP_MIN_SCREEN_PROBE_WEIGHT) { return ScreenSpaceProbeSample(); }
-  let phase = spUnit(packPixel(pixel) ^ spHash(probeFrame.probes.w + 0xc4ab1387u));
-  let threshold = phase * sum;
-  let cumulative = vec3f(weights.x, weights.x + weights.y, weights.x + weights.y + weights.z);
-  let tap = u32(threshold >= cumulative.x) + u32(threshold >= cumulative.y) +
-    u32(threshold >= cumulative.z);
-  if (!(weights[tap] > 0.0)) { return ScreenSpaceProbeSample(); }
-  let probe = indices[tap];
-  let signal = samplePreintegratedIrradiance(probe, direction);
-  if (spReconstructionConfidence(signal) < 0.9999) { return ScreenSpaceProbeSample(); }
-  return ScreenSpaceProbeSample(vec4f(signal.xyz, min(sum, 1.0)), probe);
-}
-
-// Screen-space reconstruction uses the existing probe atlas and the receiver
-// plane. World tracing and probe filtering own the shared lighting data.
-@compute @workgroup_size(64)
-fn integrateScreenSpaceScreenProbes(@builtin(global_invocation_id) gid: vec3u,
-    @builtin(num_workgroups) groups: vec3u) {
-  _ = integrateScreenSpaceProbeAt(spLinearId(gid, groups), false, vec3f(0.0), false);
-}
-
-@compute @workgroup_size(64)
-fn integrateScreenSpaceScreenProbesBent(@builtin(global_invocation_id) gid: vec3u,
-    @builtin(num_workgroups) groups: vec3u) {
-  let i = spLinearId(gid, groups);
+// Screen-space reconstruction uses 2D 8x8 threadgroups (UE ScreenProbeIntegrateCS)
+// so all 64 lanes stay within 2x2 uniform probe tiles and share L1 probe/irradiance lines.
+@compute @workgroup_size(8, 8)
+fn integrateScreenSpaceScreenProbes(@builtin(global_invocation_id) gid: vec3u) {
   let extent = extentSize();
-  if (i >= extent.x * extent.y) { return; }
+  if (gid.x >= extent.x || gid.y >= extent.y) { return; }
+  _ = integrateScreenSpaceProbeAt(gid.xy, gid.y * extent.x + gid.x, false, vec3f(0.0), false);
+}
+
+@compute @workgroup_size(8, 8)
+fn integrateScreenSpaceScreenProbesBent(@builtin(global_invocation_id) gid: vec3u) {
+  let extent = extentSize();
+  if (gid.x >= extent.x || gid.y >= extent.y) { return; }
+  let i = gid.y * extent.x + gid.x;
   let aoRecord = shortRangeAoIn[i];
-  _ = integrateScreenSpaceProbeAt(i, false, aoRecord.xyz, aoRecord.w >= 0.0);
+  _ = integrateScreenSpaceProbeAt(gid.xy, i, false, aoRecord.xyz, aoRecord.w >= 0.0);
 }
 
-@compute @workgroup_size(64)
-fn integrateScreenSpaceScreenProbesWithMotion(@builtin(global_invocation_id) gid: vec3u,
-    @builtin(num_workgroups) groups: vec3u) {
-  let i = spLinearId(gid, groups);
+@compute @workgroup_size(8, 8)
+fn integrateScreenSpaceScreenProbesWithMotion(@builtin(global_invocation_id) gid: vec3u) {
   let extent = extentSize();
-  if (i >= extent.x * extent.y) { return; }
-  let inputs = integrateScreenSpaceProbeAt(i, true, vec3f(0.0), false);
-  var moving = 0.0;
-  for (var tap = 0u; tap < 4u; tap++) {
-    let weight = inputs.weights[tap];
-    if (weight > 0.0) { moving += weight * probeMovingIn[inputs.probes[tap]]; }
-  }
-  // Match the precision of UE's LightIsMoving R8 channel. Validity remains in
-  // the independent reconstruction confidence field.
-  pixelMovingOut[i] = u32(round(clamp(moving, 0.0, 1.0) * 255.0));
+  if (gid.x >= extent.x || gid.y >= extent.y) { return; }
+  let i = gid.y * extent.x + gid.x;
+  let inputs = integrateScreenSpaceProbeAt(gid.xy, i, true, vec3f(0.0), false);
+  writePixelMoving(i, inputs);
 }
 
-@compute @workgroup_size(64)
-fn integrateScreenSpaceScreenProbesBentWithMotion(@builtin(global_invocation_id) gid: vec3u,
-    @builtin(num_workgroups) groups: vec3u) {
-  let i = spLinearId(gid, groups);
+@compute @workgroup_size(8, 8)
+fn integrateScreenSpaceScreenProbesBentWithMotion(@builtin(global_invocation_id) gid: vec3u) {
   let extent = extentSize();
-  if (i >= extent.x * extent.y) { return; }
+  if (gid.x >= extent.x || gid.y >= extent.y) { return; }
+  let i = gid.y * extent.x + gid.x;
   let aoRecord = shortRangeAoIn[i];
-  let inputs = integrateScreenSpaceProbeAt(i, true, aoRecord.xyz, aoRecord.w >= 0.0);
-  var moving = 0.0;
-  for (var tap = 0u; tap < 4u; tap++) {
-    let weight = inputs.weights[tap];
-    if (weight > 0.0) { moving += weight * probeMovingIn[inputs.probes[tap]]; }
-  }
-  pixelMovingOut[i] = u32(round(clamp(moving, 0.0, 1.0) * 255.0));
+  let inputs = integrateScreenSpaceProbeAt(gid.xy, i, true, aoRecord.xyz, aoRecord.w >= 0.0);
+  writePixelMoving(i, inputs);
+}
+
+// UE 5.8 ScreenProbeIntegrateCS: fuse rough specular integration into the same
+// 2D 8x8 diffuse integration pass using the already-selected probes/weights and
+// a single hardware bilinear sample from the 10x10-per-probe bordered atlas.
+@compute @workgroup_size(8, 8)
+fn integrateScreenSpaceScreenProbesWithRough(@builtin(global_invocation_id) gid: vec3u) {
+  let extent = extentSize();
+  if (gid.x >= extent.x || gid.y >= extent.y) { return; }
+  let i = gid.y * extent.x + gid.x;
+  let inputs = integrateScreenSpaceProbeAt(gid.xy, i, true, vec3f(0.0), false);
+  writeFusedRoughSpecular(gid.xy, inputs);
+}
+
+@compute @workgroup_size(8, 8)
+fn integrateScreenSpaceScreenProbesBentWithRough(@builtin(global_invocation_id) gid: vec3u) {
+  let extent = extentSize();
+  if (gid.x >= extent.x || gid.y >= extent.y) { return; }
+  let i = gid.y * extent.x + gid.x;
+  let aoRecord = shortRangeAoIn[i];
+  let inputs = integrateScreenSpaceProbeAt(gid.xy, i, true, aoRecord.xyz, aoRecord.w >= 0.0);
+  writeFusedRoughSpecular(gid.xy, inputs);
+}
+
+@compute @workgroup_size(8, 8)
+fn integrateScreenSpaceScreenProbesWithMotionRough(@builtin(global_invocation_id) gid: vec3u) {
+  let extent = extentSize();
+  if (gid.x >= extent.x || gid.y >= extent.y) { return; }
+  let i = gid.y * extent.x + gid.x;
+  let inputs = integrateScreenSpaceProbeAt(gid.xy, i, true, vec3f(0.0), false);
+  writePixelMoving(i, inputs);
+  writeFusedRoughSpecular(gid.xy, inputs);
+}
+
+@compute @workgroup_size(8, 8)
+fn integrateScreenSpaceScreenProbesBentWithMotionRough(@builtin(global_invocation_id) gid: vec3u) {
+  let extent = extentSize();
+  if (gid.x >= extent.x || gid.y >= extent.y) { return; }
+  let i = gid.y * extent.x + gid.x;
+  let aoRecord = shortRangeAoIn[i];
+  let inputs = integrateScreenSpaceProbeAt(gid.xy, i, true, aoRecord.xyz, aoRecord.w >= 0.0);
+  writePixelMoving(i, inputs);
+  writeFusedRoughSpecular(gid.xy, inputs);
 }
 
 struct ScreenSpaceMotionInputs {
   probes: vec4u,
   weights: vec4f,
+  position: vec3f,
+  roughness: f32,
+  normal: vec3f,
+  valid: u32,
 }
 
-fn integrateScreenSpaceProbeAt(i: u32, gatherMoving: bool, bentOverride: vec3f, hasBentOverride: bool) -> ScreenSpaceMotionInputs {
-  let extent = extentSize();
-  if (i >= extent.x * extent.y) { return ScreenSpaceMotionInputs(); }
+fn writePixelMoving(i: u32, inputs: ScreenSpaceMotionInputs) {
+  var moving = 0.0;
+  if (inputs.weights.x > 0.0) { moving += inputs.weights.x * probeMovingIn[inputs.probes.x]; }
+  if (inputs.weights.y > 0.0) { moving += inputs.weights.y * probeMovingIn[inputs.probes.y]; }
+  if (inputs.weights.z > 0.0) { moving += inputs.weights.z * probeMovingIn[inputs.probes.z]; }
+  if (inputs.weights.w > 0.0) { moving += inputs.weights.w * probeMovingIn[inputs.probes.w]; }
+  // Match the precision of UE's LightIsMoving R8 channel. Validity remains in
+  // the independent reconstruction confidence field.
+  pixelMovingOut[i] = u32(round(clamp(moving, 0.0, 1.0) * 255.0));
+}
+
+fn spTemporalIgn(pixel: vec2u, frame: u32) -> f32 {
+  let p = vec2f(pixel) + vec2f(5.588238 * f32(frame & 63u));
+  return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715))));
+}
+
+fn integrateScreenSpaceProbeAt(pixel: vec2u, i: u32, gatherMoving: bool, bentOverride: vec3f, hasBentOverride: bool) -> ScreenSpaceMotionInputs {
   integratedOut[i] = vec4f(0.0);
   if (!gbufferMatches()) { return ScreenSpaceMotionInputs(); }
-  let pixel = vec2u(i % extent.x, i / extent.x);
   let z = textureLoad(gbufferDepth, vec2i(pixel), 0);
   if (!validDepth(z)) { return ScreenSpaceMotionInputs(); }
   let position = worldPosition(pixel, z);
-  let normal = loadStandardGBufferNormalRoughness(gbufferNormal, vec2i(pixel)).xyz;
+  let surface = loadStandardGBufferNormalRoughness(gbufferNormal, vec2i(pixel));
+  let normal = surface.xyz;
+  let roughness = surface.w;
   let distance = traceViewDistance(view.worldViewProj * vec4f(position, 1.0));
   var near = shortRange(pixel, position, normal);
   if (hasBentOverride && spAoFactor() == 1u && dot(bentOverride, normal) > 0.0) {
@@ -2817,11 +2937,59 @@ fn integrateScreenSpaceProbeAt(i: u32, gatherMoving: bool, bentOverride: vec3f, 
   let grid = uniformProbeGrid(vec2f(pixel) + vec2f(0.5), probeFrame.probes.w);
   let base = vec2u(floor(grid));
   let f = fract(grid);
-  if ((probeFrame.query.w & 32u) != 0u && (probeFrame.control.z & 2u) != 0u) {
-    let sample = stochasticScreenSpaceProbe(pixel, base, f, position, normal, distance, near.bent);
-    if (sample.signal.w > 0.0) {
-      integratedOut[i] = spReconstructionSignal(sample.signal.xyz * near.occlusion, sample.signal.w);
-      return ScreenSpaceMotionInputs(vec4u(sample.probe, 0u, 0u, 0u), vec4f(1.0, 0.0, 0.0, 0.0));
+  let liveAdaptive = min(adaptiveCountIn[0], probeFrame.probes.y);
+  let liveLimit = probeFrame.probes.x + liveAdaptive;
+  let hasAdaptive = probeFrame.probes.y > 0u && liveAdaptive > 0u;
+  // Load each of the 4 uniform probe records' (pixel, position) once (16 bytes
+  // instead of a 96-byte struct copy) with fully unrolled taps (zero dynamic vec4 indexing).
+  let om = vec2f(1.0) - f;
+  let uBilinear = vec4f(om.x * om.y, f.x * om.y, om.x * f.y, f.x * f.y);
+  let maxTile = tiles - vec2u(1u);
+  let t0 = min(base, maxTile);
+  let t1 = min(base + vec2u(1u, 0u), maxTile);
+  let t2 = min(base + vec2u(0u, 1u), maxTile);
+  let t3 = min(base + vec2u(1u, 1u), maxTile);
+  let uIndices = vec4u(
+    t0.y * tiles.x + t0.x, t1.y * tiles.x + t1.x,
+    t2.y * tiles.x + t2.x, t3.y * tiles.x + t3.x);
+  var pw0 = vec2f(0.0); var pw1 = vec2f(0.0); var pw2 = vec2f(0.0); var pw3 = vec2f(0.0);
+  var stochasticBlocked = false;
+  if (uBilinear.x > 0.0) {
+    if (hasAdaptive && tileAdaptiveIn[adaptiveSlotForPixel(t0, pixel)] != SCREEN_PROBE_NONE) { stochasticBlocked = true; }
+    pw0 = screenSpaceProbeWeights(probesIn[uIndices.x].pixel, probesIn[uIndices.x].position, position, normal, distance);
+  }
+  if (uBilinear.y > 0.0) {
+    if (hasAdaptive && tileAdaptiveIn[adaptiveSlotForPixel(t1, pixel)] != SCREEN_PROBE_NONE) { stochasticBlocked = true; }
+    pw1 = screenSpaceProbeWeights(probesIn[uIndices.y].pixel, probesIn[uIndices.y].position, position, normal, distance);
+  }
+  if (uBilinear.z > 0.0) {
+    if (hasAdaptive && tileAdaptiveIn[adaptiveSlotForPixel(t2, pixel)] != SCREEN_PROBE_NONE) { stochasticBlocked = true; }
+    pw2 = screenSpaceProbeWeights(probesIn[uIndices.z].pixel, probesIn[uIndices.z].position, position, normal, distance);
+  }
+  if (uBilinear.w > 0.0) {
+    if (hasAdaptive && tileAdaptiveIn[adaptiveSlotForPixel(t3, pixel)] != SCREEN_PROBE_NONE) { stochasticBlocked = true; }
+    pw3 = screenSpaceProbeWeights(probesIn[uIndices.w].pixel, probesIn[uIndices.w].position, position, normal, distance);
+  }
+  let uPreferred = vec4f(pw0.x, pw1.x, pw2.x, pw3.x);
+  let uFallback = vec4f(pw0.y, pw1.y, pw2.y, pw3.y);
+  if ((probeFrame.query.w & 32u) != 0u && (probeFrame.control.z & 2u) != 0u && !stochasticBlocked) {
+    let sWeights = uBilinear * uPreferred;
+    let sum = dot(sWeights, vec4f(1.0));
+    if (sum >= SP_MIN_SCREEN_PROBE_WEIGHT) {
+      let phase = spTemporalIgn(pixel, probeFrame.probes.w);
+      let threshold = phase * sum;
+      let cumulative = vec3f(sWeights.x, sWeights.x + sWeights.y, sWeights.x + sWeights.y + sWeights.z);
+      let tap = u32(threshold >= cumulative.x) + u32(threshold >= cumulative.y) +
+        u32(threshold >= cumulative.z);
+      if (sWeights[tap] > 0.0) {
+        let probe = uIndices[tap];
+        let signal = samplePreintegratedIrradiance(probe, near.bent);
+        let confidence = spReconstructionConfidence(signal);
+        if (confidence >= 0.5) {
+          integratedOut[i] = spReconstructionSignal(signal.xyz * near.occlusion, min(sum * confidence, 1.0));
+          return ScreenSpaceMotionInputs(vec4u(probe, 0u, 0u, 0u), vec4f(1.0, 0.0, 0.0, 0.0), position, roughness, normal, 1u);
+        }
+      }
     }
   }
   var lighting = vec4f(0.0);
@@ -2829,59 +2997,138 @@ fn integrateScreenSpaceProbeAt(i: u32, gatherMoving: bool, bentOverride: vec3f, 
   var usedProbes = vec4u(0u);
   var preferredWeights = vec4f(0.0);
   var fallbackWeights = vec4f(0.0);
+  let slots = adaptiveSlots();
+  let invDownsample = 1.0 / f32(probeFrame.probes.z);
   for (var tap = 0u; tap < 4u; tap++) {
-    let offset = vec2u(tap & 1u, tap >> 1u);
-    let factor = select(vec2f(1.0) - f, f, offset != vec2u(0u));
-    let weight = factor.x * factor.y;
+    let weight = uBilinear[tap];
     if (!(weight > 0.0)) { continue; }
-    let tile = min(base + offset, tiles - vec2u(1u));
-    let index = tile.y * tiles.x + tile.x;
+    let index = uIndices[tap];
     var selected = index;
-    var influence = vec2f(weight);
-    if (probeFrame.probes.y > 0u) {
-      let strength = screenSpaceProbeWeights(probesIn[index], position, normal, distance) * weight;
-      var best = strength.x;
-      if (best < SP_MIN_SCREEN_PROBE_WEIGHT) {
-        let slots = adaptiveSlots();
-        let base = (tile.y * tiles.x + tile.x) * slots;
-        for (var candidate = 0u; candidate < slots; candidate++) {
-          let adaptive = tileAdaptiveIn[base + candidate];
-          if (adaptive == SCREEN_PROBE_NONE || !probeLive(adaptive)) { continue; }
-          let probe = probesIn[adaptive];
-          let d = abs(vec2f(unpackPixel(probe.pixel)) - vec2f(pixel));
-          let proximity = 1.0 - saturate(min(d.x, d.y) / f32(probeFrame.probes.z));
-          let score = screenSpaceProbeWeights(probe, position, normal, distance).x * proximity;
-          if (score > best) {
-            selected = adaptive;
-            best = score;
-            influence = vec2f(proximity);
-          }
+    var selectedPw = vec2f(uPreferred[tap], uFallback[tap]);
+    var influence = weight;
+    if (hasAdaptive && selectedPw.x * weight < SP_MIN_SCREEN_PROBE_WEIGHT) {
+      var best = selectedPw.x * weight;
+      let slotBase = index * slots;
+      for (var candidate = 0u; candidate < slots; candidate++) {
+        let adaptive = tileAdaptiveIn[slotBase + candidate];
+        if (adaptive == SCREEN_PROBE_NONE || adaptive >= liveLimit) { continue; }
+        let aPixel = probesIn[adaptive].pixel;
+        if (aPixel == SCREEN_PROBE_NONE) { continue; }
+        let aPos = probesIn[adaptive].position;
+        let pw = screenSpaceProbeWeights(aPixel, aPos, position, normal, distance);
+        let d = abs(vec2f(unpackPixel(aPixel)) - vec2f(pixel));
+        let proximity = 1.0 - saturate(min(d.x, d.y) * invDownsample);
+        let score = pw.x * proximity;
+        if (score > best) {
+          selected = adaptive;
+          selectedPw = pw;
+          best = score;
+          influence = proximity;
         }
       }
     }
-    var contribution = screenSpaceProbeContribution(selected, position, normal, distance, near.bent);
+    var contribution = screenSpaceProbeContributionWithWeights(selected, selectedPw, near.bent);
     if (selected != index && contribution.preferred.w == 0.0 && contribution.fallback.w == 0.0) {
       selected = index;
-      contribution = screenSpaceProbeContribution(selected, position, normal, distance, near.bent);
-      influence = vec2f(weight);
+      contribution = screenSpaceProbeContributionWithWeights(index, vec2f(uPreferred[tap], uFallback[tap]), near.bent);
+      influence = weight;
     }
-    lighting += contribution.preferred * influence.x;
-    fallback += contribution.fallback * influence.y;
+    lighting += contribution.preferred * influence;
+    fallback += contribution.fallback * influence;
     if (gatherMoving) {
       usedProbes[tap] = selected;
-      preferredWeights[tap] = contribution.preferred.w * influence.x;
-      fallbackWeights[tap] = contribution.fallback.w * influence.y;
+      preferredWeights[tap] = contribution.preferred.w * influence;
+      fallbackWeights[tap] = contribution.fallback.w * influence;
     }
   }
   if (lighting.w >= SP_MIN_SCREEN_PROBE_WEIGHT) {
     integratedOut[i] = spReconstructionSignal(lighting.xyz / lighting.w * near.occlusion, min(lighting.w, 1.0));
-    return ScreenSpaceMotionInputs(usedProbes, preferredWeights / lighting.w);
+    return ScreenSpaceMotionInputs(usedProbes, preferredWeights / lighting.w, position, roughness, normal, 1u);
   }
   if (fallback.w >= SP_MIN_SCREEN_PROBE_WEIGHT) {
     integratedOut[i] = spReconstructionSignal(fallback.xyz / fallback.w * near.occlusion, 0.5 * min(fallback.w, 1.0));
-    return ScreenSpaceMotionInputs(usedProbes, fallbackWeights / fallback.w);
+    return ScreenSpaceMotionInputs(usedProbes, fallbackWeights / fallback.w, position, roughness, normal, 1u);
   }
   return ScreenSpaceMotionInputs();
+}
+
+// UE LumenScreenProbeGather.usf:1505-1562 + LumenReflectionsCombine.ush:39-41:
+// evaluate directional rough specular along the GGX dominant reflection vector
+// directly from the filtered 8x8 Screen Probe radiance octahedron, blending to
+// isotropic D(n) as roughness approaches MaxRoughnessToEvaluateRoughSpecular (0.8),
+// and pack Lagarde/UE Short-Range AO specular occlusion in alpha (2.0 + specAo).
+fn spSpecularOcclusion(nDotV: f32, ao: f32, roughness: f32) -> f32 {
+  if (ao >= 0.999) { return 1.0; }
+  return clamp(pow(max(nDotV + ao, 1e-4), exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
+}
+
+// UE 5.8 ScreenProbeRadianceWithBorder (10x10 texels per probe = 8x8 interior +
+// 1-texel octahedral border gutter, 128 probes per row) so directional rough
+// specular uses 1 hardware bilinear textureSampleLevel instead of 4 manual loads.
+@compute @workgroup_size(10, 10)
+fn packProbeDirectionalRadiance(
+  @builtin(workgroup_id) wid: vec3u,
+  @builtin(local_invocation_id) lid: vec3u,
+  @builtin(num_workgroups) groups: vec3u,
+) {
+  let probe = spGroupId(wid, groups);
+  if (probe >= probeFrame.probes.x + probeFrame.probes.y) { return; }
+  let origin = vec2u((probe & 127u) * 10u, (probe >> 7u) * 10u);
+  let coord = vec2i(origin + lid.xy);
+  if (!probeLive(probe)) {
+    textureStore(roughRadianceAtlasOut, coord, vec4f(0.0));
+    return;
+  }
+  let wrapped = irradianceFieldOctWrap(vec2i(lid.xy) - vec2i(1), 8);
+  let texel = wrapped.y * 8u + wrapped.x;
+  let packet = filteredProbeRadiance[probe * 64u + texel];
+  var rgb = vec3f(0.0);
+  var valid = 0.0;
+  if (packet.support > 0.0 && !distributionUnsupported(packet)) {
+    let q = distributionQuery(packet, texelDirection(texel));
+    if (q.support == 1.0 && q.weighted.w > 1e-12 &&
+        all(q.weighted.xyz >= vec3f(0.0)) && all(q.weighted.xyz < vec3f(1e30))) {
+      rgb = min(q.weighted.xyz / q.weighted.w, vec3f(65504.0));
+      valid = 1.0;
+    }
+  }
+  textureStore(roughRadianceAtlasOut, coord, vec4f(rgb * valid, valid));
+}
+
+fn sampleProbeDirectionalAtlas(probe: u32, octPx: vec2f, invAtlasSize: vec2f) -> vec4f {
+  let origin = vec2f(f32((probe & 127u) * 10u), f32((probe >> 7u) * 10u));
+  let uv = (origin + octPx) * invAtlasSize;
+  let s = textureSampleLevel(roughRadianceAtlasIn, probeLinearSampler, uv, 0.0);
+  if (!(s.w > 1e-4)) { return vec4f(0.0); }
+  return vec4f(s.xyz / s.w, 1.0);
+}
+
+fn writeFusedRoughSpecular(pixel: vec2u, inputs: ScreenSpaceMotionInputs) {
+  if (inputs.valid == 0u || inputs.roughness >= 0.8) {
+    textureStore(roughIntegratedOut, vec2i(pixel), vec4f(0.0));
+    return;
+  }
+  let toCam = view.cameraPos - inputs.position;
+  let viewDir = toCam * inverseSqrt(max(dot(toCam, toCam), 1e-16));
+  let reflected = reflect(-viewDir, inputs.normal);
+  let dominant = normalize(mix(reflected, inputs.normal, inputs.roughness * inputs.roughness * 0.5));
+  let octPx = vec2f(1.0) + clamp(spOctEncode(dominant) * 0.5 + vec2f(0.5), vec2f(0.0), vec2f(1.0)) * 8.0;
+  let invAtlasSize = vec2f(1.0) / vec2f(textureDimensions(roughRadianceAtlasIn));
+  // Fast path: >85% stochastic single-probe pixels need only 1 hardware bilinear sample.
+  if (inputs.weights.x >= 0.999) {
+    let rad = sampleProbeDirectionalAtlas(inputs.probes.x, octPx, invAtlasSize);
+    textureStore(roughIntegratedOut, vec2i(pixel),
+      select(vec4f(0.0), vec4f(min(rad.xyz, vec3f(65504.0)), 1.0), rad.w > 0.0));
+    return;
+  }
+  var sum = vec3f(0.0);
+  var wSum = 0.0;
+  if (inputs.weights.x > 0.0) { let r = sampleProbeDirectionalAtlas(inputs.probes.x, octPx, invAtlasSize); if (r.w > 0.0) { sum += r.xyz * inputs.weights.x; wSum += inputs.weights.x; } }
+  if (inputs.weights.y > 0.0) { let r = sampleProbeDirectionalAtlas(inputs.probes.y, octPx, invAtlasSize); if (r.w > 0.0) { sum += r.xyz * inputs.weights.y; wSum += inputs.weights.y; } }
+  if (inputs.weights.z > 0.0) { let r = sampleProbeDirectionalAtlas(inputs.probes.z, octPx, invAtlasSize); if (r.w > 0.0) { sum += r.xyz * inputs.weights.z; wSum += inputs.weights.z; } }
+  if (inputs.weights.w > 0.0) { let r = sampleProbeDirectionalAtlas(inputs.probes.w, octPx, invAtlasSize); if (r.w > 0.0) { sum += r.xyz * inputs.weights.w; wSum += inputs.weights.w; } }
+  textureStore(roughIntegratedOut, vec2i(pixel),
+    select(vec4f(0.0), vec4f(min(sum / max(wSum, 1e-6), vec3f(65504.0)), 1.0), wSum > 1e-4));
 }
 #endif
 
@@ -2914,13 +3161,397 @@ fn unpackNormal(p: u32) -> vec3f { return spOctDecode(unpack2x16snorm(p)); }
   temporalScreenProbeAt(i, vec3f(-1.0), velocity, 0u, false);
 }
 
-@compute @workgroup_size(64) fn temporalScreenProbesWithAoAndVelocity(@builtin(global_invocation_id) gid: vec3u,
-    @builtin(num_workgroups) groups: vec3u) {
-  let i = spLinearId(gid, groups);
+// 10x10 workgroup shared tile cache for 2D 8x8 temporal reprojection (UE
+// LumenScreenProbeGatherTemporal.usf): amortizes 3x3 short-range AO bounds
+// loads (576 -> 100 global reads/group, only 400 B LDS/workgroup for max occupancy).
+var<workgroup> wgTemporalAo: array<f32, 100>;
+
+fn loadTemporalAoTile(wid: vec3u, lane: u32, extent: vec2u) {
+  let origin = vec2i(wid.xy * 8u) - vec2i(1);
+  let maxCoord = max(vec2i(extent) - vec2i(1), vec2i(0));
+  for (var k = lane; k < 100u; k += 64u) {
+    let p = vec2u(clamp(origin + vec2i(i32(k % 10u), i32(k / 10u)), vec2i(0), maxCoord));
+    wgTemporalAo[k] = loadScreenProbeShortRangeAo(p.y * extent.x + p.x, extent);
+  }
+  workgroupBarrier();
+}
+
+fn screenAoBoundsFromLds(lid: vec2u, ao: f32) -> vec3f {
+  var lo = ao;
+  var hi = ao;
+  if ((probeFrame.control.z & 2u) != 0u) {
+    let cx = lid.x + 1u;
+    let r0 = lid.y * 10u + cx;
+    let r1 = r0 + 10u;
+    let r2 = r1 + 10u;
+    let a0 = wgTemporalAo[r0 - 1u]; let a1 = wgTemporalAo[r0]; let a2 = wgTemporalAo[r0 + 1u];
+    let a3 = wgTemporalAo[r1 - 1u]; let a5 = wgTemporalAo[r1 + 1u];
+    let a6 = wgTemporalAo[r2 - 1u]; let a7 = wgTemporalAo[r2]; let a8 = wgTemporalAo[r2 + 1u];
+    lo = min(min(min(lo, a0), min(a1, a2)), min(min(a3, a5), min(min(a6, a7), a8)));
+    hi = max(max(max(hi, a0), max(a1, a2)), max(max(a3, a5), max(max(a6, a7), a8)));
+  }
+  return vec3f(ao, lo, hi);
+}
+
+fn clearTemporalPixel(i: u32) {
+  historyOut[i] = vec4f(0.0);
+  metaOut[i] = vec4u(0u);
+}
+
+fn clearTemporalRoughPixel(pixel: vec2u, i: u32) {
+  historyOut[i] = vec4f(0.0);
+  metaOut[i] = vec4u(0u);
+  textureStore(roughHistoryTexOut, vec2i(pixel), vec4f(0.0));
+  roughBufferOut[i] = vec4f(0.0);
+}
+
+struct TemporalReproject { uv: vec2f, expected: f32, clipW: f32 }
+
+fn screenProbeTemporalReproject(position: vec3f, velocity: vec2u, pixelOwnedHistory: bool) -> TemporalReproject {
+  let clip = probeFrame.previousViewProj * vec4f(position, 1.0);
+  var uv = clip.xy / max(clip.w, 1e-8) * vec2f(0.5, -0.5) + vec2f(0.5);
+  var expected = length(probeFrame.previousCameraPos.xyz - position);
+  if (pixelOwnedHistory) {
+    expected = screenProbeLinearViewDepth(clip, probeFrame.previousViewProj, probeFrame.previousCameraPos.xyz, position);
+    if (velocity.y == SCENE_VELOCITY_INVALID_DEPTH) { expected = -1.0; }
+    else if (velocity.y != 0u && velocity.x != 0u) {
+      let point = vec4f(position, 1.0);
+      let currentUnjittered = sceneTemporalUv(view.temporalCurrentViewProj * point);
+      let previousUnjittered = sceneTemporalUv(view.temporalPreviousViewProj * point);
+      uv += currentUnjittered - previousUnjittered - decodeSceneVelocity(velocity.x);
+      expected = screenProbeDepthFromPreviousDeviceZ(sceneVelocityPreviousDepth(velocity.y));
+    }
+  }
+  uv += probeFrame.previousJitter.xy;
+  return TemporalReproject(uv, expected, clip.w);
+}
+
+struct SpTempAcc {
+  history: vec3f, supported: f32, retainedCoverage: f32,
+  aoHistory: vec2f, youngest: u32, weightedAge: f32, weightedFastUpdate: f32,
+  roughHist: vec3f, roughWeight: f32,
+};
+struct SpTempResolved {
+  value: vec3f, ao: f32, count: u32, estimateConfidence: f32, alpha: f32,
+};
+
+fn spTempTapBase(
+  previous: vec2i, weight: f32, extent: vec2u,
+  materialFlags: u32, kind: u32,
+  expected: f32, depthTol: f32, normal: vec3f, reconstruct: bool,
+  pixelOwned: bool, useFast: bool, cap: u32, ao: f32,
+  acc: ptr<function, SpTempAcc>,
+) -> f32 {
+  if (any(previous < vec2i(0)) || any(previous >= vec2i(extent))) { return 0.0; }
+  let index = u32(previous.y) * extent.x + u32(previous.x);
+  let state = metaIn[index];
+  let stored = bitcast<f32>(state.x);
+  let incompat = (state.w & materialFlags & SP_META_MATERIAL_CLASSIFIED) != 0u &&
+    ((state.w ^ materialFlags) & SP_META_MATERIAL_BACKFACE_DIFFUSE) != 0u;
+  if (incompat || (state.w & SP_META_KIND_MASK) != kind || state.z == 0u ||
+      abs(stored - expected) > depthTol || dot(unpackNormal(state.y), normal) <= 0.7071) { return 0.0; }
+  if (reconstruct && !(stored > 0.0 && stored < 1e30)) { return 0.0; }
+  let retained = historyIn[index];
+  let retConf = select(1.0, spReconstructionConfidence(retained), reconstruct);
+  if (!(retConf > 0.0)) { return 0.0; }
+  let covW = weight * retConf;
+  let contrib = select(covW, weight, pixelOwned);
+  (*acc).retainedCoverage += covW;
+  (*acc).history += retained.xyz * contrib;
+  (*acc).supported += contrib;
+  if (ao >= 0.0 && (state.w & SP_META_AO_VALID) != 0u) {
+    (*acc).aoHistory += vec2f(unpack2x16float(state.w).y * contrib, contrib);
+  }
+  if (pixelOwned) {
+    (*acc).weightedAge += (1.0 + decodeScreenProbeHistoryAge(state.z, cap - 1u)) * contrib;
+    if (useFast) { (*acc).weightedFastUpdate += f32((state.w >> SP_META_FAST_UPDATE_SHIFT) & 15u) * contrib; }
+  } else { (*acc).youngest = min((*acc).youngest, state.z); }
+  return contrib;
+}
+
+fn spTempTapRough(
+  previous: vec2i, weight: f32, extent: vec2u,
+  materialFlags: u32, kind: u32,
+  expected: f32, depthTol: f32, normal: vec3f, reconstruct: bool,
+  pixelOwned: bool, useFast: bool, cap: u32, ao: f32, needsRough: bool,
+  acc: ptr<function, SpTempAcc>,
+) {
+  let contrib = spTempTapBase(previous, weight, extent, materialFlags, kind,
+    expected, depthTol, normal, reconstruct, pixelOwned, useFast, cap, ao, acc);
+  if (contrib > 0.0 && needsRough) {
+    let rr = textureLoad(roughHistoryTexIn, previous, 0);
+    if (rr.w >= 2.0 && all(rr.xyz >= vec3f(0.0)) && all(rr.xyz < vec3f(1e30))) {
+      (*acc).roughHist += rr.xyz * contrib;
+      (*acc).roughWeight += contrib;
+    }
+  }
+}
+
+fn spTempResolve(
+  pixel: vec2u, extent: vec2u, position: vec3f, normal: vec3f,
+  current: vec4f, currentAo: vec3f, currentConf: f32, missingCurrent: bool,
+  reconstruct: bool, pixelOwned: bool, useFast: bool, currentFast: f32, cap: u32,
+  acc: SpTempAcc,
+) -> SpTempResolved {
+  if (!(acc.supported > 0.0)) {
+    return SpTempResolved(current.xyz, currentAo.x, 1u, currentConf, 1.0);
+  }
+  let retainedAge = select(f32(acc.youngest), acc.weightedAge / acc.supported, pixelOwned);
+  var sampleCount = min(retainedAge + 1.0, f32(cap));
+  var effFast = 0.0;
+  if (pixelOwned && useFast) {
+    effFast = max(currentFast, min(acc.weightedFastUpdate / (15.0 * acc.supported), SP_FAST_UPDATE_LIMIT));
+    sampleCount = min(sampleCount, 1.0 + (1.0 - effFast) * f32(cap - 1u));
+  }
+  if (pixelOwned && acc.supported < 0.75) {
+    sampleCount = min(sampleCount, 1.0 + acc.supported * f32(cap - 1u));
+  }
+  let count = select(u32(round(sampleCount)),
+    encodeScreenProbeHistoryAge(sampleCount - 1.0, cap - 1u), pixelOwned);
+  var alpha = 1.0 / sampleCount;
+  var estConf = currentConf;
+  if (reconstruct) {
+    if (missingCurrent) {
+      let retainedFrames = sampleCount - 1.0;
+      let downweight = !pixelOwned || retainedFrames >= 1.0;
+      alpha = select(alpha, 1.0 / (1.0 + 4.0 * max(retainedFrames, 1.0)), downweight);
+      estConf = min(acc.retainedCoverage, 1.0);
+    } else if (!pixelOwned) {
+      alpha = spReconstructionTemporalAlpha(currentConf, acc.supported, count);
+    }
+  }
+  var reprojHist = acc.history / acc.supported;
+  if (pixelOwned && !missingCurrent && (effFast > 0.0 || acc.supported < 0.75)) {
+    reprojHist = clampDiffuseHistory(pixel, extent, current.xyz, reprojHist);
+  }
+  let val = mix(reprojHist, current.xyz, alpha);
+  var ao = currentAo.x;
+  if (acc.aoHistory.y > 0.0) {
+    ao = mix(clamp(acc.aoHistory.x / acc.aoHistory.y, currentAo.y, currentAo.z), ao, 0.5 * alpha);
+  }
+  return SpTempResolved(val, ao, count, estConf, alpha);
+}
+
+fn temporalScreenProbeTiled(
+  pixel: vec2u, extent: vec2u,
+  currentAo: vec3f, velocity: vec2u, pixelMoving: u32, useFastUpdate: bool,
+) {
+  let i = pixel.y * extent.x + pixel.x;
+  let current = integrated[i];
+  let reconstruct = spCurrentSupport(probeFrame.control.z);
+  let currentConfidence = spReconstructionConfidence(current);
+  let missingCurrent = all(current == vec4f(0.0));
+  if (!gbufferMatches()) { clearTemporalPixel(i); return; }
+  if (reconstruct) {
+    if (!(currentConfidence > 0.0) && !missingCurrent) { clearTemporalPixel(i); return; }
+  } else if (current.w != 1.0) { clearTemporalPixel(i); return; }
+  let kind = select(1u, 2u, reconstruct);
+  let z = textureLoad(gbufferDepth, vec2i(pixel), 0);
+  if (reconstruct && !validDepth(z)) { clearTemporalPixel(i); return; }
+  let position = worldPosition(pixel, z);
+  let packedReceiver = textureLoad(gbufferNormal, vec2i(pixel), 0).rg;
+  if (!standardGBufferValid(packedReceiver)) { clearTemporalPixel(i); return; }
+  let normal = decodeStandardGBufferNormal(packedReceiver).xyz;
+  if (reconstruct && (!all(abs(position) < vec3f(1e30)) ||
+      !all(abs(normal) < vec3f(1e30)) || !(dot(normal, normal) > 0.0))) { clearTemporalPixel(i); return; }
+  if (reconstruct && (probeFrame.control.z & 2u) == 0u) {
+    historyOut[i] = current;
+    metaOut[i] = vec4u(0u, 0u, 0u, screenProbeMetaAo(0u, currentAo.x));
+    return;
+  }
+  let pixelOwnedHistory = (probeFrame.query.w & 512u) != 0u;
+  let materialFlags = select(0u,
+    (packedReceiver.y & STANDARD_GBUFFER_SCREEN_TRACE_MASK) >> SP_META_MATERIAL_SHIFT, pixelOwnedHistory);
+  var currentFastUpdate = 0.0;
+  let cap = pixelHistoryCap();
+  var res = SpTempResolved(current.xyz, currentAo.x, 1u, currentConfidence, 1.0);
+  if ((probeFrame.control.z & 2u) != 0u) {
+    if (pixelOwnedHistory && useFastUpdate && currentConfidence > 0.0) {
+      currentFastUpdate = screenProbeFastUpdate(f32(pixelMoving) / 255.0);
+    }
+    let reproj = screenProbeTemporalReproject(position, velocity, pixelOwnedHistory);
+    if (reproj.clipW > 0.0 && reproj.expected > 0.0 && reproj.expected < 1e30 &&
+        all(reproj.uv >= vec2f(0.0)) && all(reproj.uv < vec2f(1.0))) {
+      let uv = reproj.uv;
+      let texel = uv * vec2f(extent) - vec2f(0.5);
+      let base = vec2i(floor(texel));
+      let f = fract(texel);
+      let om = vec2f(1.0) - f;
+      let minW = select(0.0, 0.01, pixelOwnedHistory);
+      let depthTol = select(0.02 * reproj.expected, screenProbeDepthTolerance(position, normal, reproj.expected), pixelOwnedHistory);
+      var acc = SpTempAcc(vec3f(0.0), 0.0, 0.0, vec2f(0.0), cap, 0.0, 0.0, vec3f(0.0), 0.0);
+      let w00 = om.x * om.y; let w10 = f.x * om.y; let w01 = om.x * f.y; let w11 = f.x * f.y;
+      if (w00 > minW) { _ = spTempTapBase(base, w00, extent, materialFlags, kind, reproj.expected, depthTol, normal, reconstruct, pixelOwnedHistory, useFastUpdate, cap, currentAo.x, &acc); }
+      if (w10 > minW) { _ = spTempTapBase(base + vec2i(1, 0), w10, extent, materialFlags, kind, reproj.expected, depthTol, normal, reconstruct, pixelOwnedHistory, useFastUpdate, cap, currentAo.x, &acc); }
+      if (w01 > minW) { _ = spTempTapBase(base + vec2i(0, 1), w01, extent, materialFlags, kind, reproj.expected, depthTol, normal, reconstruct, pixelOwnedHistory, useFastUpdate, cap, currentAo.x, &acc); }
+      if (w11 > minW) { _ = spTempTapBase(base + vec2i(1, 1), w11, extent, materialFlags, kind, reproj.expected, depthTol, normal, reconstruct, pixelOwnedHistory, useFastUpdate, cap, currentAo.x, &acc); }
+      res = spTempResolve(pixel, extent, position, normal, current, currentAo, currentConfidence,
+        missingCurrent, reconstruct, pixelOwnedHistory, useFastUpdate, currentFastUpdate, cap, acc);
+    }
+  }
+  if (reconstruct && !(res.estimateConfidence > 0.0)) { clearTemporalPixel(i); return; }
+  historyOut[i] = select(vec4f(res.value, 1.0), spReconstructionSignal(res.value, res.estimateConfidence), reconstruct);
+  let historyDepth = select(length(view.cameraPos - position),
+    screenProbeLinearViewDepth(view.worldViewProj * vec4f(position, 1.0), view.worldViewProj, view.cameraPos, position),
+    pixelOwnedHistory);
+  let storedFastUpdate = u32(ceil(currentFastUpdate * 15.0)) << SP_META_FAST_UPDATE_SHIFT;
+  metaOut[i] = vec4u(bitcast<u32>(historyDepth), packNormal(normal), res.count, screenProbeMetaAo(kind | materialFlags | storedFastUpdate, res.ao));
+}
+
+fn temporalScreenProbeTiledRough(
+  pixel: vec2u, extent: vec2u,
+  currentAo: vec3f, velocity: vec2u, pixelMoving: u32, useFastUpdate: bool,
+) {
+  let i = pixel.y * extent.x + pixel.x;
+  let current = integrated[i];
+  let reconstruct = spCurrentSupport(probeFrame.control.z);
+  let currentConfidence = spReconstructionConfidence(current);
+  let missingCurrent = all(current == vec4f(0.0));
+  if (!gbufferMatches()) { clearTemporalRoughPixel(pixel, i); return; }
+  if (reconstruct) {
+    if (!(currentConfidence > 0.0) && !missingCurrent) { clearTemporalRoughPixel(pixel, i); return; }
+  } else if (current.w != 1.0) { clearTemporalRoughPixel(pixel, i); return; }
+  let kind = select(1u, 2u, reconstruct);
+  let z = textureLoad(gbufferDepth, vec2i(pixel), 0);
+  if (reconstruct && !validDepth(z)) { clearTemporalRoughPixel(pixel, i); return; }
+  let position = worldPosition(pixel, z);
+  let packedReceiver = textureLoad(gbufferNormal, vec2i(pixel), 0).rg;
+  if (!standardGBufferValid(packedReceiver)) { clearTemporalRoughPixel(pixel, i); return; }
+  let surface = decodeStandardGBufferNormal(packedReceiver);
+  let normal = surface.xyz;
+  let roughness = surface.w;
+  if (reconstruct && (!all(abs(position) < vec3f(1e30)) ||
+      !all(abs(normal) < vec3f(1e30)) || !(dot(normal, normal) > 0.0))) { clearTemporalRoughPixel(pixel, i); return; }
+  let diffuseLerp = clamp((roughness - 0.7) / 0.1, 0.0, 1.0);
+  let needsRough = diffuseLerp < 1.0;
+  if (reconstruct && (probeFrame.control.z & 2u) == 0u) {
+    historyOut[i] = current;
+    metaOut[i] = vec4u(0u, 0u, 0u, screenProbeMetaAo(0u, currentAo.x));
+    let toCam = view.cameraPos - position;
+    let nDotV = max(dot(normal, toCam * inverseSqrt(max(dot(toCam, toCam), 1e-16))), 0.0);
+    let aoVal = select(1.0, clamp(currentAo.x, 0.0, 1.0), currentAo.x >= 0.0);
+    let encodedAlpha = 2.0 + clamp(spSpecularOcclusion(nDotV, aoVal, roughness), 1e-3, 1.0);
+    var roughVal = current.xyz;
+    if (needsRough) {
+      let rs = textureLoad(roughIntegratedIn, vec2i(pixel), 0);
+      roughVal = mix(select(current.xyz, rs.xyz, rs.w > 0.5), current.xyz, diffuseLerp);
+    }
+    let outVal = vec4f(min(roughVal, vec3f(65504.0)), encodedAlpha);
+    textureStore(roughHistoryTexOut, vec2i(pixel), outVal);
+    roughBufferOut[i] = outVal;
+    return;
+  }
+  let pixelOwnedHistory = (probeFrame.query.w & 512u) != 0u;
+  let materialFlags = select(0u,
+    (packedReceiver.y & STANDARD_GBUFFER_SCREEN_TRACE_MASK) >> SP_META_MATERIAL_SHIFT, pixelOwnedHistory);
+  var currentFastUpdate = 0.0;
+  let cap = pixelHistoryCap();
+  var acc = SpTempAcc(vec3f(0.0), 0.0, 0.0, vec2f(0.0), cap, 0.0, 0.0, vec3f(0.0), 0.0);
+  var res = SpTempResolved(current.xyz, currentAo.x, 1u, currentConfidence, 1.0);
+  if ((probeFrame.control.z & 2u) != 0u) {
+    if (pixelOwnedHistory && useFastUpdate && currentConfidence > 0.0) {
+      currentFastUpdate = screenProbeFastUpdate(f32(pixelMoving) / 255.0);
+    }
+    let reproj = screenProbeTemporalReproject(position, velocity, pixelOwnedHistory);
+    if (reproj.clipW > 0.0 && reproj.expected > 0.0 && reproj.expected < 1e30 &&
+        all(reproj.uv >= vec2f(0.0)) && all(reproj.uv < vec2f(1.0))) {
+      let texel = vec2f(extent) * reproj.uv - vec2f(0.5);
+      let base = vec2i(floor(texel));
+      let f = fract(texel);
+      let om = vec2f(1.0) - f;
+      let minW = select(0.0, 0.01, pixelOwnedHistory);
+      let depthTol = select(0.02 * reproj.expected, screenProbeDepthTolerance(position, normal, reproj.expected), pixelOwnedHistory);
+      let w00 = om.x * om.y; let w10 = f.x * om.y; let w01 = om.x * f.y; let w11 = f.x * f.y;
+      if (w00 > minW) { spTempTapRough(base, w00, extent, materialFlags, kind, reproj.expected, depthTol, normal, reconstruct, pixelOwnedHistory, useFastUpdate, cap, currentAo.x, needsRough, &acc); }
+      if (w10 > minW) { spTempTapRough(base + vec2i(1, 0), w10, extent, materialFlags, kind, reproj.expected, depthTol, normal, reconstruct, pixelOwnedHistory, useFastUpdate, cap, currentAo.x, needsRough, &acc); }
+      if (w01 > minW) { spTempTapRough(base + vec2i(0, 1), w01, extent, materialFlags, kind, reproj.expected, depthTol, normal, reconstruct, pixelOwnedHistory, useFastUpdate, cap, currentAo.x, needsRough, &acc); }
+      if (w11 > minW) { spTempTapRough(base + vec2i(1, 1), w11, extent, materialFlags, kind, reproj.expected, depthTol, normal, reconstruct, pixelOwnedHistory, useFastUpdate, cap, currentAo.x, needsRough, &acc); }
+      res = spTempResolve(pixel, extent, position, normal, current, currentAo, currentConfidence,
+        missingCurrent, reconstruct, pixelOwnedHistory, useFastUpdate, currentFastUpdate, cap, acc);
+    }
+  }
+  if (reconstruct && !(res.estimateConfidence > 0.0)) { clearTemporalRoughPixel(pixel, i); return; }
+  historyOut[i] = select(vec4f(res.value, 1.0), spReconstructionSignal(res.value, res.estimateConfidence), reconstruct);
+  let historyDepth = select(length(view.cameraPos - position),
+    screenProbeLinearViewDepth(view.worldViewProj * vec4f(position, 1.0), view.worldViewProj, view.cameraPos, position),
+    pixelOwnedHistory);
+  let storedFastUpdate = u32(ceil(currentFastUpdate * 15.0)) << SP_META_FAST_UPDATE_SHIFT;
+  metaOut[i] = vec4u(bitcast<u32>(historyDepth), packNormal(normal), res.count, screenProbeMetaAo(kind | materialFlags | storedFastUpdate, res.ao));
+  let toCam = view.cameraPos - position;
+  let nDotV = max(dot(normal, toCam * inverseSqrt(max(dot(toCam, toCam), 1e-16))), 0.0);
+  let aoVal = select(1.0, clamp(res.ao, 0.0, 1.0), res.ao >= 0.0);
+  let encodedAlpha = 2.0 + clamp(spSpecularOcclusion(nDotV, aoVal, roughness), 1e-3, 1.0);
+  var roughFinal = res.value;
+  if (needsRough) {
+    let rs = textureLoad(roughIntegratedIn, vec2i(pixel), 0);
+    let roughNew = mix(select(res.value, rs.xyz, rs.w > 0.5), res.value, diffuseLerp);
+    roughFinal = select(roughNew, mix(acc.roughHist / max(acc.roughWeight, 1e-6), roughNew, res.alpha), acc.roughWeight > 0.0);
+  }
+  let outVal = vec4f(min(roughFinal, vec3f(65504.0)), encodedAlpha);
+  textureStore(roughHistoryTexOut, vec2i(pixel), outVal);
+  roughBufferOut[i] = outVal;
+}
+
+@compute @workgroup_size(8, 8) fn temporalScreenProbesTileWithRough(
+    @builtin(global_invocation_id) gid: vec3u) {
   let extent = extentSize();
-  if (i >= extent.x * extent.y) { return; }
-  let velocity = textureLoad(motionWithDepth, vec2i(vec2u(i % extent.x, i / extent.x)), 0).xy;
-  temporalScreenProbeAt(i, screenProbeCurrentAo(i, extent), velocity, 0u, false);
+  if (gid.x >= extent.x || gid.y >= extent.y) { return; }
+  temporalScreenProbeTiledRough(gid.xy, extent, vec3f(-1.0), vec2u(0u), 0u, false);
+}
+
+@compute @workgroup_size(8, 8) fn temporalScreenProbesWithVelocityWithRough(
+    @builtin(global_invocation_id) gid: vec3u) {
+  let extent = extentSize();
+  if (gid.x >= extent.x || gid.y >= extent.y) { return; }
+  let velocity = textureLoad(motionWithDepth, vec2i(gid.xy), 0).xy;
+  temporalScreenProbeTiledRough(gid.xy, extent, vec3f(-1.0), velocity, 0u, false);
+}
+
+@compute @workgroup_size(8, 8) fn temporalScreenProbesWithMotionWithRough(
+    @builtin(global_invocation_id) gid: vec3u) {
+  let extent = extentSize();
+  if (gid.x >= extent.x || gid.y >= extent.y) { return; }
+  let i = gid.y * extent.x + gid.x;
+  let velocity = textureLoad(motionWithDepth, vec2i(gid.xy), 0).xy;
+  temporalScreenProbeTiledRough(gid.xy, extent, vec3f(-1.0), velocity, pixelMovingIn[i], true);
+}
+
+@compute @workgroup_size(8, 8) fn temporalScreenProbesWithAoWithRough(
+    @builtin(global_invocation_id) gid: vec3u,
+    @builtin(workgroup_id) wid: vec3u,
+    @builtin(local_invocation_id) lid: vec3u,
+    @builtin(local_invocation_index) lane: u32) {
+  let extent = extentSize();
+  loadTemporalAoTile(wid, lane, extent);
+  if (gid.x >= extent.x || gid.y >= extent.y) { return; }
+  let currentAo = screenAoBoundsFromLds(lid.xy, wgTemporalAo[(lid.y + 1u) * 10u + (lid.x + 1u)]);
+  temporalScreenProbeTiledRough(gid.xy, extent, currentAo, vec2u(0u), 0u, false);
+}
+
+@compute @workgroup_size(8, 8) fn temporalScreenProbesWithAoAndVelocity(
+    @builtin(global_invocation_id) gid: vec3u,
+    @builtin(workgroup_id) wid: vec3u,
+    @builtin(local_invocation_id) lid: vec3u,
+    @builtin(local_invocation_index) lane: u32) {
+  let extent = extentSize();
+  loadTemporalAoTile(wid, lane, extent);
+  if (gid.x >= extent.x || gid.y >= extent.y) { return; }
+  let velocity = textureLoad(motionWithDepth, vec2i(gid.xy), 0).xy;
+  let currentAo = screenAoBoundsFromLds(lid.xy, wgTemporalAo[(lid.y + 1u) * 10u + (lid.x + 1u)]);
+  temporalScreenProbeTiled(gid.xy, extent, currentAo, velocity, 0u, false);
+}
+
+@compute @workgroup_size(8, 8) fn temporalScreenProbesWithAoAndVelocityWithRough(
+    @builtin(global_invocation_id) gid: vec3u,
+    @builtin(workgroup_id) wid: vec3u,
+    @builtin(local_invocation_id) lid: vec3u,
+    @builtin(local_invocation_index) lane: u32) {
+  let extent = extentSize();
+  loadTemporalAoTile(wid, lane, extent);
+  if (gid.x >= extent.x || gid.y >= extent.y) { return; }
+  let velocity = textureLoad(motionWithDepth, vec2i(gid.xy), 0).xy;
+  let currentAo = screenAoBoundsFromLds(lid.xy, wgTemporalAo[(lid.y + 1u) * 10u + (lid.x + 1u)]);
+  temporalScreenProbeTiledRough(gid.xy, extent, currentAo, velocity, 0u, false);
 }
 
 @compute @workgroup_size(64) fn temporalScreenProbesWithMotion(@builtin(global_invocation_id) gid: vec3u,
@@ -2932,13 +3563,32 @@ fn unpackNormal(p: u32) -> vec3f { return spOctDecode(unpack2x16snorm(p)); }
   temporalScreenProbeAt(i, vec3f(-1.0), velocity, pixelMovingIn[i], true);
 }
 
-@compute @workgroup_size(64) fn temporalScreenProbesWithAoAndMotion(@builtin(global_invocation_id) gid: vec3u,
-    @builtin(num_workgroups) groups: vec3u) {
-  let i = spLinearId(gid, groups);
+@compute @workgroup_size(8, 8) fn temporalScreenProbesWithAoAndMotion(
+    @builtin(global_invocation_id) gid: vec3u,
+    @builtin(workgroup_id) wid: vec3u,
+    @builtin(local_invocation_id) lid: vec3u,
+    @builtin(local_invocation_index) lane: u32) {
   let extent = extentSize();
-  if (i >= extent.x * extent.y) { return; }
-  let velocity = textureLoad(motionWithDepth, vec2i(vec2u(i % extent.x, i / extent.x)), 0).xy;
-  temporalScreenProbeAt(i, screenProbeCurrentAo(i, extent), velocity, pixelMovingIn[i], true);
+  loadTemporalAoTile(wid, lane, extent);
+  if (gid.x >= extent.x || gid.y >= extent.y) { return; }
+  let i = gid.y * extent.x + gid.x;
+  let velocity = textureLoad(motionWithDepth, vec2i(gid.xy), 0).xy;
+  let currentAo = screenAoBoundsFromLds(lid.xy, wgTemporalAo[(lid.y + 1u) * 10u + (lid.x + 1u)]);
+  temporalScreenProbeTiled(gid.xy, extent, currentAo, velocity, pixelMovingIn[i], true);
+}
+
+@compute @workgroup_size(8, 8) fn temporalScreenProbesWithAoAndMotionWithRough(
+    @builtin(global_invocation_id) gid: vec3u,
+    @builtin(workgroup_id) wid: vec3u,
+    @builtin(local_invocation_id) lid: vec3u,
+    @builtin(local_invocation_index) lane: u32) {
+  let extent = extentSize();
+  loadTemporalAoTile(wid, lane, extent);
+  if (gid.x >= extent.x || gid.y >= extent.y) { return; }
+  let i = gid.y * extent.x + gid.x;
+  let velocity = textureLoad(motionWithDepth, vec2i(gid.xy), 0).xy;
+  let currentAo = screenAoBoundsFromLds(lid.xy, wgTemporalAo[(lid.y + 1u) * 10u + (lid.x + 1u)]);
+  temporalScreenProbeTiledRough(gid.xy, extent, currentAo, velocity, pixelMovingIn[i], true);
 }
 
 fn screenProbeCurrentAo(i: u32, extent: vec2u) -> vec3f {
@@ -3019,6 +3669,46 @@ fn screenProbeDepthFromPreviousDeviceZ(deviceZ: f32) -> f32 {
   return (cameraZ - deviceZ) / length(zAxis);
 }
 
+// UE LumenScreenProbeGatherTemporal.usf:172-201 (ClampHistory): clamp reprojected
+// diffuse history to the 3x3 valid current-frame neighborhood on fast-update or
+// partial-disocclusion edges so stale history never trails across silhouettes.
+fn clampDiffuseTap(p: vec2i, extent: vec2u, low: ptr<function, vec3f>, high: ptr<function, vec3f>) {
+  let s = integrated[u32(p.y) * extent.x + u32(p.x)];
+  if (spReconstructionConfidence(s) > 0.0 && all(s.xyz >= vec3f(0.0)) && all(s.xyz < vec3f(1e30))) {
+    *low = min(*low, s.xyz);
+    *high = max(*high, s.xyz);
+  }
+}
+
+fn clampDiffuseHistory(pixel: vec2u, extent: vec2u, currentVal: vec3f, historyVal: vec3f) -> vec3f {
+  var low = currentVal;
+  var high = currentVal;
+  let mx = i32(extent.x) - 1;
+  let my = i32(extent.y) - 1;
+  let cx = i32(pixel.x);
+  let cy = i32(pixel.y);
+  let x0 = max(cx - 1, 0); let x1 = min(cx + 1, mx);
+  let y0 = max(cy - 1, 0); let y1 = min(cy + 1, my);
+  clampDiffuseTap(vec2i(x0, y0), extent, &low, &high);
+  clampDiffuseTap(vec2i(cx, y0), extent, &low, &high);
+  clampDiffuseTap(vec2i(x1, y0), extent, &low, &high);
+  clampDiffuseTap(vec2i(x0, cy), extent, &low, &high);
+  clampDiffuseTap(vec2i(x1, cy), extent, &low, &high);
+  clampDiffuseTap(vec2i(x0, y1), extent, &low, &high);
+  clampDiffuseTap(vec2i(cx, y1), extent, &low, &high);
+  clampDiffuseTap(vec2i(x1, y1), extent, &low, &high);
+  return clamp(historyVal, low, high);
+}
+
+// UE LumenScreenProbeGather.cpp:175 & StochasticLightingTileClassification.usf:947-950:
+// 1% relative depth threshold at normal incidence, capped at 2% at grazing angles so
+// curved pillars and arch soffits do not admit mismatched background/foreground history.
+fn screenProbeDepthTolerance(position: vec3f, normal: vec3f, expected: f32) -> f32 {
+  let toCamVec = view.cameraPos - position;
+  let viewCos = clamp(dot(toCamVec / max(length(toCamVec), 1e-8), normal), 0.5, 1.0);
+  return (0.01 / viewCos) * expected;
+}
+
 fn temporalScreenProbeAt(i: u32, currentAo: vec3f, velocity: vec2u, pixelMoving: u32, useFastUpdate: bool) {
   let extent = extentSize();
   if (i >= extent.x * extent.y) { return; }
@@ -3042,7 +3732,6 @@ fn temporalScreenProbeAt(i: u32, currentAo: vec3f, velocity: vec2u, pixelMoving:
   let normal = decodeStandardGBufferNormal(packedReceiver).xyz;
   if (reconstruct && (!all(abs(position) < vec3f(1e30)) ||
       !all(abs(normal) < vec3f(1e30)) || !(dot(normal, normal) > 0.0))) { return; }
-  // The forensic current-only policy never seeds or consumes pixel history.
   if (reconstruct && (probeFrame.control.z & 2u) == 0u) {
     historyOut[i] = current;
     metaOut[i].w = screenProbeMetaAo(0u, currentAo.x);
@@ -3070,28 +3759,26 @@ fn temporalScreenProbeAt(i: u32, currentAo: vec3f, velocity: vec2u, pixelMoving:
         let point = vec4f(position, 1.0);
         let currentUnjittered = sceneTemporalUv(view.temporalCurrentViewProj * point);
         let previousUnjittered = sceneTemporalUv(view.temporalPreviousViewProj * point);
-        // Match the jitter lattice of the retained history, while excluding
-        // raster jitter from the geometry writer's motion vector.
         uv += currentUnjittered - previousUnjittered - decodeSceneVelocity(velocity.x);
         expected = screenProbeDepthFromPreviousDeviceZ(sceneVelocityPreviousDepth(velocity.y));
       }
     }
-    // The retained history sits on the previous jittered raster; the unjittered reprojection
-    // above lands the surface off that lattice (UE GetHistoryScreenPositionIncludingTAAJitter,
-    // LumenPosition.ush:88-93). The world position already excludes the current jitter.
     uv += probeFrame.previousJitter.xy;
     if (clip.w > 0.0 && expected > 0.0 && expected < 1e30 &&
         all(uv >= vec2f(0.0)) && all(uv < vec2f(1.0))) {
       let texel = uv * vec2f(extent) - vec2f(0.5);
       let base = vec2i(floor(texel));
       let fraction = fract(texel);
-
       var supported = 0.0;
       var retainedCoverage = 0.0;
       var history = vec3f(0.0);
       var aoHistory = vec2f(0.0);
       let cap = pixelHistoryCap();
       let minimumHistoryTapWeight = select(0.0, 0.01, pixelOwnedHistory);
+      var depthTolerance = 0.02 * expected;
+      if (pixelOwnedHistory) {
+        depthTolerance = screenProbeDepthTolerance(position, normal, expected);
+      }
       var youngest = cap;
       var weightedAge = 0.0;
       var weightedFastUpdate = 0.0;
@@ -3105,20 +3792,15 @@ fn temporalScreenProbeAt(i: u32, currentAo: vec3f, velocity: vec2u, pixelMoving:
         let index = pixelIndex(vec2u(previous));
         let state = metaIn[index];
         let stored = bitcast<f32>(state.x);
-        // UE validates the backface diffuse class as well as depth and normal.
-        // Unclassified receivers retain the geometric history check.
         let incompatibleMaterial = (state.w & materialFlags & SP_META_MATERIAL_CLASSIFIED) != 0u &&
           ((state.w ^ materialFlags) & SP_META_MATERIAL_BACKFACE_DIFFUSE) != 0u;
-        if (incompatibleMaterial || (state.w & SP_META_KIND_MASK) != kind || state.z == 0u || abs(stored - expected) > 0.02 * expected ||
+        if (incompatibleMaterial || (state.w & SP_META_KIND_MASK) != kind || state.z == 0u || abs(stored - expected) > depthTolerance ||
             dot(unpackNormal(state.y), normal) <= 0.7071) { continue; }
         if (reconstruct && !(stored > 0.0 && stored < 1e30 && expected > 0.0 && expected < 1e30)) { continue; }
         let retained = historyIn[index];
         let retainedConfidence = select(1.0, spReconstructionConfidence(retained), reconstruct);
         if (!(retainedConfidence > 0.0)) { continue; }
         let coveredWeight = weight * retainedConfidence;
-        // In the pixel-owned path, Lumen's qualified bilinear taps determine
-        // both history radiance and age. Coverage still qualifies the estimate
-        // and is retained for receivers that have no new contribution.
         let contribution = select(coveredWeight, weight, pixelOwnedHistory);
         retainedCoverage += coveredWeight;
         history += retained.xyz * contribution;
@@ -3136,15 +3818,17 @@ fn temporalScreenProbeAt(i: u32, currentAo: vec3f, velocity: vec2u, pixelMoving:
         }
       }
       if (supported > 0.0) {
-        // Blend with the unquantized reprojected age, as Lumen does before storing history.
         let retainedAge = select(f32(youngest), weightedAge / supported, pixelOwnedHistory);
         var reprojectedSampleCount = min(retainedAge + 1.0, f32(cap));
+        var effectiveFastUpdate = 0.0;
         if (pixelOwnedHistory && useFastUpdate) {
           let retainedFastUpdate = min(weightedFastUpdate / (15.0 * supported), SP_FAST_UPDATE_LIMIT);
-          let effectiveFastUpdate = max(currentFastUpdate, retainedFastUpdate);
-          // The stored count includes the current sample. UE caps history age.
+          effectiveFastUpdate = max(currentFastUpdate, retainedFastUpdate);
           reprojectedSampleCount = min(reprojectedSampleCount,
             1.0 + (1.0 - effectiveFastUpdate) * f32(cap - 1u));
+        }
+        if (pixelOwnedHistory && supported < 0.75) {
+          reprojectedSampleCount = min(reprojectedSampleCount, 1.0 + supported * f32(cap - 1u));
         }
         if (pixelOwnedHistory) {
           count = encodeScreenProbeHistoryAge(reprojectedSampleCount - 1.0, cap - 1u);
@@ -3154,8 +3838,6 @@ fn temporalScreenProbeAt(i: u32, currentAo: vec3f, velocity: vec2u, pixelMoving:
         var alpha = 1.0 / reprojectedSampleCount;
         if (reconstruct) {
           if (missingCurrent) {
-            // Lumen reduces the missing sample's weight after a full retained
-            // frame. Younger Fast Update history keeps the regular blend.
             let retainedFrames = reprojectedSampleCount - 1.0;
             let downweightMissing = !pixelOwnedHistory || retainedFrames >= 1.0;
             alpha = select(alpha, 1.0 / (1.0 + 4.0 * max(retainedFrames, 1.0)), downweightMissing);
@@ -3164,7 +3846,11 @@ fn temporalScreenProbeAt(i: u32, currentAo: vec3f, velocity: vec2u, pixelMoving:
             alpha = spReconstructionTemporalAlpha(currentConfidence, supported, count);
           }
         }
-        value = mix(history / supported, current.xyz, alpha);
+        var reprojectedHistory = history / supported;
+        if (pixelOwnedHistory && !missingCurrent && (effectiveFastUpdate > 0.0 || supported < 0.75)) {
+          reprojectedHistory = clampDiffuseHistory(pixel, extent, current.xyz, reprojectedHistory);
+        }
+        value = mix(reprojectedHistory, current.xyz, alpha);
         if (aoHistory.y > 0.0) {
           let retainedAo = clamp(aoHistory.x / aoHistory.y, currentAo.y, currentAo.z);
           let currentAoAlpha = 0.5 * alpha;
@@ -3173,16 +3859,12 @@ fn temporalScreenProbeAt(i: u32, currentAo: vec3f, velocity: vec2u, pixelMoving:
       }
     }
   }
-  // Reprojected radiance is an estimate. It never changes the source sample
-  // or its ray provenance.
   if (reconstruct && !(estimateConfidence > 0.0)) { return; }
   historyOut[i] = select(vec4f(value, 1.0), spReconstructionSignal(value, estimateConfidence), reconstruct);
   var historyDepth = length(view.cameraPos - position);
   if (pixelOwnedHistory) {
     historyDepth = screenProbeLinearViewDepth(view.worldViewProj * vec4f(position, 1.0), view.worldViewProj, view.cameraPos, position);
   }
-  // Persist only the current amount. Retained motion accelerates history for
-  // one extra frame as the source leaves this receiver.
   let storedFastUpdate = u32(ceil(currentFastUpdate * 15.0)) << SP_META_FAST_UPDATE_SHIFT;
   metaOut[i] = vec4u(bitcast<u32>(historyDepth), packNormal(normal), count, screenProbeMetaAo(kind | materialFlags | storedFastUpdate, ao));
 }
@@ -3275,6 +3957,26 @@ fn cvPick(p:ProbeRadiance,phase:f32)->CvSample{
  let word=p.samples[selected];let direction=normalize(distributionWeightedDirection(word.y));return CvSample(word.x,distributionOctEncode(direction,1023.0));
 }
 fn distributionMerge(packets:ptr<function,array<ProbeRadiance,9>>,weights:ptr<function,array<f32,9>>,count:u32,phase:f32,age:f32,distance:f32,depth:u32,texel:u32)->ProbeRadiance{
+ var total=0.0;var massSum=0.0;var m=mat3x4f();var weighted=vec4f(0.0);var allPoint=true;var axis=0xffffffffu;var last=0u;
+ for(var i=0u;i<count;i++){
+  let p=(*packets)[i];let w=(*weights)[i];if(!(w>0.0)||!(p.support>0.0)){continue;}
+  if(distributionIsSet(p)&&!cvIs(p)){for(var beam=0u;beam<distributionCount(p);beam++){if(p.samples[beam].x>=0xfffffffeu){return distributionPoint(vec4f(0.0),texelDirection(texel),-1.0,-1.0,depth);}}}
+  if(distributionUnsupported(p)){return distributionPoint(vec4f(0.0),texelDirection(texel),-1.0,-1.0,depth);}
+  total+=w;m+=distributionMoments(p)*w;
+  let mass=cvMass(p);if(mass>0.0){massSum+=w*mass;last=i;}
+  if(distributionIsSet(p)){allPoint=false;continue;}
+  let code=p.samples[2].x;if(axis==0xffffffffu){axis=code;}if(axis!=code){allPoint=false;}weighted+=distributionPointWeighted(p)*w;
+ }
+ if(!(total>0.0)){return distributionPoint(vec4f(0.0),texelDirection(texel),0.0,-1.0,depth);}
+ if(allPoint){var result=distributionPoint(weighted/total,distributionOctDecode(axis,1023.0),age,distance,depth);result.samples[2].x=axis;return result;}
+ var sample=CvSample(0u,distributionOctEncode(texelDirection(texel),1023.0));
+ if(massSum>0.0){let position=phase*massSum;var sum=0.0;var picked=last;var local=1.0;
+  for(var i=0u;i<count;i++){let p=(*packets)[i];let w=(*weights)[i]*cvMass(p);if(!(p.support>0.0)||!(w>0.0)){continue;}if(position<sum+w){picked=i;local=clamp((position-sum)/w,0.0,1.0);break;}sum+=w;}
+  sample=cvPick((*packets)[picked],local);
+ }
+ return cvMake(m*(1.0/total),sample,massSum/total,age,distance,texel,depth);
+}
+fn distributionMerge5(packets:ptr<function,array<ProbeRadiance,5>>,weights:ptr<function,array<f32,5>>,count:u32,phase:f32,age:f32,distance:f32,depth:u32,texel:u32)->ProbeRadiance{
  var total=0.0;var massSum=0.0;var m=mat3x4f();var weighted=vec4f(0.0);var allPoint=true;var axis=0xffffffffu;var last=0u;
  for(var i=0u;i<count;i++){
   let p=(*packets)[i];let w=(*weights)[i];if(!(w>0.0)||!(p.support>0.0)){continue;}

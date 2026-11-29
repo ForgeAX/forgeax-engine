@@ -820,11 +820,14 @@ it('preserves author history controls in actual submitted current-support frame 
   }
 });
 
-it('selects both Screen modules from one finite publication iterator snapshot', async () => {
-  const f = await fixture();
+it.each([
+  ['generateCachedProbeRays', ''],
+  ['generateUniformProbeRays', '@compute fn generateUniformProbeRays() {}'],
+])('selects %s for uniform sampling from one finite publication iterator', async (expected, uniform) => {
+  const f = await fixture(false, { ...profile.probes, importance: 'uniform' });
   const iterator = [
     { wgsl: '@compute fn integrateScreenProbes() {}' },
-    { wgsl: '@compute fn generateCachedProbeRays() {}' },
+    { wgsl: `@compute fn generateCachedProbeRays() {} ${uniform}` },
   ].values();
   const entries = vi.fn(() => iterator);
   Object.assign(f.runtime.shaderRegistry ?? {}, { entries });
@@ -834,6 +837,10 @@ it('selects both Screen modules from one finite publication iterator snapshot', 
       expect(f.asyncCreate).toHaveBeenCalledTimes(Object.keys(SCREEN_PROBE_STAGES).length),
     );
     expect(entries).toHaveBeenCalledTimes(1);
+    expect(
+      f.asyncCreate.mock.calls.find(([d]) => d.label === 'screen-probe.generateProbeRays')?.[0]
+        .compute.entryPoint,
+    ).toBe(expected);
   } finally {
     f.screen.dispose();
     await f.drain();

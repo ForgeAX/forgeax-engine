@@ -12,7 +12,7 @@ import {
   type GpuSlotAllocatorSource,
   parseGpuSlotAllocatorSource,
 } from './gpu-slot-allocator-source';
-import type { VfxParticleCoreAttribute } from './particle-layout.js';
+import { isParticleCoreAttribute, type VfxParticleCoreAttribute } from './particle-layout.js';
 
 /** Renderer sorting modes in Program v3. Segment topology order is unaffected. */
 const PARTICLE_RENDERER_SORTING_MODES_V3 = Object.freeze([
@@ -274,10 +274,6 @@ export function defaultParticleRendererAttributes(
         visibility: coreAttribute('alive'),
       };
     case 'ribbon':
-      return {
-        position: coreAttribute('position'),
-        color: coreAttribute('color'),
-      };
     case 'trail':
       return {
         position: coreAttribute('position'),
@@ -312,22 +308,6 @@ function unknownField(
   const keys = new Set(allowed);
   return Object.keys(value).find((key) => !keys.has(key));
 }
-
-const CORE_NAMES = new Set<VfxParticleCoreAttribute>([
-  'position',
-  'age',
-  'velocity',
-  'lifetime',
-  'color',
-  'sprite_size',
-  'sprite_rotation',
-  'sub_image',
-  'mesh_orientation',
-  'mesh_scale',
-  'material_random',
-  'id',
-  'alive',
-]);
 
 function invalid(
   path: string,
@@ -400,10 +380,7 @@ function validateAttributes(
     if (typeof reference.name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(reference.name)) {
       return fail(`${path}.${semantic}.name`, 'a non-empty identifier');
     }
-    if (
-      reference.source === 'core' &&
-      !CORE_NAMES.has(reference.name as VfxParticleCoreAttribute)
-    ) {
+    if (reference.source === 'core' && !isParticleCoreAttribute(reference.name)) {
       return fail(`${path}.${semantic}.name`, 'a VfxParticle core attribute');
     }
     const referenceExtra = unknownField(reference, ['source', 'name']);

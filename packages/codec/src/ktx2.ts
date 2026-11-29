@@ -543,7 +543,7 @@ export function ktx2NativeFormat(parsed: Ktx2Parsed): Ktx2NativeFormat | undefin
   return NATIVE_FORMATS[parsed.header.vkFormat];
 }
 
-function nativeLevelBytes(format: Ktx2NativeFormat, width: number, height: number): number {
+export function nativeLevelBytes(format: Ktx2NativeFormat, width: number, height: number): number {
   return format === 'rg8unorm'
     ? width * height * 2
     : Math.ceil(width / 4) * Math.ceil(height / 4) * 16;

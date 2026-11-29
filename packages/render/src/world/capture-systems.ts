@@ -7,14 +7,19 @@ import type { CubeCaptureWork } from '../capture/scheduler';
 import { RenderTargetDescriptorInvalidError } from '../errors/render';
 import { preparePlanarCapture } from '../record/frame';
 import type { CubeCaptureGraphWork } from '../record/target-capture-graph';
-import type { CameraSnapshot, RendererError } from '../render-contract';
+import type { CameraSnapshot, RendererError, RenderTargetWrite } from '../render-contract';
 import { projectAuxiliaryCamerasForView } from '../render-system-extract';
 import {
   RenderCaptureScheduleOrder,
   RenderFeatureBatchOrder,
   RenderFeatureViewsOrder,
 } from '../system-order';
-import { renderTargetLayerCount, renderTargetMipCount } from '../targets/contracts';
+import {
+  renderTargetLayerCount,
+  renderTargetMipCount,
+  resolveRenderTargetMipExtent,
+} from '../targets/contracts';
+import type { RenderTargetPhysical } from '../targets/physical';
 import { planarFaceFeatureWork } from './capture-face-feature-systems';
 import { featureFrameOutcome, viewFeatureInputOf } from './feature-systems';
 import { ViewRecorder } from './render-views';
@@ -102,6 +107,73 @@ export function viewCaptureWorkOf(
   return state.frame === renderSubmission(world).frame ? state.outcome : undefined;
 }
 
+/** A viewport or scissor is a positive integer rectangle inside the written level. */
+function rectangleWithin(
+  rectangle: readonly number[],
+  extent: { readonly width: number; readonly height: number },
+): boolean {
+  const [x = 0, y = 0, width = 0, height = 0] = rectangle;
+  return (
+    rectangle.length === 4 &&
+    rectangle.every((value) => Number.isSafeInteger(value) && value >= 0) &&
+    width > 0 &&
+    height > 0 &&
+    x + width <= extent.width &&
+    y + height <= extent.height
+  );
+}
+
+/** Admit an explicit target write against the live target it names. */
+function admitTargetWrite(
+  write: RenderTargetWrite,
+  physical: RenderTargetPhysical,
+): { readonly layer: number; readonly mipLevel: number } {
+  const layer = write.layer ?? 0,
+    mipLevel = write.mipLevel ?? 0;
+  if (
+    !Number.isSafeInteger(layer) ||
+    layer < 0 ||
+    layer >= renderTargetLayerCount(physical.descriptor) ||
+    !Number.isSafeInteger(mipLevel) ||
+    mipLevel < 0 ||
+    mipLevel >= renderTargetMipCount(physical.descriptor)
+  )
+    throw new RenderTargetDescriptorInvalidError({
+      field: 'targetWrite',
+      value: write,
+      expected: 'an admitted target layer and mip',
+    });
+  const extent = resolveRenderTargetMipExtent(physical.descriptor, mipLevel);
+  for (const [field, rectangle] of [
+    ['targetWrite.viewport', write.viewport],
+    ['targetWrite.scissor', write.scissor],
+  ] as const)
+    if (rectangle !== undefined && !rectangleWithin(rectangle, extent))
+      throw new RenderTargetDescriptorInvalidError({
+        field,
+        value: write,
+        expected: 'a positive integer rectangle within the written level',
+      });
+  if (write.generateMipmaps === true && (physical.descriptor.shape !== '2d' || mipLevel !== 0))
+    throw new RenderTargetDescriptorInvalidError({
+      field: 'targetWrite.generateMipmaps',
+      value: write,
+      expected: 'a level-0 write of a 2D target',
+    });
+  if (
+    physical.descriptor.shape === 'cube' &&
+    physical.descriptor.depth !== undefined &&
+    !write.clearDepth &&
+    !write.clearOnly
+  )
+    throw new RenderTargetDescriptorInvalidError({
+      field: 'targetWrite.clearDepth',
+      value: false,
+      expected: 'a depth clear for cube scene writes; native private depth is shared across faces',
+    });
+  return { layer, mipLevel };
+}
+
 /** Schedule the Renderer's shared capture work from the first shared view's frame. */
 function scheduleRendererCaptures(
   world: World,
@@ -119,33 +191,7 @@ function scheduleRendererCaptures(
         value: write,
         expected: 'a live renderer target and camera',
       });
-    const layer = write.layer ?? 0,
-      mipLevel = write.mipLevel ?? 0;
-    if (
-      !Number.isSafeInteger(layer) ||
-      layer < 0 ||
-      layer >= renderTargetLayerCount(physical.descriptor) ||
-      !Number.isSafeInteger(mipLevel) ||
-      mipLevel < 0 ||
-      mipLevel >= renderTargetMipCount(physical.descriptor)
-    )
-      throw new RenderTargetDescriptorInvalidError({
-        field: 'targetWrite',
-        value: write,
-        expected: 'an admitted target layer and mip',
-      });
-    if (
-      physical.descriptor.shape === 'cube' &&
-      physical.descriptor.depth !== undefined &&
-      !write.clearDepth &&
-      !write.clearOnly
-    )
-      throw new RenderTargetDescriptorInvalidError({
-        field: 'targetWrite.clearDepth',
-        value: false,
-        expected:
-          'a depth clear for cube scene writes; native private depth is shared across faces',
-      });
+    const { layer, mipLevel } = admitTargetWrite(write, physical);
     return {
       cube: [],
       sceneInputs: [{ target: write.target, layer, mipLevel, physical, faceCamera: camera, write }],

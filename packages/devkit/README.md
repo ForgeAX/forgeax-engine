@@ -1481,7 +1481,7 @@ and peer edges; source-project `node_modules` remains excluded from the author t
 Two closure scans and per-file
 metadata checks reject concurrent input changes. Small files use bounded 64 KiB
 buffers and larger payloads stream without changing content versions, readonly
-permissions, dependency links or cancellation cleanup. Serving admits the resolved App output directory for its
+permissions, dependency links or cancellation cleanup. A ready independent run reloads its App realm and bridge on the live server for those same sealed inputs. A failed run rebuilds the server on reload. Serving admits the resolved App output directory for its
 Worker constructor URLs while preserving the surrounding filesystem boundary.
 The bootstrap entry is
 `dist/assets/execution-bootstrap-<content-hash>.js`. The build links the generated
@@ -2906,6 +2906,11 @@ They are available through the same ToolApi and `forgeax engine run ...` CLI.
 | Observation | `observe` reads cached status, latest timestamped PNG and at most 100 log entries of 4096 characters. Sequence bounds and `droppedLogs` expose gaps. One producer per run samples at most once every five seconds, with a 4 MiB PNG limit. |
 | Authorization | Private control token stays in the mode-0600 session file. `runAccess: 'observe'` rejects every run operation except observe through both ToolApi and transport, regardless of caller-supplied arguments. Frontend callers are also observe-only. |
 | Cleanup | Stop closes execution and deletes its input snapshot; capture artifacts remain in the existing artifact directory. Failed startup is inspectable and explicitly stoppable. Concurrent daemons cannot claim the same run. |
+
+The Vite development host sends complete responses for large external JavaScript
+chunks under `dist/` that page and Worker realms import together. Chromium can
+fail partway through a revalidated cached body. Vite retains its transform and
+serves the source map on demand.
 
 Runtime state lives under `FORGEAX_RUNS_DIR` or `~/.local/share/ForgeaX/runs`,
 outside the authored project. Snapshot inputs omit Git metadata, `node_modules`

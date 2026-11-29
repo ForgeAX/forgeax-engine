@@ -105,7 +105,7 @@ describe('prepared material content', () => {
       mat({
         parameters: [
           { name: 'baseColor', type: 'color', default: [1, 1, 1, 1] },
-          { name: 'subsurfaceWeight', type: 'f32', default: 1 },
+          { name: 'scatterMask', type: 'f32', default: 1 },
           { name: 'baseColorTexture', type: 'texture' },
         ],
         values: { baseColorTexture: 'inactive' },

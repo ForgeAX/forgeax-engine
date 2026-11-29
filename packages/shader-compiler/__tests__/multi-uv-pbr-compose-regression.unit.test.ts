@@ -95,6 +95,7 @@ function loadEngineImports(): Record<string, string> {
     'forgeax_pbr::clearcoat': read('material/physical/clearcoat.wgsl'),
     'forgeax_pbr::anisotropy': read('material/physical/anisotropy.wgsl'),
     'forgeax_pbr::sheen': read('material/physical/sheen.wgsl'),
+    'forgeax_material::thin_translucent': read('thin-translucent.wgsl'),
     'forgeax_pbr::iridescence': read('material/physical/iridescence.wgsl'),
   };
 }

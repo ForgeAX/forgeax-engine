@@ -3,6 +3,7 @@ import {
   BasicShadowMap,
   DirectionalLight,
   PCFShadowMap,
+  PCFSoftShadowMap,
   PointLight,
   type ShadowMapType,
   type SpotLight,
@@ -29,9 +30,13 @@ function filter(light: ShadowLight, settings?: ShadowMapSettings) {
   const selected =
     settings.type === BasicShadowMap
       ? DirectionalShadowFilterValue.pcf1
-      : settings.type === PCFShadowMap
+      : // r187 removed PCFSoftShadowMap and draws it as PCFShadowMap.
+        settings.type === PCFShadowMap || settings.type === PCFSoftShadowMap
         ? DirectionalShadowFilterValue.pcfVogel
-        : unsupported('Select BasicShadowMap or PCFShadowMap', light.uuid).unwrap();
+        : unsupported(
+            'VSMShadowMap requires native variance shadow maps; select BasicShadowMap or PCFShadowMap',
+            light.uuid,
+          ).unwrap();
   if (
     ![shadow.mapSize.x, shadow.mapSize.y].every((value) => Number.isInteger(value) && value > 0) ||
     ![shadow.bias, shadow.normalBias, shadow.radius, shadow.intensity].every(Number.isFinite) ||

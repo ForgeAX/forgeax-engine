@@ -320,6 +320,17 @@ export class SharedAssets<Source extends object, Payload extends Asset, SourceDa
     }
   }
 
+  /** Retire entries unseen since the last sweep after offscreen passes presented via another root. */
+  sweepDeferred(): void {
+    if (this.active) return;
+    if (this.seen < this.sweepable.size) {
+      for (const entry of this.sweepable)
+        if (entry.seen !== this.epoch) this.removeCommitted(entry);
+    }
+    this.epoch++;
+    this.seen = 0;
+  }
+
   private removeCommitted(entry: Entry<Source, Payload, SourceData>): void {
     const { source, variant } = entry;
     const variants = this.entries.get(source);

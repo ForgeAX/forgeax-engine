@@ -630,6 +630,10 @@
       "form": "opt-in"
     },
     {
+      "name": "Cloth and soft-body mesh deformation",
+      "form": "opt-in"
+    },
+    {
       "name": "Morph/BlendShape GPU deformation",
       "form": "opt-in"
     },

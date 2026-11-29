@@ -2,19 +2,16 @@ import {
   defineTool,
   type SnapshotRef,
   type ToolContribution,
-  type ToolPreviewContract,
   type ToolSchema,
   type ToolSubjectRef,
 } from '@forgeax/engine-tool-runtime';
-import { nativePreviewPlugin, subjectDescriptor } from './domains/subject.js';
+import { nativePreviewPlugin, nativePreviewTool } from './domains/subject.js';
 import { executeVfxPreview } from './domains/vfx.js';
-import { previewHostCapability } from './host/preview-host.js';
 import {
   domainFailure,
-  type PreviewDomainResult,
+  enginePreviewDescriptor,
   type PreviewDomainRunner,
   previewRuntimeUnavailable,
-  REQUIRED_PREVIEW_EVIDENCE,
   validateDomainValue,
 } from './host.js';
 import {
@@ -90,40 +87,21 @@ const vfxPreviewArgsSchema: ToolSchema<VfxPreviewRequest> = {
     '{"type":"object","required":["subject","snapshot","binding","simulation"],"properties":{"subject":{"type":"object","required":["kind","guid"],"properties":{"kind":{"const":"ParticleEffectAsset"},"guid":{"type":"string"}}},"snapshot":{"type":"object","required":["revision","digest"]},"binding":{"type":"object","required":["guid","effectDigest"]},"simulation":{"type":"object","required":["seed","deltaSeconds","frames"]}}}',
 };
 
-const vfxPreviewResultSchema: ToolSchema<unknown> = {
-  parse: (value) => ({ ok: true, value }),
-  describe: '{"type":"object","required":["subject","snapshot","report","artifacts"]}',
-};
-
-export const vfxPreviewDescriptor = {
-  id: 'asset.vfx.preview',
-  title: 'Preview particle effect asset',
-  summary: 'Runs a fixed-seed particle compute/draw timeline and captures its subject output.',
-  realm: 'engine' as const,
-  argsSchema: vfxPreviewArgsSchema,
-  resultSchema: vfxPreviewResultSchema,
-  evidence: REQUIRED_PREVIEW_EVIDENCE,
-  preview: {
-    realm: 'engine' as const,
-    subject: { kind: 'ParticleEffectAsset', guid: '<request>' },
-    snapshot: { revision: 0, digest: '<request>' },
-    requiredEvidence: REQUIRED_PREVIEW_EVIDENCE,
-  } satisfies ToolPreviewContract,
-};
+export const vfxPreviewDescriptor = enginePreviewDescriptor(
+  'vfx',
+  'Preview particle effect asset',
+  'ParticleEffectAsset',
+  'Runs a fixed-seed particle compute/draw timeline and captures its subject output.',
+  vfxPreviewArgsSchema,
+);
 
 export function vfxDeterministicDigest(request: VfxPreviewRequest): string {
   return `sha256:vfx:${request.binding.effectDigest}:${request.simulation.seed}:${request.simulation.deltaSeconds}:${request.simulation.frames}`;
 }
 
-function defaultVfxRunner(
-  request: VfxPreviewRequest,
-): Promise<PreviewDomainResult<VfxPreviewReport>> {
-  return Promise.resolve(previewRuntimeUnavailable(request.subject, request.snapshot, 'vfx'));
-}
-
 export function createVfxPreviewContribution(
   runner: PreviewDomainRunner<VfxPreviewRequest, VfxPreviewReport> = async (request) =>
-    defaultVfxRunner(request),
+    previewRuntimeUnavailable(request.subject, request.snapshot, 'vfx'),
 ): ToolContribution<VfxPreviewRequest, unknown> {
   return defineTool(vfxPreviewDescriptor, async (request, context) => {
     const result = await runner(request, context);
@@ -155,18 +133,10 @@ export function createVfxPreviewContribution(
         },
       );
     }
-    const validated = validateDomainValue(result.value, request);
-    if (!validated.ok) return validated;
-    return { ok: true, value: validated.value };
+    return validateDomainValue(result.value, request);
   });
 }
 
-export const vfxPreview = defineTool(subjectDescriptor('vfx'), (args, context) =>
-  (async () => {
-    const host = context.require(previewHostCapability);
-    if (!host.ok) return host;
-    return host.value.withSession(async (mechanisms) => executeVfxPreview(args, mechanisms));
-  })(),
-);
+export const vfxPreview = nativePreviewTool('vfx', executeVfxPreview);
 export const vfxPreviewPlugin = nativePreviewPlugin('vfx', vfxPreview);
 export default vfxPreviewPlugin;

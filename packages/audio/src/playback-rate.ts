@@ -6,10 +6,7 @@ export interface AudioPlaybackRateLease {
   set(scale: number): void;
   release(): void;
 }
-interface Rates {
-  readonly entries: Set<{ scale: number }>;
-}
-const owners = new WeakMap<AudioBackend, Rates>();
+const owners = new WeakMap<AudioBackend, Set<{ scale: number }>>();
 function valid(scale: number): void {
   if (!Number.isFinite(scale) || scale <= 0)
     throw new RangeError('Audio playback scale must be finite and positive');
@@ -19,17 +16,18 @@ export function acquireAudioPlaybackRate(backend: AudioBackend, scale = 1): Audi
   valid(scale);
   let rates = owners.get(backend);
   if (!rates) {
-    rates = { entries: new Set() };
+    rates = new Set();
     owners.set(backend, rates);
   }
   const owned = rates,
     entry = { scale };
   let active = true;
-  const publish = () =>
-    backend.setGlobalPlaybackRate(
-      owned.entries.size ? Math.min(...Array.from(owned.entries, (item) => item.scale)) : 1,
-    );
-  owned.entries.add(entry);
+  const publish = () => {
+    let minimum = Infinity;
+    for (const item of owned) minimum = Math.min(minimum, item.scale);
+    backend.setGlobalPlaybackRate(owned.size ? minimum : 1);
+  };
+  owned.add(entry);
   publish();
   return {
     get active() {
@@ -47,7 +45,7 @@ export function acquireAudioPlaybackRate(backend: AudioBackend, scale = 1): Audi
     release() {
       if (!active) return;
       active = false;
-      owned.entries.delete(entry);
+      owned.delete(entry);
       publish();
     },
   };

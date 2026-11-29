@@ -23,6 +23,7 @@ import {
 } from '../record/frame-targets';
 import { encodeFrameObservationCapture } from '../record/observation-capture';
 import type { RenderSystemInternals } from '../record/render-context';
+import type { DisplayComposition } from '../render-contract';
 import type { RenderTargetPhysical } from '../targets/physical';
 import { renderWorldFor } from '../world/render-world';
 import { retireAfterSubmission } from '../world/submission-systems';
@@ -170,12 +171,66 @@ function drawPicture(
   y: number,
   width: number,
   height: number,
+  scissor?: DisplayComposition['scissor'],
 ): void {
+  // The rectangle the picture may write: its own, within the frame's scissor.
+  const left = Math.max(x, scissor?.[0] ?? x);
+  const top = Math.max(y, scissor?.[1] ?? y);
+  const right = Math.min(x + width, scissor === undefined ? x + width : scissor[0] + scissor[2]);
+  const bottom = Math.min(y + height, scissor === undefined ? y + height : scissor[1] + scissor[3]);
+  if (right <= left || bottom <= top) return;
   pass.setPipeline(pipeline);
   pass.setViewport(x, y, width, height, 0, 1);
-  pass.setScissorRect(x, y, width, height);
+  pass.setScissorRect(left, top, right - left, bottom - top);
   pass.setBindGroup(0, group);
   pass.draw(3);
+}
+
+/**
+ * The clear value of a display-referred color: an sRGB view encodes what it
+ * stores, so it is given the linear value that encodes to the color.
+ */
+function displayClearValue(
+  color: DisplayComposition['clearColor'],
+  format: TextureFormat,
+): { r: number; g: number; b: number; a: number } {
+  if (color === undefined) return { r: 0, g: 0, b: 0, a: 1 };
+  const decode = (value: number) =>
+    !format.endsWith('-srgb')
+      ? value
+      : value <= 0.04045
+        ? value / 12.92
+        : ((value + 0.055) / 1.055) ** 2.4;
+  return { r: decode(color[0]), g: decode(color[1]), b: decode(color[2]), a: color[3] };
+}
+
+/**
+ * The composite draws into a retained copy for a raw readback, or for a
+ * display composition over the swapchain: a raw swapchain texture cannot be
+ * loaded from or read back.
+ */
+function needsObservedOutput(
+  observeRaw: boolean,
+  display: DisplayComposition | undefined,
+  target: RenderTargetPhysical | undefined,
+): boolean {
+  return observeRaw || (display !== undefined && target === undefined);
+}
+
+/** The composite's color: kept when a display composition sets no clear color, else cleared. */
+function compositeColorAttachment(
+  view: TextureView,
+  display: DisplayComposition | undefined,
+  format: TextureFormat,
+) {
+  if (display !== undefined && display.clearColor === undefined)
+    return { view, loadOp: 'load', storeOp: 'store' } as const;
+  return {
+    view,
+    loadOp: 'clear',
+    storeOp: 'store',
+    clearValue: displayClearValue(display?.clearColor, format),
+  } as const;
 }
 
 interface ObservedOutput extends CompositeSource {
@@ -249,6 +304,7 @@ export function createViewCompositor(internals: RenderSystemInternals) {
       pictures: readonly CompositeView[] | CompositeSource,
       output: Texture,
       target?: RenderTargetPhysical,
+      display?: DisplayComposition,
     ): boolean {
       const device = internals.device;
       const base = internals.getPipelineState();
@@ -278,7 +334,10 @@ export function createViewCompositor(internals: RenderSystemInternals) {
       }
       // The composition procedure owns generation. A raw-only readback borrows
       // a per-request physical endpoint without changing the procedure identity.
-      if (observeRaw) observed ??= createObservedOutput(internals, width, height, format);
+      // A composition that keeps the display reads it back from a retained copy:
+      // a raw swapchain texture cannot be loaded from or read.
+      if (needsObservedOutput(observeRaw, display, target))
+        observed ??= createObservedOutput(internals, width, height, format);
       else releaseObserved();
       const endpoint = observed;
       const outputView = target?.view ?? value(device.createTextureView(output, { format }));
@@ -302,12 +361,7 @@ export function createViewCompositor(internals: RenderSystemInternals) {
             descriptor: {
               label: 'camera-view-composite',
               colorAttachments: [
-                {
-                  view: endpoint?.view ?? outputView,
-                  loadOp: 'clear',
-                  storeOp: 'store',
-                  clearValue: { r: 0, g: 0, b: 0, a: 1 },
-                },
+                compositeColorAttachment(endpoint?.view ?? outputView, display, format),
               ],
             },
             encode(pass) {
@@ -334,6 +388,7 @@ export function createViewCompositor(internals: RenderSystemInternals) {
                     v.y,
                     v.width,
                     v.height,
+                    display?.scissor,
                   );
                 }
               }

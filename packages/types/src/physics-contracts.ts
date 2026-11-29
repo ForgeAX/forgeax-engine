@@ -143,6 +143,10 @@ export type PhysicsErrorDetail =
  * ```
  */
 export class PhysicsError extends Error {
+  static fromDetail(expected: string, detail: PhysicsErrorDetail, hint?: string): PhysicsError {
+    return new PhysicsError({ code: detail.code, expected, detail, hint });
+  }
+
   readonly code: PhysicsErrorCode;
   readonly expected: string;
   readonly hint: string;
@@ -151,14 +155,15 @@ export class PhysicsError extends Error {
   constructor(args: {
     code: PhysicsErrorCode;
     expected: string;
-    hint: string;
+    hint?: string | undefined;
     detail?: PhysicsErrorDetail;
   }) {
-    super(`[PhysicsError ${args.code}] expected: ${args.expected}; hint: ${args.hint}`);
+    const hint = args.hint ?? PHYSICS_ERROR_HINTS[args.code];
+    super(`[PhysicsError ${args.code}] expected: ${args.expected}; hint: ${hint}`);
     this.name = 'PhysicsError';
     this.code = args.code;
     this.expected = args.expected;
-    this.hint = args.hint;
+    this.hint = hint;
     if (args.detail !== undefined) {
       this.detail = args.detail;
     }

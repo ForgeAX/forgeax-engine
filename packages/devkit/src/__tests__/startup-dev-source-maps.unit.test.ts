@@ -1,6 +1,6 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import MagicString from 'magic-string';
 import { createServer } from 'vite';
 import { expect, it } from 'vitest';
@@ -70,5 +70,43 @@ it.each([
   } finally {
     await server.close();
     await rm(root, { force: true, recursive: true });
+  }
+});
+
+it('delivers a complete large external Engine module to concurrent Worker readers', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'forgeax-worker-module-'));
+  const file = resolve(root, 'sdk/dist/shared.mjs');
+  await mkdir(dirname(file), { recursive: true });
+  await mkdir(resolve(root, 'game'));
+  const code = `export default '${'a'.repeat(4 * 1024 * 1024)}';\n`;
+  await writeFile(file, code);
+  const server = await createServer({
+    root: resolve(root, 'game'),
+    configFile: false,
+    logLevel: 'silent',
+    optimizeDeps: { noDiscovery: true, include: [] },
+    plugins: [startupCacheHttp()],
+    server: { host: '127.0.0.1', port: 0, watch: null, fs: { allow: [root] } },
+  });
+  try {
+    await server.listen();
+    const url = new URL(`/@fs${file}`, server.resolvedUrls?.local[0]);
+    const initial = await fetch(url);
+    expect(initial.status).toBe(200);
+    const body = await initial.text();
+    expect(body).toContain(code.trim());
+    expect(initial.headers.get('cache-control')).toBe('no-store');
+    const etag = initial.headers.get('etag');
+    if (!etag) throw Error('expected the transform ETag');
+    const readers = await Promise.all(
+      Array.from({ length: 2 }, () => fetch(url, { headers: { 'If-None-Match': etag } })),
+    );
+    for (const reader of readers) {
+      expect(reader.status).toBe(200);
+      expect(await reader.text()).toBe(body);
+    }
+  } finally {
+    await server.close();
+    await rm(root, { recursive: true, force: true });
   }
 });

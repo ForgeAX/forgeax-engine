@@ -8,7 +8,7 @@
 
 #import forgeax_pbr::lighting_punctual::{evalPoint, evalSpot, evalSpotShadowed, punctualRangeReaches, spotConeReaches}
 #import forgeax_pbr::lighting_attenuation::{projectSpotUv}
-#import forgeax_pbr::brdf::{prepareDirectMultiScatterView, DirectMultiScatterView, directLightingAlpha}
+#import forgeax_pbr::brdf::{prepareDirectSpecularView, DirectSpecularView, directLightingAlpha}
 #import forgeax_view::common::{view}
 #ifdef PROJECTOR_AVAILABLE
 #import forgeax_view::common::{projectorTexture, projectorSampler}
@@ -120,7 +120,7 @@ fn evaluate_cluster_light(
   alpha_sq   : f32,
   f0         : vec3<f32>,
   pixel: vec2<f32>,
-  ms: DirectMultiScatterView,
+  ms: DirectSpecularView,
   useDirectDfgLut: bool,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
   directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
@@ -233,7 +233,7 @@ fn evaluate_cluster_lights(
   var total_radiance = vec3<f32>(0.0);
   // Per-pixel view terms of the direct multi-scatter lobe, hoisted out of
   // the light loop.
-  let ms = prepareDirectMultiScatterView(directLightingAlpha(alpha_sq), max(dot(normal, view_dir), 1e-5), f0,
+  let ms = prepareDirectSpecularView(directLightingAlpha(alpha_sq), max(dot(normal, view_dir), 1e-5), f0,
     useDirectDfgLut,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,

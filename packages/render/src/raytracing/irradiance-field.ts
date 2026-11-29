@@ -233,7 +233,7 @@ ${traversal === 'global-sdf' ? CARD_RECEIVER_WGSL : ''}
  let position=card.origin.xyz+card.u.xyz*(uv.x*card.u.w)+card.v.xyz*(uv.y*card.v.w)-card.n.xyz*(depth*card.n.w);
  let frameNormal=textureLoad(normal,vec2i(pixel),0);
  let shading=decodeCardNormal(frameNormal.xy);let geometric=decodeCardNormal(frameNormal.zw);
- let origin=worldSurfaceOrigin(position,geometric,frame.trace.y);let bias=length(origin-position);var mask=0u;var complete=true;${
+ ${traversal === 'ray-query' ? 'let origin=worldSurfaceOrigin(position,geometric,frame.trace.y);let bias=length(origin-position);' : ''}var mask=0u;var complete=true;${
    traversal === 'global-sdf'
      ? '\n let receiver=cardReceiver(tile,pixel,vec2u(localTexel%res,localTexel/res),res);'
      : ''
@@ -243,8 +243,8 @@ ${traversal === 'global-sdf' ? CARD_RECEIVER_WGSL : ''}
   // A zero-energy light has a known zero contribution, regardless of whether
   // a visibility query could finish. It cannot invalidate known emission.
   if(kind==0u||all(light.radiance.xyz==vec3f(0))){continue;}
-  var incoming=normalize(-light.directionRange.xyz);var tMax=frame.trace.x;
-  if(kind>=2u){let delta=light.positionKind.xyz-position;let d=length(delta);if(light.directionRange.w>0.0&&d*d*light.directionRange.w>=1.0){continue;}incoming=delta/max(d,1e-8);tMax=d-bias;if(kind==3u&&dot(-incoming,normalize(light.directionRange.xyz))<light.cone.y){continue;}}
+  var incoming=normalize(-light.directionRange.xyz);${traversal === 'ray-query' ? 'var tMax=frame.trace.x;' : ''}
+  if(kind>=2u){let delta=light.positionKind.xyz-position;let d=length(delta);if(light.directionRange.w>0.0&&d*d*light.directionRange.w>=1.0){continue;}incoming=delta/max(d,1e-8);${traversal === 'ray-query' ? 'tMax=d-bias;' : ''}if(kind==3u&&dot(-incoming,normalize(light.directionRange.xyz))<light.cone.y){continue;}}
   if(dot(geometric,incoming)<=0.0||dot(shading,incoming)<=0.0){continue;}
   ${
     traversal === 'global-sdf'
@@ -252,7 +252,7 @@ ${traversal === 'global-sdf' ? CARD_RECEIVER_WGSL : ''}
   if(segment.state==0u){complete=false;continue;}
   if(segment.state==1u){mask|=1u<<l;continue;}
   let contact=cardReceiverContact(receiver,segment.world);
-  if(contact.valid!=1u){complete=false;continue;}
+  if(contact.valid!=1u&&contact.valid!=2u){complete=false;continue;}
   let ray=Ray(bitcast<vec3f>(segment.world.originLo),0.0,bitcast<vec3f>(segment.world.directionLo),bitcast<f32>(segment.world.tRange.y),vec4u(1u,0u,0u,0u));
   let hit=traceWorld(ray,frame.query.x,bitcast<f32>(frame.query.y),segment.world.originHi,segment.world.directionHi,contact);`
       : `if(tMax<=0.0){mask|=1u<<l;continue;}
@@ -365,10 +365,16 @@ const irradianceFieldTraceWgsl = (traversal: WorldTraversal) => `${worldTraceWgs
 )}
 ${PROBE_ESCAPE_WGSL[traversal]}
 fn hash(x: u32) -> u32 { var v=x*747796405u+2891336453u; v=((v>>((v>>28u)+4u))^v)*277803737u; return (v>>22u)^v; }
-fn radicalInverse(index: u32, base: u32) -> f32 {
- var digits=index;var value=0.0;var place=1.0/f32(base);
- loop {if(digits==0u){break;}value+=f32(digits%base)*place;digits/=base;place/=f32(base);}
- return min(value,0.99999994);
+// Digital shifts decorrelate the height and azimuth phases across probe updates.
+fn rayCellSample(updates: u32, seed: u32) -> vec2f {
+ var second=updates;
+ second ^= (second >> 1u) & 0x55555555u;
+ second ^= (second >> 2u) & 0x33333333u;
+ second ^= (second >> 4u) & 0x0f0f0f0fu;
+ second ^= (second >> 8u) & 0x00ff00ffu;
+ second ^= (second >> 16u) & 0x0000ffffu;
+ let bits=vec2u(reverseBits(updates)^seed,reverseBits(second)^hash(seed^0x9e3779b9u));
+ return vec2f(bits>>vec2u(8u))*(1.0/16777216.0);
 }
 fn rotation(probe: u32) -> mat3x3f {
  let sample=vec3f(f32(hash(probe)>>8u),f32(hash(probe^0x9e3779b9u)>>8u),f32(hash(probe^0x85ebca6bu)>>8u))/16777216.0;
@@ -379,18 +385,22 @@ fn rotation(probe: u32) -> mat3x3f {
  return (h*r)*-1.0;
 }
 fn probeDirection(probe: u32, updates: u32, ray: u32, rays: u32) -> vec3f {
- // Longitude/height rectangles have equal solid angle. Variable band counts
- // retain exactly rays equal-area strata for every accepted integer budget.
- let bands=max(1u,u32(sqrt(f32(rays)*0.5)));let count=rays/bands;let extra=rays%bands;
- var first=0u;var columns=count;
- for(var band=0u;band<bands;band++){
-  columns=count+u32(band<extra);if(ray<first+columns){break;}first+=columns;
- }
- let seed=hash(probe^hash(ray));
- let phase=vec2f(f32(seed>>8u),f32(hash(seed^0x9e3779b9u)>>8u))/16777216.0;
- let jitter=fract(vec2f(radicalInverse(updates,2u),radicalInverse(updates,3u))+phase);
- let z=1.0-2.0*(f32(first)+jitter.x*f32(columns))/f32(rays);
- let phi=6.28318530718*(f32(ray-first)+jitter.y)/f32(columns);
+ // A spherical Fibonacci lattice spans the entire sphere at every ray budget.
+ // Each ray owns an equal-area height interval. The irrational turn avoids
+ // aligned meridians and the probe rotation decorrelates adjacent origins.
+ // Adjacent SIMD lanes visit nearby longitudes within each height band.
+ // Consecutive Fibonacci numbers are coprime, so the permutation covers
+ // exactly the same samples. A partial final band retains its natural order.
+ let width=select(8u,55u,rays>=128u);let stride=select(5u,34u,rays>=128u);
+ let base=ray-ray%width;
+ let index=select(ray,base+((ray-base)*stride)%width,base+width<=rays);
+ // At one ray per directional texel or less, neighboring probes must
+ // decorrelate their sparse updates. Denser lattices retain the ordered Sobol
+ // sequence so short temporal windows balance the angular integral.
+ let temporalStride=select(1u,hash(probe^0x9e3779b9u)|1u,rays<=${IRRADIANCE_FIELD_TEXELS}u);
+ let phase=rayCellSample(updates*temporalStride,hash(probe));
+ let z=1.0-2.0*(f32(index)+phase.x)/f32(rays);
+ let phi=6.28318530718*fract(f32(index)*0.61803398875+phase.y);
  let radius=sqrt(max(0.0,1.0-z*z));
  return normalize(rotation(probe)*vec3f(radius*cos(phi),radius*sin(phi),z));
 }
@@ -414,8 +424,19 @@ fn traceProbeDirection(probe: u32, updates: u32, ray: u32, rays: u32, far: bool)
  if(far){return farProbeDirection(ray,rays);}
  return probeDirection(probe,updates,ray,rays);
 }
-@compute @workgroup_size(64) fn traceProbes(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) groups: vec3u) {
- let rays=frame.schedule.z;let i=linearId(gid,groups);
+${traversal === 'global-sdf' ? 'var<workgroup> nearSurfaces: array<vec4f,64>;\n' : ''}@compute @workgroup_size(64) fn traceProbes(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) groups: vec3u${traversal === 'global-sdf' ? ', @builtin(local_invocation_index) lane: u32' : ''}) {
+ let rays=frame.schedule.z;let i=linearId(gid,groups);${
+   traversal === 'global-sdf'
+     ? `
+ // Only the origin determines its near-surface frame. Each run of rays for
+ // one probe in this workgroup shares that sample, including partial groups.
+ let rayIndex=i%max(rays,1u);let first=lane-min(lane,rayIndex);
+ if(i<frame.schedule.y*rays && first==lane && !farRadianceProbeField()){
+  nearSurfaces[lane]=probeSurface(probeOrigins[i/rays].position);
+ }
+ workgroupBarrier();`
+     : ''
+ }
  if(i>=frame.schedule.y*rays){return;}
  let placed=probeOrigins[i/rays];let probe=placed.probe;
  // Stable probe identity decorrelates neighbours without tying samples to view cadence.
@@ -441,7 +462,7 @@ fn traceProbeDirection(probe: u32, updates: u32, ray: u32, rays: u32, far: bool)
   if(far||retraced){break;}
   // A start closer than one SDF voxel can step through a sub-voxel wall.
   // When the first trace runs past it, retry from one voxel off the surface.
-  let surface=probeSurface(origin);let cosine=dot(surface.xyz,direction);
+  let surface=${traversal === 'global-sdf' ? 'nearSurfaces[first]' : 'probeSurface(origin)'};let cosine=dot(surface.xyz,direction);
   let voxel=probeVoxel();let expected=(voxel-surface.w)/max(-cosine,1e-4)+voxel;
   let needsRetrace=cosine<0.0&&surface.w>0.0&&(hit.state.x!=${GlobalSdfQueryStatus.hit}u||hit.metrics.x>expected);
   if(!needsRetrace){break;}
@@ -468,49 +489,171 @@ fn traceProbeDirection(probe: u32, updates: u32, ray: u32, rays: u32, far: bool)
 `;
 
 /** Per pixel reflection ray: biased origin + trace weight, direction + interval,
- * radiance-cache fallback for a miss + traced hit distance. Written by
- * `generateFieldReflections`; `traceReflections` fills the hit distance. */
+ * radiance-cache fallback + traced hit distance (-2 = needs miss fallback). */
 export const IRRADIANCE_FIELD_REFLECTION_RAY_BYTES = 48;
 /** Denoiser history per pixel: radiance + frames, normal + roughness, position + valid. */
 export const IRRADIANCE_FIELD_REFLECTION_HISTORY_BYTES = 48;
+/** Indirect dispatch args + atomic counters (UE FInitReflectionIndirectArgsCS): 16 x u32. */
+export const IRRADIANCE_FIELD_REFLECTION_ARGS_BYTES = 64;
+/** Compacted tile + ray index list byte size: 4-word header + active/inactive tiles + count + rays. */
+export function irradianceFieldReflectionListBytes(width: number, height: number): number {
+  const tileCap = Math.ceil(width / 8) * Math.ceil(height / 8);
+  return (4 + 2 * tileCap + 1 + width * height) * 4;
+}
+/** Coarse rough-specular buffer dimensions (quarter-res on HD+, half-res on tiny extents). */
+export function irradianceFieldReflectionRoughSize(width: number, height: number) {
+  const step = width >= 256 && height >= 256 ? 4 : 2;
+  return { width: Math.ceil(width / step), height: Math.ceil(height / step) };
+}
 
 /** Lite reflections for the field lanes: rays with a positive trace weight march
  * the world traversal and read lit Card radiance. Misses and region exits read the
  * environment exactly as probe rays do; backfaces, negative starts, exhausted
- * step budgets and unmapped hits keep the radiance-cache fallback. The hit
- * distance returns in `fallback.w` for the denoiser's reflection reprojection:
- * positive for a surface hit, -1 for an infinitely distant miss, 0 otherwise. */
-const irradianceFieldReflectionWgsl = (traversal: WorldTraversal) => `${worldTraceWgsl(
-  traversal,
-  `struct ReflectionRay { originWeight: vec4f, directionDistance: vec4f, fallback: vec4f }
+ * step budgets and unmapped hits write `fallback.w = -2.0` so the miss-only
+ * `resolveReflectionFallbacks` pass evaluates the radiance cache strictly for
+ * unresolved rays (UE LumenReflectionHardwareRayTracing.usf:354-368). Under
+ * `ray-query`, threads iterate the Morton Z-order compacted ray list via indirect
+ * dispatch (UE LumenReflectionTracing.usf:288-408). */
+const REFLECTION_HIT_LIGHTING_WGSL = `
+struct Light { positionKind: vec4f, radiance: vec4f, directionRange: vec4f, cone: vec4f }
+@group(0) @binding(17) var<uniform> lights: array<Light,32>;
+@group(0) @binding(18) var<storage,read> cardDirect: array<vec4f>;
+const HIT_INV_PI = 0.318309886183790671538;
+fn hitDistanceAttenuation(dSq: f32, invRangeSq: f32, decay: f32) -> f32 {
+ let safe=max(dSq,1e-4);
+ let w=clamp(1.0-(safe*invRangeSq)*(safe*invRangeSq),0.0,1.0);
+ if(decay==2.0){return w*w/safe;}
+ if(decay==0.0){return w*w;}
+ let ld=log2(safe);
+ if(ld<0.0&&decay>=2.0*log2(1e-4)/ld){return w*w/1e-4;}
+ if(ld>0.0&&decay>=254.0/ld){return 0.0;}
+ return w*w/max(pow(safe,0.5*decay),1e-4);
+}
+fn hitSpotAttenuation(light: Light, pos: vec3f) -> f32 {
+ let toL=light.positionKind.xyz-pos;let dSq=dot(toL,toL);
+ let enc=bitcast<u32>(light.radiance.w);let decay=select(bitcast<f32>(enc),2.0,enc==0u);
+ let dist=hitDistanceAttenuation(dSq,light.directionRange.w,decay);
+ let dir=normalize(select(vec3f(0,0,-1),toL,dSq>1e-4));
+ let c=dot(dir,-normalize(light.directionRange.xyz));
+ let cone=select(smoothstep(light.cone.y,light.cone.x,c),step(light.cone.y,c),light.cone.x<=light.cone.y);
+ return dist*cone;
+}
+// UE 5.8 LumenReflections Hit Lighting: evaluate direct analytic lights with
+// 1-hit hardware visibility at the exact HWRT hit point for crisp glossy hits,
+// combining with the Surface Cache indirect bounce (cardLit - cardDirect) plus
+// emission. Single call site avoids duplicating lookupCardPoint registers.
+fn worldReflectionHitRadiance(hit: Hit, projectionMargin: f32, ray: Ray, hitLight: bool) -> vec4f {
+ let candidates=worldHitCandidates(hit);
+ if(candidates.state.y!=0u||candidates.state.x==0u){return vec4f(0);}
+ let lookup=lookupCardPoint(hit.position.xyz,hit.normal.xyz,candidates.ids.x,projectionMargin,hit.state.x,settings.x,settings.y);
+ if(lookup.state.x!=${CardLookupStatus.mapped}u){return vec4f(0,0,0,select(0.0,-1.0,settings.z!=0u));}
+ var litVal=vec3f(0);var directVal=vec3f(0);var directOk=true;var nearest=0u;
+ for(var t=0u;t<4u;t++){
+  if(lookup.texels[t]==0xffffffffu){continue;}
+  if(lookup.weights[t]>lookup.weights[nearest]){nearest=t;}
+  if(!(lookup.weights[t]>0.0)){continue;}
+  let lv=cardLit[lookup.texels[t]];
+  if(!(lv.w>0.0)){return vec4f(0,0,0,-1);}
+  litVal+=lv.xyz*lookup.weights[t];
+  if(hitLight){
+   let dv=cardDirect[lookup.texels[t]];
+   if(dv.w>0.0){directVal+=dv.xyz*lookup.weights[t];}else{directOk=false;}
+  }
+ }
+ if(!hitLight||!directOk||frame.cards.w==0u){return vec4f(litVal,1.0);}
+ let texel=lookup.texels[nearest];let width=textureDimensions(albedo).x;
+ let pixel=vec2i(i32(texel%width),i32(texel/width));
+ let authoredAlbedo=textureLoad(albedo,pixel,0);
+ let authoredEmission=textureLoad(emission,pixel,0);
+ let material=textureLoad(f0,pixel,0);
+ let cardShading=decodeCardNormal(textureLoad(normal,pixel,0).xy);
+ let shading=select(hit.normal.xyz,cardShading,dot(cardShading,hit.normal.xyz)>0.2);
+ let rho=authoredAlbedo.xyz*(1.0-authoredEmission.w)+0.45*material.xyz;
+ let origin=worldSurfaceOrigin(hit.position.xyz,hit.normal.xyz,frame.trace.y);
+ let bias=length(origin-hit.position.xyz);
+ var directIrr=vec3f(0);var complete=true;
+ for(var l=0u;l<frame.cards.w;l++){
+  let light=lights[l];let kind=u32(light.positionKind.w);
+  if(kind==0u||all(light.radiance.xyz==vec3f(0))){continue;}
+  var incoming=normalize(-light.directionRange.xyz);var tMax=frame.trace.x;var scale=1.0;
+  if(kind>=2u){
+   let delta=light.positionKind.xyz-hit.position.xyz;let d=length(delta);
+   if(light.directionRange.w>0.0&&d*d*light.directionRange.w>=1.0){continue;}
+   incoming=delta/max(d,1e-8);tMax=d-bias;
+   if(kind==3u){
+    if(dot(-incoming,normalize(light.directionRange.xyz))<light.cone.y){continue;}
+    scale=hitSpotAttenuation(light,hit.position.xyz);
+   }else{
+    scale=hitDistanceAttenuation(d*d,light.directionRange.w,light.radiance.w);
+   }
+  }
+  let ndl=dot(shading,incoming);
+  if(dot(hit.normal.xyz,incoming)<=0.0||ndl<=0.0){continue;}
+  if(tMax>0.0){
+   let vis=traceWorldVisibility(Ray(origin,0.0,incoming,tMax,vec4u(1u,0u,0u,0u)),frame.query.x,bitcast<f32>(frame.query.y));
+   if(vis.state.x==${GlobalSdfQueryStatus.hit}u||vis.state.x==${GlobalSdfQueryStatus.negativeStart}u){continue;}
+   if(vis.state.x!=${GlobalSdfQueryStatus.miss}u){complete=false;break;}
+  }
+  directIrr+=light.radiance.xyz*(scale*ndl);
+ }
+ if(!complete){return vec4f(litVal,1.0);}
+ let indirect=max(litVal-directVal,vec3f(0));
+ return vec4f(rho*directIrr*HIT_INV_PI+authoredEmission.xyz+indirect,1.0);
+}
+`;
+
+const irradianceFieldReflectionWgsl = (traversal: WorldTraversal) => {
+  const compacted = traversal === 'ray-query';
+  return `${worldTraceWgsl(
+    traversal,
+    `struct ReflectionRay { originWeight: vec4f, directionDistance: vec4f, fallback: vec4f }
 @group(0) @binding(7) var<storage,read_write> reflectionRays: array<ReflectionRay>;
-@group(0) @binding(8) var<storage,read_write> reflectionSignal: array<vec4f>;`,
-  WORLD_TRACE_SHARED_WGSL.replace(/fn probeScale[\s\S]*$/, ''),
-)}
+@group(0) @binding(8) var<storage,read_write> reflectionSignal: array<vec4f>;${
+      compacted ? '\n@group(0) @binding(16) var<storage,read> reflectionLists: array<u32>;' : ''
+    }`,
+    WORLD_TRACE_SHARED_WGSL.replace(/fn probeScale[\s\S]*$/, ''),
+  )}${compacted ? REFLECTION_HIT_LIGHTING_WGSL : ''}
 @compute @workgroup_size(64) fn traceReflections(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) groups: vec3u) {
- let i=linearId(gid,groups);
+ ${
+   compacted
+     ? `let t=linearId(gid,groups);
+ if(arrayLength(&reflectionLists)<5u){return;}
+ let rayCount=reflectionLists[2u];let tileCap=reflectionLists[3u];
+ if(t>=rayCount){return;}
+ let listIdx=4u+2u*tileCap+1u+t;
+ if(listIdx>=arrayLength(&reflectionLists)){return;}
+ let i=reflectionLists[listIdx];`
+     : 'let i=linearId(gid,groups);'
+ }
  if(i>=arrayLength(&reflectionSignal)||i>=arrayLength(&reflectionRays)){return;}
  let ray=reflectionRays[i];let weight=ray.originWeight.w;
  if(!(weight>0.0)){return;}
- var radiance=ray.fallback.xyz;
  let direction=ray.directionDistance.xyz;
- let hit=traceWorld(Ray(ray.originWeight.xyz,0.0,direction,ray.directionDistance.w,vec4u(1u,0u,0u,0u)),frame.query.x,bitcast<f32>(frame.query.y));
+ let queryRay=Ray(ray.originWeight.xyz,0.0,direction,ray.directionDistance.w,vec4u(1u,0u,0u,0u));
+ let hit=traceWorld(queryRay,frame.query.x,bitcast<f32>(frame.query.y));
  let status=hit.state.x;
+ var radiance=vec3f(0.0);
  var distance=0.0;
+ var resolved=false;
  if(status==${GlobalSdfQueryStatus.miss}u){
-  radiance=frame.environment.xyz;distance=-1.0;
+  radiance=frame.environment.xyz;distance=-1.0;resolved=true;
  } else if(status==${GlobalSdfQueryStatus.hit}u){
   distance=max(hit.metrics.x,1e-4);
-  if(!worldHitBackface(hit,Ray(ray.originWeight.xyz,0.0,direction,ray.directionDistance.w,vec4u(1u,0u,0u,0u)))){
-   let card=worldCardRadiance(hit,frame.trace.w,false,Ray(ray.originWeight.xyz,0.0,direction,ray.directionDistance.w,vec4u(1u,0u,0u,0u)));
-   if(card.w==1.0){radiance=card.xyz;}
+  if(!worldHitBackface(hit,queryRay)){
+   let card=${compacted ? 'worldReflectionHitRadiance(hit,frame.trace.w,queryRay,weight>=0.85&&distance<10.0)' : 'worldCardRadiance(hit,frame.trace.w,false,queryRay)'};
+   if(card.w==1.0){radiance=card.xyz;resolved=true;}
   }
  }
- reflectionRays[i].fallback.w=distance;
- let signal=reflectionSignal[i];
- reflectionSignal[i]=vec4f(signal.xyz+radiance*weight,signal.w);
+ if(resolved){
+  reflectionRays[i].fallback=vec4f(0.0,0.0,0.0,distance);
+  let signal=reflectionSignal[i];
+  reflectionSignal[i]=vec4f(signal.xyz+radiance*weight,signal.w);
+ } else {
+  reflectionRays[i].fallback=vec4f(1.0,0.0,0.0,distance);
+ }
 }
 `;
+};
 
 /** Coverage record of one diagnostic ray, 96 bytes:
  * state (Global SDF status, candidate flags, candidates seen, Card lookup status),
@@ -699,10 +842,14 @@ ${threadTexels((k) => ` let direction${k}=normalize(octSurface(lane+${k * PROBE_
    measure=octL1*octL1*octL1;
   }
   let live=status<${IrradianceFieldRayStatus.backface}u||status==${IrradianceFieldRayStatus.unlit}u;
+  // DDGI backface depth moments: backfaces never inject radiance (lit == 0),
+  // but still record occluder distance so Chebyshev visibility blocks probes
+  // behind single-sided walls or below floors from leaking sky/void light.
+  let hasDepth=live||(isBack&&ray.radianceDistance.w>0.0);
   let d=min(ray.radianceDistance.w,depthClamp);let moment=vec2f(d,d*d);
   if(isBack&&d>0.0&&d<back){back=d;backDirection=ray.directionStatus.xyz;}
   if(isBack&&d==0.0&&any(ray.radianceDistance.xyz!=vec3f(0))){escape=ray.radianceDistance.xyz;}
-${threadTexels((k) => `  {let c=select(0.0,max(dot(direction${k},ray.directionStatus.xyz),0.0),live);let c2=c*c;let c4=c2*c2;let c8=c4*c4;let w=c8*c8*measure;radiance${k}+=ray.radianceDistance.xyz*(w*lit);depth${k}+=moment*w;weight${k}+=w*lit;depthWeight${k}+=w;}`)}
+${threadTexels((k) => `  {let c=select(0.0,max(dot(direction${k},ray.directionStatus.xyz),0.0),hasDepth);let c2=c*c;let c4=c2*c2;let c8=c4*c4;let w=c8*c8*measure;radiance${k}+=ray.radianceDistance.xyz*(w*lit);depth${k}+=moment*w;weight${k}+=w*lit;depthWeight${k}+=w;}`)}
  }
  // traced excludes skip; known radiance plus backfaces excludes unlit only.
  // Keep skip/backface policy unchanged while separating missing Card lighting.
@@ -866,6 +1013,7 @@ export type IrradianceFieldKernelInput =
   | 'probeOrigins'
   | 'reflectionRays'
   | 'reflectionSignal'
+  | 'reflectionLists'
   | 'albedoRoughness'
   | 'normals'
   | 'emissionMetallic'
@@ -988,10 +1136,19 @@ const stages = (traversal: WorldTraversal): Record<IrradianceFieldKernelStage, R
     [3, 'uniform', 'frame'],
     [4, 'storage', 'probeOrigins'],
   ],
-  traceReflections: worldTraceRoster(traversal, [
-    [7, 'storage', 'reflectionRays'],
-    [8, 'storage', 'reflectionSignal'],
-  ]),
+  traceReflections: [
+    ...worldTraceRoster(traversal, [
+      [7, 'storage', 'reflectionRays'],
+      [8, 'storage', 'reflectionSignal'],
+    ]),
+    ...(traversal === 'ray-query'
+      ? ([
+          [16, 'read', 'reflectionLists'],
+          [17, 'uniform', 'lights'],
+          [18, 'read', 'cardDirect'],
+        ] as const)
+      : []),
+  ],
   cardSurface: [
     ...WORLD_TRAVERSAL_ROSTER[traversal],
     [5, 'read', 'cards'],
@@ -1154,6 +1311,32 @@ export async function createIrradianceFieldKernel(
       }
       return ok(undefined);
     },
+    recordIndirect(
+      pass: RhiComputePassEncoder,
+      resolve: (
+        name: IrradianceFieldKernelInput,
+      ) => TextureView | Tlas | { readonly buffer: Buffer; readonly size?: number },
+      indirectBuffer: Buffer,
+      indirectOffset: number,
+      fallbackWork: number,
+    ): Result<void, RayReferenceError | RhiError> {
+      const group = device.createBindGroup({
+        layout: layout.value,
+        entries: roster.map(([binding, kind, name]) =>
+          kernelResource(binding, kind, resolve(name)),
+        ),
+      });
+      if (!group.ok) return group;
+      pass.setPipeline(pipeline.value);
+      pass.setBindGroup(0, group.value);
+      if (device.caps.indirectDrawing) {
+        pass.dispatchWorkgroupsIndirect(indirectBuffer, indirectOffset);
+      } else {
+        const [x, y] = linearDispatch(device, fallbackWork);
+        pass.dispatchWorkgroups(x, y);
+      }
+      return ok(undefined);
+    },
   });
 }
 
@@ -1163,7 +1346,12 @@ export type IrradianceFieldViewStage =
   | 'radiateCards'
   | 'gatherField'
   | 'upsampleField'
+  | 'initReflectionIndirectArgs'
+  | 'gatherRoughReflections'
   | 'generateFieldReflections'
+  | 'setupReflectionTraceArgs'
+  | 'resolveReflectionFallbacks'
+  | 'copyRoughReflectionTiles'
   | 'accumulateFieldReflections'
   | 'filterFieldReflections';
 const VIEW_STAGES: Record<IrradianceFieldViewStage, readonly (readonly [number, Binding])[]> = {
@@ -1194,6 +1382,14 @@ const VIEW_STAGES: Record<IrradianceFieldViewStage, readonly (readonly [number, 
     [10, 'read'],
     [11, 'storage'],
   ],
+  initReflectionIndirectArgs: [[23, 'storage']],
+  gatherRoughReflections: [
+    [0, 'uniform'],
+    [6, 'depth'],
+    [7, 'uint'],
+    [8, 'uniform'],
+    [21, 'storage'],
+  ],
   generateFieldReflections: [
     [0, 'uniform'],
     [6, 'depth'],
@@ -1201,6 +1397,31 @@ const VIEW_STAGES: Record<IrradianceFieldViewStage, readonly (readonly [number, 
     [8, 'uniform'],
     [12, 'storage'],
     [13, 'storage'],
+    [22, 'read'],
+    [23, 'storage'],
+    [25, 'storage'],
+  ],
+  setupReflectionTraceArgs: [
+    [0, 'uniform'],
+    [23, 'storage'],
+    [25, 'storage'],
+  ],
+  resolveReflectionFallbacks: [
+    [0, 'uniform'],
+    [6, 'depth'],
+    [7, 'uint'],
+    [8, 'uniform'],
+    [13, 'storage'],
+    [20, 'read'],
+    [22, 'read'],
+    [26, 'read'],
+  ],
+  copyRoughReflectionTiles: [
+    [0, 'uniform'],
+    [14, 'read'],
+    [16, 'storage'],
+    [19, 'storage'],
+    [26, 'read'],
   ],
   accumulateFieldReflections: [
     [0, 'uniform'],
@@ -1212,12 +1433,17 @@ const VIEW_STAGES: Record<IrradianceFieldViewStage, readonly (readonly [number, 
     [16, 'storage'],
     [17, 'float'],
     [20, 'read'],
+    [26, 'read'],
+    [29, 'storage'],
+    [30, 'read'],
   ],
   filterFieldReflections: [
     [0, 'uniform'],
     [8, 'uniform'],
     [18, 'read'],
     [19, 'storage'],
+    [26, 'read'],
+    [30, 'read'],
   ],
 };
 /** Stages that sample the probe field through the shared group(1). */
@@ -1225,7 +1451,9 @@ const FIELD_SAMPLING_STAGES: ReadonlySet<IrradianceFieldViewStage> = new Set([
   'radiateCards',
   'gatherField',
   'upsampleField',
+  'gatherRoughReflections',
   'generateFieldReflections',
+  'resolveReflectionFallbacks',
 ]);
 /** `forgeax_ray::irradiance_field_sample` group(1): field uniform, irradiance, moments, meta. */
 export const IRRADIANCE_FIELD_SAMPLE_BINDINGS = [
@@ -1266,8 +1494,15 @@ export function createIrradianceFieldSampleLayout(device: RhiDevice, mode: 'live
 }
 
 const CARD_VIEW_STAGES = ['lightCards', 'radiateCards'] as const;
+// Keep `generateFieldReflections` first so pipeline-layout order assertions on
+// the field-sampling reflection stage remain stable.
 const REFLECTION_VIEW_STAGES = [
   'generateFieldReflections',
+  'initReflectionIndirectArgs',
+  'gatherRoughReflections',
+  'setupReflectionTraceArgs',
+  'resolveReflectionFallbacks',
+  'copyRoughReflectionTiles',
   'accumulateFieldReflections',
   'filterFieldReflections',
 ] as const;
@@ -1306,6 +1541,22 @@ async function createFieldViewKernels<Stage extends IrradianceFieldViewStage>(
         sample: BindGroup | undefined,
         threads: number,
       ): Result<void, RhiError>;
+      recordGroups(
+        pass: RhiComputePassEncoder,
+        resources: readonly IrradianceFieldViewResource[],
+        sample: BindGroup | undefined,
+        groupsX: number,
+        groupsY?: number,
+      ): Result<void, RhiError>;
+      recordIndirect(
+        pass: RhiComputePassEncoder,
+        resources: readonly IrradianceFieldViewResource[],
+        sample: BindGroup | undefined,
+        indirectBuffer: Buffer,
+        indirectOffset: number,
+        fallbackGroupsX: number,
+        fallbackGroupsY?: number,
+      ): Result<void, RhiError>;
     }
   >;
   for (const stage of selected) {
@@ -1328,34 +1579,66 @@ async function createFieldViewKernels<Stage extends IrradianceFieldViewStage>(
       },
     });
     if (!pipeline.ok) return pipeline;
+    const bind = (
+      pass: RhiComputePassEncoder,
+      resources: readonly IrradianceFieldViewResource[],
+      sample: BindGroup | undefined,
+    ): Result<void, RhiError> => {
+      const group = device.createBindGroup({
+        layout: layout.value,
+        entries: roster.map(([binding, kind], i) => {
+          const value = resources[i];
+          if (value === undefined) throw new Error(`irradiance field ${stage} missing ${binding}`);
+          return kind === 'float' || kind === 'depth' || kind === 'uint'
+            ? { binding, resource: { kind: 'textureView' as const, value: value as TextureView } }
+            : {
+                binding,
+                resource: {
+                  kind: 'buffer' as const,
+                  value: value as { readonly buffer: Buffer; readonly size?: number },
+                },
+              };
+        }),
+      });
+      if (!group.ok) return group;
+      pass.setPipeline(pipeline.value);
+      pass.setBindGroup(0, group.value);
+      if (usesField) {
+        if (sample === undefined) throw new Error(`irradiance field ${stage} needs the field`);
+        pass.setBindGroup(1, sample);
+      }
+      return ok(undefined);
+    };
     kernels[stage] = {
       record(pass, resources, sample, threads) {
-        const group = device.createBindGroup({
-          layout: layout.value,
-          entries: roster.map(([binding, kind], i) => {
-            const value = resources[i];
-            if (value === undefined)
-              throw new Error(`irradiance field ${stage} missing ${binding}`);
-            return kind === 'float' || kind === 'depth' || kind === 'uint'
-              ? { binding, resource: { kind: 'textureView' as const, value: value as TextureView } }
-              : {
-                  binding,
-                  resource: {
-                    kind: 'buffer' as const,
-                    value: value as { readonly buffer: Buffer; readonly size?: number },
-                  },
-                };
-          }),
-        });
-        if (!group.ok) return group;
-        pass.setPipeline(pipeline.value);
-        pass.setBindGroup(0, group.value);
-        if (usesField) {
-          if (sample === undefined) throw new Error(`irradiance field ${stage} needs the field`);
-          pass.setBindGroup(1, sample);
-        }
+        const bound = bind(pass, resources, sample);
+        if (!bound.ok) return bound;
         const [x, y] = linearDispatch(device, threads);
         pass.dispatchWorkgroups(x, y);
+        return ok(undefined);
+      },
+      recordGroups(pass, resources, sample, groupsX, groupsY = 1) {
+        const bound = bind(pass, resources, sample);
+        if (!bound.ok) return bound;
+        pass.dispatchWorkgroups(groupsX, groupsY);
+        return ok(undefined);
+      },
+      recordIndirect(
+        pass,
+        resources,
+        sample,
+        indirectBuffer,
+        indirectOffset,
+        fallbackGroupsX,
+        fallbackGroupsY = 1,
+      ) {
+        const bound = bind(pass, resources, sample);
+        if (!bound.ok) return bound;
+        if (device.caps.indirectDrawing) {
+          pass.dispatchWorkgroupsIndirect(indirectBuffer, indirectOffset);
+        } else {
+          pass.dispatchWorkgroups(fallbackGroupsX, fallbackGroupsY);
+        }
         return ok(undefined);
       },
     };
@@ -1468,9 +1751,17 @@ export async function createIrradianceFieldViewKernels(
         chebyshevGenerateModule === undefined
           ? undefined
           : {
+              gatherRoughReflections: {
+                module: chebyshevGenerateModule,
+                entryPoint: 'gatherRoughReflectionsChebyshev',
+              },
               generateFieldReflections: {
                 module: chebyshevGenerateModule,
                 entryPoint: 'generateReflectionsChebyshev',
+              },
+              resolveReflectionFallbacks: {
+                module: chebyshevGenerateModule,
+                entryPoint: 'resolveReflectionFallbacksChebyshev',
               },
             },
       ),

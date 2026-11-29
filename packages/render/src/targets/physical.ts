@@ -13,11 +13,13 @@ import {
 import type { RenderResult } from '../render-contract';
 import {
   RENDER_TARGET_DEPTH_ATTACHMENT,
+  RENDER_TARGET_FORMAT_BYTES,
   type RenderTargetDescriptor,
   renderTargetAllocationBytes,
   renderTargetLayerCount,
   renderTargetMipCount,
 } from './contracts';
+import { RESOLVED_DEPTH_FORMAT } from './depth-resolve';
 
 /**
  * Renderer-private physical storage for one logical target generation.
@@ -43,6 +45,14 @@ export interface RenderTargetPhysical {
   readonly layerViews: readonly TextureView[];
   readonly depthTexture: Texture;
   readonly depthView: TextureView;
+  /** The depth a material samples: the depth itself, or a multisampled target's resolve. */
+  readonly depthSampleView?: TextureView;
+  /** A multisampled sampled depth: its depth-only source and single-sample resolve. */
+  readonly depthResolve?: {
+    readonly source: TextureView;
+    readonly texture: Texture;
+    readonly attachment: TextureView;
+  };
   readonly resolveTexture?: Texture;
   readonly resolveView: TextureView;
   readonly resolveLayerViews: readonly TextureView[];
@@ -58,6 +68,107 @@ function renderTargetTextureUsage(descriptor: RenderTargetDescriptor): number {
       ? GPU_TEXTURE_USAGE_COPY_SRC
       : 0)
   );
+}
+
+type Created<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly error: RhiError };
+
+/**
+ * The depth a material samples: a depth-only view of the attachment, or for a
+ * multisampled target that declared `sampledDepth`, its single-sample resolve.
+ */
+function createSampledDepthViews(
+  device: RhiDevice,
+  descriptor: RenderTargetDescriptor,
+  generation: number,
+  depth: Texture,
+  allocations: Texture[],
+): Created<Pick<RenderTargetPhysical, 'depthSampleView' | 'depthResolve'>> {
+  const depthOnly = device.createTextureView(depth, {
+    dimension: '2d',
+    aspect: 'depth-only',
+    baseArrayLayer: 0,
+    arrayLayerCount: 1,
+  });
+  if (!depthOnly.ok) return depthOnly;
+  if (descriptor.sampleCount !== 4 || descriptor.sampledDepth !== true)
+    return { ok: true, value: { depthSampleView: depthOnly.value } };
+  const resolved = device.createTexture({
+    label: `render-target.${generation}.depth-resolve`,
+    size: { width: descriptor.width, height: descriptor.height, depthOrArrayLayers: 1 },
+    mipLevelCount: 1,
+    sampleCount: 1,
+    dimension: '2d',
+    format: RESOLVED_DEPTH_FORMAT,
+    usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT | GPU_TEXTURE_USAGE_TEXTURE_BINDING,
+    viewFormats: undefined,
+    textureBindingViewDimension: undefined,
+  });
+  if (!resolved.ok) return resolved;
+  allocations.push(resolved.value);
+  const attachment = device.createTextureView(resolved.value, { dimension: '2d' });
+  if (!attachment.ok) return attachment;
+  return {
+    ok: true,
+    value: {
+      depthSampleView: attachment.value,
+      depthResolve: {
+        source: depthOnly.value,
+        texture: resolved.value,
+        attachment: attachment.value,
+      },
+    },
+  };
+}
+
+/**
+ * The color each layer renders into: a per-layer multisampled texture that
+ * resolves into the layered target, or the target's own layer view.
+ */
+function createLayerColorAttachments(
+  device: RhiDevice,
+  descriptor: RenderTargetDescriptor,
+  generation: number,
+  texture: Texture,
+  resolveLayerViews: readonly TextureView[],
+  fallback: TextureView,
+  allocations: Texture[],
+): Created<Pick<RenderTargetPhysical, 'colorTextures' | 'layerViews'>> {
+  const layers = renderTargetLayerCount(descriptor);
+  const colorTextures: Texture[] = [];
+  const layerViews: TextureView[] = [];
+  for (let layer = 0; layer < layers; layer += 1) {
+    if (descriptor.sampleCount !== 4) {
+      colorTextures.push(texture);
+      layerViews.push(resolveLayerViews[layer] ?? fallback);
+      continue;
+    }
+    const msaa = device.createTexture({
+      label: `render-target.${generation}.msaa.${layer}`,
+      size: { width: descriptor.width, height: descriptor.height, depthOrArrayLayers: 1 },
+      format: descriptor.format,
+      mipLevelCount: 1,
+      sampleCount: 4,
+      dimension: '2d',
+      usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
+      viewFormats: undefined,
+      textureBindingViewDimension: undefined,
+    });
+    if (!msaa.ok) return msaa;
+    allocations.push(msaa.value);
+    const msaaView = device.createTextureView(msaa.value, {
+      dimension: '2d',
+      baseMipLevel: 0,
+      mipLevelCount: 1,
+      baseArrayLayer: 0,
+      arrayLayerCount: 1,
+    });
+    if (!msaaView.ok) return msaaView;
+    colorTextures.push(msaa.value);
+    layerViews.push(msaaView.value);
+  }
+  return { ok: true, value: { colorTextures, layerViews } };
 }
 
 export function createRenderTargetPhysical(
@@ -162,40 +273,20 @@ export function createRenderTargetPhysical(
     arrayLayerCount: 1,
   });
   if (!depthView.ok) return failed(depthView.error);
-  const colorTextures: Texture[] = [];
-  const layerViews: TextureView[] = [];
-  if (descriptor.sampleCount === 4) {
-    for (let layer = 0; layer < layers; layer += 1) {
-      const msaa = device.createTexture({
-        label: `render-target.${generation}.msaa.${layer}`,
-        size: { width: descriptor.width, height: descriptor.height, depthOrArrayLayers: 1 },
-        format: descriptor.format,
-        mipLevelCount: 1,
-        sampleCount: 4,
-        dimension: '2d',
-        usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
-        viewFormats: undefined,
-        textureBindingViewDimension: undefined,
-      });
-      if (!msaa.ok) return failed(msaa.error);
-      allocations.push(msaa.value);
-      const msaaView = device.createTextureView(msaa.value, {
-        dimension: '2d',
-        baseMipLevel: 0,
-        mipLevelCount: 1,
-        baseArrayLayer: 0,
-        arrayLayerCount: 1,
-      });
-      if (!msaaView.ok) return failed(msaaView.error);
-      colorTextures.push(msaa.value);
-      layerViews.push(msaaView.value);
-    }
-  } else {
-    for (let layer = 0; layer < layers; layer += 1) {
-      colorTextures.push(texture);
-      layerViews.push(resolveLayerViews[layer] ?? view.value);
-    }
-  }
+  const sampled = sampledDepth
+    ? createSampledDepthViews(device, descriptor, generation, depth.value, allocations)
+    : undefined;
+  if (sampled?.ok === false) return failed(sampled.error);
+  const attachments = createLayerColorAttachments(
+    device,
+    descriptor,
+    generation,
+    texture,
+    resolveLayerViews,
+    view.value,
+    allocations,
+  );
+  if (!attachments.ok) return failed(attachments.error);
   return {
     ok: true,
     value: {
@@ -208,10 +299,10 @@ export function createRenderTargetPhysical(
       texture,
       view: view.value,
       mipViews,
-      colorTextures,
-      layerViews,
+      ...attachments.value,
       depthTexture: depth.value,
       depthView: depthView.value,
+      ...sampled?.value,
       ...(descriptor.sampleCount === 4 ? { resolveTexture: texture } : {}),
       resolveView: view.value,
       resolveLayerViews,
@@ -229,6 +320,7 @@ export function destroyRenderTargetPhysical(
   if (physical.resolveTexture !== undefined) textures.add(physical.resolveTexture);
   for (const texture of physical.colorTextures) textures.add(texture);
   textures.add(physical.depthTexture);
+  if (physical.depthResolve !== undefined) textures.add(physical.depthResolve.texture);
   for (const attachment of physical.mipAttachments?.values() ?? []) {
     for (const texture of attachment.colorTextures)
       if (texture !== physical.texture) textures.add(texture);
@@ -324,7 +416,7 @@ export function renderTargetMipPhysical(
     descriptor.width *
     descriptor.height *
     (8 * descriptor.sampleCount +
-      (msaa ? layers * 4 * (descriptor.format === 'rgba16float' ? 8 : 4) : 0));
+      (msaa ? layers * 4 * RENDER_TARGET_FORMAT_BYTES[descriptor.format] : 0));
   if (physical.allocation === undefined || physical.mipAttachments === undefined)
     return invalid('allocation', undefined, 'a renderer-owned physical target');
   if (physical.allocation.bytes + extraBytes > physical.allocation.limit)

@@ -14,6 +14,7 @@ import type {
   MaterialValue,
 } from '@forgeax/engine-types';
 import {
+  DEFAULT_SKIN_PROFILE,
   deriveStandardLayerPlan,
   MATERIAL_PARALLAX_HINTS,
   RenderQueue,
@@ -22,6 +23,7 @@ import {
   type StandardDisplacementMode,
   standardMaterialStaticSwitches,
   standardSurfaceParameters,
+  subsurfaceProfileShape,
   unlitMaterialParameters,
 } from '@forgeax/engine-types';
 import {
@@ -50,10 +52,10 @@ function materialAuthoringHint(
       : 'remove normalMapSpace or bumpTexture; an object-space normal map replaces the height-derived normal';
   }
   switch (parameter) {
-    case 'subsurfaceRadius':
-      return 'set subsurfaceRadius to three finite RGB support radii in [0, 12] presentation pixels';
-    case 'subsurfaceWeight':
-      return 'set subsurfaceWeight to a finite number in [0, 1] before publishing the material';
+    case 'profileShapeMm':
+      return 'set profileShapeMm to three finite RGB support radii in [0, 12] millimetres';
+    case 'scatterMask':
+      return 'set scatterMask to a finite number in [0, 1] before publishing the material';
     case 'normalScale':
       return 'set normalScale to two finite numbers [x, y] before publishing the material';
     case 'triplanar':
@@ -116,8 +118,8 @@ export class MaterialAuthoringContractError extends Error {
       | 'normalMapSpace'
       | 'flatShading'
       | 'directMultiscattering'
-      | 'subsurfaceRadius'
-      | 'subsurfaceWeight';
+      | 'profileShapeMm'
+      | 'scatterMask';
     readonly reason: MaterialAuthoringValidationReason;
     readonly actual?: unknown;
   };
@@ -350,8 +352,8 @@ function standardParameters(
     'baseColor',
     'metallic',
     'roughness',
-    'subsurfaceRadius',
-    'subsurfaceWeight',
+    'profileShapeMm',
+    'scatterMask',
     'metallicChannel',
     'roughnessChannel',
     'aoChannel',
@@ -601,10 +603,10 @@ interface StandardOpts {
    * receiver).
    */
   readonly planarReflection?: boolean;
-  /** RGB diffusion support radii in presentation pixels, each finite in [0,12]. */
-  readonly subsurfaceRadius?: readonly [number, number, number];
+  /** RGB Burley shape distances in millimetres, each finite in [0,12]. */
+  readonly profileShapeMm?: readonly [number, number, number];
   /** Fraction of diffuse replaced by surface diffusion, finite in [0,1]. */
-  readonly subsurfaceWeight?: number;
+  readonly scatterMask?: number;
   /** Texture channel used for the metallic factor; glTF defaults to B (2). */
   readonly metallicChannel?: number;
   /** Texture channel used for the roughness factor; glTF defaults to G (1). */
@@ -745,8 +747,8 @@ export interface CustomStandardSurfaceOptions {
    * capture has `generateMipmaps` (wet-ground ripples and puddles).
    */
   readonly planarReflection?: boolean;
-  readonly subsurfaceRadius?: never;
-  readonly subsurfaceWeight?: never;
+  readonly profileShapeMm?: never;
+  readonly scatterMask?: never;
   readonly metallicChannel?: never;
   readonly roughnessChannel?: never;
   readonly clearcoat?: never;
@@ -758,6 +760,7 @@ export interface CustomStandardSurfaceOptions {
   readonly anisotropyStrength?: never;
   readonly anisotropyRotation?: never;
   readonly anisotropyTexture?: never;
+  readonly clothWeight?: never;
   readonly sheenColor?: never;
   readonly sheenRoughness?: never;
   readonly sheenColorTexture?: never;
@@ -889,8 +892,8 @@ function validateDirectMultiscattering(
 /** Authored scalars with their Standard defaults; validation and values share one resolution. */
 function resolveStandardDefaults(opts: DefaultStandardOptions) {
   return {
-    subsurfaceRadius: opts.subsurfaceRadius ?? [0, 0, 0],
-    subsurfaceWeight: opts.subsurfaceWeight ?? 0,
+    profileShapeMm: opts.profileShapeMm ?? [0, 0, 0],
+    scatterMask: opts.scatterMask ?? 0,
     occlusionStrength: opts.occlusionStrength ?? 1,
     transmission: opts.transmission ?? 0,
     ior: opts.ior ?? 1.5,
@@ -902,23 +905,23 @@ function resolveStandardDefaults(opts: DefaultStandardOptions) {
 type ResolvedStandardDefaults = ReturnType<typeof resolveStandardDefaults>;
 
 function validateSubsurface(
-  subsurfaceRadius: ResolvedStandardDefaults['subsurfaceRadius'],
-  subsurfaceWeight: number,
+  profileShapeMm: ResolvedStandardDefaults['profileShapeMm'],
+  scatterMask: number,
 ): void {
-  if (!Array.isArray(subsurfaceRadius) || subsurfaceRadius.length !== 3) {
-    throw new MaterialAuthoringContractError('subsurfaceRadius', 'shape', subsurfaceRadius);
+  if (!Array.isArray(profileShapeMm) || profileShapeMm.length !== 3) {
+    throw new MaterialAuthoringContractError('profileShapeMm', 'shape', profileShapeMm);
   }
-  if (subsurfaceRadius.some((r) => !Number.isFinite(r))) {
-    throw new MaterialAuthoringContractError('subsurfaceRadius', 'non-finite', subsurfaceRadius);
+  if (profileShapeMm.some((r) => !Number.isFinite(r))) {
+    throw new MaterialAuthoringContractError('profileShapeMm', 'non-finite', profileShapeMm);
   }
-  if (subsurfaceRadius.some((r) => r < 0 || r > 12)) {
-    throw new MaterialAuthoringContractError('subsurfaceRadius', 'range', subsurfaceRadius);
+  if (profileShapeMm.some((r) => r < 0 || r > 12)) {
+    throw new MaterialAuthoringContractError('profileShapeMm', 'range', profileShapeMm);
   }
-  if (!Number.isFinite(subsurfaceWeight)) {
-    throw new MaterialAuthoringContractError('subsurfaceWeight', 'non-finite', subsurfaceWeight);
+  if (!Number.isFinite(scatterMask)) {
+    throw new MaterialAuthoringContractError('scatterMask', 'non-finite', scatterMask);
   }
-  if (subsurfaceWeight < 0 || subsurfaceWeight > 1) {
-    throw new MaterialAuthoringContractError('subsurfaceWeight', 'range', subsurfaceWeight);
+  if (scatterMask < 0 || scatterMask > 1) {
+    throw new MaterialAuthoringContractError('scatterMask', 'range', scatterMask);
   }
 }
 
@@ -1109,8 +1112,8 @@ function standardDefaultValues(
   resolved: ResolvedStandardDefaults,
 ): Record<string, MaterialValue> {
   const values: Record<string, MaterialValue> = {
-    subsurfaceRadius: [...resolved.subsurfaceRadius],
-    subsurfaceWeight: resolved.subsurfaceWeight,
+    profileShapeMm: [...resolved.profileShapeMm],
+    scatterMask: resolved.scatterMask,
     baseColor: linearColorFromInput(opts.baseColor, 4),
     metallic: opts.metallic ?? 0,
     roughness: opts.roughness ?? 1,
@@ -1144,7 +1147,7 @@ function standardDefaultValues(
 function standardDefault(opts: DefaultStandardOptions): MaterialRootAsset {
   validateDirectMultiscattering(opts.directMultiscattering);
   const resolved = resolveStandardDefaults(opts);
-  validateSubsurface(resolved.subsurfaceRadius, resolved.subsurfaceWeight);
+  validateSubsurface(resolved.profileShapeMm, resolved.scatterMask);
   validateSurfaceScalars(opts, resolved.occlusionStrength);
   if (
     opts.displacementMode !== undefined &&
@@ -1258,7 +1261,439 @@ function standardCustom(opts: CustomStandardSurfaceOptions): MaterialRootAsset {
 }
 
 export function standard(options: StandardOptions): MaterialRootAsset {
+  if (options.staticSwitches?.preintegratedSkin)
+    throw new Error('Materials.standard: select preintegrated-skin through Materials.surface');
+  if (options.staticSwitches?.eye)
+    throw new Error('Materials.standard: select eye through Materials.surface');
+  if (options.staticSwitches?.hair)
+    throw new Error(
+      "Materials.standard: select hair with Materials.surface({ shadingModel: 'hair' })",
+    );
   return options.surfaceModule === undefined ? standardDefault(options) : standardCustom(options);
+}
+
+/** Model selection is resolved while authoring the root, before its passes and schema are cooked. */
+type SurfaceSwitches = Omit<
+  MaterialStaticSwitches,
+  'clearcoat' | 'twoSidedFoliage' | 'cloth' | 'hair' | 'eye' | 'subsurface' | 'preintegratedSkin'
+> & {
+  readonly clearcoat?: never;
+  readonly subsurface?: never;
+  readonly preintegratedSkin?: never;
+  readonly twoSidedFoliage?: never;
+  readonly cloth?: never;
+  readonly hair?: never;
+  readonly eye?: never;
+};
+type CoatInput = Extract<keyof StandardOpts, `clearcoat${string}`>;
+type LitSurface<OwnedSwitch extends keyof MaterialStaticSwitches = never> = (
+  | DefaultStandardOptions
+  | CustomStandardSurfaceOptions
+) & {
+  readonly staticSwitches?: SurfaceSwitches & Partial<Record<OwnedSwitch, never>>;
+};
+
+type ThinSheetInputs = {
+  readonly shadingModel: 'thin-translucent';
+  readonly transmittanceColor?: readonly [number, number, number];
+  readonly surfaceCoverage?: number;
+  readonly coatingOpacity?: number;
+  readonly queue?: number;
+  readonly renderState?: Pick<MaterialRenderState, 'cullMode' | 'fog' | 'depthCompare'>;
+};
+
+type ThinSheetOptions = ThinSheetInputs &
+  (
+    | Partial<
+        Pick<
+          DefaultStandardOptions,
+          | 'baseColor'
+          | 'roughness'
+          | 'ior'
+          | 'normalTexture'
+          | 'normalScale'
+          | 'emissive'
+          | 'surfaceModule'
+        >
+      >
+    | Pick<CustomStandardSurfaceOptions, 'surfaceModule' | 'parameters' | 'values'>
+  );
+
+type EyeOptions = {
+  readonly shadingModel: 'eye';
+  /** UV0 center X/Y and radius of the circular iris. Local +Z faces forward. */
+  readonly irisRegion?: readonly [number, number, number];
+  /** Central iris depth as a fraction of the iris radius. */
+  readonly irisDepth?: number;
+} & (
+  | Partial<Pick<DefaultStandardOptions, 'baseColor' | 'baseColorTexture' | 'roughness' | 'ior'>>
+  | Pick<CustomStandardSurfaceOptions, 'surfaceModule' | 'parameters' | 'values'>
+);
+
+type HairOptions = {
+  readonly shadingModel: 'hair';
+  readonly backlit?: number;
+} & (
+  | Partial<
+      Pick<
+        DefaultStandardOptions,
+        | 'baseColor'
+        | 'baseColorTexture'
+        | 'roughness'
+        | 'roughnessTexture'
+        | 'alphaCutoff'
+        | 'alphaTexture'
+      >
+    >
+  | Pick<CustomStandardSurfaceOptions, 'surfaceModule' | 'parameters' | 'values' | 'alphaClip'>
+);
+
+type ColoredSubsurfaceOptions<Model extends 'subsurface' | 'preintegrated-skin'> = {
+  readonly shadingModel: Model;
+  readonly subsurfaceColor?: MaterialColorInput3;
+  /** For preintegrated skin, 1 is flat and 0 selects the broadest scattering. */
+  readonly subsurfaceOpacity?: number;
+  readonly profileShapeMm?: never;
+  readonly scatterMask?: never;
+} & LitSurface<'subsurfaceDiffusion'> &
+  Partial<Record<CoatInput, never>>;
+
+export type SurfaceMaterialOptions =
+  | EyeOptions
+  | HairOptions
+  | ThinSheetOptions
+  | ({ readonly shadingModel: 'unlit'; readonly baseColor: MaterialColorInput4 } & UnlitOpts)
+  | ({ readonly shadingModel: 'default-lit' } & LitSurface & Partial<Record<CoatInput, never>>)
+  | ({ readonly shadingModel: 'clear-coat' } & LitSurface)
+  | ({
+      readonly shadingModel: 'two-sided-foliage';
+      readonly renderState?: MaterialRenderState & { readonly cullMode?: 'none' };
+    } & LitSurface<'diffuseTransmission'> &
+      Partial<Record<CoatInput, never>>)
+  | ColoredSubsurfaceOptions<'subsurface'>
+  | ColoredSubsurfaceOptions<'preintegrated-skin'>
+  | ({
+      readonly shadingModel: 'subsurface-profile';
+      readonly profile?: string;
+      readonly scatterMaskTexture?: MaterialValue;
+      readonly scatterMask?: number;
+      readonly profileShapeMm?: never;
+    } & LitSurface<'subsurfaceDiffusion'> &
+      Partial<Record<CoatInput, never>>)
+  | ({ readonly shadingModel: 'cloth'; readonly clothWeight?: number } & LitSurface<'sheen'> &
+      Partial<Record<CoatInput, never>>);
+
+export type ShadingModel = SurfaceMaterialOptions['shadingModel'];
+
+const physicalSurfaceModels = {
+  'clear-coat': { layer: 'clearcoat', defaults: { clearcoat: 1, clearcoatRoughness: 0.1 } },
+  'two-sided-foliage': {
+    layer: 'diffuseTransmission',
+    defaults: { diffuseTransmission: 0.55, diffuseTransmissionColor: [0.45, 0.8, 0.16] },
+  },
+  cloth: {
+    layer: 'sheen',
+    defaults: { clothWeight: 1, sheenColor: [0.4, 0.4, 0.4], sheenRoughness: 0.65 },
+  },
+} as const;
+
+function modelParameters(
+  authored: readonly MaterialParameter[],
+  defaults: Readonly<Record<string, MaterialValue>>,
+  model: ShadingModel,
+) {
+  const parameters = [...authored];
+  for (const [name, value] of Object.entries(defaults)) {
+    const type = typeof value === 'number' ? 'f32' : 'vec3';
+    const existing = parameters.find((entry) => entry.name === name);
+    if (existing === undefined) parameters.push({ name, type });
+    else if (existing.type !== type || existing.optional === true)
+      throw new Error(`Materials.surface: ${name} must be a required ${type} for ${model}`);
+  }
+  return parameters;
+}
+
+function physicalSurface(
+  options: Extract<SurfaceMaterialOptions, { shadingModel: keyof typeof physicalSurfaceModels }>,
+): MaterialRootAsset {
+  const foliage = options.shadingModel === 'two-sided-foliage';
+  const { layer, defaults } = physicalSurfaceModels[options.shadingModel];
+  if (options.staticSwitches?.[layer] !== undefined)
+    throw new Error('Materials.surface: the selected model owns its static switch');
+  if (
+    foliage &&
+    options.renderState?.cullMode !== undefined &&
+    options.renderState.cullMode !== 'none'
+  )
+    throw new Error('Materials.surface: two-sided-foliage requires cullMode none');
+  const staticSwitches = {
+    ...options.staticSwitches,
+    [layer]: true,
+    ...(foliage ? { twoSidedFoliage: true } : {}),
+    ...(options.shadingModel === 'cloth' ? { cloth: true } : {}),
+  };
+  const renderState = foliage
+    ? { ...options.renderState, cullMode: 'none' as const }
+    : options.renderState;
+  const state = { staticSwitches, ...(renderState === undefined ? {} : { renderState }) };
+  if (options.surfaceModule === undefined) {
+    const root = standardDefault({ ...defaults, ...options, ...state });
+    if (options.shadingModel !== 'cloth') return root;
+    return {
+      ...root,
+      parameters: [...(root.parameters ?? []), { name: 'clothWeight', type: 'f32' }],
+      values: {
+        ...root.values,
+        clothWeight: options.clothWeight ?? physicalSurfaceModels.cloth.defaults.clothWeight,
+      },
+    };
+  }
+  return standardCustom({
+    ...options,
+    ...state,
+    parameters: modelParameters(options.parameters, defaults, options.shadingModel),
+    values: {
+      ...defaults,
+      ...options.values,
+    },
+  });
+}
+
+function coloredSubsurface(
+  options: Extract<SurfaceMaterialOptions, { shadingModel: 'subsurface' | 'preintegrated-skin' }>,
+): MaterialRootAsset {
+  if (
+    options.profileShapeMm !== undefined ||
+    options.scatterMask !== undefined ||
+    options.staticSwitches?.subsurfaceDiffusion !== undefined
+  )
+    throw new Error(`Materials.surface: ${options.shadingModel} owns its model payload`);
+  const inputs = {
+    subsurfaceColor: linearColorFromInput(options.subsurfaceColor ?? [1, 1, 1], 3),
+    subsurfaceOpacity:
+      options.subsurfaceOpacity ?? (options.shadingModel === 'preintegrated-skin' ? 0.35 : 1),
+  };
+  if (
+    !Number.isFinite(inputs.subsurfaceOpacity) ||
+    inputs.subsurfaceOpacity < 0 ||
+    inputs.subsurfaceOpacity > 1
+  )
+    throw new Error('Materials.surface: subsurfaceOpacity must be finite and in [0, 1]');
+  const staticSwitches = {
+    ...options.staticSwitches,
+    subsurfaceDiffusion: false,
+    ...(options.shadingModel === 'preintegrated-skin'
+      ? { preintegratedSkin: true }
+      : { subsurface: true }),
+  };
+  if (options.surfaceModule !== undefined) {
+    return standardCustom({
+      ...options,
+      staticSwitches,
+      parameters: modelParameters(options.parameters, inputs, options.shadingModel),
+      values: { ...inputs, ...options.values },
+    });
+  }
+  const root = standardDefault({ ...options, staticSwitches });
+  return {
+    ...root,
+    parameters: modelParameters(root.parameters ?? [], inputs, options.shadingModel),
+    values: { ...root.values, ...inputs },
+  };
+}
+
+function profileSurface(
+  options: Extract<SurfaceMaterialOptions, { shadingModel: 'subsurface-profile' }>,
+): MaterialRootAsset {
+  const shape = subsurfaceProfileShape(DEFAULT_SKIN_PROFILE);
+  if (!shape) throw new Error('Invalid built-in skin diffusion profile');
+  const inputs = {
+    profileShapeMm: shape,
+    scatterMask: options.scatterMask ?? 1,
+  };
+  validateSubsurface(inputs.profileShapeMm, inputs.scatterMask);
+  const staticSwitches = { ...options.staticSwitches, subsurfaceDiffusion: true };
+  const root =
+    options.surfaceModule === undefined
+      ? standardDefault({ ...options, ...inputs, metallic: 0, staticSwitches })
+      : standardCustom({
+          ...options,
+          staticSwitches,
+          parameters: modelParameters(options.parameters, inputs, 'subsurface-profile'),
+          values: { ...options.values, ...inputs },
+        });
+  const maskTexture = options.scatterMaskTexture;
+  return {
+    ...root,
+    ...(options.profile === undefined ? {} : { subsurfaceProfile: options.profile }),
+    ...(maskTexture === undefined
+      ? {}
+      : {
+          parameters: [
+            ...(root.parameters ?? []),
+            { name: 'scatterMaskTexture', type: 'texture' as const },
+          ],
+          values: { ...root.values, scatterMaskTexture: maskTexture },
+        }),
+  };
+}
+
+function eyeSurface(options: EyeOptions): MaterialRootAsset {
+  const irisRegion = options.irisRegion ?? [0.5, 0.5, 0.14];
+  const irisDepth = options.irisDepth ?? 0.35;
+  if (!irisRegion.every(Number.isFinite) || irisRegion[2] <= 0)
+    throw new Error('Materials.surface: irisRegion requires a finite center and positive radius');
+  if (!Number.isFinite(irisDepth) || irisDepth < 0 || irisDepth > 1)
+    throw new Error('Materials.surface: irisDepth must be in [0, 1]');
+  const state = { staticSwitches: { eye: true } };
+  const root =
+    'surfaceModule' in options
+      ? standardCustom({ ...options, ...state })
+      : standardDefault({
+          ...options,
+          baseColor: options.baseColor ?? [1, 1, 1, 1],
+          roughness: options.roughness ?? 0.16,
+          ior: options.ior ?? 1.336,
+          ...state,
+        });
+  const inputs = { irisDepth, irisRegion };
+  return {
+    ...root,
+    parameters: modelParameters(root.parameters ?? [], inputs, 'eye'),
+    values: { ...root.values, ...inputs },
+  };
+}
+
+function hairSurface(options: HairOptions): MaterialRootAsset {
+  const backlit = options.backlit ?? 1;
+  if (!Number.isFinite(backlit) || backlit < 0 || backlit > 1)
+    throw new Error('Materials.surface: hair backlit must be finite and in [0, 1]');
+  const state = { staticSwitches: { hair: true }, renderState: { cullMode: 'none' as const } };
+  const root =
+    'surfaceModule' in options
+      ? standardCustom({ ...options, ...state })
+      : standardDefault({
+          ...options,
+          baseColor: options.baseColor ?? [0.12, 0.045, 0.018, 1],
+          roughness: options.roughness ?? 0.35,
+          ...state,
+        });
+  return {
+    ...root,
+    parameters: modelParameters(root.parameters ?? [], { backlit }, 'hair'),
+    values: { ...root.values, backlit },
+  };
+}
+
+function thinSheetSurface(options: ThinSheetOptions): MaterialRootAsset {
+  const authoredState = options.renderState as MaterialRenderState | undefined;
+  if (authoredState?.blend !== undefined || authoredState?.depthWriteEnabled === true)
+    throw new Error('Materials.surface: thin-translucent owns blend and disables depth writes');
+  const inputs = {
+    transmittanceColor: options.transmittanceColor ?? [0.5, 0.5, 0.5],
+    surfaceCoverage: options.surfaceCoverage ?? 1,
+    coatingOpacity: options.coatingOpacity ?? 0,
+  };
+  for (const value of [
+    ...inputs.transmittanceColor,
+    inputs.surfaceCoverage,
+    inputs.coatingOpacity,
+  ]) {
+    if (!Number.isFinite(value) || value < 0 || value > 1)
+      throw new Error('Materials.surface: thin-sheet inputs must be finite and in [0, 1]');
+  }
+  if (inputs.transmittanceColor.length !== 3)
+    throw new Error('Materials.surface: transmittanceColor requires three channels');
+  const state = {
+    ...options.renderState,
+    depthWriteEnabled: false,
+    cullMode: options.renderState?.cullMode ?? 'none',
+  } as const;
+  const keepAlpha = { operation: 'add', srcFactor: 'zero', dstFactor: 'one' } as const;
+  const filter = {
+    color: { operation: 'add', srcFactor: 'zero', dstFactor: 'src' },
+    alpha: keepAlpha,
+  } as const;
+  const add = {
+    color: { operation: 'add', srcFactor: 'one', dstFactor: 'one' },
+    alpha: keepAlpha,
+  } as const;
+  const queue = options.queue ?? 3000;
+  if (!Number.isInteger(queue) || queue < 3000)
+    throw new Error('Materials.surface: thin-translucent requires a transparent queue');
+  const common = { queue, renderState: { ...state, blend: filter } };
+  const root =
+    options.surfaceModule === undefined
+      ? standardDefault({
+          ...options,
+          baseColor: options.baseColor ?? [1, 1, 1, 1],
+          roughness: options.roughness ?? 0.14,
+          ...common,
+        })
+      : standardCustom({ ...options, ...common });
+  const forward = root.passes?.[0];
+  if (!forward) throw new Error('Materials.surface: missing Standard forward pass');
+  const tags = forward.renderState?.tags as Record<string, string>;
+  const sheetPass = (stage: 'filter' | 'radiance', blend: GPUBlendState): MaterialPass => ({
+    ...forward,
+    name: `thin-${stage}`,
+    renderState: { ...forward.renderState, blend, tags: { ...tags, ThinTranslucent: stage } },
+  });
+  return {
+    ...root,
+    parameters: modelParameters(root.parameters ?? [], inputs, 'thin-translucent'),
+    values: { ...root.values, ...inputs },
+    passes: [sheetPass('filter', filter), sheetPass('radiance', add)],
+  };
+}
+
+const SURFACE_MODEL_SWITCHES = [
+  ['preintegratedSkin', 'preintegrated-skin'],
+  ['eye', 'eye'],
+  ['hair', 'hair'],
+  ['subsurface', 'subsurface'],
+  ['cloth', 'cloth'],
+  ['twoSidedFoliage', 'foliage'],
+  ['clearcoat', 'clearcoat'],
+] as const satisfies readonly (readonly [keyof MaterialStaticSwitches, string])[];
+
+function surface(options: SurfaceMaterialOptions): MaterialRootAsset {
+  if ('staticSwitches' in options) {
+    const switches: MaterialStaticSwitches | undefined = options.staticSwitches;
+    for (const [key, model] of SURFACE_MODEL_SWITCHES) {
+      if (switches?.[key] !== undefined)
+        throw new Error(`Materials.surface: select ${model} through shadingModel`);
+    }
+  }
+  if (
+    options.shadingModel !== 'clear-coat' &&
+    Object.keys(options).some((key) => key.startsWith('clearcoat'))
+  )
+    throw new Error("Materials.surface: clearcoat inputs require shadingModel 'clear-coat'");
+  switch (options.shadingModel) {
+    case 'eye':
+      return eyeSurface(options);
+    case 'hair':
+      return hairSurface(options);
+    case 'thin-translucent':
+      return thinSheetSurface(options);
+    case 'unlit':
+      return unlit(options.baseColor, options);
+    case 'preintegrated-skin':
+    case 'subsurface':
+      return coloredSubsurface(options);
+    case 'subsurface-profile':
+      return profileSurface(options);
+    case 'default-lit':
+      return standard(options);
+    case 'clear-coat':
+    case 'two-sided-foliage':
+    case 'cloth': {
+      return physicalSurface(options);
+    }
+    default:
+      throw new Error('Materials.surface: unknown shadingModel');
+  }
 }
 
 /** Diffuse-only authoring inputs; specular and physical layers stay Standard-owned. */
@@ -1296,6 +1731,6 @@ function lambert(options: LambertOptions): MaterialRootAsset {
   return standardDefault({ ...options, metallic: 0, roughness: 1, specular: 0 });
 }
 
-export const Materials = { unlit, matcap, normal, lambert, standard, srgb } as const;
+export const Materials = { surface, unlit, matcap, normal, lambert, standard, srgb } as const;
 
 export { SPRITE_MODULE };

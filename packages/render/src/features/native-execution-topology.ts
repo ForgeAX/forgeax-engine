@@ -288,6 +288,7 @@ function samePassIdentityAndPresence(
     left.order !== right.order ||
     left.name !== right.name ||
     left.shadowCaster !== right.shadowCaster ||
+    !sameDeformationTexture(left.deformationTexture, right.deformationTexture) ||
     (left.graphics === undefined) !== (right.graphics === undefined) ||
     (left.graphicsState === undefined) !== (right.graphicsState === undefined) ||
     (left.resolvedGraphics === undefined) !== (right.resolvedGraphics === undefined) ||
@@ -305,6 +306,21 @@ function samePassGraphicsState(
     left === undefined ||
     right === undefined ||
     (left.generation === right.generation && left.capabilityAvailable === right.capabilityAvailable)
+  );
+}
+
+function sameDeformationTexture(
+  a: RenderFeaturePlanExecutionPass['deformationTexture'],
+  b: RenderFeaturePlanExecutionPass['deformationTexture'],
+) {
+  if (!a || !b) return a === b;
+  return (
+    a.vertexCount === b.vertexCount &&
+    a.width === b.width &&
+    a.height === b.height &&
+    a.volume === b.volume &&
+    sameBuffer(a.bindings, b.bindings) &&
+    sameBuffer(a.destination, b.destination)
   );
 }
 

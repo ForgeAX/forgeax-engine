@@ -288,7 +288,8 @@ it('separates traced-ray lighting from hardware scatter and publishes the compac
       group0
         ?.filter(
           (binding) =>
-            (name !== 'lightTraceFallbacksAtlas' && name !== 'generateHardwareCacheProbeRays') ||
+            (!(stage.slots as readonly string[]).includes('atlasIn') &&
+              !(stage.slots as readonly string[]).includes('roughAtlasIn')) ||
             binding.binding !== 38,
         )
         .map((binding) => binding.binding),

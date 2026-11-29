@@ -20,14 +20,7 @@
 export { IMAGE_ERROR_EXPECTED, ImageErrorImpl, imageError } from './errors.js';
 export { decodeHdr } from './hdr-decoder.js';
 export { decodeImageInBrowser } from './image-decoder-browser.js';
-export {
-  createPixelSurface,
-  type PixelColor,
-  type PixelSurface,
-  type PixelSurfaceNoiseOptions,
-  type PixelSurfaceOptions,
-  type PixelSurfaceRect,
-} from './pixel-surface.js';
+export * from './pixel-surface.js';
 export type { ExistingExternalAssetPackage } from './reimport-reuse-meta.js';
 export { reimportReuseMeta } from './reimport-reuse-meta.js';
 export type { Result, ResultErr, ResultOk } from './result.js';

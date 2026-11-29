@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { validateCookedMaterialRecord } from '@forgeax/engine-pack';
 import {
   readMaterialTemplateSources,
@@ -5,7 +8,8 @@ import {
 } from '@forgeax/engine-pack/material-cook';
 import { createMaterialPackCooker } from '@forgeax/engine-shader-compiler';
 import { withClipping } from '@forgeax/engine-types';
-import { MeshPhysicalMaterial } from 'three/src/Three.Core.js';
+import { MeshPhysicalMaterial, MeshStandardMaterial } from 'three/src/Three.Core.js';
+import { standardSurfaceAsset } from '../glsl-materials';
 import { projectMaterial, TEXTURE_SLOTS } from '../material';
 
 import type { PhysicalTextureSlot } from './materials';
@@ -89,8 +93,52 @@ export async function publishPhysicalTemplates() {
     )
   )
     throw new Error('Built-in Physical shapes must share their source closure');
+  const sources = new TextDecoder().decode(first.bytes);
   return {
-    sources: new TextDecoder().decode(first.bytes),
+    sources,
     recipes: Object.fromEntries(templates.map(({ key, publication }) => [key, publication])),
+    surfaceSources: await surfaceSourceClosure(JSON.parse(sources).engine),
   };
+}
+
+/**
+ * The engine modules a Standard material with an authored Surface composes
+ * beyond the stock closure. A hooked standard material's program is such a
+ * Surface, compiled in the browser, and declares all three Surface functions.
+ */
+async function surfaceSourceClosure(stock: Readonly<Record<string, string>>) {
+  const module = 'three_glsl::closure';
+  const root = await mkdtemp(join(tmpdir(), 'forgeax-three-surface-closure-'));
+  try {
+    await writeFile(
+      join(root, 'surface.wgsl'),
+      `#define_import_path ${module}
+#import forgeax_material::surface_v1::{SurfaceInput, SurfaceData, SurfaceLighting, SurfaceVertexInput, SurfaceVertex, surfaceVertex}
+fn deform_vertex(input : SurfaceVertexInput) -> SurfaceVertex { return surfaceVertex(input); }
+fn evaluate_surface(input : SurfaceInput) -> SurfaceData {
+  return SurfaceData(vec3<f32>(0.5), input.vertexNormalWS, 0.0, 1.0, vec3<f32>(0.0), 1.0, 1.0, 0.0, 0.0);
+}
+fn finish_surface(input : SurfaceInput, surface : SurfaceData, lighting : SurfaceLighting) -> vec3<f32> {
+  return lighting.color;
+}
+`,
+    );
+    const draft = await createMaterialPackCooker([root]).cook({
+      guid: 'd870824b-928f-401a-8d77-a83a92ec0fe2',
+      source: standardSurfaceAsset({ module, parameters: [] }, new MeshStandardMaterial(), {}),
+      publication: 'templates',
+    });
+    const publication = validateMaterialTemplatePublication(
+      (draft.payload as { template: unknown }).template,
+    ).unwrap();
+    const bytes = draft.artifacts[publication.sourceArtifact.path]?.bytes;
+    if (bytes === undefined) throw new Error('Missing Surface template source');
+    const { engine } = readMaterialTemplateSources(
+      bytes,
+      publication.sourceArtifact.digest,
+    ).unwrap();
+    return Object.fromEntries(Object.entries(engine).filter(([path]) => !(path in stock)));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 }

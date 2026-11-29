@@ -65,6 +65,10 @@ apps/**/*.tsbuildinfo
 # not a fixture. Regenerate IBL baselines via `pnpm bake:ibl-reference`
 # (writes into the submodule); charter P5 baseline-as-SSOT.
 
+# Licensed Lee Perry-Smith study inputs accompany the scan and its attribution.
+!apps/preview/research-head/albedo.png
+!apps/preview/research-head/normal.png
+
 # Generated together from the selected Preview environment source.
 packages/preview/assets/canonical-kit/sky.hdr
 packages/preview/assets/canonical-kit/cook-receipt.json

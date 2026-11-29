@@ -98,6 +98,13 @@ export const SCREEN_PROBE_BINDINGS = {
   probeMovingIn: [48, 'read'],
   pixelMovingOut: [49, 'storage'],
   pixelMovingIn: [50, 'read'],
+  roughAtlasOut: [51, 'storage-rgba16float'],
+  roughAtlasIn: [52, 'filtered-float'],
+  roughIntegratedOut: [53, 'storage-rgba16float'],
+  roughIntegratedIn: [54, 'float'],
+  roughHistoryTexIn: [55, 'float'],
+  roughHistoryTexOut: [56, 'storage-rgba16float'],
+  roughBufferOut: [57, 'storage'],
 } as const satisfies Record<string, readonly [number, Binding]>;
 export type ScreenProbeSlot = keyof typeof SCREEN_PROBE_BINDINGS;
 
@@ -259,6 +266,117 @@ export const SCREEN_PROBE_TRACE_STAGES = {
   },
   applyScreenProbeAoHistory: { slots: SCREEN_PROBE_RETAINED_AO_SLOTS, field: false },
   applyScreenProbeAoHistoryCompact: { slots: SCREEN_PROBE_RETAINED_AO_SLOTS, field: false },
+  packProbeDirectionalRadiance: {
+    slots: ['frame', 'probesIn', 'adaptiveCountIn', 'probeRadiance', 'roughAtlasOut'],
+    field: false,
+  },
+  integrateScreenSpaceScreenProbesWithRough: {
+    slots: [
+      ...SCREEN_PROBE_STAGES.integrateScreenProbes.slots,
+      'roughAtlasIn',
+      'roughIntegratedOut',
+    ],
+    field: false,
+  },
+  integrateScreenSpaceScreenProbesBentWithRough: {
+    slots: [
+      ...SCREEN_PROBE_STAGES.integrateScreenProbes.slots,
+      'shortRangeAoIn',
+      'roughAtlasIn',
+      'roughIntegratedOut',
+    ],
+    field: false,
+  },
+  integrateScreenSpaceScreenProbesWithMotionRough: {
+    slots: [
+      ...SCREEN_PROBE_STAGES.integrateScreenProbes.slots,
+      'probeMovingIn',
+      'pixelMovingOut',
+      'roughAtlasIn',
+      'roughIntegratedOut',
+    ],
+    field: false,
+  },
+  integrateScreenSpaceScreenProbesBentWithMotionRough: {
+    slots: [
+      ...SCREEN_PROBE_STAGES.integrateScreenProbes.slots,
+      'shortRangeAoIn',
+      'probeMovingIn',
+      'pixelMovingOut',
+      'roughAtlasIn',
+      'roughIntegratedOut',
+    ],
+    field: false,
+  },
+  temporalScreenProbesTileWithRough: {
+    slots: [
+      ...SCREEN_PROBE_STAGES.temporalScreenProbes.slots,
+      'roughIntegratedIn',
+      'roughHistoryTexIn',
+      'roughHistoryTexOut',
+      'roughBufferOut',
+    ],
+    field: false,
+  },
+  temporalScreenProbesWithVelocityWithRough: {
+    slots: [
+      ...SCREEN_PROBE_STAGES.temporalScreenProbes.slots,
+      'motionWithDepth',
+      'roughIntegratedIn',
+      'roughHistoryTexIn',
+      'roughHistoryTexOut',
+      'roughBufferOut',
+    ],
+    field: false,
+  },
+  temporalScreenProbesWithMotionWithRough: {
+    slots: [
+      ...SCREEN_PROBE_STAGES.temporalScreenProbes.slots,
+      'motionWithDepth',
+      'pixelMovingIn',
+      'roughIntegratedIn',
+      'roughHistoryTexIn',
+      'roughHistoryTexOut',
+      'roughBufferOut',
+    ],
+    field: false,
+  },
+  temporalScreenProbesWithAoWithRough: {
+    slots: [
+      ...SCREEN_PROBE_STAGES.temporalScreenProbes.slots,
+      'shortRangeAoIn',
+      'roughIntegratedIn',
+      'roughHistoryTexIn',
+      'roughHistoryTexOut',
+      'roughBufferOut',
+    ],
+    field: false,
+  },
+  temporalScreenProbesWithAoAndVelocityWithRough: {
+    slots: [
+      ...SCREEN_PROBE_STAGES.temporalScreenProbes.slots,
+      'shortRangeAoIn',
+      'motionWithDepth',
+      'roughIntegratedIn',
+      'roughHistoryTexIn',
+      'roughHistoryTexOut',
+      'roughBufferOut',
+    ],
+    field: false,
+  },
+  temporalScreenProbesWithAoAndMotionWithRough: {
+    slots: [
+      ...SCREEN_PROBE_STAGES.temporalScreenProbes.slots,
+      'shortRangeAoIn',
+      'motionWithDepth',
+      'pixelMovingIn',
+      'roughIntegratedIn',
+      'roughHistoryTexIn',
+      'roughHistoryTexOut',
+      'roughBufferOut',
+    ],
+    field: false,
+  },
   generateHistoryProbeRays: {
     slots: [
       ...SCREEN_PROBE_STAGES.generateProbeRays.slots,
@@ -379,7 +497,10 @@ export type ScreenProbeResource =
   | { readonly buffer: Buffer; readonly size?: number }
   | TextureView
   | Tlas;
-export type ScreenProbeDispatch = number | { readonly buffer: Buffer; readonly offset: number };
+export type ScreenProbeDispatch =
+  | number
+  | readonly [number, number]
+  | { readonly buffer: Buffer; readonly offset: number };
 
 export interface ScreenProbeKernel {
   /** The group-0 roster the graph declares as accesses. */
@@ -484,7 +605,11 @@ async function createKernel(
         pass.setBindGroup(1, sample);
       }
       if (typeof work !== 'number') {
-        pass.dispatchWorkgroupsIndirect(work.buffer, work.offset);
+        if ('buffer' in work) {
+          pass.dispatchWorkgroupsIndirect(work.buffer, work.offset);
+        } else {
+          pass.dispatchWorkgroups(Math.max(1, work[0]), Math.max(1, work[1]));
+        }
         return ok(undefined);
       }
       const units = Math.max(1, work);
@@ -511,12 +636,13 @@ export async function createScreenProbeKernels(
   atlasModule?: ShaderModule,
   shortRangeAoMode?: StandardScreenProbes['shortRangeAoMode'],
   tracePath: ScreenProbeTracePath = 'dense',
+  generateEntry: 'generateUniformProbeRays' | 'generateCachedProbeRays' = 'generateCachedProbeRays',
 ) {
   const shortRangeAo = shortRangeAoMode !== undefined;
   const compacted = tracePath !== 'dense';
   const farAtlas = tracePath === 'far-radiance' && atlasModule !== undefined;
   const sampling =
-    atlasModule === undefined
+    atlasModule === undefined && !screenSpace
       ? undefined
       : device.createSampler({ minFilter: 'linear', magFilter: 'linear' });
   if (sampling !== undefined && !sampling.ok) return sampling;
@@ -544,7 +670,7 @@ export async function createScreenProbeKernels(
         stage === 'generateProbeRays' ? generateModule : module,
         `screen-probe.${stage}`,
         stage === 'generateProbeRays'
-          ? 'generateCachedProbeRays'
+          ? generateEntry
           : screenSpaceIntegration
             ? 'integrateScreenSpaceScreenProbes'
             : stage === 'integrateScreenProbes' && preintegrate
@@ -565,13 +691,47 @@ export async function createScreenProbeKernels(
     stage === 'applyScreenProbeAoHistoryCompact';
   const isBentIntegrateStage = (stage: ScreenProbeTraceStage) =>
     stage === 'integrateScreenSpaceScreenProbesBent' ||
-    stage === 'integrateScreenSpaceScreenProbesBentWithMotion';
+    stage === 'integrateScreenSpaceScreenProbesBentWithMotion' ||
+    stage === 'integrateScreenSpaceScreenProbesBentWithRough' ||
+    stage === 'integrateScreenSpaceScreenProbesBentWithMotionRough';
   const bentStageEnabled = (stage: ScreenProbeTraceStage) =>
     shortRangeAoMode === 'full-bent' &&
     screenSpace &&
-    (stage === 'integrateScreenSpaceScreenProbesBent' || compacted);
+    (stage === 'integrateScreenSpaceScreenProbesBent' ||
+      stage === 'integrateScreenSpaceScreenProbesBentWithRough' ||
+      compacted);
+  const temporalRoughEnabled = (stage: ScreenProbeTraceStage): boolean | undefined => {
+    if (
+      stage === 'temporalScreenProbesTileWithRough' ||
+      stage === 'temporalScreenProbesWithVelocityWithRough'
+    )
+      return screenSpace;
+    if (stage === 'temporalScreenProbesWithMotionWithRough') return screenSpace && compacted;
+    if (
+      stage === 'temporalScreenProbesWithAoWithRough' ||
+      stage === 'temporalScreenProbesWithAoAndVelocityWithRough'
+    )
+      return screenSpace && shortRangeAo;
+    if (stage === 'temporalScreenProbesWithAoAndMotionWithRough')
+      return screenSpace && compacted && shortRangeAo;
+    return undefined;
+  };
+  const integrateRoughEnabled = (stage: ScreenProbeTraceStage): boolean | undefined => {
+    if (
+      stage === 'packProbeDirectionalRadiance' ||
+      stage === 'integrateScreenSpaceScreenProbesWithRough'
+    )
+      return screenSpace;
+    if (stage === 'integrateScreenSpaceScreenProbesWithMotionRough')
+      return screenSpace && compacted;
+    return undefined;
+  };
   const traceStageEnabled = (stage: ScreenProbeTraceStage) => {
     if (isBentIntegrateStage(stage)) return bentStageEnabled(stage);
+    const roughTemporal = temporalRoughEnabled(stage);
+    if (roughTemporal !== undefined) return roughTemporal;
+    const roughIntegrate = integrateRoughEnabled(stage);
+    if (roughIntegrate !== undefined) return roughIntegrate;
     if (stage === 'temporalScreenProbesWithVelocity') return screenSpace;
     if (stage === 'temporalScreenProbesWithAoAndVelocity') return screenSpace && shortRangeAo;
     if (
@@ -587,6 +747,12 @@ export async function createScreenProbeKernels(
     if (isShortRangeAoStage(stage)) return shortRangeAo && screenSpace;
     return history ? device.caps.rayQuery.supported : compacted;
   };
+  const isPerProbeTraceStage = (stage: ScreenProbeTraceStage) =>
+    stage === 'generateHistoryProbeRays' ||
+    stage === 'generateHardwareCacheProbeRays' ||
+    stage === 'packRadianceAtlas' ||
+    stage === 'packProbeDirectionalRadiance' ||
+    stage === 'temporalTraceRadiance';
   const prepareTraceStages = () => {
     for (const stage of Object.keys(SCREEN_PROBE_TRACE_STAGES) as ScreenProbeTraceStage[]) {
       if (!traceStageEnabled(stage)) continue;
@@ -607,11 +773,12 @@ export async function createScreenProbeKernels(
           stage,
           bindingRoster(spec.slots),
           spec.field ? sampleLayout.value : undefined,
-          historyGeneration ||
-            cacheGeneration ||
-            stage === 'packRadianceAtlas' ||
-            stage === 'temporalTraceRadiance',
-          cacheGeneration || stage === 'lightTraceFallbacksAtlas' ? sampling?.value : undefined,
+          isPerProbeTraceStage(stage),
+          cacheGeneration ||
+            stage === 'lightTraceFallbacksAtlas' ||
+            (spec.slots as readonly ScreenProbeSlot[]).includes('roughAtlasIn')
+            ? sampling?.value
+            : undefined,
         ).then((result) => [stage, result] as const),
       );
     }

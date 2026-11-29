@@ -67,8 +67,11 @@ describe('surface_v1 ABI', () => {
     expect(surfaceSource).not.toMatch(/clearcoat|anisotropy|sheen|iridescence|specular/);
   });
 
-  it('hands a Surface no sun, sky or camera: lighting belongs to the material model', () => {
-    expect(surfaceSource).not.toMatch(/SurfaceLight|surfaceSun|surfaceSky|surfaceCameraDistance/);
+  it('hands evaluate_surface no sun, sky or camera: lighting belongs to the material model', () => {
+    // Lighting reaches a Surface only after the model has run, as the result finish_surface receives.
+    expect(surfaceSource).not.toMatch(/SurfaceLight\b|surfaceSun|surfaceSky|surfaceCameraDistance/);
+    const input = /struct SurfaceInput \{[^}]*\}/.exec(surfaceSource)?.[0] ?? '';
+    expect(input).not.toMatch(/[Ll]ight|direct|indirect/);
     expect(surfaceSource).not.toMatch(/\blight\s*:/);
     const common = readFileSync(fileURLToPath(new URL('../common.wgsl', import.meta.url)), 'utf8');
     expect(common).not.toContain('surfaceLightLanes');
@@ -89,14 +92,29 @@ fn evaluate_surface(input : SurfaceInput) -> SurfaceData {
     expect(surfaceSource).not.toMatch(/@(fragment|vertex|compute)|@(group|binding)\s*\(/);
   });
 
-  it('appends reactive last and leaves the built-in Surfaces at the default history', () => {
+  it('preserves base history and appends conditional shading model inputs', () => {
     const body = /struct\s+SurfaceData\s*\{([\s\S]*?)\}/.exec(surfaceSource)?.[1] ?? '';
     const fields = [...body.matchAll(/^\s*(\w+)\s*:/gm)].map((match) => match[1]);
-    expect(fields).toEqual(dataFields.map(([name]) => name));
-    expect(surfaceSource).toContain(
-      'SurfaceData(vec3<f32>(0.0), input.viewDirectionWS, 0.0, 1.0, emissive, 0.0, opacity, 0.0, 0.0)',
+    expect(fields).toEqual([
+      ...dataFields.map(([name]) => name),
+      'iris',
+      'hairTangentWS',
+      'thinSheet',
+      'subsurface',
+    ]);
+    const withoutComments = body.replace(/\/\/[^\n]*/g, '');
+    expect(withoutComments).toMatch(/#ifdef EYE_SHADING_MODEL\s+iris : vec4f,\s+#endif/);
+    expect(withoutComments).toMatch(/#ifdef HAIR_SHADING_MODEL\s+hairTangentWS : vec3f,\s+#endif/);
+    expect(withoutComments).toMatch(/#ifdef THIN_TRANSLUCENT\s+thinSheet : vec4<f32>,\s+#endif/);
+    expect(withoutComments).toMatch(
+      /#ifdef SUBSURFACE_SHADING_MODEL\s+subsurface : vec4<f32>,\s+#endif/,
     );
-    expect(defaultSource).toMatch(/coverage\.clipThreshold,\s*0\.0,\s*\);/);
+    expect(surfaceSource).toContain(
+      'SurfaceData(vec3<f32>(0.0), input.viewDirectionWS, 0.0, 1.0, emissive, 0.0, opacity, 0.0, 0.0,',
+    );
+    expect(defaultSource).toMatch(
+      /coverage\.clipThreshold,\s*0\.0,\s*#ifdef EYE_SHADING_MODEL\s+vec4f\(plane, mask\),\s*#endif\s*#ifdef HAIR_SHADING_MODEL\s+vec3f\(0\.0\),\s*#endif\s*#ifdef THIN_TRANSLUCENT\s+vec4f\(1\.0\),\s*#endif\s*#ifdef SUBSURFACE_SHADING_MODEL\s+vec4f\(1\.0\),\s*#endif\s*\);/,
+    );
   });
 
   it('keeps the default evaluator in the same Surface ABI family', () => {

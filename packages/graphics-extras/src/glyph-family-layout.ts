@@ -156,7 +156,9 @@ function buildFamilyLayout(
     indexCount: number;
     vertexCount: number;
   }[] = [];
-  for (const row of lines)
+  let advance = 0;
+  for (const row of lines) {
+    advance = Math.max(advance, row.advance);
     for (let g = row.start; g < row.end; g++) {
       const q = quads[g];
       if (!q) throw new Error('Glyph line references a missing quad');
@@ -192,12 +194,13 @@ function buildFamilyLayout(
       } else
         runs.push({ fontIndex: q.fontIndex, indexOffset: g * 6, indexCount: 6, vertexCount: 4 });
     }
+  }
   return {
     attributes,
     indices,
     radius,
     runs,
-    advance: Math.max(0, ...lines.map((l) => l.advance)),
+    advance,
     ascent,
     descent,
   };

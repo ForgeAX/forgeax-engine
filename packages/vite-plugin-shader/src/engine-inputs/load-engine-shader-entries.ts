@@ -437,6 +437,7 @@ const CLOUD_DETAIL: bool = ${detail};
   };
   const imports = {
     'forgeax_skin::task': readSource('skin-task.wgsl'),
+    'forgeax_vfx::mesh_vertex': readSource('particle-mesh-vertex.wgsl'),
     'forgeax_material::terrain_vertex': readSource('terrain-vertex.wgsl'),
     'forgeax_material::terrain_layer_sampling': readSource('terrain-layer-sampling.wgsl'),
     'forgeax_material::terrain_surface': readSource('terrain-surface.wgsl'),
@@ -529,6 +530,7 @@ const CLOUD_DETAIL: bool = ${detail};
     'forgeax_pbr::clearcoat': readSource('material/physical/clearcoat.wgsl'),
     'forgeax_pbr::anisotropy': readSource('material/physical/anisotropy.wgsl'),
     'forgeax_pbr::sheen': readSource('material/physical/sheen.wgsl'),
+    'forgeax_material::thin_translucent': readSource('thin-translucent.wgsl'),
     'forgeax_pbr::iridescence': readSource('material/physical/iridescence.wgsl'),
     'forgeax_material::alpha_hash': readSource('alpha-hash.wgsl'),
     'forgeax_material::oit': readSource('oit.wgsl'),

@@ -4,7 +4,7 @@ import type {
   ImportResult,
   TextureAsset,
 } from '@forgeax/engine-types';
-import { IMPORT_ERROR_HINTS, ImportError } from '@forgeax/engine-types';
+import { ImportError } from '@forgeax/engine-types';
 import type { CubeParserError } from '../errors.js';
 import { cubeLutBytes, parseCubeLut } from './cube-parser.js';
 
@@ -58,25 +58,13 @@ export async function importCubeSource(ctx: ImportContext): Promise<ImportResult
   if (subAsset === undefined || subAsset.kind !== 'texture' || subAsset.sourceIndex !== 0) {
     return {
       ok: false,
-      error: new ImportError({
-        code: 'source-validation-failed',
+      error: ImportError.sourceDiagnostic({
+        code: 'cube-subasset-topology',
+        sourcePath: `${ctx.source}#subAssets`,
+        rule: 'cube-required-single-texture',
         expected: 'one texture subAsset at sourceIndex 0',
         actual: JSON.stringify(ctx.subAssets),
-        hint: IMPORT_ERROR_HINTS['source-validation-failed'],
-        detail: {
-          diagnostics: [
-            {
-              code: 'cube-subasset-topology',
-              severity: 'error',
-              sourcePath: `${ctx.source}#subAssets`,
-              sourceRange: { start: 0, end: 0, line: 1, column: 1 },
-              rule: 'cube-required-single-texture',
-              expected: 'one texture subAsset at sourceIndex 0',
-              actual: JSON.stringify(ctx.subAssets),
-              hint: 'declare one ordinary texture subAsset and retry the same sourceKey',
-            },
-          ],
-        },
+        hint: 'declare one ordinary texture subAsset and retry the same sourceKey',
       }),
     };
   }
@@ -88,7 +76,6 @@ export async function importCubeSource(ctx: ImportContext): Promise<ImportResult
         code: 'source-read-failed',
         expected: `readable .cube source at "${ctx.source}"`,
         actual: String(source.error),
-        hint: IMPORT_ERROR_HINTS['source-read-failed'],
         detail: { source: ctx.source, reason: String(source.error) },
       }),
     };

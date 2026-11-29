@@ -9,7 +9,7 @@ import { GlobalSdfQueryStatus } from './global-sdf-query';
 import { WorldCardSampleStatus } from './world-traversal';
 
 /** Private CardProbeRay32 lighting/transport-estimator readiness revision.
- * Geometry reconstruction links retain their independent model3 contract.
+ * Geometry reconstruction links have an independently versioned stamp.
  * Legacy availability=1 is unqualified:
  * a miss's finite observation range is not an opaque endpoint. */
 export const CARD_RADIOSITY_TRANSPORT = {
@@ -97,15 +97,31 @@ fn cardProbeVisibilityWeight(distance:f32,hitDistance:f32,tag:f32,strength:f32)-
 `;
 
 const CARD_RADIOSITY_SHARED = `
-struct CardRadiosityFrame { sampling:vec4u, update:vec4u, atlas:vec4u, reserved:vec4u }
+struct CardRadiosityFrame { sampling:vec4u, update:vec4u, atlas:vec4u, placement:vec4u }
 struct CardProbeOrigin { position:vec3f, probe:u32, normal:vec3f, valid:u32 }
 struct CardProbeRay { radianceDistance:vec4f, directionStatus:vec4f }
 fn cardProbeCount()->u32{return radiosity.sampling.x*radiosity.sampling.x;}
 fn cardProbeIndex(slot:u32)->u32{return pages[slot/cardProbeCount()]*cardProbeCount()+slot%cardProbeCount();}
+// Sample the middle texel of each covered cell. Its two neighboring anchors
+// also define reconstruction at truncated cells along a Card boundary.
+fn cardProbeAnchor(cell:vec2u)->vec2u {
+ let start=cell*radiosity.sampling.y;
+ let span=min(vec2u(radiosity.sampling.y),vec2u(radiosity.atlas.w)-start);
+ // Point-sampled fields use half-open texels. On exact triangles mirror the
+ // midpoint tie across the Card to avoid shifting compact emitter footprints.
+ let lower=vec2<bool>(radiosity.placement.x!=0u)&(cell*2u+vec2u(1u)<vec2u(radiosity.sampling.x));
+ return start+select(span/2u,(span-vec2u(1u))/2u,lower);
+}
+fn cardProbeCoordinate(pixel:vec2u)->vec2f {
+ let cell=pixel/radiosity.sampling.y;
+ let low=cell-select(vec2u(0),vec2u(1),(pixel<cardProbeAnchor(cell))&(cell>vec2u(0)));
+ let high=min(low+vec2u(1),vec2u(radiosity.sampling.x-1u));let a=cardProbeAnchor(low);
+ return vec2f(low)+vec2f(high-low)*clamp((vec2f(pixel)-vec2f(a))/vec2f(max(cardProbeAnchor(high)-a,vec2u(1))),vec2f(0),vec2f(1));
+}
 fn cardProbePixel(probe:u32)->vec2u {
  let tile=probe/cardProbeCount();let local=probe%cardProbeCount();let res=radiosity.atlas.w;
  return vec2u(tile%radiosity.atlas.z,tile/radiosity.atlas.z)*res+
-  min(vec2u(local%radiosity.sampling.x,local/radiosity.sampling.x)*radiosity.sampling.y,vec2u(res-1u));
+  cardProbeAnchor(vec2u(local%radiosity.sampling.x,local/radiosity.sampling.x));
 }
 fn radiosityBasis(d:vec3f)->vec4f{return vec4f(0.2820947918,0.4886025119*d.y,0.4886025119*d.z,0.4886025119*d.x);}
 `;
@@ -176,7 +192,7 @@ ${uniforms}
 @group(0) @binding(3) var<storage,read> indirect:array<vec4f>;
 @group(0) @binding(4) var<storage,read_write> bounce:array<vec4f>;
 @group(0) @binding(5) var<storage,read> probeState:array<vec4u>;
-struct CardRadiosityFrame { sampling:vec4u, update:vec4u, atlas:vec4u, reserved:vec4u }
+struct CardRadiosityFrame { sampling:vec4u, update:vec4u, atlas:vec4u, placement:vec4u }
 ${CARD_RADIOSITY_FINITE_WGSL}
 ${CARD_RADIOSITY_LIGHTING_WGSL}
 @compute @workgroup_size(64) fn prepareCardRadiosityBounce(@builtin(global_invocation_id) gid:vec3u,@builtin(num_workgroups) groups:vec3u){
@@ -209,7 +225,7 @@ ${CARD_GEOMETRIC_NORMAL_WGSL}
 @group(0) @binding(8) var<uniform> radiosity:CardRadiosityFrame;
 @group(0) @binding(16) var<storage,read> origins:array<CardProbeOrigin>;
 `)}
-struct CardRadiosityFrame { sampling:vec4u, update:vec4u, atlas:vec4u, reserved:vec4u }
+struct CardRadiosityFrame { sampling:vec4u, update:vec4u, atlas:vec4u, placement:vec4u }
 struct CardProbeOrigin { position:vec3f, probe:u32, normal:vec3f, valid:u32 }
 struct CardProbeRay { radianceDistance:vec4f, directionStatus:vec4f }
 ${CARD_RADIOSITY_VISIBILITY_WGSL}
@@ -307,7 +323,7 @@ ${CARD_RADIOSITY_LIGHTING_WGSL}
 @compute @workgroup_size(64) fn resolveCardRadiosity(@builtin(global_invocation_id) gid:vec3u,@builtin(num_workgroups) groups:vec3u){
  let i=linearId(gid,groups);let res=radiosity.atlas.w;let tile=i/(res*res);if(tile>=radiosity.update.z){return;}
  let local=vec2u(i%res,(i/res)%res);let pixel=vec2u(tile%radiosity.atlas.z,tile/radiosity.atlas.z)*res+local;
- let texel=pixel.y*radiosity.atlas.x+pixel.x;let surface=surfaces[texel];let q=vec2f(local)/f32(radiosity.sampling.y);
+ let texel=pixel.y*radiosity.atlas.x+pixel.x;let surface=surfaces[texel];let q=cardProbeCoordinate(local);
  let base=vec2u(floor(q));let f=fract(q);var indirect=vec3f(0);var weight=0.0;
  for(var tap=0u;tap<4u;tap++){
   let offset=vec2u(tap&1u,tap>>1u);let p=min(base+offset,vec2u(radiosity.sampling.x-1u));

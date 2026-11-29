@@ -48,20 +48,18 @@ function nativeRequestFailed(
   }
   if (message.length === 0) message = `unknown ${operation} failure`;
   return err(
-    new RhiError({
-      code: 'webgpu-runtime-error',
-      expected:
-        operation === 'requestAdapter'
-          ? 'navigator.gpu.requestAdapter() resolves with an adapter or null'
-          : 'GPUAdapter.requestDevice() resolves with a device',
-      hint: 'inspect detail.error before assigning the failure to WebGPU capability; the ForgeAX runtime can still attempt its wgpu/WebGL2 fallback',
-      detail: {
+    RhiError.runtimeFailure(
+      operation === 'requestAdapter'
+        ? 'navigator.gpu.requestAdapter() resolves with an adapter or null'
+        : 'GPUAdapter.requestDevice() resolves with a device',
+      'inspect detail.error before assigning the failure to WebGPU capability; the ForgeAX runtime can still attempt its wgpu/WebGL2 fallback',
+      {
         error: {
           code: operation === 'requestAdapter' ? 'request-adapter-threw' : 'request-device-threw',
           ...(name === undefined ? {} : { name }),
           message,
         },
       },
-    }),
+    ),
   );
 }

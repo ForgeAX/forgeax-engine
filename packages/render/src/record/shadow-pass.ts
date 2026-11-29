@@ -96,8 +96,9 @@ import { FirstEntryMap } from './first-entry-map';
 import { meshBufferBindGroup } from './frame-lighting';
 import type { MaterialBgAssemblyCacheEntry, ValidatedRenderable } from './frame-snapshot';
 import { rasterMaterialOffset } from './geometry-bind-offsets';
-import type { PipelineRequestRuntime } from './geometry-pipeline-requests';
+import { drawVertexLayout, type PipelineRequestRuntime } from './geometry-pipeline-requests';
 import { countDirectGeometry } from './geometry-recording';
+import { geometryVertexBuffer } from './geometry-vertex-buffer';
 import {
   type GeometryInstanceDraw,
   geometrySkinBindGroup,
@@ -2198,7 +2199,7 @@ function resolveShadowMaterialPipeline(
       ? programs.stockShadow
       : undefined;
   const alpha = published?.alphaMask ?? materialAlphaMask(submeshMaterial.paramSnapshot);
-  const layout = entry.mesh.layoutProjection;
+  const layout = drawVertexLayout(entry);
   const color = vertexLayoutHasColor(layout);
   const textureMask =
     published !== undefined
@@ -2825,6 +2826,14 @@ export function recordShadowCasterDraws(
   }
 }
 
+function castsInShadowChannels(entry: ValidatedRenderable, channels: number) {
+  return (
+    entry.source.shadowCaster !== false &&
+    entry.source.authorVisible !== false &&
+    ((entry.source.shadowChannels ?? 0xffffffff) & channels) !== 0
+  );
+}
+
 function recordShadowCasterDrawsBody(
   c: _InternalRenderPipelineContext,
   commands: ShadowDirectCommands,
@@ -2882,8 +2891,7 @@ function recordShadowCasterDrawsBody(
   visitRecordingDrawRows(
     validatedOrdered,
     (entry, i) => {
-      if (entry.source.shadowCaster === false || entry.source.authorVisible === false) return;
-      if (((entry.source.shadowChannels ?? 0xffffffff) & casterChannels) === 0) return;
+      if (!castsInShadowChannels(entry, casterChannels)) return;
       if (skipCapsuleReady && c.runtime.demandCapsuleShadow?.(entry.source)?.status === 'ready')
         return;
       if (
@@ -2897,6 +2905,10 @@ function recordShadowCasterDrawsBody(
       )
         return;
 
+      const generatedVertex = entry.source.gpuVertexSource
+        ? geometryVertexBuffer(runtime, entry)
+        : undefined;
+      if (entry.source.gpuVertexSource && !generatedVertex) return;
       const submeshes = entry.mesh.submeshes;
       const slot = entry.sceneSlot ?? c.shadowSlotForEntity?.(entry.source.entityKey);
       let shadowInstanceDraws: readonly GeometryInstanceDraw[] | undefined;
@@ -3039,6 +3051,7 @@ function recordShadowCasterDrawsBody(
               selected,
               instanceDraw.instanceCount,
               instanceDraw.firstInstance ?? 0,
+              generatedVertex,
             );
           }
         }

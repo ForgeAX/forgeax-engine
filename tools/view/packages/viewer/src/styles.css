@@ -260,6 +260,8 @@ html[data-theme="dark"] #forgeax-view-root[data-forgeax-codex-browser] {
 }
 
 .fx-view-main-col {
+  /* Keep document splitters below the shell drawer that overlaps them. */
+  isolation: isolate;
   flex: 1;
   position: relative;
   display: flex;

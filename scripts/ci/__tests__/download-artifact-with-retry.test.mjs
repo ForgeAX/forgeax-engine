@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -15,6 +16,7 @@ import {
   discoverRunArtifacts,
   downloadArtifact,
   ensureArtifactDestination,
+  hydrateArtifacts,
   isRetryableTransportError,
   observeArtifactDownload,
   parseArtifactIds,
@@ -45,6 +47,43 @@ test('records download timing around the physical transport owner exactly once',
       transferAttempt: 1,
     },
   });
+});
+
+test('downloads exact archives concurrently and applies overlapping files in declaration order', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'forgeax-artifact-overlay-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const archives = new Map();
+  for (const id of ['1', '2']) {
+    await writeFile(join(root, 'shared.txt'), id);
+    const zip = execFileSync('zip', ['-q', '-', 'shared.txt'], { cwd: root });
+    archives.set(id, { zip, digest: `sha256:${createHash('sha256').update(zip).digest('hex')}` });
+  }
+  const previousToken = process.env.GITHUB_TOKEN;
+  process.env.GITHUB_TOKEN = 'test-token';
+  t.after(() => {
+    if (previousToken === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = previousToken;
+  });
+  let active = 0;
+  let peak = 0;
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const [, id, download] = /artifacts\/(\d+)(\/zip)?$/.exec(String(url));
+    const archive = archives.get(id);
+    if (!download)
+      return Response.json({
+        digest: archive.digest,
+        workflow_run: { head_sha: process.env.FORGEAX_ARTIFACT_EXPECTED_SHA },
+      });
+    active++;
+    peak = Math.max(active, peak);
+    await new Promise((resolve) => setImmediate(resolve));
+    active--;
+    return new Response(archive.zip);
+  });
+  const output = join(root, 'out');
+  await hydrateArtifacts('owner/repo', ['1', '2'], output, {});
+  assert.equal(peak, 2);
+  assert.equal(await readFile(join(output, 'shared.txt'), 'utf8'), '2');
 });
 
 test('creates nested artifact destinations before extraction', async () => {

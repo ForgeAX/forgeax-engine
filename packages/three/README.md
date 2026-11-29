@@ -3,8 +3,9 @@
 `@forgeax/engine/three` targets **Three.js 0.187.0 `WebGPURenderer`, using WebGPU**.
 It reuses Three's CPU objects and projects them into Forgeax Scene, Geometry,
 Material, Skin and managed assets. Forgeax owns the render graph, GPU submission,
-resource lifetime and RHI capture. The package does not ship a Three GPU renderer
-or a runtime shader compiler.
+resource lifetime and RHI capture. The package does not ship a Three GPU
+renderer. Shader programs are cooked at build time, except GLSL `ShaderPass`
+fragments, which are translated on first use.
 
 Start with the package design and maintenance guide for ownership, field synchronization, proposed direct ECS access and the evidence for a compatibility claim. The [package design map](#package-design-map) below links directly to this revision's code. The earlier compatibility review records version-specific measurements and physical texture recipes.
 WebGL backends are outside the target. The supported Three post-processing
@@ -203,6 +204,49 @@ AssetRegistry reuse these programs. Subsequent asset preparation can still be pe
 synchronously and does not advance an AnimationMixer or simulation clock.
 `renderAsync()` additionally admits borrowed GPU/video texture inputs before
 submitting. Video inputs require `texture.colorSpace = THREE.SRGBColorSpace`.
+`alpha: false` configures an opaque canvas with clear alpha 1, as r187 WebGPU does.
+
+### The WebGLRenderer name
+
+`THREE.WebGLRenderer` is the same native renderer for source written against
+WebGL. It does not add a WebGL backend. WebGL draws from its first synchronous
+call, while the native renderer starts, compiles and captures asynchronously,
+so this entry reconciles the two the way a WebGL application already tolerates
+a slow first frame: work it cannot do yet is skipped or deferred, never thrown.
+
+| WebGL entry | Behavior |
+| :-- | :-- |
+| `alpha` | Defaults to `false`: an opaque canvas. |
+| `powerPreference`, `failIfMajorPerformanceCaveat`, `precision` | Accepted hints with no native meaning. |
+| `context`, `premultipliedAlpha: false`, `preserveDrawingBuffer: true` | Rejected with `three-unsupported`. |
+| `coordinateSystem` | `WebGLCoordinateSystem`: cameras keep the projection matrices WebGL code computes with. |
+| `render()`, `clear()`, `setRenderTarget()` or a composer frame before startup completes | Skipped; the next frame draws. A failed startup is thrown from the next call instead. |
+| `setViewport`, `setScissor`, `setScissorTest` on the canvas | Each render draws its scene into the viewport and keeps the rest of the canvas, as several views in one canvas do. With `autoClear` and no scissor test the whole canvas is cleared first, as WebGL's clear is; with a scissor test the box must lie inside the viewport. A display render needs `autoClear`: drawing over an earlier render without clearing shares WebGL's framebuffer across calls, which native frames do not. Viewport depth ranges are rejected. |
+| A target write still being prepared, or a draw sampling a target no write has reached | Skipped the same way. |
+| `CubeCamera.update(renderer, scene)` | One deferred native capture of the six faces and their filtering, in call order. Frames are skipped while it runs. |
+| `waitForGPU()` | Waits for already queued environment operations to submit and for the native queue to finish. An operation waiting for a future target write still needs that frame. |
+| `new PMREMGenerator(renderer).fromCubemap(cubeTarget.texture)` | A texture naming that target's natively filtered environment. `scene.environment` lights nothing until it exists. |
+| `pmrem.fromScene(scene, 0, near, far, { size, position })` | The scene captured in six faces around `position` and filtered natively, through the same deferred capture. r187 blurs the base level by a non-zero `sigma` with its own Gaussian, which native filtering does not have: it is rejected. `fromEquirectangular` is rejected. |
+| `info.render.calls`, `info.render.triangles`, `info.autoReset`, `info.reset()` | The draw commands and triangles the WebGPU backend encoded for the last render call, every native pass included. `info.programs` is empty: no WebGL program exists. |
+| `capabilities.getMaxAnisotropy()` | 16, the WebGPU sampler limit. |
+| `shadowMap.autoUpdate`, `shadowMap.needsUpdate` | Accepted as written; shadow refresh stays native and automatic. |
+| `getContext()` | Rejected: there is no WebGL context. Read pixels with `captureFrame` or `readRenderTargetPixelsAsync`. |
+
+```ts
+// The r187 WebGL environment bake, unchanged, also when called before the first frame.
+const target = new THREE.WebGLCubeRenderTarget(256, { type: THREE.HalfFloatType });
+const probe = new THREE.CubeCamera(0.1, 60, target);
+probe.update(renderer, scene);
+scene.environment = new THREE.PMREMGenerator(renderer).fromCubemap(target.texture).texture;
+```
+
+> [!IMPORTANT]
+> A deferred capture draws the scene as it is when the capture runs, not as it
+> was when `update` was called: an object hidden only around the call is
+> captured. `info` counts come from the WebGPU backend's command counters;
+> another backend, and a draw whose count only the GPU knows, add nothing.
+> `Material.onBeforeCompile` is covered for `MeshStandardMaterial`; see
+> [onBeforeCompile](#onbeforecompile-on-a-standard-material).
 
 Additional Physical texture combinations use the build-only `cookPhysicalMaterials()`
 entry and `forgeax.materialPrograms`; the exact recipe workflow and bundled sets are
@@ -342,7 +386,8 @@ runtime light edits.
 
 The `addons/postprocessing/` subpaths support an `EffectComposer(renderer)`
 display sequence of `RenderPass`, optional `GTAOPass`, optional
-`UnrealBloomPass`, and final `OutputPass`. Pass `enabled` settings control their
+`UnrealBloomPass`, any number of fullscreen passes, and `OutputPass`, which
+may itself be followed by fullscreen passes. Pass `enabled` settings control their
 native graph work. The renderer owns scene MSAA, AO, HDR Bloom, and output
 encoding. Parameters map to the native filter and composition methods.
 The adapter multiplies r187 `UnrealBloomPass.strength` by nine at submission so
@@ -351,11 +396,51 @@ the native HDR composite applies the same gain to the filtered levels.
 The GTAOPass adapter requests Standard GTAO with internal geometry inputs.
 Deferred uses GTAO and Forward uses Standard SSAO. Radius and intensity map
 to the active Standard method, and AO contributes to indirect lighting.
-The active renderer supplies the display size and GPU outputs. The display
-sequence also accepts one `ThreeFullscreenPass` after Bloom and before
-`OutputPass`. Import it from `@forgeax/engine/three`, register its
-`ThreeFullscreenProgram` in the renderer's `forgeax.fullscreenPrograms`
-option, and construct the pass with a `ShaderMaterial` and that same program.
+The active renderer supplies the display size and GPU outputs.
+
+### Fullscreen passes
+
+A fullscreen pass is an r187 `ShaderPass` with its original GLSL, or a
+`ThreeFullscreenPass` with a cooked program. They run in composer order: after
+AO and Bloom on linear HDR color when placed before `OutputPass`, and on the
+display-encoded image when placed after it.
+
+```ts
+import { ShaderPass } from '@forgeax/engine/three/addons/postprocessing/ShaderPass.js';
+
+composer.addPass(new RenderPass(scene, camera));
+composer.addPass(new OutputPass());
+composer.addPass(new ShaderPass({ uniforms, vertexShader, fragmentShader })); // unchanged WebGL source
+```
+
+A `ShaderPass` is compiled to WGSL when first used. This package assembles the
+program exactly as r187 `WebGLProgram` does (its precision and compatibility
+prefix, the material's defines, the built-in uniforms and attributes,
+`#include <chunk>` resolution and marked loop unrolling) and hands that GLSL ES
+3.00 source to the shader compiler's WebGL dialect, the compiler Physical
+materials already load on demand. The compiler, not this package, parses the
+source and resolves its uniforms, samplers and varyings; the uniform layout
+written each frame is the one its reflection reports.
+
+The pass joins the chain once its program and pipeline exist, as any native
+effect does; frames keep presenting until then. A program follows its
+material's `version`: set `material.needsUpdate` after editing shader source.
+A source the compiler rejects throws from `composer.render()` with its
+diagnostic and line.
+
+| ShaderPass input | Contract |
+| :-- | :-- |
+| Fragment | The pass's GLSL as written, for `ShaderMaterial` or `RawShaderMaterial`, GLSL ES 1.00 or 3.00. |
+| Vertex | Compiled to learn the varyings it writes, then replaced by the native fullscreen triangle. The fragment may read one `vec2` varying, which receives the fullscreen coordinate. |
+| Coordinates | That coordinate, `gl_FragCoord` and lookups of the input all use GLSL's bottom-left origin. |
+| Input | One sampler named by `textureID` (default `tDiffuse`), bound to the preceding pass. A function it is passed to reads it the same way. |
+| Uniforms | Scalars, `bool`, vectors, matrices, structs and arrays of them, read from `pass.uniforms` every frame. The built-in fragment uniforms hold r187's fullscreen camera. |
+| Conformance | Every program in r187 `examples/jsm/shaders` compiles untouched, checked by `glsl-program.test.ts`; its `KNOWN_GAPS` names the exception (functions called through a prototype). |
+
+A cooked pass imports `ThreeFullscreenPass` from `@forgeax/engine/three`,
+registers its `ThreeFullscreenProgram` in the renderer's
+`forgeax.fullscreenPrograms` option, and is constructed with a `ShaderMaterial`
+and that same program.
 
 | Input | Contract |
 | :-- | :-- |
@@ -363,10 +448,125 @@ option, and construct the pass with a `ShaderMaterial` and that same program.
 | Material | Float and float-vector uniforms by name, with depth testing, depth writes, and transparency disabled. The publication declares uniform widths and word offsets. |
 | Execution | The graph writes a distinct HDR target. Disabled passes publish no draw. Final output uses the existing tone and color-space transform. |
 
+### Passes that draw for themselves
+
+A `Pass` subclass that is none of the above runs as written: the composer
+gives it r187's `writeBuffer` and `readBuffer`, linear HDR targets it owns,
+and calls `render(renderer, writeBuffer, readBuffer, deltaTime, maskActive)`
+in order, swapping the buffers after a pass with `needsSwap`. Each
+`renderer.render` inside it, including a `FullScreenQuad` with a GLSL
+`ShaderMaterial`, is an ordinary ordered target submission. The passes after
+the last such pass are the effects of the native frame that presents the result.
+
+```ts
+class SceneMSAAPass extends Pass { // multisample the scene, resolve once into the chain
+  rt = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, samples: 4 });
+  fsq = new FullScreenQuad(new THREE.ShaderMaterial({ uniforms: { t: { value: this.rt.texture } }, vertexShader, fragmentShader }));
+  setSize(w, h) { this.rt.setSize(w, h); }
+  render(r, writeBuffer) {
+    r.setRenderTarget(this.rt); r.clear(); r.render(scene, camera);
+    r.setRenderTarget(writeBuffer); this.fsq.render(r);
+  }
+}
+composer.addPass(new SceneMSAAPass());
+composer.addPass(new UnrealBloomPass(size, 0.2, 0.7, 1.1));
+composer.addPass(new OutputPass());
+```
+
+| Chain | Contract |
+| :-- | :-- |
+| `RenderPass` first, native passes after | One native frame, as before. |
+| Any pass that draws for itself | Runs for real; with `WebGPURenderer` its target writes need a warmed renderer, with `WebGLRenderer` an unprepared frame is skipped. |
+| `GTAOPass` after such a pass | Draws for itself too, as r187's own program: its normal and depth render of the scene into a target with a `depthTexture`, its occlusion and denoise, and its multiply over what the lead pass drew. An application's wrapper around `render` runs. Directly after a `RenderPass` it stays native ambient occlusion. |
+| Passes in an order the native frame lacks | A fullscreen pass ahead of Bloom, a `ShaderPass` sampling textures besides its input, a `RenderPass` with an override material or clear settings: these and every pass before them draw for themselves, and the rest stay native. |
+| `composer.renderToScreen = false` | Every pass runs as r187 runs it; the result is `composer.readBuffer`. |
+| A render target passed to the constructor | r187's first buffer; its clone is the second. |
+| Other r187 passes | `@forgeax/engine/three/addons/postprocessing/<Pass>.js` publishes r187's own passes. Film, DotScreen, Glitch, Halftone, RenderPixelated, Texture, Clear, Save, Bloom, LUT, FXAA, SSAO, SAO, SSR, Outline and Bokeh run as written under a Dawn gate; Afterimage and SMAA create DOM images and run under a browser gate. Their pixels are r187's own programs and are not compared. |
+
 > [!NOTE]
-> The display route requires a cooked program. Caller-owned targets,
-> standalone shader passes and runtime GLSL compilation remain outside the
-> Composer contract.
+> `MaskPass` needs WebGL's stencil state and is rejected.
+
+## Mesh ShaderMaterial
+
+A `ShaderMaterial` on an ordinary `Mesh` draws with its original GLSL among
+stock materials, depth-tested against them. The two stages are linked into one
+program by the shader compiler's WebGL dialect, exactly as a `ShaderPass` is
+compiled, and admitted as a native material through the material compiler.
+
+```ts
+const material = new THREE.ShaderMaterial({
+  uniforms: { uTime: { value: 0 }, map: { value: texture } },
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+  fragmentShader: 'uniform float uTime; uniform sampler2D map; varying vec2 vUv; void main(){ gl_FragColor = texture2D(map, vUv) * (0.5 + 0.5 * sin(uTime)); }',
+  transparent: true, blending: THREE.AdditiveBlending, depthWrite: false,
+});
+scene.add(new THREE.Mesh(geometry, material));
+```
+
+| Input | Contract |
+| :-- | :-- |
+| Built-in uniforms | `modelMatrix`, `modelViewMatrix`, `normalMatrix`, `viewMatrix`, `projectionMatrix`, `cameraPosition`, `isOrthographic`, with the values of the camera that draws. The object matrices come from the native draw. |
+| Clip position | `gl_Position` is written with the matrices the program was given and carried into the native view through world space, so depth agrees with stock materials under either coordinate system. |
+| Attributes | `position`, `normal`, `uv`, `uv1`, `uv2`, `uv3`, `tangent`, `color`. Other geometry attributes are rejected. |
+| `RawShaderMaterial` | Its source as written, with no built-in prelude. The object matrices it declares as uniforms, `modelMatrix`, `modelViewMatrix` and `normalMatrix`, read the native draw's values; its material `defines` are prepended as r187 does. |
+| `InstancedMesh` | r187's instanced program: `USE_INSTANCING` is defined, `instanceMatrix` is each instance's matrix and `modelMatrix` the object's own. `instanceColor`, a morph texture and `gl_InstanceID` are rejected. |
+| `SkinnedMesh` | The vertex is skinned before the program runs, as r187's skinning chunks would skin it, so the program must `#include <skinning_vertex>`; a `RawShaderMaterial` is rejected on one. |
+| `Scene.overrideMaterial` | A GLSL override draws every object that allows it, as in r187. |
+| `MeshDepthMaterial` | Drawn as r187 draws it: ShaderLib's `depth` program with the material's packing, maps and alpha test, its uniforms written by r187's own code. With a renderer only; a displacement map is rejected. |
+| Null sampler uniform | Reads zeros, as WebGL's empty texture does; a sampler with no uniform entry is rejected. |
+| Non-uniform sampling | GLSL samples and takes derivatives in any control flow; the translated module turns WGSL's `derivative_uniformity` diagnostic off. |
+| Uniforms | Scalars, `bool`, vectors, matrices, structs and arrays of them, read from `material.uniforms` for every view that draws the material; only changed values are written. |
+| Samplers | Every uniform holding a texture: `sampler2D` for an image, data or render-target texture, `sampler3D` for a `Data3DTexture`, `sampler2DArray` for a `DataArrayTexture`, `samplerCube` for a cube render target, and a target's `depthTexture`. A render-target texture is read from GLSL's bottom row, as WebGL stores it. A sampler uniform must hold a texture when the program is built. |
+| Render state | `side`, blending, depth and stencil state, `polygonOffset` and `alphaToCoverage`, as for stock materials. Fog and tone mapping are the program's own business: its output is linear scene color. |
+| Compilation | Off the frame, as r187 compiles in parallel: the object joins the scene once its program exists. A program follows `material.version`; a rejected source throws from the frame that would draw it. |
+
+## onBeforeCompile on a standard material
+
+A `MeshStandardMaterial`, `MeshLambertMaterial` or `MeshBasicMaterial` with an
+`onBeforeCompile` hook keeps the hook. It receives r187's own program for that
+model and its uniforms and edits them as it does under WebGL; the edited
+program then runs as the Surface of the native Standard material, so lights,
+shadows, environment and fog stay native. Lambert is lit as the native Lambert
+model; Basic is never lit and its color is its emission. `MeshPhongMaterial`
+has no native Blinn-Phong model and `MeshPhysicalMaterial` hooks would need its
+layers per pixel: both stay rejected.
+
+```ts
+material.onBeforeCompile = (shader) => {
+  shader.uniforms.uWet = wet;
+  shader.fragmentShader = shader.fragmentShader
+    .replace('#include <common>', '#include <common>\nuniform float uWet;')
+    .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor = mix(roughnessFactor, 0.05, uWet);')
+    .replace('#include <lights_fragment_end>', '#include <lights_fragment_end>\nreflectedLight.directSpecular = min(reflectedLight.directSpecular, vec3(1.5));');
+};
+```
+
+| Part of the program | How it runs |
+| :-- | :-- |
+| Vertex stage | The Surface's `deform_vertex`: the object-space position and normal r187 projects are what the native draw takes, in color, depth and shadow passes alike. Present only when the hook edits the vertex shader. |
+| Varyings | Replayed in the fragment stage from the interpolated authored vertex, so the hook may declare any number of its own. They equal WebGL's for values linear in the vertex. |
+| Fragment stage up to lighting | `evaluate_surface`: `diffuseColor`, `roughnessFactor`, `metalnessFactor`, `normal` and `totalEmissiveRadiance` are the facts native lighting shades. |
+| Lighting | r187's program is given no lights. At `lights_fragment_end` the engine's direct and indirect, diffuse and specular terms are added to `reflectedLight`, ahead of anything the hook appended there. |
+| Fragment stage after lighting | `finish_surface`: the whole fragment stage runs again with that lighting, and its `gl_FragColor` is the color the pass writes. |
+| Uniforms | r187's own `refreshMaterialUniforms` writes the material's values every frame; the hook's uniforms are read live. Samplers follow the [Mesh ShaderMaterial](#mesh-shadermaterial) rules. |
+| Recompilation | The hook runs once per `material.version` and `customProgramCacheKey()`, as in r187. |
+
+An empty hook draws the same pixels as the stock material; `hooked-material`
+checks that on the GPU.
+
+> [!NOTE]
+> The fragment stage runs twice for a hooked material, once for its facts and
+> once for its final color. The hook cannot read r187's light arrays, shadow
+> maps or environment map, which are not bound; `lightMap`, `displacementMap`,
+> a material `envMap`, vertex colors, `alphaHash` and wireframe are rejected
+> with a hook. The material draws forward only. On an `InstancedMesh` the native
+> draw applies each instance after the hook's vertex stage, as r187's
+> `project_vertex` does; on a `SkinnedMesh` the vertex is skinned first.
+
+> [!NOTE]
+> Batched meshes, points and lines, clipping planes and shadow casting are
+> rejected or not drawn for a GLSL material. A scene mounted without a renderer
+> keeps the `three-migration-required` rejection.
 
 ## Camera selection outline
 
@@ -387,6 +587,27 @@ setThreeOutline(renderer, camera, {
 Import `setThreeOutline` from `@forgeax/engine/three`. Pass `null` to clear
 the camera selection on its next submission. Each camera has one regular
 outline style. Explicit offscreen render targets omit the effect.
+
+The standalone Three renderer starts with screen-space ambient occlusion off.
+An enabled `GTAOPass` requests AO for its camera. Hosts can explicitly override
+individual fields in `forgeax.renderer.standardProfile`; omitted fields use
+the Three compatibility profile.
+
+`setThreeOutputEffects(renderer, camera, options)` selects native camera FXAA,
+temperature/tint, vignette and grain. These controls follow the engine's output
+order and retain premultiplied canvas alpha. Pass `null` to restore the camera's
+ordinary Three output. The settings apply to display renders, including the
+compatible composer sequence.
+
+## Native scene media
+
+Both extensions use the initialized ForgeaX renderer with ordinary Three source
+objects. The renderer owns the native resources and passes.
+
+| Extension | Scope and lifecycle |
+|:--|:--|
+| `setThreePlanarReflection(renderer, camera, options)` | Enables the native planar capture for a display camera. Cook a Standard receiver with `cookThreeSurface(material, { planarReflection: true })`. Pass `null` to remove the capture. |
+| `setThreeVolumetricFog(renderer, scene, media)` | Replaces the scene's bounded uniform media. Each medium selects an existing DirectionalLight, PointLight or SpotLight. Source light pose changes update the native light directly. Removing the light retires its medium until the source light reappears. Pass `[]` to clear the scene's media. |
 
 ## Ordered HDR targets and cube environments
 
@@ -414,15 +635,20 @@ across its passes. Later unused leases are swept at the next boundary; source
 
 | Operation | Contract |
 | --- | --- |
-| Cold target preparation | Await `renderAsync`; it waits for real preparation and a completed target write. Synchronous `render` throws `renderer-not-ready` if the target write was held. The receipt remains inspectable. |
+| Never-written target | A material may sample a target nothing was drawn into: it reads transparent black, as WebGL's zero-filled allocation does. The renderer clears it once, ahead of the frame that samples it. A target the application has selected with `setRenderTarget` waits for that write instead. |
+| Cold target preparation | Await `renderAsync`; it waits for real preparation and a completed target write. Synchronous `render` throws `renderer-not-ready` if the target write was held, and so does a draw that samples a target no write has reached. The receipt remains inspectable. |
 | Target switching | Separate ordered submissions preserve source callbacks and edits at each invocation. A later target can sample an earlier successfully submitted target. |
 | Clear/load | Full-target independent color/depth/stencil clears and `autoClear` flags; `clearAsync` waits for preparation. Native reverse-depth clears remain owned by Render. |
-| Sampling | 2D color maps sample mip 0 with Linear/Nearest filtering; mip-filtered target maps are rejected. |
+| Sampling | 2D color maps sample mip 0 with Linear/Nearest filtering. A mip filter samples the whole chain and requires `generateMipmaps` on the target texture. |
+| Generated mips | A 2D target with `generateMipmaps` refreshes its chain after each level-0 scene render, in the same submission and before any receiver samples it. Clears and explicit writes to other levels leave the chain as written. |
 | Face/mip | Explicit 2D mip or cube face/mip writes. Face numbering follows r187 WebGPU CubeCamera; the adapter projects its X faces into native cube order. |
 | Depth | Cube scene writes clear private depth each face; retaining depth between cube faces is rejected. |
+| `depthTexture` | A 2D target given an uncompared `DepthTexture` keeps the depth of its last scene render; a multisampled target resolves it to sample 0, as WebGL's framebuffer blit does. A `ShaderMaterial` or hooked material samples it in WebGL's convention, 0 at the near plane and 1 at the far plane; a lookup reads the texel under its coordinates, unfiltered. |
+| Formats | `RGBAFormat`, `RGFormat` and `RedFormat` of `UnsignedByteType`, `HalfFloatType` and `FloatType`. sRGB needs RGBA bytes and cube targets RGBA. Full floats need the device's `float32-filterable` and `float32-blendable` features and are never multisampled. |
+| Viewport and scissor | A target's own `viewport`, `scissor` and `scissorTest`, counted from its bottom-left corner as in r187, bound its scene draws. A clear fills the whole level natively, so a clear inside a partial scissor box is rejected; clear first, then draw with `autoClear` off. |
 | MSAA | Native private multisample color/depth attachments resolve into the sampled target, including explicit mip writes. |
-| Readback | `readRenderTargetPixelsAsync` returns the complete mip-0 raw target as a byte/half-float array, with r187 textureIndex/faceIndex arguments. |
-| Rejected scope | MRT, depth textures, partial viewport/scissor, automatic mip generation, target feedback, implicit framebuffer sampling and arbitrary composer/WebGL state. Unsupported operations raise structured diagnostics. |
+| Readback | `readRenderTargetPixelsAsync(target, x, y, width, height)` returns any rectangle of mip 0, rows from the top as WebGPU stores them, in the texture's own components: a `Uint8Array`, `Uint16Array` of halves or `Float32Array`, with r187 textureIndex/faceIndex arguments. |
+| Rejected scope | MRT, automatic cube mip generation, target feedback, implicit framebuffer sampling and arbitrary WebGL state. Unsupported operations raise structured diagnostics. |
 
 ```ts
 const target = new THREE.RenderTarget(256, 256, {
@@ -463,9 +689,10 @@ Capture admits world translation, six original matching face lenses and mip 0 fo
 environment filtering; rotated/scaled probes and customized child views are rejected.
 
 > [!IMPORTANT]
-> Game initialization must await this boundary instead of the old synchronous
-> `CubeCamera.update`/WebGL `PMREMGenerator.fromCubemap` sequence. This adapter does
-> not execute Three's PMREM shaders or promise universal WebGL renderer compatibility.
+> With `WebGPURenderer`, game initialization awaits this boundary. The
+> synchronous `CubeCamera.update` / `PMREMGenerator.fromCubemap` sequence is an
+> entry of [`WebGLRenderer`](#the-webglrenderer-name), which defers the same
+> native capture. This adapter does not execute Three's PMREM shaders.
 > GPU cube backgrounds, material-local `envMap` and partial-target composer passes
 > remain separate unsupported consumers. Use an admitted Color/equirect background.
 
@@ -475,7 +702,7 @@ The root `UniformsUtils.clone/merge` export is the original r187 CPU utility.
 It clones marked Three values and arrays of those values using their original
 constructors. Ordinary arrays are shallow copies; plain objects and typed arrays
 remain shared. Render-target texture values warn and become null as upstream.
-This export does not enable ShaderMaterial or post-processing execution.
+Mesh `ShaderMaterial` execution is a separate contract; see [Mesh ShaderMaterial](#mesh-shadermaterial).
 
 When source-linking the SDK and importing external r187 addons through a `three`
 root alias, keep that constructor family outside Vite's dependency optimizer:
@@ -490,11 +717,12 @@ constructors; including only the root facade still leaves linked public addon
 chunks separate. Check geometry and material identity as well as module linkage.
 Ordinary public addon imports retain the configuration shown above in Use.
 
-Custom `Material.onBeforeCompile` hooks return `three-migration-required` with
-the material UUID before native publication. Forgeax does not execute their
-WebGL GLSL edits. Migrate surface edits through cooked WGSL/MaterialAsset
-authoring and lighting/pass edits through their native owners. Default hooks
-and ordinary supported materials retain their existing admission.
+`Material.onBeforeCompile` on a Standard, Lambert or Basic material drawn by a
+renderer runs as written; see [onBeforeCompile](#onbeforecompile-on-a-standard-material). On
+any other material, and on a scene mounted without a renderer, a custom hook
+returns `three-migration-required` with the material UUID before native
+publication. Default hooks and ordinary supported materials retain their
+existing admission.
 
 Import the supported CPU utilities through the public facade. Their ordinary
 upstream APIs are retained; no renderer, World synchronization or shader compiler
@@ -552,7 +780,8 @@ still built only when actually needed. Unsupported shapes/formats stay explicit.
 |:--|:--|:--|
 | `initTexture` / `initTextureAsync` | Explicit CPU texture residency, source versions, update callbacks and disposal/reinitialization | Shares the native owner; pending images, role variants and pipeline readiness retain their own contracts |
 | `SpotLight.decay` | Live non-negative distance exponent with the existing cone, range, and shadow path | The engine near-light safety floor applies |
-| `IESSpotLight` | Original constructor, copy/clone, ordinary untextured spot lighting and edits | iesMap and projector maps remain rejected; ProjectorLight rectangular attenuation is deferred |
+| `IESSpotLight` | Original constructor, copy/clone, ordinary untextured spot lighting and edits | iesMap remains rejected; ProjectorLight rectangular attenuation is deferred |
+| `SpotLight.map` | The native spot projector, through the light's own projection as r187's spot map: the image's first row at the bottom of the light's view, shadowed or not | One mapped spot light per frame; a static image or data texture with `LinearFilter` magnification and `ClampToEdgeWrapping`, read at level 0 |
 | Node descriptors / diagnostics | Original NodeAttribute, NodeCode, NodeFunctionInput, NodeUniform, NodeVar, NodeVarying, NodeError and StackTrace objects | Data and error handling only; no runtime node compiler or native graph conversion |
 | Node parameter types | Original declaration-only parameters, JSON, context, scope and event interfaces | Parameters alone do not imply native shader-graph support; the model subset below owns its actual behavior |
 | `BundleGroup` | Ordinary Group hierarchy, visibility, transforms and source edits | Native automatic bundle reuse owns submission; Three's explicit static bundle cache is not reproduced |
@@ -730,7 +959,8 @@ sun.shadow.camera.right = sun.shadow.camera.top = 5;
 sun.shadow.camera.updateProjectionMatrix();
 ```
 
-PCFSoftShadowMap is rejected, following its removal from r187 WebGPU.
+`PCFSoftShadowMap` draws as `PCFShadowMap`, as r187 does since removing it.
+`VSMShadowMap` is rejected: native shadows have no variance shadow maps.
 Directional shadows use the authored shadow camera. Point and spot shadows,
 Basic/PCF selection, shadow side/layers, bias, normal bias, radius,
 intensity and manual `autoUpdate`/`needsUpdate` project to the native renderer.
@@ -885,8 +1115,10 @@ Use ordinary material color for fixed values and UniformNode for editable inputs
 Sprite scale must stay positive and nonsingular. Position preparation reads values
 only from exact UniformNode leaves, so rejected self-referential texture getters
 are never evaluated before admission. Transform-only edits retain material handles
-and publish no material assets. anisotropyNode remains unsupported: an equivalent
-Core material reproduces the captured native anisotropy pixel gap.
+and publish no material assets. Use `MeshPhysicalMaterial.anisotropy` and
+`anisotropyRotation` for the Standard brushed-metal lobe. The
+[brushed-metal example](example/anisotropy.html) compares two directions with
+an isotropic control. `anisotropyNode` remains outside the supported node inputs.
 
 Admission checks fixed leaf shapes and original method references; it neither
 walks a graph nor mirrors nodes or materials. Successful leaf admission reuses
@@ -1108,12 +1340,14 @@ wetness.value = 0.8;
 
 | Contract | Accepted subset |
 |:--|:--|
-| Roots | Standard color, roughness, metalness, emissive, opacity and alphaTest; Basic color, opacity and alphaTest |
+| Roots | Standard color, roughness, metalness, emissive, occlusion, tangent-space RGB normal, opacity and alphaTest; Basic color, opacity and alphaTest; `positionNode` on either |
+| `positionNode` | A vec3 that replaces the local position, as in r187: `positionLocal`, `normalLocal`, the `position`/`normal`/`uv` attributes, values and expressions. It becomes the Surface's `deform_vertex`, so the color, depth and shadow passes all draw the moved vertices. Its texture lookups read level 0, as r187's do outside the fragment stage; the two local vertex facts are not available to the other roots; a scene `overrideMaterial` over such a material is rejected. |
 | Values | Finite float, Vector2/3/4 and linear Color constants/uniforms; direct float/Color/vec3/vec4 references |
-| Expressions | Float/vector construction, vector swizzles, arithmetic, scalar comparison/select, mix/clamp/smoothstep and bounded pure math |
+| Expressions | Float/vector construction, swizzles, arithmetic, scalar comparison/select, mix/clamp/smoothstep, scalar MaterialX Perlin noise in 2D/3D and bounded pure math |
+| Raster inputs | World position, unperturbed world vertex normal, default vertex color and renderer frame time. The stock `vertexColors` setting still controls the implicit tint. |
 | Textures | At most eight unsigned-byte RGBA 2D image/DataTexture inputs; explicit uv(0..7), arithmetic UVs, texture.channel 0..3, default UV matrix, declared sRGB/linear space |
 | Cook target | Existing WebGPU storage raster contexts; Ray/Card programs are not emitted |
-| Limits | At most 256 authored dependency nodes, depth 64 and 64 live value inputs |
+| Limits | At most 512 authored dependency nodes, depth 64 and 64 live value inputs |
 | Failures | `ThreeSurfaceError.detail.path` and `.reason` identify the source root/dependency and typed refusal |
 
 > [!IMPORTANT]
@@ -1154,9 +1388,38 @@ outside this subset. Target writes also support Basic vertex colors. Pipeline
 preparation keeps the current receipt pending even after earlier ready frames;
 `renderAsync` waits for the actual target draw instead of exposing a clear-only result.
 Custom normal spaces, derivatives, Fn/JS callbacks, vertex overrides, physical
-extensions, skinning, implicit timers, framebuffer/depth/history/pass/light nodes,
+extensions, skinning, nonstandard timer callbacks, framebuffer/depth/history/pass/light nodes,
 texture LOD/fetch/gradients, alphaHash and alphaToCoverage are outside this recipe
 subset. Raster casters use Engine Surface opacity/clip semantics; Three's shadow
 material and shadow silhouette equivalence are not qualified. Ray, Card, custom
 deformation and view-dependent shadow inputs need separate acceptance. Exporting
 a CPU node does not admit its execution.
+
+### Direct-to-RenderKernel mode
+
+Pure Three.js applications that do not mount hybrid ECS entities can select the
+direct RenderKernel execution path on `WebGPURenderer`:
+
+```ts
+const renderer = new THREE.WebGPURenderer({
+  canvas,
+  forgeax: {
+    mode: 'direct-kernel',
+    // Optional: shadowMapSize, kernel, kernelFeatures, headless
+  },
+});
+await renderer.init();
+renderer.render(scene, camera);
+const stats = renderer.inspectDirectKernel();
+```
+
+- `forgeax.mode` accepts `'ecs-interop'` (default) or `'direct-kernel'`.
+- In `'direct-kernel'` mode, Three.js scenes synchronize directly into the
+  RenderKernel scene sink (incremental transform, material, geometry, texture,
+  and instanced-mesh caches) without creating an ECS World or projection layer.
+- `renderer.inspectDirectKernel()` returns a `DirectKernelInspectResult`
+  snapshot covering backend, cached assets, instance counts, and frame metrics.
+- APIs that require hybrid ECS World interop fail fast with
+  `ThreeCompatibilityError('three-direct-kernel-unsupported', ...)`; switch to
+  `forgeax.mode = 'ecs-interop'` when combining Three scenes with ECS entities.
+

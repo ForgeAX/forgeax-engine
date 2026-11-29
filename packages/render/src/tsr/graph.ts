@@ -433,7 +433,7 @@ const CORE_TRANSIENTS = {
   moireError: { label: 'tsr-flicker-error', format: 'rgba16float' },
 } as const satisfies Record<string, TransientSpec>;
 
-const RASTER_ONLY_TRANSIENTS = {
+const SHADING_TRANSIENTS = {
   clampedInput: { label: 'tsr-clamped-input', format: 'rgba16float' },
   clampedHistory: { label: 'tsr-clamped-history', format: 'rgba16float' },
   clampEnergy: { label: 'tsr-clamp-energy', format: 'rgba16float' },
@@ -448,7 +448,7 @@ const RASTER_ONLY_TRANSIENTS = {
 } as const satisfies Record<string, TransientSpec>;
 
 type CoreTransients = Record<keyof typeof CORE_TRANSIENTS, RenderPipelineTarget>;
-type RasterTransients = Record<keyof typeof RASTER_ONLY_TRANSIENTS, RenderPipelineTarget>;
+type ShadingTransients = Record<keyof typeof SHADING_TRANSIENTS, RenderPipelineTarget>;
 
 function createTransientGroup<T extends Record<string, TransientSpec>>(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
@@ -621,9 +621,9 @@ function addTsrStage(
   return added;
 }
 
-function buildRasterShadingStages(
+function buildShadingStages(
   core: CoreTransients,
-  raster: RasterTransients,
+  shading: ShadingTransients,
   opaqueGuide: RenderPipelineTarget,
   scene: RenderPipelineTarget,
   moireWrite: RenderPipelineTarget,
@@ -636,26 +636,26 @@ function buildRasterShadingStages(
       name: 'tsr-moire-clamp',
       stage: 'moireClamp',
       reads: [opaqueGuide.view, core.reprojectedMoire.view, scene.view],
-      writes: [raster.moireField],
+      writes: [shading.moireField],
     },
     {
       name: 'tsr-moire-measure',
       stage: 'moireMeasure',
-      reads: [raster.moireField.view],
-      writes: [raster.moireRaw],
+      reads: [shading.moireField.view],
+      writes: [shading.moireRaw],
     },
     {
       name: 'tsr-moire-update',
       stage: 'moireUpdate',
-      reads: [raster.moireRaw.view, raster.moireField.view, core.reprojectedMoire.view],
-      writes: [raster.moireUpdate],
+      reads: [shading.moireRaw.view, shading.moireField.view, core.reprojectedMoire.view],
+      writes: [shading.moireUpdate],
     },
     {
       name: 'tsr-moire-history',
       stage: 'moireHistory',
       reads: [
-        raster.moireUpdate.view,
-        raster.moireField.view,
+        shading.moireUpdate.view,
+        shading.moireField.view,
         core.reprojectedMoire.view,
         core.historyGcs.view,
         core.dilateEdge.view,
@@ -666,31 +666,36 @@ function buildRasterShadingStages(
       name: 'tsr-clamp',
       stage: 'clamp',
       reads: [core.inputGcs.view, core.historyGcs.view],
-      writes: [raster.clampedInput, raster.clampedHistory],
+      writes: [shading.clampedInput, shading.clampedHistory],
     },
     {
       name: 'tsr-measure',
       stage: 'measure',
       reads: [
         core.inputGcs.view,
-        raster.clampedInput.view,
-        raster.clampedHistory.view,
+        shading.clampedInput.view,
+        shading.clampedHistory.view,
         core.moireError.view,
       ],
-      writes: [raster.clampEnergy, raster.clampDelta],
+      writes: [shading.clampEnergy, shading.clampDelta],
     },
     {
       name: 'tsr-resurrect-clamp',
       stage: 'resurrectClamp',
-      reads: [core.inputGcs.view, core.resurrected.view],
-      writes: [raster.resurrectedInput, raster.resurrectedHistory],
+      reads: [core.inputGcs.view, core.resurrected.view, shading.clampEnergy.view],
+      writes: [shading.resurrectedInput, shading.resurrectedHistory],
       executeIf: resurrects,
     },
     {
       name: 'tsr-resurrect-measure',
       stage: 'resurrectMeasure',
-      reads: [core.inputGcs.view, raster.resurrectedInput.view, raster.resurrectedHistory.view],
-      writes: [raster.resurrectedEnergy, raster.resurrectedDelta],
+      reads: [
+        core.inputGcs.view,
+        shading.resurrectedInput.view,
+        shading.resurrectedHistory.view,
+        shading.clampEnergy.view,
+      ],
+      writes: [shading.resurrectedEnergy, shading.resurrectedDelta],
       executeIf: resurrects,
     },
     {
@@ -699,48 +704,12 @@ function buildRasterShadingStages(
       reads: [
         core.inputGcs.view,
         core.historyGcs.view,
-        raster.clampEnergy.view,
-        raster.clampDelta.view,
+        shading.clampEnergy.view,
+        shading.clampDelta.view,
         core.decimate.view,
         core.resurrected.view,
-        raster.resurrectedEnergy.view,
-        raster.resurrectedDelta.view,
-      ],
-      writes: [guideWrite, decision],
-    },
-  ];
-}
-
-function buildComputeShadingStages(
-  core: CoreTransients,
-  opaqueGuide: RenderPipelineTarget,
-  scene: RenderPipelineTarget,
-  moireWrite: RenderPipelineTarget,
-  guideWrite: RenderPipelineTarget,
-  decision: RenderPipelineTarget,
-): TsrStageDeclaration[] {
-  return [
-    {
-      name: 'tsr-moire',
-      stage: 'moire',
-      reads: [
-        opaqueGuide.view,
-        core.reprojectedMoire.view,
-        scene.view,
-        core.historyGcs.view,
-        core.dilateEdge.view,
-      ],
-      writes: [moireWrite, core.moireError],
-    },
-    {
-      name: 'tsr-reject',
-      stage: 'rejectFused',
-      reads: [
-        core.inputGcs.view,
-        core.historyGcs.view,
-        core.moireError.view,
-        core.decimate.view,
-        core.resurrected.view,
+        shading.resurrectedEnergy.view,
+        shading.resurrectedDelta.view,
       ],
       writes: [guideWrite, decision],
     },
@@ -854,31 +823,19 @@ export function addTsrPasses(
   const coreResult = createTransientGroup(graph, CORE_TRANSIENTS, capacity);
   if (!coreResult.ok) return coreResult;
   const core = coreResult.value;
+  const shadingResult = createTransientGroup(graph, SHADING_TRANSIENTS, capacity);
+  if (!shadingResult.ok) return shadingResult;
   const resurrects = (frame: RenderPipelineFrame) => resurrectionSource(frame) !== undefined;
-  let shadingStages: TsrStageDeclaration[];
-  if (compute) {
-    shadingStages = buildComputeShadingStages(
-      core,
-      opaqueGuide,
-      targets.scene,
-      moireWrite,
-      guideWrite,
-      decision,
-    );
-  } else {
-    const rasterResult = createTransientGroup(graph, RASTER_ONLY_TRANSIENTS, capacity);
-    if (!rasterResult.ok) return rasterResult;
-    shadingStages = buildRasterShadingStages(
-      core,
-      rasterResult.value,
-      opaqueGuide,
-      targets.scene,
-      moireWrite,
-      guideWrite,
-      decision,
-      resurrects,
-    );
-  }
+  const shadingStages = buildShadingStages(
+    core,
+    shadingResult.value,
+    opaqueGuide,
+    targets.scene,
+    moireWrite,
+    guideWrite,
+    decision,
+    resurrects,
+  );
   const { sceneVelocity } = targets;
   const temporalPlaceholder =
     sceneVelocity === undefined ? targets.currentTemporal : targets.historyTemporal;

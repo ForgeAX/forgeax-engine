@@ -4,18 +4,24 @@ import IESSpotLight from 'three/src/lights/webgpu/IESSpotLight.js';
 import ProjectorLight from 'three/src/lights/webgpu/ProjectorLight.js';
 import {
   AmbientLight,
+  ClampToEdgeWrapping,
   type DirectionalLight,
   Fog,
   FogExp2,
   HemisphereLight,
+  LinearFilter,
   type Object3D,
   PointLight,
   RectAreaLight,
   type Scene,
   SpotLight,
+  type Texture,
   Vector3,
+  VideoTexture,
 } from 'three/src/Three.Core.js';
 import { invalid, unsupported } from './errors';
+import { isExternalTexture } from './external-textures';
+import { isTargetTexture } from './render-targets';
 import { sameValues } from './shared-assets';
 import type { SceneChanges } from './source-changes';
 
@@ -61,8 +67,6 @@ function validateSpotLight(object: SpotLight): void {
     ).unwrap();
   if (object instanceof ProjectorLight)
     unsupported('ProjectorLight requires native rectangular attenuation', object.uuid).unwrap();
-  if (object.map !== null)
-    unsupported('SpotLight map requires native projector texture projection', object.uuid).unwrap();
 }
 
 export const NO_EQUIRECT = 0 as AssetHandle<'equirect'>;
@@ -74,6 +78,22 @@ export interface SceneLighting {
   readonly lightingRotation: number[];
   readonly backgroundRotation: number[];
   readonly fog?: ReturnType<typeof projectFog>;
+}
+
+/** A `SpotLight.map` the native projector samples: level 0 of a static texture, linear and clamped. */
+export function validateSpotProjectorMap(texture: Texture): void {
+  if (isTargetTexture(texture) || isExternalTexture(texture) || texture instanceof VideoTexture)
+    unsupported('SpotLight.map requires a static image or data texture', texture.uuid).unwrap();
+  // The native projector samples level 0 through one linear clamp-to-edge sampler.
+  if (
+    texture.magFilter !== LinearFilter ||
+    texture.wrapS !== ClampToEdgeWrapping ||
+    texture.wrapT !== ClampToEdgeWrapping
+  )
+    unsupported(
+      'SpotLight.map requires LinearFilter magnification and ClampToEdgeWrapping',
+      texture.uuid,
+    ).unwrap();
 }
 
 export function hasLightingEnvironment(lighting: SceneLighting): boolean {

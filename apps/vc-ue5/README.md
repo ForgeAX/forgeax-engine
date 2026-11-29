@@ -17,7 +17,9 @@ cookers. Initialize the pinned asset checkout before running the demo.
 Generated Clouds, the three Nubis sets and Alpine Valley generate their four
 textures during Pack cooking with hardware WebGPU. The CPU seeds the noise
 inputs and saves the resulting bytes. A fresh cook needs a hardware WebGPU
-adapter on the build host. The browser loads the cooked textures at their
+adapter on the build host by default. The Linux CI app shard also admits Mesa
+Lavapipe to dispatch the same WGSL and read back every cooked texture. The
+opt-in hardware parity test requires a non-fallback adapter for all twenty textures. The browser loads the cooked textures at their
 original GUIDs and does not run the generators. The UE set uses its imported
 textures.
 

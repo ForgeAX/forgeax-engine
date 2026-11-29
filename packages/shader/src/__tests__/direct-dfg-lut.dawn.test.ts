@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
 import { composeShader } from '../../../naga/src/index';
@@ -9,6 +8,7 @@ import {
   referenceFitCompensation,
 } from '../../../shader-compiler/src/__tests__/direct-dfg-reference';
 import { directDfgLutBytes } from '../direct-dfg-lut-data';
+import { brdfShaderImports } from './shader-library.fixture';
 
 function expectSourceSamples(values: Float32Array, count: number): void {
   for (let i = 0; i < count; i++) {
@@ -75,7 +75,6 @@ it('opt-in DFG texture retains source texels and native linear filtering in comp
       { bytesPerRow: 64, rowsPerImage: 16 },
       [16, 16],
     );
-    const source = readFileSync(new URL('../brdf.wgsl', import.meta.url), 'utf8');
     const code = await composeShader(
       `
         #import forgeax_pbr::brdf::{sampleDirectDfg}
@@ -108,7 +107,7 @@ it('opt-in DFG texture retains source texels and native linear filtering in comp
           return vec4<f32>(actual, expected);
         }
 `,
-      { 'forgeax_pbr::brdf': source },
+      brdfShaderImports,
       { DIRECT_DFG_LUT_AVAILABLE: true },
     );
     const module = device.createShaderModule({ code });
@@ -295,7 +294,7 @@ fn evaluate(index: u32) -> vec4<f32> {
   return evaluate(index);
 }
 `,
-      { 'forgeax_pbr::brdf': readFileSync(new URL('../brdf.wgsl', import.meta.url), 'utf8') },
+      brdfShaderImports,
       {},
     );
     expect(code).not.toMatch(/texture_2d|sampler|array\s*<\s*u32\s*,\s*256/);

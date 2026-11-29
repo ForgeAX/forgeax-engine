@@ -1583,7 +1583,7 @@ const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
       const diffusion = manifest.materialShaders.find(
         (entry) => entry.identifier === 'forgeax::engine-subsurface-diffusion',
       );
-      expect(diffusion?.composedWgsl).toContain('cs_subsurface');
+      expect(diffusion?.composedWgsl).toContain('fs_subsurface');
 
       const standardPbr = manifest.materialShaders.find(
         (entry) => entry.identifier === 'forgeax::default-standard-pbr',

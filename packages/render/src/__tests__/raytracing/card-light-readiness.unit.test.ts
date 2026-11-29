@@ -31,6 +31,7 @@ it('does not add or stamp blocked unknown or stale geometry and probe support', 
     { link: 2 },
     { linkEpoch: 2 },
     { linkModel: 2 },
+    { linkModel: 3 },
     { probeEpoch: 2 },
     { probeModel: 2 },
   ]) {
@@ -138,18 +139,17 @@ for (const stage of ['prepareCardRadiosityBounce', 'resolveCardRadiosity'] as co
   });
 }
 
-it('requires estimator model4 while source epoch3 and geometric link model3 remain distinct', () => {
+it('qualifies the estimator and centered geometry links independently of the source epoch', () => {
   const state = integratedLightingState(true);
   expect(state).toEqual([3, 9, 4, 0]);
   expect(integratedLightingState(false)).toEqual([0, 9, 4, 0]);
-  const old = resolveLighting({ probeModel: 3, linkModel: 3, weight: 1, incident: [2, 2, 2] });
+  const old = resolveLighting({ probeModel: 3, weight: 1, incident: [2, 2, 2] });
   expect(old.lit).toEqual([0.5, 0.25, 0.125, 1]);
   expect(old.history).toEqual([0, 0, 0, 0]);
   expect(prepareLighting({}, [2, 2, 2, lightEpoch(3)], 3)).toEqual([0.5, 0.25, 0.125, 1]);
   const current = resolveLighting({
     probeModel: state[2],
     probeEpoch: state[0],
-    linkModel: 3,
     weight: 1,
     incident: [2, 2, 2],
   });
@@ -192,8 +192,8 @@ it('stores self-contained GPU regression inputs and exact metadata expectations'
   const programs = cardLightingGpuPrograms();
   expect(programs.map((p) => [p.name, p.cases.length])).toEqual([
     ['auditCardLighting', 11],
-    ['prepareCardRadiosityBounce', 14],
-    ['resolveCardRadiosity', 14],
+    ['prepareCardRadiosityBounce', 15],
+    ['resolveCardRadiosity', 15],
   ]);
   for (const program of programs) {
     expect(new Set(program.bindings.map((b) => b.binding)).size).toBe(program.bindings.length);

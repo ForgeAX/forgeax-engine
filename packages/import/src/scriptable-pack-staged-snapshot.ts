@@ -48,13 +48,13 @@ function cycleError(
   };
 }
 
-function missingOutputError(owner: string, guid: string): ScriptablePackDomainError {
-  return {
+function missingOutputError(owner: string, guid: string) {
+  return err<ScriptablePackDomainError>({
     code: 'pack-source-output-invalid',
     expected: `owner ${owner} to stage every declared output including ${guid}`,
     hint: 'return one output for every GUID declared by the staged owner',
     detail: { missingGuids: [guid], unexpectedSourceKeys: [], kindMismatches: [] },
-  };
+  });
 }
 
 async function snapshotOf(
@@ -192,7 +192,7 @@ export function createScriptablePackStagedAssetSnapshotSource(
             const outputGuid = AssetGuid.format(output.guid).toLowerCase();
             if (ownerByGuid.get(outputGuid) !== owner) {
               builds.delete(owner.id);
-              return err(missingOutputError(owner.id, outputGuid));
+              return missingOutputError(owner.id, outputGuid);
             }
             next.set(outputGuid, await snapshotOf(output, options.generation));
           }
@@ -200,7 +200,7 @@ export function createScriptablePackStagedAssetSnapshotSource(
             const declaredGuid = AssetGuid.format(declared).toLowerCase();
             if (!next.has(declaredGuid)) {
               builds.delete(owner.id);
-              return err(missingOutputError(owner.id, declaredGuid));
+              return missingOutputError(owner.id, declaredGuid);
             }
           }
           for (const [outputGuid, snapshot] of next) snapshots.set(outputGuid, snapshot);
@@ -213,7 +213,7 @@ export function createScriptablePackStagedAssetSnapshotSource(
       try {
         const built = await building;
         if (!built.ok) return built;
-        return snapshots.has(key) ? ok(undefined) : err(missingOutputError(owner.id, key));
+        return snapshots.has(key) ? ok(undefined) : missingOutputError(owner.id, key);
       } finally {
         dependencies?.delete(owner.id);
       }
@@ -226,7 +226,7 @@ export function createScriptablePackStagedAssetSnapshotSource(
       const key = AssetGuid.format(guid).toLowerCase();
       const snapshot = snapshots.get(key);
       return snapshot === undefined
-        ? err(missingOutputError('<prepared>', key))
+        ? missingOutputError('<prepared>', key)
         : ok(structuredClone(snapshot));
     },
   });

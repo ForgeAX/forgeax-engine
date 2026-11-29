@@ -7,6 +7,8 @@ import type {
   ToolDomainFailure,
   ToolEvidenceKind,
   ToolExecutionContext,
+  ToolPreviewContract,
+  ToolSchema,
   ToolSubjectRef,
 } from '@forgeax/engine-tool-runtime';
 import { toolCleanupFailure } from '@forgeax/engine-tool-runtime';
@@ -69,6 +71,35 @@ export const REQUIRED_PREVIEW_EVIDENCE: readonly ToolEvidenceKind[] = [
   'png',
   'profile-capture',
 ];
+
+/** Engine-realm previews publish the same request identity and evidence envelope. */
+export function enginePreviewDescriptor<T>(
+  domain: string,
+  title: string,
+  kind: string,
+  summary: string,
+  argsSchema: ToolSchema<T>,
+) {
+  const resultSchema: ToolSchema<unknown> = {
+    parse: (value) => ({ ok: true, value }),
+    describe: '{"type":"object","required":["subject","snapshot","report","artifacts"]}',
+  };
+  return {
+    id: `asset.${domain}.preview`,
+    title,
+    summary,
+    realm: 'engine' as const,
+    argsSchema,
+    resultSchema,
+    evidence: REQUIRED_PREVIEW_EVIDENCE,
+    preview: {
+      realm: 'engine' as const,
+      subject: { kind, guid: '<request>' },
+      snapshot: { revision: 0, digest: '<request>' },
+      requiredEvidence: REQUIRED_PREVIEW_EVIDENCE,
+    } satisfies ToolPreviewContract,
+  };
+}
 
 export function domainFailure(
   code: string,

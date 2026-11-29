@@ -391,6 +391,10 @@ export async function packageNativeProject(
     const { packageMacosNativeProject } = await import('./native-package-macos.js');
     return packageMacosNativeProject(facts, options);
   }
+  if (options.platform === 'android' || options.platform === 'ios') {
+    const { packageMobileNativeProject } = await import('./native-package-mobile.js');
+    return packageMobileNativeProject(facts, options);
+  }
   const plan = planNativePackage(facts, options);
   if (!plan.ok) return plan;
   const job = plan.value;

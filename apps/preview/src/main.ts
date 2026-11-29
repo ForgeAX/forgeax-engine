@@ -84,6 +84,9 @@ const slug = new URLSearchParams(window.location.search).get('game') ?? 'game-de
 // publishes only the Surface asset roots.  Keep the ordinary gameplay
 // bootstrap out of that lane so its unrelated default-scene dependencies
 // cannot turn a shader readback into an asset-import failure.
+const studioModel = previewQuery.get('shadingModel');
+const studioLighting = previewQuery.get('lights') ?? 'on';
+const reverseStudioLeaf = previewQuery.get('side') === 'reverse';
 const surfaceEvidenceMode = previewQuery.get('surfaceEvidence') === '1';
 
 const templates: Record<
@@ -125,9 +128,10 @@ const tracePreviewStartup = (stage: string): void => {
   Object.assign(window, { __forgeaxPreviewStartupTrace: [...previewStartupTrace] });
 };
 tracePreviewStartup('template-programs:loading');
-const [engine, host] = surfaceEvidenceMode
-  ? [undefined, undefined]
-  : await Promise.all([selected.engine(), selected.host()]);
+const [engine, host] =
+  surfaceEvidenceMode || studioModel !== null
+    ? [undefined, undefined]
+    : await Promise.all([selected.engine(), selected.host()]);
 tracePreviewStartup('template-programs:ready');
 const authoredPacks = templateRuntimePacks[templateSlug] ?? [];
 const usesRuntimePacks = engine !== undefined && (slug === 'game-3d' || authoredPacks.length > 0);
@@ -193,6 +197,14 @@ if (!app.ok) {
   await startPreview(app.value, previewRun);
 }
 
+async function refreshPreviewCatalog(assets: NonNullable<App['assets']>): Promise<void> {
+  tracePreviewStartup('catalog:refreshing');
+  const catalog = await assets.catalogSource?.enumerate();
+  if (catalog === undefined) throw new Error('Preview requires a Catalog source');
+  if (!catalog.ok) throw catalog.error;
+  tracePreviewStartup('catalog:ready');
+}
+
 async function startPreview(app: App, previewRun: PreviewUiRun): Promise<void> {
   const assets = app.assets;
   if (assets === undefined) {
@@ -217,12 +229,13 @@ async function startPreview(app: App, previewRun: PreviewUiRun): Promise<void> {
   window.addEventListener('pagehide', gracefulDispose);
 
   if (!app.pluginContext.runtimePacks) configureRuntimeAssetCatalog(assets, runtimeBinding);
-  tracePreviewStartup('catalog:refreshing');
-  const catalog = await assets.catalogSource?.enumerate();
-  if (catalog === undefined) throw new Error('Preview requires a Catalog source');
-  if (!catalog.ok) throw catalog.error;
-  tracePreviewStartup('catalog:ready');
+  await refreshPreviewCatalog(assets);
   if (disposed) return;
+  if (studioModel !== null) {
+    const { showShadingModelStudio } = await import('./shading-model-studio');
+    await showShadingModelStudio(app, assets, studioModel, studioLighting, reverseStudioLeaf);
+    return;
+  }
   previewRun.authoring.bind(createPreviewUiAssetGateway(assets, runtimeBinding, import.meta.hot));
   const previewInspection = createPreviewInspection(app, previewRun.registerCleanup);
 

@@ -14,7 +14,7 @@ import {
 } from '@forgeax/engine-types';
 import { cookTerrain } from './cook-terrain.js';
 import { terrainDerivedGeometryValid } from './height-packing.js';
-import { createTerrainLayerPlan, terrainLayerModes } from './layer-plan.js';
+import { createTerrainLayerPlan, planTerrainLayers, terrainLayerModes } from './layer-plan.js';
 import { terrainFailure } from './validation.js';
 
 const controlSampler = {
@@ -263,20 +263,18 @@ export function terrainDerivedClosureValid(
   closure: ReadonlyMap<string, Asset>,
 ): boolean {
   if (!terrainDerivedGeometryValid(root, closure)) return false;
-  const plan = createTerrainLayerPlan(
+  const assetAt = (id: string) => closure.get(id);
+  const plan = planTerrainLayers(
     root,
-    Object.fromEntries(closure),
+    assetAt,
     new Set(root.sections.flatMap((section) => [...section.activeLayers])),
   );
   if (!plan.ok) return false;
   const detail = root.weightDetail;
   if (detail !== undefined && !validWeightDetailTexture(closure.get(String(detail.texture))))
     return false;
-  const table = Object.fromEntries(
-    [...closure].filter((row): row is [string, MaterialAsset] => row[1].kind === 'material'),
-  );
   return root.sections.every((section) => {
-    const resolved = resolveMaterialAsset(String(section.material), table);
+    const resolved = resolveMaterialAsset(String(section.material), assetAt);
     return resolved.ok && terrainSectionMaterialValid(root, section, resolved.value.asset, closure);
   });
 }

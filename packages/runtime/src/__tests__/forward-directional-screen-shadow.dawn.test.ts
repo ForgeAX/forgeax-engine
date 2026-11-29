@@ -5,10 +5,11 @@ import { it } from 'vitest';
 import { verifyForwardScreenShadow } from './forward-directional-screen-shadow.fixture';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
 
-it.each([
-  'automatic',
-  'direct',
-] as const)('projects Forward sun and punctual visibility for %s geometry', {
+const lanes =
+  process.env.FORGEAX_CI_CORE_VALIDATION === '1'
+    ? (['direct'] as const)
+    : (['automatic', 'direct'] as const);
+it.each(lanes)('projects Forward sun and punctual visibility for %s geometry', {
   timeout: 180_000,
 }, async (lane) => {
   const evidence = process.env.FORGEAX_FORWARD_SHADOW_EVIDENCE;

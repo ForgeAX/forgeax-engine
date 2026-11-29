@@ -45,10 +45,6 @@ use wgpu::Backends;
 mod descriptors;
 use self::descriptors::*;
 
-fn leak_str(s: String) -> &'static str {
-    Box::leak(s.into_boxed_str())
-}
-
 /// bug-20260610 Gap 14 helper: read the `__wbg_ptr` field off a JS-side
 /// wasm-bindgen handle WITHOUT consuming it. wasm-bindgen exposes the raw
 /// u32 as an own property; we cast it back to `*const T` to access the
@@ -69,16 +65,6 @@ pub(crate) unsafe fn read_wbg_ptr<T>(js: &JsValue) -> Option<&'static T> {
         return None;
     }
     Some(unsafe { &*(n as usize as *const T) })
-}
-
-#[allow(dead_code)]
-unsafe fn shader_module_borrow(js: &JsValue) -> Option<&'static wgpu::ShaderModule> {
-    unsafe { read_wbg_ptr::<RhiWgpuShaderModule>(js) }.map(|h| &h.inner)
-}
-
-#[allow(dead_code)]
-unsafe fn pipeline_layout_borrow(js: &JsValue) -> Option<&'static wgpu::PipelineLayout> {
-    unsafe { read_wbg_ptr::<RhiWgpuPipelineLayout>(js) }.map(|h| &h.inner)
 }
 
 fn query_set_borrow(js: &JsValue, what: &str) -> Result<&'static wgpu::QuerySet, JsValue> {
@@ -102,44 +88,50 @@ fn read_token(js: &JsValue, what: &str) -> Result<u32, JsValue> {
         .map(|n| n as u32)
 }
 
-/// Resolve a shader-module token to a `'static` reference into a leaked
-/// Box<wgpu::ShaderModule>. The leaked clone holds an Arc to the same
-/// underlying CoreShaderModule kept alive in SHADER_REGISTRY, so the wgpu_core
-/// storage entry stays valid for the wasm module's lifetime.
-fn resolve_shader_token(token: u32) -> Result<&'static wgpu::ShaderModule, JsValue> {
-    let module = lookup_shader(token).ok_or_else(|| {
+fn shader_module(js: &JsValue, field: &str) -> Result<wgpu::ShaderModule, JsValue> {
+    let token = read_token(js, field)?;
+    lookup_handle(&SHADER_REGISTRY, token).ok_or_else(|| {
         JsValue::from_str(&format!(
             "[wgpu-wasm v9] shader module token {token} not in registry"
         ))
-    })?;
-    Ok(Box::leak(Box::new(module)))
+    })
 }
 
-fn resolve_layout_token(token: u32) -> Result<&'static wgpu::PipelineLayout, JsValue> {
-    let layout = lookup_layout(token).ok_or_else(|| {
-        JsValue::from_str(&format!(
-            "[wgpu-wasm v9] pipeline layout token {token} not in registry"
-        ))
-    })?;
-    Ok(Box::leak(Box::new(layout)))
+fn pipeline_layout(js: &JsValue) -> Result<Option<wgpu::PipelineLayout>, JsValue> {
+    if js.is_null() || js.is_undefined() {
+        return Ok(None);
+    }
+    let token = read_token(js, "layout")?;
+    lookup_handle(&LAYOUT_REGISTRY, token).map(Some).ok_or_else(|| {
+        JsValue::from_str(&format!("[wgpu-wasm v9] pipeline layout token {token} not in registry"))
+    })
 }
 
-// bug-20260610 v9 side-channel registries: WebGL2 fallback was crashing in
-// `wgpu_core::storage::Storage::get` with `ShaderModule[Id(0,0)] is no longer
-// alive`. The earlier `read_wbg_ptr<RhiWgpuShaderModule>(js).inner` pointer-
-// cast path could not preserve a guaranteed-live `wgpu::ShaderModule` /
-// `wgpu::PipelineLayout` reference across the createShaderModule →
-// createRenderPipeline boundary (clone-and-leak in v8 didn't help). Move the
-// real wgpu::ShaderModule / wgpu::PipelineLayout into a Rust-side registry
-// indexed by a monotonic token; JS holds the token via a `forgeaxToken`
-// getter on the wasm-bindgen handle and passes it through inside the
-// pipeline descriptor. The registry holds Arc-internal clones forever, so
-// the wgpu_core storage entry stays valid for the lifetime of the wasm
-// module — and the createRenderPipeline path resolves the modules via the
-// registry rather than by dereferencing JS pointers.
-//
-// wasm32 is single-threaded, so thread_local! + RefCell suffices (wgpu
-// dispatch types aren't Send on web targets, ruling out a sync::Mutex).
+fn optional_field(obj: &JsValue, field: &str) -> JsValue {
+    js_sys::Reflect::get(obj, &JsValue::from_str(field)).unwrap_or(JsValue::UNDEFINED)
+}
+
+fn stage_entry(stage: &JsValue) -> Option<String> {
+    optional_field(stage, "entryPoint")
+        .as_string()
+        .filter(|s| !s.is_empty() && s != "main")
+}
+
+fn pipeline_field<T: serde::de::DeserializeOwned>(
+    desc: &JsValue,
+    field: &str,
+) -> Result<Option<T>, JsValue> {
+    let value = optional_field(desc, field);
+    if value.is_null() || value.is_undefined() {
+        return Ok(None);
+    }
+    serde_wasm_bindgen::from_value(value)
+        .map(Some)
+        .map_err(|e| JsValue::from_str(&format!("[wgpu-wasm] failed to parse {field}: {e}")))
+}
+
+// JS descriptors borrow live native handles by token. Releasing their wrapper
+// removes the registry entry; created pipelines retain their own dependencies.
 thread_local! {
     static SHADER_REGISTRY: RefCell<HashMap<u32, wgpu::ShaderModule>> = RefCell::new(HashMap::new());
     static LAYOUT_REGISTRY: RefCell<HashMap<u32, wgpu::PipelineLayout>> = RefCell::new(HashMap::new());
@@ -210,6 +202,18 @@ fn create_with_uncaptured_error<T>(create: impl FnOnce() -> T) -> Result<T, JsVa
     Ok(value)
 }
 
+type HandleRegistry<T> = std::thread::LocalKey<RefCell<HashMap<u32, T>>>;
+
+fn insert_handle<T>(registry: &'static HandleRegistry<T>, token: u32, handle: T) {
+    registry.with(|entries| {
+        entries.borrow_mut().insert(token, handle);
+    });
+}
+
+fn lookup_handle<T: Clone>(registry: &'static HandleRegistry<T>, token: u32) -> Option<T> {
+    registry.with(|entries| entries.borrow().get(&token).cloned())
+}
+
 fn alloc_token() -> u32 {
     NEXT_TOKEN.with(|t| {
         let mut t = t.borrow_mut();
@@ -217,36 +221,6 @@ fn alloc_token() -> u32 {
         *t += 1;
         n
     })
-}
-
-fn register_shader(token: u32, sm: wgpu::ShaderModule) {
-    SHADER_REGISTRY.with(|r| {
-        r.borrow_mut().insert(token, sm);
-    });
-}
-
-fn register_layout(token: u32, pl: wgpu::PipelineLayout) {
-    LAYOUT_REGISTRY.with(|r| {
-        r.borrow_mut().insert(token, pl);
-    });
-}
-
-fn lookup_shader(token: u32) -> Option<wgpu::ShaderModule> {
-    SHADER_REGISTRY.with(|r| r.borrow().get(&token).cloned())
-}
-
-fn lookup_layout(token: u32) -> Option<wgpu::PipelineLayout> {
-    LAYOUT_REGISTRY.with(|r| r.borrow().get(&token).cloned())
-}
-
-fn register_bgl(token: u32, bgl: wgpu::BindGroupLayout) {
-    BGL_REGISTRY.with(|r| {
-        r.borrow_mut().insert(token, bgl);
-    });
-}
-
-fn lookup_bgl(token: u32) -> Option<wgpu::BindGroupLayout> {
-    BGL_REGISTRY.with(|r| r.borrow().get(&token).cloned())
 }
 
 struct DeviceRegistration {
@@ -356,44 +330,8 @@ fn listen_context_loss(
     Ok(Some(ContextLossListener { target, callback }))
 }
 
-fn register_device_adapter(token: u32, adapter: wgpu::Adapter) {
-    DEVICE_ADAPTER_REGISTRY.with(|r| {
-        r.borrow_mut().insert(token, adapter);
-    });
-}
-
-fn lookup_device_adapter(token: u32) -> Option<wgpu::Adapter> {
-    DEVICE_ADAPTER_REGISTRY.with(|r| r.borrow().get(&token).cloned())
-}
-
-fn register_texture_view(token: u32, tv: wgpu::TextureView) {
-    TEXTURE_VIEW_REGISTRY.with(|r| {
-        r.borrow_mut().insert(token, tv);
-    });
-}
-
 pub(crate) fn lookup_texture_view(token: u32) -> Option<wgpu::TextureView> {
     TEXTURE_VIEW_REGISTRY.with(|r| r.borrow().get(&token).cloned())
-}
-
-fn register_sampler(token: u32, s: wgpu::Sampler) {
-    SAMPLER_REGISTRY.with(|r| {
-        r.borrow_mut().insert(token, s);
-    });
-}
-
-fn lookup_sampler(token: u32) -> Option<wgpu::Sampler> {
-    SAMPLER_REGISTRY.with(|r| r.borrow().get(&token).cloned())
-}
-
-fn register_buffer(token: u32, b: wgpu::Buffer) {
-    BUFFER_REGISTRY.with(|r| {
-        r.borrow_mut().insert(token, b);
-    });
-}
-
-fn lookup_buffer(token: u32) -> Option<wgpu::Buffer> {
-    BUFFER_REGISTRY.with(|r| r.borrow().get(&token).cloned())
 }
 
 // bug-20260610: zero-sized owner of a `WebDisplayHandle` for the wasm GL
@@ -575,8 +513,15 @@ impl RhiWgpuBindGroupLayout {
 
 #[wasm_bindgen]
 pub struct RhiWgpuPipelineLayout {
-    inner: wgpu::PipelineLayout,
     token: u32,
+}
+
+impl Drop for RhiWgpuPipelineLayout {
+    fn drop(&mut self) {
+        LAYOUT_REGISTRY.with(|registry| {
+            registry.borrow_mut().remove(&self.token);
+        });
+    }
 }
 
 #[wasm_bindgen]
@@ -601,6 +546,14 @@ pub struct RhiWgpuComputePipeline {
 pub struct RhiWgpuShaderModule {
     inner: wgpu::ShaderModule,
     token: u32,
+}
+
+impl Drop for RhiWgpuShaderModule {
+    fn drop(&mut self) {
+        SHADER_REGISTRY.with(|registry| {
+            registry.borrow_mut().remove(&self.token);
+        });
+    }
 }
 
 #[wasm_bindgen]
@@ -852,7 +805,7 @@ impl RhiWgpuAdapter {
         });
         #[cfg(target_arch = "wasm32")]
         let context_loss_listener = RefCell::new(listen_context_loss(&device, &loss)?);
-        register_device_adapter(token, self.inner.clone());
+        insert_handle(&DEVICE_ADAPTER_REGISTRY, token, self.inner.clone());
         // bug-20260622 R5 WS2: register the on_uncaptured_error global callback
         // so submit-period wgpu validation errors land in a JS-visible slot
         // instead of being dropped by the error-sink (which silently swallowed
@@ -956,7 +909,7 @@ impl RhiWgpuDevice {
         let sd = desc.into_wgpu();
         let sampler = create_with_uncaptured_error(|| self.inner.create_sampler(&sd))?;
         let token = alloc_token();
-        register_sampler(token, sampler.clone());
+        insert_handle(&SAMPLER_REGISTRY, token, sampler.clone());
         Ok(RhiWgpuSampler {
             inner: sampler,
             token,
@@ -986,7 +939,7 @@ impl RhiWgpuDevice {
         // when the same BGL appears in two pipeline layouts, e.g. mipmap-pl
         // built once per format).
         let token = alloc_token();
-        register_bgl(token, bgl.clone());
+        insert_handle(&BGL_REGISTRY, token, bgl.clone());
         Ok(RhiWgpuBindGroupLayout { inner: bgl, token })
     }
 
@@ -1018,7 +971,7 @@ impl RhiWgpuDevice {
         // path consumed the pointer on first read, silently producing 0-slot
         // layouts when the same BGL appeared in two pipeline-layout
         // descriptors (mipmap-pl per format reproduced this).
-        let mut bgls: Vec<Option<&wgpu::BindGroupLayout>> = Vec::new();
+        let mut bgls = Vec::with_capacity(bind_group_layouts.length() as usize);
         for i in 0..bind_group_layouts.length() {
             let v = bind_group_layouts.get(i);
             if v.is_undefined() || v.is_null() {
@@ -1026,29 +979,23 @@ impl RhiWgpuDevice {
                 continue;
             }
             let token = read_token(&v, &format!("bindGroupLayouts[{i}]"))?;
-            let bgl = lookup_bgl(token).ok_or_else(|| {
+            let bgl = lookup_handle(&BGL_REGISTRY, token).ok_or_else(|| {
                 JsValue::from_str(&format!(
                     "[wgpu-wasm v16] BGL token {token} not in registry"
                 ))
             })?;
-            let leaked: &'static wgpu::BindGroupLayout = Box::leak(Box::new(bgl));
-            bgls.push(Some(leaked));
+            bgls.push(Some(bgl));
         }
-        let bgl_slice: &[Option<&wgpu::BindGroupLayout>] = Box::leak(bgls.into_boxed_slice());
+        let bgl_refs: Vec<_> = bgls.iter().map(Option::as_ref).collect();
         let wgpu_desc = wgpu::PipelineLayoutDescriptor {
-            label: desc.label.as_ref().map(|s| leak_str(s.clone())),
-            bind_group_layouts: bgl_slice,
+            label: desc.label.as_deref(),
+            bind_group_layouts: &bgl_refs,
             immediate_size: desc.immediate_size,
         };
         let pl = self.inner.create_pipeline_layout(&wgpu_desc);
-        // bug-20260610 v9 side-channel: stash a clone in the thread-local
-        // registry so create_render_pipeline can resolve the layout via a
-        // stable token rather than a JS pointer-cast (which proved
-        // unreliable across the createShaderModule → createRenderPipeline
-        // boundary on WebGL2).
         let token = alloc_token();
-        register_layout(token, pl.clone());
-        Ok(RhiWgpuPipelineLayout { inner: pl, token })
+        insert_handle(&LAYOUT_REGISTRY, token, pl);
+        Ok(RhiWgpuPipelineLayout { token })
     }
 
     // w4: createBindGroup, createRenderPipeline, createComputePipeline
@@ -1068,7 +1015,7 @@ impl RhiWgpuDevice {
         let layout_js = js_sys::Reflect::get(&desc_js, &JsValue::from_str("layout"))
             .map_err(|_| JsValue::from_str("createBindGroup: descriptor missing layout"))?;
         let layout_token = read_token(&layout_js, "createBindGroup.layout")?;
-        let layout = lookup_bgl(layout_token).ok_or_else(|| {
+        let layout = lookup_handle(&BGL_REGISTRY, layout_token).ok_or_else(|| {
             JsValue::from_str(&format!(
                 "createBindGroup: BGL token {layout_token} not in registry"
             ))
@@ -1090,7 +1037,7 @@ impl RhiWgpuDevice {
                 .unwrap_or(JsValue::UNDEFINED);
             let resource = if !buffer_field.is_undefined() && !buffer_field.is_null() {
                 let token = read_token(&buffer_field, "createBindGroup.entry.buffer")?;
-                let buffer = lookup_buffer(token).ok_or_else(|| {
+                let buffer = lookup_handle(&BUFFER_REGISTRY, token).ok_or_else(|| {
                     JsValue::from_str(&format!(
                         "createBindGroup: buffer token {token} not in registry"
                     ))
@@ -1114,7 +1061,7 @@ impl RhiWgpuDevice {
                 match kind.as_str() {
                     "sampler" => {
                         let token = read_token(&resource_js, "createBindGroup.entry.sampler")?;
-                        Resource::Sampler(lookup_sampler(token).ok_or_else(|| {
+                        Resource::Sampler(lookup_handle(&SAMPLER_REGISTRY, token).ok_or_else(|| {
                             JsValue::from_str(&format!("createBindGroup: sampler token {token} not in registry"))
                         })?)
                     }
@@ -1177,179 +1124,75 @@ impl RhiWgpuDevice {
             .map_err(|_| JsValue::from_str("missing vertex"))?;
         let vertex_module_js = js_sys::Reflect::get(&vertex_js, &JsValue::from_str("module"))
             .map_err(|_| JsValue::from_str("missing vertex.module"))?;
-        // bug-20260610 v9 side-channel resolution: read the `forgeaxToken`
-        // getter off the JS handle (wasm-bindgen-generated property that
-        // round-trips through wasm to read the token field) and look up the
-        // wgpu::ShaderModule in the global registry. The handle itself is
-        // never dereferenced via __wbg_ptr — the registry holds the canonical
-        // Arc-clone, leaked into a `'static` reference so the wgpu::VertexState
-        // can borrow it without lifetime issues.
-        let leaked_vertex: &'static wgpu::ShaderModule = {
-            let token = read_token(&vertex_module_js, "vertex.module")?;
-            resolve_shader_token(token)?
-        };
-        let entry_point = js_sys::Reflect::get(&vertex_js, &JsValue::from_str("entryPoint"))
-            .ok()
-            .and_then(|v| v.as_string())
-            .unwrap_or_else(|| "main".to_string());
-
-        let buffers_js = js_sys::Reflect::get(&vertex_js, &JsValue::from_str("buffers"))
-            .ok()
-            .unwrap_or(JsValue::UNDEFINED);
-        let vbs = parse_vertex_buffers(&buffers_js)?;
-        let vbs: &[Option<wgpu::VertexBufferLayout<'static>>] = Box::leak(vbs.into_boxed_slice());
+        let vertex_module = shader_module(&vertex_module_js, "vertex.module")?;
+        let vertex_entry = stage_entry(&vertex_js);
+        let vertex_inputs = parse_vertex_buffers(&optional_field(&vertex_js, "buffers"))?;
+        let layouts: Vec<_> = vertex_inputs
+            .iter()
+            .map(|input| {
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: input.array_stride,
+                    step_mode: input.step_mode.unwrap_or(wgpu::VertexStepMode::Vertex),
+                    attributes: &input.attributes,
+                })
+            })
+            .collect();
         let vertex_constants = parse_pipeline_constants(&vertex_js, "vertex.constants")?;
+        let vertex_values = constant_refs(&vertex_constants);
 
-        let ep_leaked: Box<Option<&'static str>> =
-            Box::new(if entry_point.is_empty() || entry_point == "main" {
-                None
-            } else {
-                Some(leak_str(entry_point))
-            });
-        let vertex = wgpu::VertexState {
-            module: leaked_vertex,
-            entry_point: *ep_leaked,
-            compilation_options: wgpu::PipelineCompilationOptions {
-                constants: vertex_constants,
-                ..Default::default()
-            },
-            buffers: vbs,
+        let fragment_js = optional_field(&desc_js, "fragment");
+        let fragment_module_js = if fragment_js.is_null() || fragment_js.is_undefined() {
+            JsValue::UNDEFINED
+        } else {
+            optional_field(&fragment_js, "module")
         };
-
-        // bug-20260610 v9 side-channel resolution for fragment.module — same
-        // pattern as vertex.module above. Fragment is optional in the WebGPU
-        // spec; missing / null gives None.
-        let frag_ref: Option<&'static wgpu::ShaderModule> = {
-            let frag_js = js_sys::Reflect::get(&desc_js, &JsValue::from_str("fragment"))
-                .ok()
-                .unwrap_or(JsValue::UNDEFINED);
-            if frag_js.is_undefined() || frag_js.is_null() {
-                None
-            } else {
-                let m_js = js_sys::Reflect::get(&frag_js, &JsValue::from_str("module"))
-                    .ok()
-                    .unwrap_or(JsValue::UNDEFINED);
-                if m_js.is_undefined() || m_js.is_null() {
-                    None
-                } else {
-                    let token = read_token(&m_js, "fragment.module")?;
-                    Some(resolve_shader_token(token)?)
-                }
-            }
-        };
-        // F3-c: parse fragment in-place via `if let` rather than a `.map()`
-        // closure, so a malformed target can `?`-propagate as Err out of the
-        // whole function (the closure could not early-return; it previously
-        // had to panic). Missing / null fragment keeps the None branch (AC-02
-        // vertex-only equivalence).
-        let fragment = if let Some(frag_mod) = frag_ref {
-            let frag_js = js_sys::Reflect::get(&desc_js, &JsValue::from_str("fragment"))
-                .ok()
-                .unwrap_or(JsValue::UNDEFINED);
-            let targets_js = js_sys::Reflect::get(&frag_js, &JsValue::from_str("targets"))
-                .ok()
-                .unwrap_or(JsValue::UNDEFINED);
-            let ep = js_sys::Reflect::get(&frag_js, &JsValue::from_str("entryPoint"))
-                .ok()
-                .and_then(|v| v.as_string())
-                .unwrap_or_else(|| "main".to_string());
-
-            let targets = parse_color_targets(&targets_js)?;
-            let targets: &[Option<wgpu::ColorTargetState>] = Box::leak(targets.into_boxed_slice());
-            let fragment_constants = parse_pipeline_constants(&frag_js, "fragment.constants")?;
+        let fragment_module;
+        let fragment_entry;
+        let targets;
+        let fragment_constants;
+        let fragment_values;
+        let fragment = if fragment_module_js.is_null() || fragment_module_js.is_undefined() {
+            None
+        } else {
+            fragment_module = shader_module(&fragment_module_js, "fragment.module")?;
+            let stage = optional_field(&desc_js, "fragment");
+            let targets_js = optional_field(&stage, "targets");
+            fragment_entry = stage_entry(&stage);
+            targets = parse_color_targets(&targets_js)?;
+            fragment_constants = parse_pipeline_constants(&stage, "fragment.constants")?;
+            fragment_values = constant_refs(&fragment_constants);
             Some(wgpu::FragmentState {
-                module: frag_mod,
-                entry_point: if ep.is_empty() || ep == "main" {
-                    None
-                } else {
-                    Some(leak_str(ep))
-                },
+                module: &fragment_module,
+                entry_point: fragment_entry.as_deref(),
                 compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: fragment_constants,
+                    constants: &fragment_values,
                     ..Default::default()
                 },
-                targets,
+                targets: &targets,
             })
-        } else {
-            None
         };
-
-        let primitive =
-            if let Ok(p_js) = js_sys::Reflect::get(&desc_js, &JsValue::from_str("primitive")) {
-                if p_js.is_undefined() {
-                    wgpu::PrimitiveState::default()
-                } else {
-                    match serde_wasm_bindgen::from_value::<PrimitiveStateJs>(p_js) {
-                        Ok(v) => v.into_wgpu(),
-                        Err(e) => {
-                            return Err(JsValue::from_str(&format!(
-                                "[wgpu-wasm] failed to parse primitive: {e}"
-                            )));
-                        }
-                    }
-                }
-            } else {
-                wgpu::PrimitiveState::default()
-            };
-
-        let depth_stencil =
-            if let Ok(ds_js) = js_sys::Reflect::get(&desc_js, &JsValue::from_str("depthStencil")) {
-                if ds_js.is_undefined() || ds_js.is_null() {
-                    None
-                } else {
-                    match serde_wasm_bindgen::from_value::<DepthStencilStateJs>(ds_js) {
-                        Ok(v) => Some(v.into_wgpu()),
-                        Err(e) => {
-                            return Err(JsValue::from_str(&format!(
-                                "[wgpu-wasm] failed to parse depthStencil: {e}"
-                            )));
-                        }
-                    }
-                }
-            } else {
-                None
-            };
-
-        let multisample =
-            if let Ok(ms_js) = js_sys::Reflect::get(&desc_js, &JsValue::from_str("multisample")) {
-                if ms_js.is_undefined() || ms_js.is_null() {
-                    wgpu::MultisampleState::default()
-                } else {
-                    match serde_wasm_bindgen::from_value::<MultisampleStateJs>(ms_js) {
-                        Ok(v) => v.into_wgpu(),
-                        Err(e) => {
-                            return Err(JsValue::from_str(&format!(
-                                "[wgpu-wasm] failed to parse multisample: {e}"
-                            )));
-                        }
-                    }
-                }
-            } else {
-                wgpu::MultisampleState::default()
-            };
-
-        // bug-20260610 v9 side-channel resolution for pipeline layout — same
-        // token registry pattern.
-        let layout_ref: Option<&'static wgpu::PipelineLayout> = {
-            let layout_js = js_sys::Reflect::get(&desc_js, &JsValue::from_str("layout"))
-                .ok()
-                .unwrap_or(JsValue::UNDEFINED);
-            if layout_js.is_undefined() || layout_js.is_null() {
-                None
-            } else {
-                let token = read_token(&layout_js, "layout")?;
-                Some(resolve_layout_token(token)?)
-            }
-        };
-
-        let label = js_sys::Reflect::get(&desc_js, &JsValue::from_str("label"))
-            .ok()
-            .and_then(|v| v.as_string());
-
+        let primitive = pipeline_field::<PrimitiveStateJs>(&desc_js, "primitive")?
+            .map(PrimitiveStateJs::into_wgpu)
+            .unwrap_or_default();
+        let depth_stencil = pipeline_field::<DepthStencilStateJs>(&desc_js, "depthStencil")?
+            .map(DepthStencilStateJs::into_wgpu);
+        let multisample = pipeline_field::<MultisampleStateJs>(&desc_js, "multisample")?
+            .map(MultisampleStateJs::into_wgpu)
+            .unwrap_or_default();
+        let layout = pipeline_layout(&optional_field(&desc_js, "layout"))?;
+        let label = optional_field(&desc_js, "label").as_string();
         let wgpu_desc = wgpu::RenderPipelineDescriptor {
-            label: label.map(|s| leak_str(s)),
-            layout: layout_ref,
-            vertex,
+            label: label.as_deref(),
+            layout: layout.as_ref(),
+            vertex: wgpu::VertexState {
+                module: &vertex_module,
+                entry_point: vertex_entry.as_deref(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &vertex_values,
+                    ..Default::default()
+                },
+                buffers: &layouts,
+            },
             primitive,
             depth_stencil,
             multisample,
@@ -1367,31 +1210,16 @@ impl RhiWgpuDevice {
         &self,
         desc_js: JsValue,
         module: &RhiWgpuShaderModule,
-        layout: Option<RhiWgpuPipelineLayout>,
+        layout: Option<JsValue>,
     ) -> Result<RhiWgpuComputePipeline, JsValue> {
-        let entry_point = js_sys::Reflect::get(&desc_js, &JsValue::from_str("entryPoint"))
-            .ok()
-            .and_then(|v| v.as_string())
-            .unwrap_or_else(|| "main".to_string());
-        let label = js_sys::Reflect::get(&desc_js, &JsValue::from_str("label"))
-            .ok()
-            .and_then(|v| v.as_string());
-
-        let layout_ref = layout.map(|pl| {
-            let leaked: &'static RhiWgpuPipelineLayout = Box::leak(Box::new(pl));
-            &leaked.inner
-        });
-
-        let cp_ep: Option<&str> = if entry_point.is_empty() || entry_point == "main" {
-            None
-        } else {
-            Some(leak_str(entry_point))
-        };
+        let layout = pipeline_layout(&layout.unwrap_or(JsValue::UNDEFINED))?;
+        let entry_point = stage_entry(&desc_js);
+        let label = optional_field(&desc_js, "label").as_string();
         let wgpu_desc = wgpu::ComputePipelineDescriptor {
-            label: label.map(|s| leak_str(s)),
-            layout: layout_ref,
+            label: label.as_deref(),
+            layout: layout.as_ref(),
             module: &module.inner,
-            entry_point: cp_ep,
+            entry_point: entry_point.as_deref(),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         };
@@ -1410,23 +1238,8 @@ impl RhiWgpuDevice {
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(desc.code)),
         };
         let sm = self.inner.create_shader_module(wgpu_desc);
-        // bug-20260610 v9 side-channel registry: stash an Arc-clone in a
-        // global registry keyed by a monotonic token. The JS handle exposes
-        // `forgeaxToken` and threads it through pipeline descriptors so
-        // create_render_pipeline can resolve the wgpu::ShaderModule via the
-        // registry rather than by reading raw __wbg_ptr fields. Two reasons:
-        //   1. The registry guarantees the underlying wgpu_core storage
-        //      entry stays alive for the lifetime of the wasm module
-        //      (refcount never drops to 0).
-        //   2. Resolution by integer key avoids any concern about the JS
-        //      handle being finalized / destroyed / re-wrapped between
-        //      createShaderModule and createRenderPipeline. The `__wbg_ptr`
-        //      pointer-cast workaround in v8 still hit
-        //      `ShaderModule[Id(0,0)] is no longer alive` on WebGL2, despite
-        //      a clone-and-leak — the side-channel removes that whole class
-        //      of failure mode.
         let token = alloc_token();
-        register_shader(token, sm.clone());
+        insert_handle(&SHADER_REGISTRY, token, sm.clone());
         Ok(RhiWgpuShaderModule { inner: sm, token })
     }
 
@@ -1438,7 +1251,6 @@ impl RhiWgpuDevice {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct EncDesc {
-            #[serde(default)]
             label: Option<String>,
         }
         let desc: EncDesc = serde_wasm_bindgen::from_value(desc_js)?;
@@ -1454,7 +1266,6 @@ impl RhiWgpuDevice {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct QsDesc {
-            #[serde(default)]
             label: Option<String>,
             #[serde(rename = "type")]
             ty: QueryTypeJs,
@@ -1462,7 +1273,7 @@ impl RhiWgpuDevice {
         }
         let desc: QsDesc = serde_wasm_bindgen::from_value(desc_js)?;
         let qs_desc = wgpu::QuerySetDescriptor {
-            label: desc.label.as_ref().map(|s| leak_str(s.clone())),
+            label: desc.label.as_deref(),
             ty: desc.ty.into_wgpu(),
             count: desc.count,
         };
@@ -1487,26 +1298,11 @@ impl RhiWgpuDevice {
 
     #[wasm_bindgen(js_name = createBuffer, catch)]
     pub fn create_buffer_serde(&self, desc_js: JsValue) -> Result<RhiWgpuBuffer, JsValue> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct BufDesc {
-            #[serde(default)]
-            label: Option<String>,
-            size: u64,
-            usage: u32,
-            #[serde(default)]
-            mapped_at_creation: bool,
-        }
-        let desc: BufDesc = serde_wasm_bindgen::from_value(desc_js)?;
-        let wgpu_desc = wgpu::BufferDescriptor {
-            label: desc.label.as_ref().map(|s| leak_str(s.clone())),
-            size: desc.size,
-            usage: wgpu::BufferUsages::from_bits_truncate(desc.usage),
-            mapped_at_creation: desc.mapped_at_creation,
-        };
-        let buffer = create_with_uncaptured_error(|| self.inner.create_buffer(&wgpu_desc))?;
+        let input: BufferDescriptorJs = serde_wasm_bindgen::from_value(desc_js)?;
+        let desc = input.into_wgpu();
+        let buffer = create_with_uncaptured_error(|| self.inner.create_buffer(&desc))?;
         let token = alloc_token();
-        register_buffer(token, buffer.clone());
+        insert_handle(&BUFFER_REGISTRY, token, buffer.clone());
         let mapping = if desc.mapped_at_creation {
             BufferMapping::Mapped {
                 writable: true,
@@ -1558,121 +1354,42 @@ impl RhiWgpuDevice {
             // a fresh Object never is, so this never errors in practice.
             let _ = js_sys::Reflect::set(&obj, &JsValue::from_str(k), &JsValue::from_f64(v));
         };
-        set(
-            "maxTextureDimension1D",
-            f64::from(limits.max_texture_dimension_1d),
-        );
-        set(
-            "maxTextureDimension2D",
-            f64::from(limits.max_texture_dimension_2d),
-        );
-        set(
-            "maxTextureDimension3D",
-            f64::from(limits.max_texture_dimension_3d),
-        );
-        set(
-            "maxTextureArrayLayers",
-            f64::from(limits.max_texture_array_layers),
-        );
-        set("maxBindGroups", f64::from(limits.max_bind_groups));
-        set(
-            "maxBindGroupsPerPipelineLayout",
-            f64::from(limits.max_bind_groups),
-        );
-        set(
-            "maxBindingsPerBindGroup",
-            f64::from(limits.max_bindings_per_bind_group),
-        );
-        set(
-            "maxDynamicUniformBuffersPerPipelineLayout",
-            f64::from(limits.max_dynamic_uniform_buffers_per_pipeline_layout),
-        );
-        set(
-            "maxDynamicStorageBuffersPerPipelineLayout",
-            f64::from(limits.max_dynamic_storage_buffers_per_pipeline_layout),
-        );
-        set(
-            "maxSampledTexturesPerShaderStage",
-            f64::from(limits.max_sampled_textures_per_shader_stage),
-        );
-        set(
-            "maxSamplersPerShaderStage",
-            f64::from(limits.max_samplers_per_shader_stage),
-        );
-        set(
-            "maxStorageBuffersPerShaderStage",
-            f64::from(limits.max_storage_buffers_per_shader_stage),
-        );
-        set(
-            "maxStorageTexturesPerShaderStage",
-            f64::from(limits.max_storage_textures_per_shader_stage),
-        );
-        set(
-            "maxUniformBuffersPerShaderStage",
-            f64::from(limits.max_uniform_buffers_per_shader_stage),
-        );
-        set(
-            "maxUniformBufferBindingSize",
-            limits.max_uniform_buffer_binding_size as f64,
-        );
-        set(
-            "maxStorageBufferBindingSize",
-            limits.max_storage_buffer_binding_size as f64,
-        );
-        set("maxVertexBuffers", f64::from(limits.max_vertex_buffers));
-        set("maxBufferSize", limits.max_buffer_size as f64);
-        set(
-            "maxVertexAttributes",
-            f64::from(limits.max_vertex_attributes),
-        );
-        set(
-            "maxVertexBufferArrayStride",
-            f64::from(limits.max_vertex_buffer_array_stride),
-        );
-        set(
-            "maxInterStageShaderVariables",
-            f64::from(limits.max_inter_stage_shader_variables),
-        );
-        set(
-            "minUniformBufferOffsetAlignment",
-            f64::from(limits.min_uniform_buffer_offset_alignment),
-        );
-        set(
-            "minStorageBufferOffsetAlignment",
-            f64::from(limits.min_storage_buffer_offset_alignment),
-        );
-        set(
-            "maxColorAttachments",
-            f64::from(limits.max_color_attachments),
-        );
-        set(
-            "maxColorAttachmentBytesPerSample",
-            f64::from(limits.max_color_attachment_bytes_per_sample),
-        );
-        set(
-            "maxComputeWorkgroupStorageSize",
-            f64::from(limits.max_compute_workgroup_storage_size),
-        );
-        set(
-            "maxComputeInvocationsPerWorkgroup",
-            f64::from(limits.max_compute_invocations_per_workgroup),
-        );
-        set(
-            "maxComputeWorkgroupSizeX",
-            f64::from(limits.max_compute_workgroup_size_x),
-        );
-        set(
-            "maxComputeWorkgroupSizeY",
-            f64::from(limits.max_compute_workgroup_size_y),
-        );
-        set(
-            "maxComputeWorkgroupSizeZ",
-            f64::from(limits.max_compute_workgroup_size_z),
-        );
-        set(
-            "maxComputeWorkgroupsPerDimension",
-            f64::from(limits.max_compute_workgroups_per_dimension),
-        );
+        macro_rules! publish {
+            ($($name:literal => $field:ident),+ $(,)?) => { $(set($name, limits.$field as f64);)+ };
+        }
+        publish! {
+            "maxTextureDimension1D" => max_texture_dimension_1d,
+            "maxTextureDimension2D" => max_texture_dimension_2d,
+            "maxTextureDimension3D" => max_texture_dimension_3d,
+            "maxTextureArrayLayers" => max_texture_array_layers,
+            "maxBindGroups" => max_bind_groups,
+            "maxBindGroupsPerPipelineLayout" => max_bind_groups,
+            "maxBindingsPerBindGroup" => max_bindings_per_bind_group,
+            "maxDynamicUniformBuffersPerPipelineLayout" => max_dynamic_uniform_buffers_per_pipeline_layout,
+            "maxDynamicStorageBuffersPerPipelineLayout" => max_dynamic_storage_buffers_per_pipeline_layout,
+            "maxSampledTexturesPerShaderStage" => max_sampled_textures_per_shader_stage,
+            "maxSamplersPerShaderStage" => max_samplers_per_shader_stage,
+            "maxStorageBuffersPerShaderStage" => max_storage_buffers_per_shader_stage,
+            "maxStorageTexturesPerShaderStage" => max_storage_textures_per_shader_stage,
+            "maxUniformBuffersPerShaderStage" => max_uniform_buffers_per_shader_stage,
+            "maxUniformBufferBindingSize" => max_uniform_buffer_binding_size,
+            "maxStorageBufferBindingSize" => max_storage_buffer_binding_size,
+            "maxVertexBuffers" => max_vertex_buffers,
+            "maxBufferSize" => max_buffer_size,
+            "maxVertexAttributes" => max_vertex_attributes,
+            "maxVertexBufferArrayStride" => max_vertex_buffer_array_stride,
+            "maxInterStageShaderVariables" => max_inter_stage_shader_variables,
+            "minUniformBufferOffsetAlignment" => min_uniform_buffer_offset_alignment,
+            "minStorageBufferOffsetAlignment" => min_storage_buffer_offset_alignment,
+            "maxColorAttachments" => max_color_attachments,
+            "maxColorAttachmentBytesPerSample" => max_color_attachment_bytes_per_sample,
+            "maxComputeWorkgroupStorageSize" => max_compute_workgroup_storage_size,
+            "maxComputeInvocationsPerWorkgroup" => max_compute_invocations_per_workgroup,
+            "maxComputeWorkgroupSizeX" => max_compute_workgroup_size_x,
+            "maxComputeWorkgroupSizeY" => max_compute_workgroup_size_y,
+            "maxComputeWorkgroupSizeZ" => max_compute_workgroup_size_z,
+            "maxComputeWorkgroupsPerDimension" => max_compute_workgroups_per_dimension,
+        }
         obj
     }
 
@@ -1702,7 +1419,7 @@ fn create_texture_view_from_descriptor(
     let descriptor = parse_texture_view_descriptor(desc_js, label.as_deref())?;
     let inner = create_with_uncaptured_error(|| texture.create_view(&descriptor))?;
     let token = alloc_token();
-    register_texture_view(token, inner.clone());
+    insert_handle(&TEXTURE_VIEW_REGISTRY, token, inner.clone());
     Ok(RhiWgpuTextureView { inner, token })
 }
 
@@ -1817,55 +1534,30 @@ fn texture_view_parse_error(field: &str, detail: &str) -> JsValue {
 // it) + the offending field path + element index. No panic, no new struct.
 // ============================================================================
 
-fn parse_vertex_buffers(
-    buffers_js: &JsValue,
-) -> Result<Vec<Option<wgpu::VertexBufferLayout<'static>>>, JsValue> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct VbDesc {
-        array_stride: u64,
-        #[serde(default)]
-        step_mode: Option<wgpu::VertexStepMode>,
-        attributes: Vec<VAttrDesc>,
-    }
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct VAttrDesc {
-        format: wgpu::VertexFormat,
-        offset: u64,
-        shader_location: u32,
-    }
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VertexBufferInput {
+    array_stride: u64,
+    step_mode: Option<wgpu::VertexStepMode>,
+    attributes: Vec<wgpu::VertexAttribute>,
+}
 
-    let mut vbs: Vec<Option<wgpu::VertexBufferLayout<'static>>> = Vec::new();
-    if buffers_js.is_array() {
-        let arr: js_sys::Array = buffers_js.clone().dyn_into().map_err(|_| {
-            JsValue::from_str("[wgpu-wasm] failed to parse vertex.buffers: not an array")
-        })?;
-        for i in 0..arr.length() {
-            let vb_js = arr.get(i);
-            let vb: VbDesc = serde_wasm_bindgen::from_value(vb_js).map_err(|e| {
+fn parse_vertex_buffers(buffers: &JsValue) -> Result<Vec<VertexBufferInput>, JsValue> {
+    if !buffers.is_array() {
+        return Ok(Vec::new());
+    }
+    buffers
+        .unchecked_ref::<js_sys::Array>()
+        .iter()
+        .enumerate()
+        .map(|(i, value)| {
+            serde_wasm_bindgen::from_value(value).map_err(|e| {
                 JsValue::from_str(&format!(
                     "[wgpu-wasm] failed to parse vertex.buffers[{i}]: {e}"
                 ))
-            })?;
-            let attrs: Vec<wgpu::VertexAttribute> = vb
-                .attributes
-                .into_iter()
-                .map(|a| wgpu::VertexAttribute {
-                    format: a.format,
-                    offset: a.offset,
-                    shader_location: a.shader_location,
-                })
-                .collect();
-            let attrs: &'static [wgpu::VertexAttribute] = Box::leak(attrs.into_boxed_slice());
-            vbs.push(Some(wgpu::VertexBufferLayout {
-                array_stride: vb.array_stride,
-                step_mode: vb.step_mode.unwrap_or(wgpu::VertexStepMode::Vertex),
-                attributes: attrs,
-            }));
-        }
-    }
-    Ok(vbs)
+            })
+        })
+        .collect()
 }
 
 fn parse_color_targets(
@@ -1875,9 +1567,7 @@ fn parse_color_targets(
     #[serde(rename_all = "camelCase")]
     struct CtDesc {
         format: wgpu::TextureFormat,
-        #[serde(default)]
         blend: Option<BlendStateJs>,
-        #[serde(default)]
         write_mask: Option<u32>,
     }
 
@@ -1910,20 +1600,22 @@ fn parse_color_targets(
 fn parse_pipeline_constants(
     stage_js: &JsValue,
     field: &str,
-) -> Result<&'static [(&'static str, f64)], JsValue> {
+) -> Result<HashMap<String, f64>, JsValue> {
     let constants_js = js_sys::Reflect::get(stage_js, &JsValue::from_str("constants"))
         .map_err(|e| JsValue::from_str(&format!("[wgpu-wasm] failed to parse {field}: {e:?}")))?;
     if constants_js.is_undefined() || constants_js.is_null() {
-        return Ok(&[]);
+        return Ok(HashMap::new());
     }
 
-    let constants: HashMap<String, f64> = serde_wasm_bindgen::from_value(constants_js)
-        .map_err(|e| JsValue::from_str(&format!("[wgpu-wasm] failed to parse {field}: {e}")))?;
-    let constants = constants
-        .into_iter()
-        .map(|(name, value)| (leak_str(name), value))
-        .collect::<Vec<_>>();
-    Ok(Box::leak(constants.into_boxed_slice()))
+    serde_wasm_bindgen::from_value(constants_js)
+        .map_err(|e| JsValue::from_str(&format!("[wgpu-wasm] failed to parse {field}: {e}")))
+}
+
+fn constant_refs(constants: &HashMap<String, f64>) -> Vec<(&str, f64)> {
+    constants
+        .iter()
+        .map(|(name, value)| (name.as_str(), *value))
+        .collect()
 }
 
 // ============================================================================
@@ -2568,7 +2260,6 @@ impl RhiWgpuCommandEncoder {
             js_sys::Reflect::get(&desc_js, &JsValue::from_str("label"))
                 .ok()
                 .and_then(|value| value.as_string())
-                .map(leak_str)
         };
         let timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'static>> =
             match js_sys::Reflect::get(&desc_js, &JsValue::from_str("timestampWrites")) {
@@ -2596,7 +2287,7 @@ impl RhiWgpuCommandEncoder {
                 _ => None,
             };
         let desc = wgpu::ComputePassDescriptor {
-            label,
+            label: label.as_deref(),
             timestamp_writes,
         };
         let encoder = self
@@ -3058,10 +2749,8 @@ impl RhiWgpuComputePass {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BundleDescriptor {
-    #[serde(default)]
     label: Option<String>,
     color_formats: Vec<Option<wgpu::TextureFormat>>,
-    #[serde(default)]
     depth_stencil_format: Option<wgpu::TextureFormat>,
     #[serde(default = "one_u32")]
     sample_count: u32,
@@ -3752,7 +3441,7 @@ impl RhiWgpuSurface {
                 None,
             )
         })?;
-        let adapter = lookup_device_adapter(token).ok_or_else(|| {
+        let adapter = lookup_handle(&DEVICE_ADAPTER_REGISTRY, token).ok_or_else(|| {
             surface_configure_error(
                 "missing-adapter-token",
                 &desc,

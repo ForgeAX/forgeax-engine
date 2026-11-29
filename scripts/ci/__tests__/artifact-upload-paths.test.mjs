@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
@@ -10,6 +11,124 @@ import { resolvedUploadViolations } from '../check-no-reports.mjs';
 
 const uploadPreload = '--import=./scripts/ci/finish-failed-artifact-upload.mjs';
 const uploadNodeOptions = `\${{ env.NODE_OPTIONS }} ${uploadPreload}`;
+
+test('acknowledgement recovery accepts only the submitted archive in this workflow run', async () => {
+  const { confirmedArtifactId } = await import('../recover-finalized-artifact.mjs');
+  const digest = `sha256:${'9'.repeat(64)}`;
+  const sha = '1'.repeat(40);
+  const receipt = { name: 'payload', digest, size: 216 };
+  const run = { id: 7, head_sha: sha };
+  const row = {
+    id: 42,
+    name: 'payload',
+    digest,
+    expired: false,
+    size_in_bytes: 216,
+    workflow_run: run,
+  };
+  const confirm = (rows) =>
+    confirmedArtifactId(receipt, 'payload', run, { total_count: rows.length, artifacts: rows });
+  assert.equal(confirm([row]), 42);
+  for (const change of [
+    { id: 0 },
+    { name: 'other' },
+    { digest: null },
+    { size_in_bytes: 0 },
+    { expired: true },
+    { workflow_run: { ...run, id: 8 } },
+    { workflow_run: { ...run, head_sha: '0'.repeat(40) } },
+  ]) {
+    assert.equal(confirm([{ ...row, ...change }]), undefined);
+  }
+  assert.equal(confirm([]), undefined);
+  assert.equal(confirm([row, row]), undefined);
+  const root = mkdtempSync(join(tmpdir(), 'forgeax-confirm-upload-'));
+  const path = join(root, 'receipt');
+  const output = join(root, 'output');
+  writeFileSync(path, JSON.stringify(receipt));
+  const server = createServer((request, response) => {
+    if (request.url !== '/repos/owner/repo/actions/runs/7/artifacts?name=payload') {
+      response.writeHead(404).end();
+      return;
+    }
+    response.end(JSON.stringify({ total_count: 1, artifacts: [row] }));
+  });
+  try {
+    await new Promise((ready) => server.listen(0, '127.0.0.1', ready));
+    await promisify(execFile)(process.execPath, ['scripts/ci/recover-finalized-artifact.mjs'], {
+      env: {
+        FORGEAX_ARTIFACT_RECEIPT: path,
+        FORGEAX_ARTIFACT_EXPECTED_SHA: sha,
+        FORGEAX_ARTIFACT_NAME: 'payload',
+        GITHUB_REPOSITORY: 'owner/repo',
+        GITHUB_RUN_ID: '7',
+        GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`,
+        GITHUB_OUTPUT: output,
+        GITHUB_TOKEN: 'fixture',
+      },
+    });
+    assert.equal(readFileSync(output, 'utf8'), 'artifact-id=42\n');
+  } finally {
+    server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('only stalled artifact creation or finalization releases the first transfer for recovery', async () => {
+  const service = '/twirp/github.actions.results.api.v1.ArtifactService/';
+  const root = mkdtempSync(join(tmpdir(), 'forgeax-finalize-'));
+  const receipt = join(root, 'receipt.json');
+  const server = createServer((request, response) => {
+    const wait = request.headers['x-test-delay'] ? 800 : 0;
+    setTimeout(() => response.end('confirmed'), wait).unref();
+  });
+  await new Promise((ready) => server.listen(0, '127.0.0.1', ready));
+  const port = server.address().port;
+  const client = `
+    import assert from 'node:assert/strict';
+    import { request } from 'node:http';
+    const send = (method, path, delayed) => new Promise((resolve, reject) => {
+      const req = request({ host: '127.0.0.1', port: ${port}, method, path,
+        headers: delayed ? { 'x-test-delay': '1' } : {} }, (res) => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode));
+      });
+      req.on('error', reject);
+      if (path.endsWith('/FinalizeArtifact')) req.write(JSON.stringify({
+        name: 'same-artifact', size: '128', hash: 'sha256:' + 'a'.repeat(64),
+      }), 'utf8');
+      req.end();
+    });
+    for (const operation of ['CreateArtifact', 'FinalizeArtifact']) {
+      const path = '${service}' + operation;
+      assert.equal(await send('POST', path, false), 200);
+      await assert.rejects(send('POST', path, true), { code: 'ETIMEDOUT' });
+    }
+    assert.equal(await send('PUT', '/blob', true), 200);
+  `;
+  try {
+    await promisify(execFile)(
+      process.execPath,
+      [uploadPreload, '--input-type=module', '-e', client],
+      {
+        env: {
+          ...process.env,
+          FORGEAX_ARTIFACT_METADATA_TIMEOUT_MS: '300',
+          FORGEAX_ARTIFACT_RECEIPT: receipt,
+        },
+        timeout: 8_000,
+      },
+    );
+    assert.deepEqual(JSON.parse(readFileSync(receipt, 'utf8')), {
+      name: 'same-artifact',
+      size: 128,
+      digest: `sha256:${'a'.repeat(64)}`,
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    await new Promise((closed) => server.close(closed));
+  }
+});
 
 test('failed upload processes release their open sockets before a retry', async () => {
   const runNode = promisify(execFile);
@@ -196,6 +315,7 @@ test('required artifact transport has three same-name attempts with bounded stag
     assert.equal(step.with['include-hidden-files'], uploads[0].with['include-hidden-files']);
     assert.equal(step.with['compression-level'], uploads[0].with['compression-level']);
     assert.equal(step.env.ACTIONS_ARTIFACT_UPLOAD_TIMEOUT_MS, '60000');
+    assert.equal(step.env.FORGEAX_ARTIFACT_METADATA_TIMEOUT_MS, index === 0 ? '45000' : undefined);
     assert.equal(step.env.NODE_OPTIONS, uploadNodeOptions);
     if (index > 0) assert.equal(step.with.overwrite, true);
   }
@@ -224,8 +344,13 @@ test('artifact observation records the actual recovered attempt, including two R
   assert.ok(finish.if.includes("steps.retry_2.outcome == 'success'"));
   const root = mkdtempSync(join(tmpdir(), 'forgeax-upload-observation-'));
   try {
-    for (const attempt of [1, 2, 3]) {
-      const output = join(root, `attempt-${attempt}`);
+    for (const [attempt, confirmed] of [
+      [1, false],
+      [1, true],
+      [2, false],
+      [3, false],
+    ]) {
+      const output = join(root, `attempt-${attempt}-${confirmed}`);
       const result = spawnSync('bash', ['-euo', 'pipefail', '-c', finish.run], {
         encoding: 'utf8',
         env: {
@@ -233,7 +358,8 @@ test('artifact observation records the actual recovered attempt, including two R
           GITHUB_OUTPUT: output,
           STARTED_AT: new Date(Date.now() - 1000).toISOString(),
           STARTED_MILLIS: String(Date.now() - 1000),
-          UPLOAD_OUTCOME: attempt === 1 ? 'success' : 'failure',
+          CONFIRMED_ID: confirmed ? '42' : '',
+          UPLOAD_OUTCOME: attempt === 1 && !confirmed ? 'success' : 'failure',
           RETRY_1_OUTCOME: attempt === 2 ? 'success' : 'failure',
           RETRY_2_OUTCOME: attempt === 3 ? 'success' : 'skipped',
         },

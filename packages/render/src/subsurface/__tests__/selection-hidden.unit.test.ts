@@ -21,7 +21,7 @@ function skin(handle: number): MaterialSnapshot {
     ],
     surfaceModel: 'standard',
     deferredPass: true,
-    paramSnapshot: { subsurfaceRadius: [1, 0.5, 0.25], subsurfaceWeight: 1 },
+    paramSnapshot: { profileShapeMm: [1, 0.5, 0.25], scatterMask: 1 },
   };
 }
 

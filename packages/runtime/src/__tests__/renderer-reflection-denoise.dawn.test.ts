@@ -100,6 +100,15 @@ it('denoises traced Lite reflections without ghosting under camera motion', {
       propagateTransforms(h.world).unwrap();
       return submit();
     }, submit);
+  const capturePicture = async (name: string) => {
+    const pending = recorder.captureFrame();
+    (await recorder.frameBoundary()).unwrap();
+    await drawPicture();
+    (await recorder.frameBoundary()).unwrap();
+    const encoded = (await pending).unwrap();
+    save(name, encoded.bytes);
+    return encoded;
+  };
   const result: Record<string, unknown> = {};
   const submissions: Record<string, unknown>[] = [];
   const inspection = () => {
@@ -243,6 +252,10 @@ it('denoises traced Lite reflections without ghosting under camera motion', {
       denoisedMean: after.mean,
       maxAge: Math.max(...settledAges.map((a) => Math.max(...a))),
     };
+    // RHI Debug: capture the steady frame, replay it, rank its passes by GPU
+    // time and read the denoiser's storage output back from the replay.
+    const encoded = await capturePicture('renderer.rhitape');
+    const live = await h.read('reflection-denoised');
     // The scene is genuinely noisy, the denoiser removes most of it, keeps the
     // energy, and accumulates the whole bounded history when nothing moves.
     expect(before.stddev).toBeGreaterThan(0.02 * before.mean);
@@ -251,15 +264,6 @@ it('denoises traced Lite reflections without ghosting under camera motion', {
     expect(Math.abs(after.mean / before.mean - 1)).toBeLessThan(0.05);
     expect(Math.max(...settledAges.map((a) => Math.max(...a)))).toBe(MAX_HISTORY);
 
-    // RHI Debug: capture the steady frame, replay it, rank its passes by GPU
-    // time and read the denoiser's storage output back from the replay.
-    const pending = recorder.captureFrame();
-    (await recorder.frameBoundary()).unwrap();
-    await drawPicture();
-    (await recorder.frameBoundary()).unwrap();
-    const live = await h.read('reflection-denoised');
-    const encoded = (await pending).unwrap();
-    save('renderer.rhitape', encoded.bytes);
     const tape = decodeTape(encoded.bytes).unwrap();
     const model = buildFrameModel(tape);
     const workOf = (entryPoint: string) => {
@@ -325,7 +329,7 @@ it('denoises traced Lite reflections without ghosting under camera motion', {
     // clamp does not.
     const stale = after.average;
     h.world.set(h.camera, Transform, { pos: [1, 0, 0] }).unwrap();
-    await drawPicture();
+    await capturePicture('first-moved.rhitape');
     const first = red(await h.read('reflection-denoised'));
     const firstRaw = red(await h.read('reflection-signal'));
     // The history written by the moved frame is the younger of the pair.

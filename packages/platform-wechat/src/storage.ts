@@ -5,6 +5,7 @@ import {
   StorageError,
 } from '@forgeax/engine-platform';
 import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex } from '@noble/hashes/utils.js';
 
 type Bytes = Uint8Array<ArrayBuffer>;
 type StorageMethod =
@@ -32,13 +33,9 @@ function nativeError(cause: unknown): StorageError {
   return new StorageError('io', cause);
 }
 
-function hex(bytes: Uint8Array): string {
-  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
-}
-
 function keyName(value: string): string {
   // Preserve distinct UTF-16 keys including unpaired surrogates.
-  return hex(sha256(new TextEncoder().encode(JSON.stringify(value))));
+  return bytesToHex(sha256(new TextEncoder().encode(JSON.stringify(value))));
 }
 
 function sandbox(source: WechatStorageSource, projectId: string, purpose: string) {

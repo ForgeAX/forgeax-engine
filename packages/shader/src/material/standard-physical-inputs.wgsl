@@ -1,4 +1,7 @@
 #define_import_path forgeax_material::standard_physical_inputs
+#ifdef SHEEN_AVAILABLE
+#import forgeax_pbr::sheen::{SheenLayer}
+#endif
 #import forgeax_view::common::{sampleMaterialTextureBiased}
 #import forgeax_material::texture_coordinates::{materialUvLinear}
 #import forgeax_pbr::tbn::{applyTBN, decodeTangentSpaceNormalRg, scaleTangentSpaceNormal}
@@ -263,7 +266,7 @@ fn evaluateStandardDiffuseTransmission(uvs : PhysicalMaterialUvs) -> vec4<f32> {
 #endif
 
 #ifdef SHEEN_AVAILABLE
-fn evaluateStandardSheen(uvs : PhysicalMaterialUvs, roughness : f32) -> vec4<f32> {
+fn evaluateStandardSheen(uvs : PhysicalMaterialUvs, roughness : f32) -> SheenLayer {
   var sheenColor = material.sheenColor;
   var sheenRoughnessFactor = 1.0;
 #ifdef SHEEN_COLOR_TEXTURE_AVAILABLE
@@ -303,7 +306,11 @@ fn evaluateStandardSheen(uvs : PhysicalMaterialUvs, roughness : f32) -> vec4<f32
     0.0,
     1.0,
   );
-  return vec4<f32>(sheenColor, sheenRoughness);
+#ifdef CLOTH_SHADING_MODEL
+  return SheenLayer(sheenColor, sheenRoughness, saturate(finiteScalar(material.clothWeight, 1.0)));
+#else
+  return SheenLayer(sheenColor, sheenRoughness);
+#endif
 }
 #endif
 
@@ -382,5 +389,18 @@ fn evaluateStandardClearcoatNormal(uvs : PhysicalMaterialUvs, clearcoatBaseNorma
 #endif
 #endif
   return clearcoatNormalValue;
+}
+#endif
+
+#ifdef SUBSURFACE_DIFFUSION_AVAILABLE
+fn evaluateSubsurfaceProfile(uvs : PhysicalMaterialUvs) -> vec4<f32> {
+  var mask = material.scatterMask;
+#ifdef SCATTER_MASK_TEXTURE_AVAILABLE
+  let uv = transformedMaterialUv(material.scatterMaskTextureCoordinatesTransform,
+    material.scatterMaskTextureCoordinatesMetadata, material.scatterMaskTextureCoordinatesRotation, uvs);
+  mask *= sampleMaterialTextureBiased(scatterMaskTexture, scatterMaskTexture_sampler, uv,
+    material.scatterMaskTextureCoordinatesMetadata.zw).r;
+#endif
+  return vec4<f32>(material.profileShapeMm, mask);
 }
 #endif

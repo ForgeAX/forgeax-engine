@@ -15,7 +15,6 @@ import { OutputPass } from '@forgeax/engine/three/addons/postprocessing/OutputPa
 import { Pass } from '@forgeax/engine/three/addons/postprocessing/Pass.js';
 import { RenderPass } from '@forgeax/engine/three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from '@forgeax/engine/three/addons/postprocessing/UnrealBloomPass.js';
-import { DEFAULT_STANDARD_PROFILE } from '@forgeax/engine-render';
 import { expect, it } from 'vitest';
 
 it.each([
@@ -30,19 +29,11 @@ it.each([
   const renderer = new WebGPURenderer({
     canvas,
     antialias: renderPath === 'forward',
-    ...(renderPath === 'deferred'
-      ? {
-          forgeax: {
-            renderer: {
-              standardProfile: {
-                ...DEFAULT_STANDARD_PROFILE,
-                renderPath,
-                ambientOcclusion: { enabled: false },
-              },
-            },
-          },
-        }
-      : {}),
+    forgeax: {
+      renderer: {
+        standardProfile: { renderPath },
+      },
+    },
   });
   const scene = new Scene();
   const camera = new PerspectiveCamera(45, 1, 0.1, 20);
@@ -94,12 +85,13 @@ it.each([
   try {
     await renderer.init();
     const lighting = () => renderer.inspect().renderer.standardLighting?.ambientOcclusion;
-    gtao.enabled = false;
+    const bloomState = () => renderer.inspect().renderer.bloom;
+    gtao.enabled = bloom.enabled = false;
     await completedFrame();
     expect(lighting()?.status).toBe('off');
-    gtao.enabled = true;
+    expect(bloomState().enabled).toBe(false);
+    gtao.enabled = bloom.enabled = true;
     for (let i = 0; i < 60; i++) await completedFrame();
-    const bloomState = () => renderer.inspect().renderer.bloom;
     expect(lighting()).toMatchObject({ status: 'active', algorithm });
     expect(lighting()?.methodFallback).toBe(
       renderPath === 'forward' ? 'forward-only-ssao' : undefined,
@@ -125,9 +117,21 @@ it.each([
     expect(lighting()).toMatchObject({ status: 'active', algorithm });
     expect(bloomState().enabled).toBe(false);
 
+    // A pass the native frame cannot express draws for itself, as do those before it.
     const custom = new Pass();
+    custom.render = () => {};
     composer.insertPass(custom, 3);
-    expect(() => composer.render()).toThrow('EffectComposer pass or ordering');
+    // A WebGPURenderer prepares the passes' new targets before they can be written.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        composer.render();
+        break;
+      } catch (error) {
+        if (attempt > 300 || !String(error).includes('renderer-not-ready')) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+    expect(lighting()?.status).not.toBe('active');
     composer.removePass(custom);
     composer.removePass(gtao);
     await completedFrame();

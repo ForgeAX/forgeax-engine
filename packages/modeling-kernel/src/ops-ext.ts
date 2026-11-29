@@ -3,11 +3,10 @@ import {
   type ModelingKernelWasmExports,
 } from '@forgeax/modeling-kernel-wasm';
 import type { RustEditMesh } from './edit-mesh';
-import { err, errorCodeFromId, KernelError, type KernelResult, ok } from './result';
+import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
 import { RustImageBuffer } from './surface';
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
 
 function requireWasm(): KernelResult<ModelingKernelWasmExports> {
   const wasm = getModelingKernelWasm();
@@ -21,18 +20,6 @@ function requireWasm(): KernelResult<ModelingKernelWasmExports> {
     );
   }
   return ok(wasm);
-}
-
-function readError(wasm: ModelingKernelWasmExports): KernelError {
-  const code = errorCodeFromId(wasm.mk_last_error_code());
-  const mem = new Uint8Array(wasm.memory.buffer);
-  const fPtr = wasm.mk_last_error_field_ptr();
-  const fLen = wasm.mk_last_error_field_len();
-  const rPtr = wasm.mk_last_error_reason_ptr();
-  const rLen = wasm.mk_last_error_reason_len();
-  const field = fLen > 0 ? textDecoder.decode(mem.subarray(fPtr, fPtr + fLen)) : 'kernel';
-  const reason = rLen > 0 ? textDecoder.decode(mem.subarray(rPtr, rPtr + rLen)) : 'unknown error';
-  return new KernelError(code, field, reason);
 }
 
 const CHANNEL_IDS: Record<string, number> = {
@@ -156,7 +143,7 @@ export function dilateAtlasRust(options: {
     framePtr,
     metaPtr,
   );
-  if (st !== 0) return err(readError(wasm));
+  if (st !== 0) return err(readKernelError(wasm));
 
   for (let i = 0; i < nBufs; i++) {
     buffers[i]?.set(new Float32Array(wasm.memory.buffer, rgbaPtr + i * texels * 16, texels * 4));
@@ -249,7 +236,7 @@ export function resolveBakeCageRust(options: {
     options.blendDistance ?? 0.05,
     outPtr,
   );
-  if (st !== 0) return err(readError(wasm));
+  if (st !== 0) return err(readKernelError(wasm));
   const out = new Float64Array(wasm.memory.buffer, outPtr, 4);
   return ok({
     offset: out[0] ?? 0,
@@ -460,7 +447,7 @@ export class RustBakeCorrespondence {
       outHPtr,
       outRPtr,
     );
-    if (st !== 0) return err(readError(this.wasm));
+    if (st !== 0) return err(readKernelError(this.wasm));
     return ok(readBakeEvaluationResult(this.wasm, outHPtr, outRPtr, maps, this.width, this.height));
   }
 
@@ -590,7 +577,7 @@ export function bakeCorrespondRust(options: {
     gpPtr,
     outCntPtr,
   );
-  if (h === 0n) return err(readError(wasm));
+  if (h === 0n) return err(readKernelError(wasm));
   const c = new Uint32Array(wasm.memory.buffer, outCntPtr, 8);
   const cnt = (idx: number) => c[idx] ?? 0;
   return ok(
@@ -631,20 +618,27 @@ export function packPreserveConstraints(c?: {
   );
 }
 
+function writeSelection(wasm: ModelingKernelWasmExports, indices: ArrayLike<number>): number {
+  const ptr = wasm.mk_scratch_ensure(Math.max(4, indices.length * 4));
+  writeI32(wasm, ptr, indices);
+  return ptr;
+}
+
+function completedEdit(mesh: RustEditMesh, count: number): KernelResult<number> {
+  mesh.syncAfterExternalWrite();
+  return count >= 0 ? ok(count) : err(readKernelError(mesh.wasm));
+}
+
 export function rustExtMarkPartRole(
   mesh: RustEditMesh,
   faces: ArrayLike<number>,
   role: 'form' | 'detail' | 'tool',
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const ptr = wasm.mk_scratch_ensure(Math.max(4, faces.length * 4));
-  writeI32(wasm, ptr, faces);
+  const wasm = mesh.wasm;
+  const ptr = writeSelection(wasm, faces);
   const rid = role === 'detail' ? 1 : role === 'tool' ? 2 : 0;
   const r = wasm.mk_mesh_mark_part_role(mesh.rawHandle, ptr, faces.length, rid);
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtMarkFloat(
@@ -652,14 +646,10 @@ export function rustExtMarkFloat(
   faces: ArrayLike<number>,
   floating: boolean,
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const ptr = wasm.mk_scratch_ensure(Math.max(4, faces.length * 4));
-  writeI32(wasm, ptr, faces);
+  const wasm = mesh.wasm;
+  const ptr = writeSelection(wasm, faces);
   const r = wasm.mk_mesh_mark_float(mesh.rawHandle, ptr, faces.length, floating ? 1 : 0);
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtMarkCrease(
@@ -667,53 +657,39 @@ export function rustExtMarkCrease(
   edges: ArrayLike<number>,
   sharpness: number,
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const ptr = wasm.mk_scratch_ensure(Math.max(4, edges.length * 4));
-  writeI32(wasm, ptr, edges);
+  const wasm = mesh.wasm;
+  const ptr = writeSelection(wasm, edges);
   const r = wasm.mk_mesh_mark_crease(mesh.rawHandle, ptr, edges.length, sharpness);
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtOrient(mesh: RustEditMesh, faces: ArrayLike<number>): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const ptr = wasm.mk_scratch_ensure(Math.max(4, faces.length * 4));
-  writeI32(wasm, ptr, faces);
+  const wasm = mesh.wasm;
+  const ptr = writeSelection(wasm, faces);
   const r = wasm.mk_mesh_orient(mesh.rawHandle, ptr, faces.length);
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtTriangulate(
   mesh: RustEditMesh,
   faces: ArrayLike<number>,
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const ptr = wasm.mk_scratch_ensure(Math.max(4, faces.length * 4));
-  writeI32(wasm, ptr, faces);
+  const wasm = mesh.wasm;
+  const ptr = writeSelection(wasm, faces);
   const r = wasm.mk_mesh_triangulate(mesh.rawHandle, ptr, faces.length);
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtDissolve(
   mesh: RustEditMesh,
   edges: ArrayLike<number>,
 ): KernelResult<{ readonly dissolved: number; readonly merged: number }> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const base = wasm.mk_scratch_ensure(8 + Math.max(4, edges.length * 4));
   writeI32(wasm, base + 8, edges);
   const r = wasm.mk_mesh_dissolve(mesh.rawHandle, base + 8, edges.length, base);
   mesh.syncAfterExternalWrite();
-  if (r !== 0) return err(readError(wasm));
+  if (r !== 0) return err(readKernelError(wasm));
   const out = new Uint32Array(wasm.memory.buffer, base, 2);
   return ok({ dissolved: out[0] ?? 0, merged: out[1] ?? 0 });
 }
@@ -722,14 +698,10 @@ export function rustExtSplitEdges(
   mesh: RustEditMesh,
   edges: ArrayLike<number>,
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const ptr = wasm.mk_scratch_ensure(Math.max(4, edges.length * 4));
-  writeI32(wasm, ptr, edges);
+  const wasm = mesh.wasm;
+  const ptr = writeSelection(wasm, edges);
   const r = wasm.mk_mesh_split_edges(mesh.rawHandle, ptr, edges.length);
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtCleanupPlanar(
@@ -737,14 +709,12 @@ export function rustExtCleanupPlanar(
   faces: ArrayLike<number>,
   tolerance: number,
 ): KernelResult<{ readonly mergedGroups: number; readonly removedVertices: number }> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const base = wasm.mk_scratch_ensure(8 + Math.max(4, faces.length * 4));
   writeI32(wasm, base + 8, faces);
   const r = wasm.mk_mesh_cleanup_planar(mesh.rawHandle, base + 8, faces.length, tolerance, base);
   mesh.syncAfterExternalWrite();
-  if (r !== 0) return err(readError(wasm));
+  if (r !== 0) return err(readKernelError(wasm));
   const out = new Uint32Array(wasm.memory.buffer, base, 2);
   return ok({ mergedGroups: out[0] ?? 0, removedVertices: out[1] ?? 0 });
 }
@@ -755,11 +725,8 @@ export function rustExtCleanupQuads(
   maxAngleDeg = 15,
   maxPlanarity = 0.02,
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const ptr = wasm.mk_scratch_ensure(Math.max(4, faces.length * 4));
-  writeI32(wasm, ptr, faces);
+  const wasm = mesh.wasm;
+  const ptr = writeSelection(wasm, faces);
   const r = wasm.mk_mesh_cleanup_quads(
     mesh.rawHandle,
     ptr,
@@ -767,8 +734,7 @@ export function rustExtCleanupQuads(
     maxAngleDeg,
     maxPlanarity,
   );
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtCleanupSlivers(
@@ -777,9 +743,7 @@ export function rustExtCleanupSlivers(
   width: number,
   tolerance: number,
 ): KernelResult<{ readonly removed: number; readonly kept: number }> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const base = wasm.mk_scratch_ensure(8 + Math.max(4, faces.length * 4));
   writeI32(wasm, base + 8, faces);
   const r = wasm.mk_mesh_cleanup_slivers(
@@ -791,7 +755,7 @@ export function rustExtCleanupSlivers(
     base,
   );
   mesh.syncAfterExternalWrite();
-  if (r !== 0) return err(readError(wasm));
+  if (r !== 0) return err(readKernelError(wasm));
   const out = new Uint32Array(wasm.memory.buffer, base, 2);
   return ok({ removed: out[0] ?? 0, kept: out[1] ?? 0 });
 }
@@ -800,11 +764,10 @@ export function rustExtResolveTJunctions(
   mesh: RustEditMesh,
   distance: number,
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const r = wRes.value.mk_mesh_resolve_t_junctions(mesh.rawHandle, distance);
+  const wasm = mesh.wasm;
+  const r = wasm.mk_mesh_resolve_t_junctions(mesh.rawHandle, distance);
   mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wRes.value));
+  return r >= 0 ? ok(r) : err(readKernelError(wasm));
 }
 
 export function rustExtSimplify(
@@ -818,9 +781,7 @@ export function rustExtSimplify(
     readonly silhouetteWeight?: number;
   },
 ): KernelResult<{ readonly triangles: number; readonly maxError: number }> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const eyes = options.silhouetteEyes ?? [];
   const fBytes = align8(Math.max(4, faces.length * 4));
   const eBytes = align8(Math.max(8, eyes.length * 24));
@@ -846,7 +807,7 @@ export function rustExtSimplify(
     outErrPtr,
   );
   mesh.syncAfterExternalWrite();
-  if (tris < 0) return err(readError(wasm));
+  if (tris < 0) return err(readKernelError(wasm));
   const errArr = new Float64Array(wasm.memory.buffer, outErrPtr, 1);
   return ok({ triangles: tris, maxError: errArr[0] ?? 0 });
 }
@@ -861,11 +822,8 @@ export function rustExtRemesh(
     readonly constraintBits?: number;
   },
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const ptr = wasm.mk_scratch_ensure(Math.max(4, faces.length * 4));
-  writeI32(wasm, ptr, faces);
+  const wasm = mesh.wasm;
+  const ptr = writeSelection(wasm, faces);
   const r = wasm.mk_mesh_remesh(
     mesh.rawHandle,
     ptr,
@@ -875,8 +833,7 @@ export function rustExtRemesh(
     options.smoothWeight ?? 0.5,
     options.constraintBits ?? packPreserveConstraints(),
   );
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtLowpoly(
@@ -901,9 +858,7 @@ export function rustExtLowpoly(
   readonly charts: number;
   readonly usedVoxelFallback: boolean;
 }> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const pref = textEncoder.encode(options.groupPrefix ?? 'part_');
   const fBytes = align4(Math.max(4, faces.length * 4));
   const pBytes = align4(Math.max(4, pref.byteLength));
@@ -930,7 +885,7 @@ export function rustExtLowpoly(
     outPtr,
   );
   mesh.syncAfterExternalWrite();
-  if (r !== 0) return err(readError(wasm));
+  if (r !== 0) return err(readKernelError(wasm));
   const out = new Uint32Array(wasm.memory.buffer, outPtr, 5);
   return ok({
     triangles: out[0] ?? 0,
@@ -948,11 +903,8 @@ export function rustExtShell(
   direction: 'in' | 'out' | 'both' = 'in',
   attr: { readonly label?: number; readonly material?: number; readonly tag?: number } = {},
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const ptr = wasm.mk_scratch_ensure(Math.max(4, faces.length * 4));
-  writeI32(wasm, ptr, faces);
+  const wasm = mesh.wasm;
+  const ptr = writeSelection(wasm, faces);
   const d = direction === 'out' ? 1 : direction === 'both' ? 0 : -1;
   const r = wasm.mk_mesh_shell(
     mesh.rawHandle,
@@ -964,8 +916,7 @@ export function rustExtShell(
     attr.material ?? 0,
     attr.tag ?? -1,
   );
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtDeformBend(
@@ -977,11 +928,8 @@ export function rustExtDeformBend(
   range?: readonly [number, number],
   origin?: readonly [number, number, number],
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const ptr = wasm.mk_scratch_ensure(Math.max(4, verts.length * 4));
-  writeI32(wasm, ptr, verts);
+  const wasm = mesh.wasm;
+  const ptr = writeSelection(wasm, verts);
   const r = wasm.mk_mesh_bend(
     mesh.rawHandle,
     ptr,
@@ -997,8 +945,7 @@ export function rustExtDeformBend(
     origin?.[1] ?? 0,
     origin?.[2] ?? 0,
   );
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtDeformTwist(
@@ -1009,11 +956,8 @@ export function rustExtDeformTwist(
   range?: readonly [number, number],
   origin?: readonly [number, number, number],
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const ptr = wasm.mk_scratch_ensure(Math.max(4, verts.length * 4));
-  writeI32(wasm, ptr, verts);
+  const wasm = mesh.wasm;
+  const ptr = writeSelection(wasm, verts);
   const r = wasm.mk_mesh_twist(
     mesh.rawHandle,
     ptr,
@@ -1028,8 +972,7 @@ export function rustExtDeformTwist(
     origin?.[1] ?? 0,
     origin?.[2] ?? 0,
   );
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtUvOverlaps(
@@ -1037,14 +980,11 @@ export function rustExtUvOverlaps(
   faces: ArrayLike<number>,
   channel = 'uv0',
 ): KernelResult<readonly [number, number][]> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const cid = CHANNEL_IDS[channel] ?? 0;
-  const ptr = wasm.mk_scratch_ensure(Math.max(4, faces.length * 4));
-  writeI32(wasm, ptr, faces);
+  const ptr = writeSelection(wasm, faces);
   const count = wasm.mk_mesh_uv_overlaps(mesh.rawHandle, ptr, faces.length, cid);
-  if (count < 0) return err(readError(wasm));
+  if (count < 0) return err(readKernelError(wasm));
   const outPtr = wasm.mk_scratch_ensure(count * 8);
   const view = new Int32Array(wasm.memory.buffer, outPtr, count * 2);
   const pairs: [number, number][] = [];
@@ -1061,9 +1001,7 @@ export function rustExtSkinBind(
   falloff = 4.0,
   gridRes = 24,
 ): KernelResult<{ readonly joints: Uint16Array; readonly weights: Float32Array }> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const vhw = mesh.counts().vertexHighWater;
   const totalTips = bones.reduce((s, b) => s + b.tips.length, 0);
   const rootsBytes = bones.length * 24;
@@ -1103,7 +1041,7 @@ export function rustExtSkinBind(
     ojPtr,
     owPtr,
   );
-  if (st !== 0) return err(readError(wasm));
+  if (st !== 0) return err(readKernelError(wasm));
   return ok({
     joints: new Uint16Array(wasm.memory.buffer, ojPtr, vhw * 4).slice(),
     weights: new Float32Array(wasm.memory.buffer, owPtr, vhw * 4).slice(),
@@ -1123,15 +1061,13 @@ export function rustExtQuality(
   readonly maxEdge: number;
   readonly maxAspect: number;
 }> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const fBytes = align8(Math.max(8, faces.length * 4));
   const base = align8(wasm.mk_scratch_ensure(fBytes + 64 + 8));
   writeI32(wasm, base, faces);
   const outPtr = base + fBytes;
   const st = wasm.mk_mesh_quality(mesh.rawHandle, base, faces.length, outPtr);
-  if (st !== 0) return err(readError(wasm));
+  if (st !== 0) return err(readKernelError(wasm));
   const q = new Float64Array(wasm.memory.buffer, outPtr, 8);
   return ok({
     vertices: q[0] ?? 0,
@@ -1156,14 +1092,11 @@ function runIndexOp(
   indices: ArrayLike<number>,
   invoke: (wasm: ModelingKernelWasmExports, ptr: number, len: number) => number,
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const ptr = align4(wasm.mk_scratch_ensure(Math.max(4, indices.length * 4) + 4));
   writeI32(wasm, ptr, indices);
   const r = invoke(wasm, ptr, indices.length);
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtCleanupTiling(
@@ -1268,9 +1201,7 @@ export function rustExtPlaneCut(
     readonly tag?: number;
   } = {},
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const r = wasm.mk_mesh_plane_cut(
     mesh.rawHandle,
     point[0],
@@ -1286,8 +1217,7 @@ export function rustExtPlaneCut(
     options.material ?? 0,
     options.tag ?? -1,
   );
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtHole(
@@ -1300,9 +1230,7 @@ export function rustExtHole(
   attr: RustAttrInput = {},
   tolerance = 1e-5,
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const ptr = align8(wasm.mk_scratch_ensure(Math.max(16, centers.length * 16) + 8));
   const flat: number[] = [];
   for (const c of centers) flat.push(c[0], c[1]);
@@ -1320,8 +1248,7 @@ export function rustExtHole(
     attr.tag ?? -1,
     tolerance,
   );
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtPolygon(
@@ -1330,9 +1257,7 @@ export function rustExtPolygon(
   flip = false,
   attr: RustAttrInput = {},
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const ptr = align8(wasm.mk_scratch_ensure(Math.max(16, points.length * 16) + 8));
   const flat: number[] = [];
   for (const p of points) flat.push(p[0], p[1]);
@@ -1346,8 +1271,7 @@ export function rustExtPolygon(
     attr.material ?? 0,
     attr.tag ?? -1,
   );
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtCone(
@@ -1359,9 +1283,7 @@ export function rustExtCone(
   center: readonly [number, number, number] = [0, 0, 0],
   attr: RustAttrInput = {},
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const r = wasm.mk_mesh_cone(
     mesh.rawHandle,
     radius,
@@ -1375,8 +1297,7 @@ export function rustExtCone(
     attr.material ?? 0,
     attr.tag ?? -1,
   );
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtExtrudePolygon(
@@ -1385,9 +1306,7 @@ export function rustExtExtrudePolygon(
   depth: number,
   attr: RustAttrInput = {},
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const ptr = align8(wasm.mk_scratch_ensure(Math.max(16, points.length * 16) + 8));
   const flat: number[] = [];
   for (const p of points) flat.push(p[0], p[1]);
@@ -1401,8 +1320,7 @@ export function rustExtExtrudePolygon(
     attr.material ?? 0,
     attr.tag ?? -1,
   );
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtLoft(
@@ -1411,9 +1329,7 @@ export function rustExtLoft(
   capped = true,
   attr: RustAttrInput = {},
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const flatPts: number[] = [];
   const lens: number[] = [];
   for (const ring of sections) {
@@ -1436,8 +1352,7 @@ export function rustExtLoft(
     attr.material ?? 0,
     attr.tag ?? -1,
   );
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtPipeNetwork(
@@ -1448,9 +1363,7 @@ export function rustExtPipeNetwork(
   segments = 8,
   attr: RustAttrInput = {},
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const flatNodes: number[] = [];
   for (const n of nodes) flatNodes.push(n[0], n[1], n[2]);
   const flatEdges: number[] = [];
@@ -1473,8 +1386,7 @@ export function rustExtPipeNetwork(
     attr.material ?? 0,
     attr.tag ?? -1,
   );
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtLift(
@@ -1485,9 +1397,7 @@ export function rustExtLift(
   creaseAngleDeg = 40,
   attr: RustAttrInput = {},
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const vertCount = Math.floor(positions.length / 3);
   const pBytes = align4(Math.max(4, vertCount * 3 * 4));
   const iBytes = align4(Math.max(4, indices.length * 4));
@@ -1510,8 +1420,7 @@ export function rustExtLift(
     attr.material ?? 0,
     attr.tag ?? -1,
   );
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtLattice(
@@ -1523,9 +1432,7 @@ export function rustExtLattice(
     readonly offset: readonly [number, number, number];
   }[],
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const flatIdx: number[] = [];
   const flatVec: number[] = [];
   for (const o of offsets) {
@@ -1552,8 +1459,7 @@ export function rustExtLattice(
     vecPtr,
     offsets.length,
   );
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtApplyDraft(
@@ -1608,9 +1514,7 @@ export function rustExtCurveDeform(
   axis = 2,
   origin?: readonly [number, number, number],
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const flatPath: number[] = [];
   for (const p of path) flatPath.push(p[0], p[1], p[2]);
   const pBytes = align8(Math.max(8, flatPath.length * 8));
@@ -1631,8 +1535,7 @@ export function rustExtCurveDeform(
     origin?.[1] ?? 0,
     origin?.[2] ?? 0,
   );
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtSmooth(
@@ -1668,9 +1571,7 @@ export function rustExtImplicitSmooth(
   pinSharp = false,
   preserveVolume = false,
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const vBytes = align4(Math.max(4, verts.length * 4));
   const pBytes = align4(Math.max(4, pins.length * 4));
   const vPtr = align4(wasm.mk_scratch_ensure(vBytes + pBytes + 8));
@@ -1689,8 +1590,7 @@ export function rustExtImplicitSmooth(
     pinSharp ? 1 : 0,
     preserveVolume ? 1 : 0,
   );
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtArap(
@@ -1702,9 +1602,7 @@ export function rustExtArap(
   }[],
   iterations = 8,
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const cIds: number[] = [];
   const cPos: number[] = [];
   for (const c of constraints) {
@@ -1729,8 +1627,7 @@ export function rustExtArap(
     constraints.length,
     iterations,
   );
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtShrinkwrap(
@@ -1744,9 +1641,7 @@ export function rustExtShrinkwrap(
     readonly maxDistance?: number;
   } = {},
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const targetVertCount = Math.floor(targetPositions.length / 3);
   const targetTriCount = Math.floor(targetIndices.length / 3);
   const tpBytes = align8(Math.max(8, targetVertCount * 3 * 8));
@@ -1773,8 +1668,7 @@ export function rustExtShrinkwrap(
     options.offset ?? 0,
     options.maxDistance ?? -1,
   );
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtUvPlanSeams(
@@ -1806,13 +1700,10 @@ export function rustExtUvLightmap(
   paddingTexels = 4,
   channel = 'uv1',
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = mesh.wasm;
   const cid = CHANNEL_IDS[channel] ?? 1;
   const r = wasm.mk_mesh_uv_lightmap(mesh.rawHandle, resolution, paddingTexels, cid);
-  mesh.syncAfterExternalWrite();
-  return r >= 0 ? ok(r) : err(readError(wasm));
+  return completedEdit(mesh, r);
 }
 
 export function rustExtUvTrim(
@@ -1867,9 +1758,16 @@ export function rustExtHausdorff(
   meshB: RustEditMesh,
   facesB: ArrayLike<number>,
 ): KernelResult<{ readonly max: number; readonly mean: number }> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
+  const wasm = meshA.wasm;
+  if (meshB.wasm !== wasm) {
+    return err(
+      new KernelError(
+        'kernel-invalid-handle',
+        'meshB',
+        'meshes belong to different WASM instances',
+      ),
+    );
+  }
   const aBytes = align4(Math.max(4, facesA.length * 4));
   const bBytes = align4(Math.max(4, facesB.length * 4));
   const outPtr = align8(wasm.mk_scratch_ensure(16 + aBytes + bBytes + 8));
@@ -1886,7 +1784,7 @@ export function rustExtHausdorff(
     facesB.length,
     outPtr,
   );
-  if (st !== 0) return err(readError(wasm));
+  if (st !== 0) return err(readKernelError(wasm));
   const out = new Float64Array(wasm.memory.buffer, outPtr, 2);
   return ok({ max: out[0] ?? 0, mean: out[1] ?? 0 });
 }

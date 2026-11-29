@@ -512,7 +512,7 @@ fn evaluateStandardSurfaceWithNormalMode(
 #else
   let irradiance = skyIrradiance;
 #endif
-  let environment = evaluateStandardEnvironment(in.worldPos, n, v,
+  let environment = evaluateStandardEnvironment(in.worldPos, n, v, n,
     diffuseAlbedo, vec3<f32>(0.0), metallic, iblRoughness, f0,
     vec4<f32>(vec3<f32>(dielectricF0) * specularTint, 1.0), albedo,
     skylight, skylight.ambientIrradiance.xyz, irradiance, prefilterMap, prefilterSampler,

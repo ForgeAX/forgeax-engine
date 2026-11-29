@@ -2,9 +2,7 @@ import {
   getModelingKernelWasm,
   type ModelingKernelWasmExports,
 } from '@forgeax/modeling-kernel-wasm';
-import { err, errorCodeFromId, KernelError, type KernelResult, ok } from './result';
-
-const textDecoder = new TextDecoder();
+import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
 
 export type WorleyModeName = 'f1' | 'edge' | 'cellId';
 export type SurfaceBlendModeName =
@@ -74,16 +72,8 @@ export interface StandardPbrTextureSet {
   readonly emissive?: Uint8Array;
 }
 
-function readLastError(wasm: ModelingKernelWasmExports): KernelError {
-  const code = errorCodeFromId(wasm.mk_last_error_code());
-  const fPtr = wasm.mk_last_error_field_ptr();
-  const fLen = wasm.mk_last_error_field_len();
-  const rPtr = wasm.mk_last_error_reason_ptr();
-  const rLen = wasm.mk_last_error_reason_len();
-  const mem = new Uint8Array(wasm.memory.buffer);
-  const field = fLen > 0 ? textDecoder.decode(mem.subarray(fPtr, fPtr + fLen)) : 'kernel';
-  const reason = rLen > 0 ? textDecoder.decode(mem.subarray(rPtr, rPtr + rLen)) : 'kernel error';
-  return new KernelError(code, field, reason);
+function readLastError(wasm: ModelingKernelWasmExports) {
+  return err<KernelError>(readKernelError(wasm, 'kernel error'));
 }
 
 function requireWasm(): KernelResult<ModelingKernelWasmExports> {
@@ -162,6 +152,10 @@ export class RustImageBuffer {
     return this.handle;
   }
 
+  isLiveIn(wasm: ModelingKernelWasmExports): boolean {
+    return !this.disposed && this.wasm === wasm;
+  }
+
   get isDisposed(): boolean {
     return this.disposed;
   }
@@ -173,7 +167,7 @@ export class RustImageBuffer {
     }
     const metaPtr = this.wasm.mk_scratch_ensure(20);
     if (this.wasm.mk_img_meta(this.handle, metaPtr) !== 0) {
-      return err(readLastError(this.wasm));
+      return readLastError(this.wasm);
     }
     const meta = new Uint32Array(this.wasm.memory.buffer, metaPtr, 5);
     return ok(new Float32Array(this.wasm.memory.buffer, meta[3] ?? 0, meta[4] ?? 0));
@@ -197,7 +191,7 @@ export class RustImageBuffer {
       return err(new KernelError('kernel-invalid-handle', 'image', 'RustImageBuffer is disposed'));
     }
     const h = this.wasm.mk_img_levels(this.handle, inMin, inMax, gamma, outMin, outMax);
-    if (h === 0n) return err(readLastError(this.wasm));
+    if (h === 0n) return readLastError(this.wasm);
     return ok(new RustImageBuffer(this.wasm, h, this.width, this.height, this.channels));
   }
 
@@ -206,7 +200,7 @@ export class RustImageBuffer {
       return err(new KernelError('kernel-invalid-handle', 'image', 'RustImageBuffer is disposed'));
     }
     const h = this.wasm.mk_img_invert(this.handle);
-    if (h === 0n) return err(readLastError(this.wasm));
+    if (h === 0n) return readLastError(this.wasm);
     return ok(new RustImageBuffer(this.wasm, h, this.width, this.height, this.channels));
   }
 
@@ -215,7 +209,7 @@ export class RustImageBuffer {
       return err(new KernelError('kernel-invalid-handle', 'image', 'RustImageBuffer is disposed'));
     }
     const h = this.wasm.mk_img_blur(this.handle, Math.max(0, Math.round(radius)));
-    if (h === 0n) return err(readLastError(this.wasm));
+    if (h === 0n) return readLastError(this.wasm);
     return ok(new RustImageBuffer(this.wasm, h, this.width, this.height, this.channels));
   }
 
@@ -224,7 +218,7 @@ export class RustImageBuffer {
       return err(new KernelError('kernel-invalid-handle', 'image', 'RustImageBuffer is disposed'));
     }
     const h = this.wasm.mk_img_height_to_normal(this.handle, strength);
-    if (h === 0n) return err(readLastError(this.wasm));
+    if (h === 0n) return readLastError(this.wasm);
     return ok(new RustImageBuffer(this.wasm, h, this.width, this.height, 3));
   }
 
@@ -236,8 +230,18 @@ export class RustImageBuffer {
       readonly mask?: RustImageBuffer;
     },
   ): KernelResult<RustImageBuffer> {
-    if (this.disposed || top.disposed || options?.mask?.disposed) {
-      return err(new KernelError('kernel-invalid-handle', 'image', 'RustImageBuffer is disposed'));
+    if (
+      this.disposed ||
+      !top.isLiveIn(this.wasm) ||
+      (options?.mask && !options.mask.isLiveIn(this.wasm))
+    ) {
+      return err(
+        new KernelError(
+          'kernel-invalid-handle',
+          'image',
+          'Image must be live in the same WASM instance',
+        ),
+      );
     }
     const h = this.wasm.mk_img_blend(
       this.handle,
@@ -246,7 +250,7 @@ export class RustImageBuffer {
       blendModeId(options?.mode ?? 'normal'),
       options?.opacity ?? 1.0,
     );
-    if (h === 0n) return err(readLastError(this.wasm));
+    if (h === 0n) return readLastError(this.wasm);
     return ok(new RustImageBuffer(this.wasm, h, this.width, this.height, this.channels));
   }
 
@@ -271,7 +275,7 @@ export function createRustImageBuffer(
   const w = requireWasm();
   if (!w.ok) return w;
   const h = w.value.mk_img_create(width, height, channels, fill);
-  if (h === 0n) return err(readLastError(w.value));
+  if (h === 0n) return readLastError(w.value);
   return ok(new RustImageBuffer(w.value, h, width, height, channels));
 }
 
@@ -295,7 +299,7 @@ export function generatePerlinFbm(options: {
     options.persistence ?? 0.5,
     options.seed ?? 1,
   );
-  if (h === 0n) return err(readLastError(w.value));
+  if (h === 0n) return readLastError(w.value);
   return ok(new RustImageBuffer(w.value, h, options.width, options.height, 1));
 }
 
@@ -319,7 +323,7 @@ export function generateWorley(options: {
     worleyModeId(options.mode ?? 'f1'),
     options.seed ?? 1,
   );
-  if (h === 0n) return err(readLastError(w.value));
+  if (h === 0n) return readLastError(w.value);
   return ok(new RustImageBuffer(w.value, h, options.width, options.height, 1));
 }
 
@@ -345,7 +349,7 @@ export function generateBrick(options: {
     options.stagger ?? 0.5,
     options.seed ?? 1,
   );
-  if (h === 0n) return err(readLastError(w.value));
+  if (h === 0n) return readLastError(w.value);
   return ok(new RustImageBuffer(w.value, h, options.width, options.height, 1));
 }
 
@@ -365,7 +369,7 @@ export function generateBrushed(options: {
     options.scaleV ?? 4,
     options.seed ?? 1,
   );
-  if (h === 0n) return err(readLastError(w.value));
+  if (h === 0n) return readLastError(w.value);
   return ok(new RustImageBuffer(w.value, h, options.width, options.height, 1));
 }
 
@@ -385,7 +389,7 @@ export function generateWood(options: {
     options.warp ?? 0.6,
     options.seed ?? 1,
   );
-  if (h === 0n) return err(readLastError(w.value));
+  if (h === 0n) return readLastError(w.value);
   return ok(new RustImageBuffer(w.value, h, options.width, options.height, 1));
 }
 
@@ -421,12 +425,16 @@ export class RustPbrSurface {
       return err(new KernelError('kernel-invalid-handle', 'surface', 'RustPbrSurface is disposed'));
     }
     if (
-      options.mask?.isDisposed ||
-      options.heightMap?.isDisposed ||
-      options.roughnessMap?.isDisposed
+      (options.mask && !options.mask.isLiveIn(this.wasm)) ||
+      (options.heightMap && !options.heightMap.isLiveIn(this.wasm)) ||
+      (options.roughnessMap && !options.roughnessMap.isLiveIn(this.wasm))
     ) {
       return err(
-        new KernelError('kernel-invalid-handle', 'image', 'Layer image buffer is disposed'),
+        new KernelError(
+          'kernel-invalid-handle',
+          'image',
+          'Layer images must be live in the surface WASM instance',
+        ),
       );
     }
     const emissive = options.emissive ?? [0, 0, 0];
@@ -446,25 +454,37 @@ export class RustPbrSurface {
       options.roughnessMap?.rawHandle ?? 0n,
       options.opacity ?? 1.0,
     );
-    if (rc !== 0) return err(readLastError(this.wasm));
+    if (rc !== 0) return readLastError(this.wasm);
     return ok(this);
   }
 
   applyAo(aoMap: RustImageBuffer, strength = 1.0): KernelResult<this> {
-    if (this.disposed || aoMap.isDisposed) {
-      return err(new KernelError('kernel-invalid-handle', 'surface', 'Handle is disposed'));
+    if (this.disposed || !aoMap.isLiveIn(this.wasm)) {
+      return err(
+        new KernelError(
+          'kernel-invalid-handle',
+          'surface',
+          'Surface and image must be live in the same WASM instance',
+        ),
+      );
     }
     const rc = this.wasm.mk_surface_apply_ao(this.handle, aoMap.rawHandle, strength);
-    if (rc !== 0) return err(readLastError(this.wasm));
+    if (rc !== 0) return readLastError(this.wasm);
     return ok(this);
   }
 
   applyBaseNormal(normalMap: RustImageBuffer): KernelResult<this> {
-    if (this.disposed || normalMap.isDisposed) {
-      return err(new KernelError('kernel-invalid-handle', 'surface', 'Handle is disposed'));
+    if (this.disposed || !normalMap.isLiveIn(this.wasm)) {
+      return err(
+        new KernelError(
+          'kernel-invalid-handle',
+          'surface',
+          'Surface and image must be live in the same WASM instance',
+        ),
+      );
     }
     const rc = this.wasm.mk_surface_apply_base_normal(this.handle, normalMap.rawHandle);
-    if (rc !== 0) return err(readLastError(this.wasm));
+    if (rc !== 0) return readLastError(this.wasm);
     return ok(this);
   }
 
@@ -482,11 +502,11 @@ export class RustPbrSurface {
       return err(new KernelError('kernel-invalid-handle', 'surface', 'RustPbrSurface is disposed'));
     }
     const rc = this.wasm.mk_surface_export_pbr(this.handle, options?.heightNormalStrength ?? 2.0);
-    if (rc !== 0) return err(readLastError(this.wasm));
+    if (rc !== 0) return readLastError(this.wasm);
 
     const metaPtr = this.wasm.mk_scratch_ensure(40);
     if (this.wasm.mk_surface_export_meta(this.handle, metaPtr) !== 0) {
-      return err(readLastError(this.wasm));
+      return readLastError(this.wasm);
     }
     const meta = new Uint32Array(this.wasm.memory.buffer, metaPtr, 10);
     const width = meta[0] ?? 0;
@@ -527,7 +547,7 @@ export function createRustPbrSurface(width: number, height: number): KernelResul
   const w = requireWasm();
   if (!w.ok) return w;
   const h = w.value.mk_surface_create(width, height);
-  if (h === 0n) return err(readLastError(w.value));
+  if (h === 0n) return readLastError(w.value);
   return ok(new RustPbrSurface(w.value, h, width, height));
 }
 

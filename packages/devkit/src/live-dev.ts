@@ -1419,7 +1419,6 @@ async function reloadSession(
 function projectChildServes(state: LiveDevDaemonState, served: unknown): boolean {
   const child = state.projectProcess;
   return (
-    !state.snapshot &&
     served !== undefined &&
     served === state.inputs &&
     child !== undefined &&
@@ -1471,6 +1470,8 @@ async function reloadSessionOwned(state: LiveDevDaemonState, pageOnly = false): 
     state.reloadRequested ||= 'inputs';
     return;
   }
+  // This replacement will compile the version confirmed by both input scans.
+  if (!keepProject && state.reloadRequested === 'inputs') state.reloadRequested = false;
   await openSession(state, { keepProject });
   const current = await reconcileProjectInputs(state);
   const accepted =
@@ -2729,7 +2730,14 @@ async function routeLiveOperation(
     if (policy?.observation !== undefined) return await applyObservation(policy.observation);
     switch (operation) {
       case 'reload':
-        await reloadSession(state);
+        // A healthy sealed run already serves its immutable dependency graph.
+        // Replace the App realm and bridge while keeping those module URLs live.
+        await reloadSession(state, {
+          pageOnly:
+            state.inputSnapshot !== undefined &&
+            state.status.phase === 'ready' &&
+            state.status.bridgeConnected,
+        });
         reply(
           state.status.phase === 'ready' ? 200 : 409,
           readyResult({ ok: true, value: publicStatus(statusSnapshot(state)) }),

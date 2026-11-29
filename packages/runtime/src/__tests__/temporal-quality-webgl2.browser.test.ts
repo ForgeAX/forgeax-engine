@@ -261,36 +261,40 @@ it.each([
   }
 });
 
-it('records matched 512px TAAU and TSR workloads for native RHI replay timing', {
-  timeout: 240_000,
-}, async () => {
-  const saved = Object.getOwnPropertyDescriptor(navigator, 'gpu');
-  Object.defineProperty(navigator, 'gpu', { configurable: true, value: undefined });
-  try {
-    const taa = await route('performance-taau', ANTIALIAS_TAA, 0.5, 512);
-    const tsr = await route('performance-tsr', ANTIALIAS_TSR, 0.5, 512);
-    await save(
-      'performance-512.json',
-      JSON.stringify(
-        {
-          output: [512, 512],
-          inputScale: 0.5,
-          objects: 12,
-          boundary:
-            'completion wall time with recorder attached; use the two captured steady frames for separate replay-device GPU timing',
-          taa: { completion: taa.completion, samples: taa.completionMs },
-          tsr: { completion: tsr.completion, samples: tsr.completionMs },
-        },
-        null,
-        2,
-      ),
-    );
-    expect(taa.completion.count).toBe(64);
-    expect(tsr.completion.count).toBe(64);
-    expect(tsr.inspection.temporal.mode).toBe('tsr');
-    expect(tsr.inspection.temporal.historyValid).toBe(true);
-  } finally {
-    if (saved) Object.defineProperty(navigator, 'gpu', saved);
-    else Reflect.deleteProperty(navigator, 'gpu');
-  }
-});
+it.skipIf(import.meta.env.FORGEAX_CI_CORE_VALIDATION === '1')(
+  'records matched 512px TAAU and TSR workloads for native RHI replay timing',
+  {
+    timeout: 240_000,
+  },
+  async () => {
+    const saved = Object.getOwnPropertyDescriptor(navigator, 'gpu');
+    Object.defineProperty(navigator, 'gpu', { configurable: true, value: undefined });
+    try {
+      const taa = await route('performance-taau', ANTIALIAS_TAA, 0.5, 512);
+      const tsr = await route('performance-tsr', ANTIALIAS_TSR, 0.5, 512);
+      await save(
+        'performance-512.json',
+        JSON.stringify(
+          {
+            output: [512, 512],
+            inputScale: 0.5,
+            objects: 12,
+            boundary:
+              'completion wall time with recorder attached; use the two captured steady frames for separate replay-device GPU timing',
+            taa: { completion: taa.completion, samples: taa.completionMs },
+            tsr: { completion: tsr.completion, samples: tsr.completionMs },
+          },
+          null,
+          2,
+        ),
+      );
+      expect(taa.completion.count).toBe(64);
+      expect(tsr.completion.count).toBe(64);
+      expect(tsr.inspection.temporal.mode).toBe('tsr');
+      expect(tsr.inspection.temporal.historyValid).toBe(true);
+    } finally {
+      if (saved) Object.defineProperty(navigator, 'gpu', saved);
+      else Reflect.deleteProperty(navigator, 'gpu');
+    }
+  },
+);

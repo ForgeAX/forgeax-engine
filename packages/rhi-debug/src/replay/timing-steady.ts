@@ -1,6 +1,6 @@
 import type { Buffer, RhiCommandEncoder, RhiDevice, Texture } from '@forgeax/engine-rhi';
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugError } from '../errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { debugFailure, type RhiDebugError } from '../errors';
 import type { BootstrapResource, RhiCallEvent, Tape } from '../protocol/types';
 import { projectTextureExtent, textureBlockLayout } from '../texel-layout';
 import type { ResourceTable } from './resources';
@@ -308,12 +308,10 @@ function summarize(
 }
 
 function steadyFailure(cause: string): Result<never, RhiDebugError> {
-  return err(
-    createRhiDebugError('replay-event-failed', {
-      eventIndex: -1,
-      kind: 'steady-restore',
-      stage: 'submit',
-      cause,
-    }),
-  );
+  return debugFailure('replay-event-failed', {
+    eventIndex: -1,
+    kind: 'steady-restore',
+    stage: 'submit',
+    cause,
+  });
 }

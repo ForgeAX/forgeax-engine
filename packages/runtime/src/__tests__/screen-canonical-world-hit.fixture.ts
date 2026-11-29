@@ -98,6 +98,25 @@ export function observeScreenWorldHit(device: GPUDevice) {
         dispatch?: readonly [number, number, number];
       }
     | undefined;
+  const diagnostics = new WeakMap<GPUComputePipelineDescriptor, Promise<GPUComputePipeline>>();
+  function prepareDiagnostic(descriptor: GPUComputePipelineDescriptor) {
+    const source = sources.get(descriptor.compute.module);
+    assert(source);
+    const observation = screenWorldHitObservation(source);
+    const module = Reflect.apply(createModule, device, [
+      { label: 'test.screen-world-hit-output', code: observation.source },
+    ]);
+    const pipeline = Reflect.apply(createPipeline, device, [
+      {
+        ...descriptor,
+        label: 'test.screen-world-hit-output',
+        compute: { ...descriptor.compute, module },
+      },
+    ]);
+    // The observation awaits the same rejection after the production frame completes.
+    void pipeline.catch(() => undefined);
+    diagnostics.set(descriptor, pipeline);
+  }
   device.createShaderModule = function (...args) {
     const value = Reflect.apply(createModule, this, args);
     sources.set(value, args[0].code);
@@ -105,6 +124,8 @@ export function observeScreenWorldHit(device: GPUDevice) {
   };
   device.createComputePipelineAsync = function (...args) {
     const promise = Reflect.apply(createPipeline, this, args);
+    if (args[0].compute.entryPoint === 'traceWorldProbes' && !diagnostics.has(args[0]))
+      prepareDiagnostic(args[0]);
     void promise.then(
       (value) => pipelines.set(value, args[0]),
       () => undefined,
@@ -129,6 +150,7 @@ export function observeScreenWorldHit(device: GPUDevice) {
         const result = Reflect.apply(setPipeline, this, values),
           descriptor = pipelines.get(values[0]);
         assert(descriptor?.compute.entryPoint === 'traceWorldProbes');
+        assert(diagnostics.has(descriptor));
         world = { descriptor };
         return result;
       };
@@ -176,15 +198,8 @@ export function observeScreenWorldHit(device: GPUDevice) {
       writes.begin(rays.buffer);
       try {
         const first = await readBuffers(device, inputs);
-        const module = Reflect.apply(createModule, device, [
-          { label: 'test.screen-world-hit-output', code: observation.source },
-        ]);
-        const descriptor = {
-          ...captured.descriptor,
-          label: 'test.screen-world-hit-output',
-          compute: { ...captured.descriptor.compute, module },
-        };
-        const pipeline = await Reflect.apply(createPipeline, device, [descriptor]);
+        const pipeline = await diagnostics.get(captured.descriptor);
+        assert(pipeline);
         device.queue.writeBuffer(rays.buffer, 0, beforeWorld);
         const encoder = Reflect.apply(createEncoder, device, []),
           pass = encoder.beginComputePass();

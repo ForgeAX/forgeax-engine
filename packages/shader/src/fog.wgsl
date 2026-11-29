@@ -133,6 +133,14 @@ fn translucent_fog(v: View, worldPos: vec3<f32>, color: vec3<f32>, alpha: f32) -
   return translucent_fog_transmission(v,worldPos,color,alpha,vec3<f32>(0.0),vec3<f32>(0.0));
 }
 
+fn thin_sheet_fog(v: View, worldPos: vec3f, vertexT: f32) -> AtmosphereFogSample {
+  if v.fogSky.y >= 0.5 {
+    return AtmosphereFogSample(v.fogColorDensity.xyz * (1.0 - vertexT), vec3f(vertexT));
+  }
+  if v.fogHeightOpacity.z < 0.5 { return AtmosphereFogSample(vec3f(0.0), vec3f(1.0)); }
+  return view_fog(v, worldPos);
+}
+
 fn forward_fog_transmission(v: View, worldPos: vec3<f32>, transmittance: f32,
   color: vec3<f32>, alpha: f32, backdrop: vec3<f32>, transmission: vec3<f32>) -> vec3<f32> {
   if v.fogSky.y < 0.5 {

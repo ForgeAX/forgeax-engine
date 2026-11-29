@@ -83,7 +83,7 @@ test('CI prepares actual native Rapier declarations before a cold package typech
         { recursive: true },
       );
     const action = readFileSync(
-      join(repository, '.github/actions/prepare-rapier-wasm/action.yml'),
+      join(repository, '.github/actions/prepare-rapier-wasm/fallback/action.yml'),
       'utf8',
     );
     const verificationStep = action

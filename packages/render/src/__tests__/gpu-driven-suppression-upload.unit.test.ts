@@ -34,7 +34,8 @@ function counted(words: Uint32Array, visits: { count: number }): Uint32Array {
 
 it('uploads a patched suppression bitmap by visiting only its changed words, at any scene size', async () => {
   const visited: number[] = [];
-  for (const count of [32 * 1024, 32 * 16384]) {
+  const liveRows = 32 * 1024;
+  for (const count of [liveRows, 32 * 16384]) {
     const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const shader = (await rhi.createShaderModule(device, { code: 'synthetic' })).unwrap();
     const view = GpuDrivenView.create({
@@ -50,12 +51,18 @@ it('uploads a patched suppression bitmap by visiting only its changed words, at 
       .unwrap();
     view.suppressionWordCapacity = words;
     const slots = new SceneSlots();
-    for (let slot = 0; slot < count; slot++)
+    // Keep one dense roster. Moving its last live row expands the real bitmap
+    // sixteenfold without constructing another half-million unrelated poses.
+    for (let row = 0; row < liveRows; row++) {
+      const slot = row === liveRows - 1 ? count - 1 : row;
       setSceneRow(slots, slot, {
         generation: 1,
         entityKey: slot,
         snapshot: { entityKey: slot } as RenderableSnapshot,
       });
+    }
+    expect(slots.size).toBe(liveRows);
+    expect(slots.capacity).toBe(count);
     const before = slots.capture();
     const active = new SlotIdentityKeys(before);
     const base = new Uint32Array(words);
@@ -70,7 +77,8 @@ it('uploads a patched suppression bitmap by visiting only its changed words, at 
       inactive,
       identityAddresses(count),
     );
-    expect(patched).toBeDefined();
+    expect(patched?.[0]).toBe(1 << 3);
+    expect(patched?.[words - 1]).toBe(0x80000000);
     const visits = { count: 0 };
     view.suppressionMirror = counted(view.suppressionMirror, visits);
     const writes = vi.spyOn(device.queue, 'writeBuffer');

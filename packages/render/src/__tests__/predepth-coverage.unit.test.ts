@@ -41,6 +41,12 @@ it('requires native coverage and position facts before making a base writer dept
   expect(predepthCoversMaterial(program(), { depthCompare: 'less-equal' })).toBe(true);
 });
 
+it('covers a Surface that deforms its vertices: its entries share one position', () => {
+  const deformed = { ...program(), receipt: { positionBounds: 'standard-surface' as const } };
+  expect(predepthCoversMaterial(deformed, undefined)).toBe(true);
+  expect(predepthCoversMaterial(deformed, { depthWriteEnabled: false })).toBe(false);
+});
+
 it('keeps alpha/hash/view/LOD discards while rejecting duplicated shader effects', () => {
   const discarded = { ...effects, mayDiscard: true };
   expect(

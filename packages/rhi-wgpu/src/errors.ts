@@ -28,11 +28,10 @@ export function adapterUnavailable(): Result<never, RhiError> {
  */
 function featureNotEnabledError(featureName?: string | undefined): RhiError {
   const fname = featureName ?? 'compute';
-  return new RhiError({
-    code: 'feature-not-enabled',
-    expected: `feature ${fname} to be enabled on the active wgpu backend`,
-    hint: `feature ${fname} not available on wgpu webgl backend; check engine.rhi.caps.${fname} before requesting`,
-  });
+  return RhiError.featureNotEnabled(
+    `feature ${fname} to be enabled on the active wgpu backend`,
+    `feature ${fname} not available on wgpu webgl backend; check engine.rhi.caps.${fname} before requesting`,
+  );
 }
 
 export function featureNotEnabled(featureName?: string | undefined): Result<never, RhiError> {
@@ -50,17 +49,11 @@ export function webgpuRuntimeError(cause: unknown): Result<never, RhiError> {
   const errorMessage =
     cause === undefined ? 'unknown' : cause instanceof Error ? cause.message : String(cause);
   return err(
-    new RhiError({
-      code: 'webgpu-runtime-error',
-      expected: 'wgpu wasm runtime to complete the operation without throwing',
-      // bug-20260610: surface the raw wgpu/wasm message in the hint itself —
-      // previously the hint only said "inspect RhiError.detail.error" which
-      // forced AI users to dig two levels deep when the message was usually
-      // a one-liner like "Too many bindings of type StorageBuffers...". The
-      // detail.error.message field is still populated for structured access.
-      hint: `wgpu wasm runtime error: ${errorMessage} (common causes: device lost / driver crash / wasm panic; consider re-creating the device)`,
-      detail: { error: { code: 'unknown', message: errorMessage } },
-    }),
+    RhiError.runtimeFailure(
+      'wgpu wasm runtime to complete the operation without throwing',
+      `wgpu wasm runtime error: ${errorMessage} (common causes: device lost / driver crash / wasm panic; consider re-creating the device)`,
+      { error: { code: 'unknown', message: errorMessage } },
+    ),
   );
 }
 
@@ -83,11 +76,9 @@ export function descriptorInvalid(cause: unknown): Result<never, RhiError> {
         ? 'unknown descriptor parse error'
         : String(cause);
   return err(
-    new RhiError({
-      code: 'rhi-descriptor-invalid',
-      expected:
-        'caller passed well-formed descriptor data matching the wgpu-wasm serialization contract',
-      hint: `wgpu-wasm descriptor parse error: ${causeMessage} (check the descriptor field named in the error message for type mismatch or missing required fields)`,
-    }),
+    RhiError.invalidDescriptor(
+      'caller passed well-formed descriptor data matching the wgpu-wasm serialization contract',
+      `wgpu-wasm descriptor parse error: ${causeMessage} (check the descriptor field named in the error message for type mismatch or missing required fields)`,
+    ),
   );
 }

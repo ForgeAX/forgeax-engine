@@ -1,5 +1,5 @@
 import type { Texture, TextureFormat } from '@forgeax/engine-rhi';
-import { err, ok, RenderGraphError, type Result } from './errors.js';
+import { ok, RenderGraphError, type Result } from './errors.js';
 
 export { RenderGraphError } from './errors.js';
 
@@ -49,7 +49,7 @@ function observationError(
   expected: string,
   hint: string,
 ): Result<never, RenderGraphError> {
-  return err(new RenderGraphError({ code, expected, hint }));
+  return RenderGraphError.failure({ code, expected, hint });
 }
 
 /**
@@ -116,13 +116,11 @@ export function createCurrentFrameObservationLease(
     },
     beginReadback() {
       if (state === 'retired') {
-        return err(
-          new RenderGraphError({
-            code: 'observation-retired',
-            expected: 'active current-frame observation lease',
-            hint: 'submit the eager copy before the producer retires this frame',
-          }),
-        );
+        return RenderGraphError.failure({
+          code: 'observation-retired',
+          expected: 'active current-frame observation lease',
+          hint: 'submit the eager copy before the producer retires this frame',
+        });
       }
       return ok({ texture: descriptor.texture, descriptor, lifetime });
     },

@@ -6,11 +6,7 @@
 // - Result<T, E> / ok / err -- binary result type
 // - PassInfo / ResourceInfo -- query interfaces
 
-export {
-  RenderGraphBuilder,
-  renderGraphCompileCount,
-  renderOrderedViewBindCount,
-} from './builder.js';
+export * from './builder.js';
 export {
   appendCompiledRenderGraphPassNames,
   type BoundRenderGraphRecording,
@@ -69,15 +65,7 @@ export {
   createCurrentFrameObservationLease,
   type ObservationSize,
 } from './observation.js';
-export {
-  COLOR_VALUE_DOMAINS,
-  type ColorDomainConnection,
-  type ColorDomainConversion,
-  type ColorDomainValidation,
-  type ColorValueDomain,
-  isColorValueDomain,
-  validateColorDomainConnection,
-} from './pipeline/color-value-domain.js';
+export * from './pipeline/color-value-domain.js';
 export type {
   CompiledRenderGraph,
   CompiledRenderGraphInfo,

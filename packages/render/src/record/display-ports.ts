@@ -196,6 +196,7 @@ function bloomLevels(camera: RenderPipelineTopology['camera']): number {
 class DeferredDisplayPorts {
   readonly gbuffer: RenderPipelineTopology['compactGbuffer'];
   readonly receiver: RenderPipelineTopology['compactReceiver'];
+  readonly extendedContext: boolean;
   readonly subsurface: NonNullable<RenderPipelineTopology['subsurface']>['quality'] | undefined;
   readonly projected: boolean;
   readonly pcf: boolean;
@@ -208,6 +209,7 @@ class DeferredDisplayPorts {
   constructor(topology: RenderPipelineTopology) {
     this.gbuffer = topology.compactGbuffer;
     this.receiver = topology.compactReceiver;
+    this.extendedContext = topology.extendedLightingContext === true;
     this.subsurface = topology.subsurface?.quality;
     this.projected = topology.standardProfile?.deferredDirectionalShadowReceiver === 'projected';
     this.pcf = topology.deferredPcfLighting === true;
@@ -222,6 +224,7 @@ class DeferredDisplayPorts {
     return (
       this.gbuffer === topology.compactGbuffer &&
       this.receiver === topology.compactReceiver &&
+      this.extendedContext === (topology.extendedLightingContext === true) &&
       this.subsurface === topology.subsurface?.quality &&
       this.projected ===
         (topology.standardProfile?.deferredDirectionalShadowReceiver === 'projected') &&

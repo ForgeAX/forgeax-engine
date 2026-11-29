@@ -41,8 +41,9 @@ describe('Standard Surface lighting provenance', () => {
     expect(pbr).toContain('evalPoint');
     expect(pbr).toContain('evalSpot');
     expect(pbr).toContain('fs_gbuffer');
+    expect(pbr).toMatch(/#else\s+let environmentDir = n;\s+#endif/);
     expect(pbr).toContain(
-      'sampleStandardDiffuseIrradiance(viewSkylight, physicalNormal, transmissionAlbedo, skySh)',
+      'sampleStandardDiffuseIrradiance(viewSkylight, environmentDir, transmissionAlbedo, skySh)',
     );
     expect(pbr).toContain('evaluateStandardEnvironment(standardPositionWS');
     expect(pbr).toContain('evaluateStandardSurface');

@@ -1,5 +1,5 @@
 import { DerivedPhysicsError, type PhysicsConstraintInput } from '@forgeax/engine-physics';
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import type { JointData } from '../pkg/rapier.mjs';
 import type { Rapier3DModule } from './wasm-loader.js';
 
@@ -25,13 +25,11 @@ export function validateConstraintInput(
   const finiteVector = (value: readonly number[]): boolean =>
     value.length === 3 && value.every(Number.isFinite);
   if (!validConstraintIdentity(input)) {
-    return err(
-      new DerivedPhysicsError(
-        'derived-constraint-invalid',
-        'constraint identity, revision, endpoint bodies, and anchors are valid',
-        'supply two distinct live bodies and finite local anchors',
-        { constraintId: input.id },
-      ),
+    return DerivedPhysicsError.failure(
+      'derived-constraint-invalid',
+      'constraint identity, revision, endpoint bodies, and anchors are valid',
+      'supply two distinct live bodies and finite local anchors',
+      { constraintId: input.id },
     );
   }
   if (input.kind === 'spring') {
@@ -43,13 +41,11 @@ export function validateConstraintInput(
       !Number.isFinite(input.damping) ||
       input.damping < 0
     ) {
-      return err(
-        new DerivedPhysicsError(
-          'derived-constraint-invalid',
-          'spring rest length, stiffness, and damping are finite and non-negative',
-          'repair spring tuning before native creation',
-          { constraintId: input.id },
-        ),
+      return DerivedPhysicsError.failure(
+        'derived-constraint-invalid',
+        'spring rest length, stiffness, and damping are finite and non-negative',
+        'repair spring tuning before native creation',
+        { constraintId: input.id },
       );
     }
   } else if (
@@ -60,13 +56,11 @@ export function validateConstraintInput(
         !Number.isFinite(input.limits[1]) ||
         input.limits[0] > input.limits[1]))
   ) {
-    return err(
-      new DerivedPhysicsError(
-        'derived-constraint-invalid',
-        'hinge axis is non-zero and optional limits are ordered finite values',
-        'normalize the hinge axis and set minLimit <= maxLimit',
-        { constraintId: input.id },
-      ),
+    return DerivedPhysicsError.failure(
+      'derived-constraint-invalid',
+      'hinge axis is non-zero and optional limits are ordered finite values',
+      'normalize the hinge axis and set minLimit <= maxLimit',
+      { constraintId: input.id },
     );
   }
   if (
@@ -78,13 +72,11 @@ export function validateConstraintInput(
       input.motor.damping < 0 ||
       input.motor.maxForce < 0)
   ) {
-    return err(
-      new DerivedPhysicsError(
-        'derived-constraint-invalid',
-        'finite hinge motor velocity and non-negative damping/torque',
-        'repair native hinge motor parameters',
-        { constraintId: input.id },
-      ),
+    return DerivedPhysicsError.failure(
+      'derived-constraint-invalid',
+      'finite hinge motor velocity and non-negative damping/torque',
+      'repair native hinge motor parameters',
+      { constraintId: input.id },
     );
   }
   return ok(input);

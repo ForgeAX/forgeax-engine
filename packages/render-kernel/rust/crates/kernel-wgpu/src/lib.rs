@@ -813,4 +813,27 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         assert!((px2[right] as i32 - 51).abs() <= 2, "right R={}", px2[right]);
         assert!((px2[right + 2] as i32 - 230).abs() <= 2, "right B={}", px2[right + 2]);
     }
+
+    #[test]
+    fn detach_surface_suspends_presentation_without_dropping_live_device() {
+        let Ok(rt) = DedicatedNativeRenderThread::spawn_headless(2) else {
+            return;
+        };
+        let tex_id = rt.create_dynamic_texture(4, 4, 0).unwrap();
+        // Detaching surface while running (mobile background suspend) must keep the device and
+        // GPU resources alive while cleanly skipping surface presentation.
+        rt.detach_surface().unwrap();
+        let recreated = rt
+            .upload_dynamic_texture(tex_id, 1, 4, 4, vec![255u8; 4 * 4 * 4])
+            .unwrap();
+        assert!(!recreated);
+        let stats_before = rt.stats();
+        rt.begin_frame(1, 64, 64).unwrap();
+        let frame_res = rt.submit_frame_sync(Vec::new(), Vec::new()).unwrap();
+        assert_eq!(frame_res.frame_id, 1);
+        let stats_after = rt.stats();
+        assert_eq!(stats_after.surface_presents, stats_before.surface_presents);
+        assert!(stats_after.completed_frames > stats_before.completed_frames);
+        rt.destroy_dynamic_texture(tex_id).unwrap();
+    }
 }

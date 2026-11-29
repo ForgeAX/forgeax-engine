@@ -1,5 +1,5 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugError } from '../errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { debugFailure, type RhiDebugError } from '../errors';
 import type { TimedReplay, TimingHost } from './timing';
 import {
   type BenchmarkConvergence,
@@ -92,12 +92,10 @@ export async function compareReplays(
   const baseline = hosts.get(baselineSession);
   const candidate = hosts.get(candidateSession);
   if (baseline === undefined || candidate === undefined || baseline === candidate)
-    return err(
-      createRhiDebugError('replay-capability-mismatch', {
-        stage: 'replay',
-        cause: 'compareReplays needs two distinct open replay sessions',
-      }),
-    );
+    return debugFailure('replay-capability-mismatch', {
+      stage: 'replay',
+      cause: 'compareReplays needs two distinct open replay sessions',
+    });
   const settings = benchmarkSettings(options);
   if (!settings.ok) return settings;
   const { repeat, maxRepeat } = settings.value;

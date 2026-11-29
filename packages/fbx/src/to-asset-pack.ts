@@ -43,7 +43,6 @@ import type {
 } from '@forgeax/engine-types';
 import {
   createMeshMaterialSlotTable,
-  IMPORT_ERROR_HINTS,
   ImportError,
   type MeshMaterialSlotSource,
   reconcileMeshMaterialSlotTopology,
@@ -175,7 +174,6 @@ export function buildMeshAsset(
     throw new ImportError({
       code: 'mesh-material-slot-topology-change',
       expected: `unambiguous material slot identity for mesh ${guid}`,
-      hint: IMPORT_ERROR_HINTS['mesh-material-slot-topology-change'],
       detail: {
         meshGuid: guid,
         ...(materialContext.meshSourceKey === undefined
@@ -235,12 +233,11 @@ export function buildMeshAsset(
             refs.map((ref) => ref.guid),
           );
           if (!packed.ok) {
-            throw new ImportError({
-              code: 'import-internal-error',
-              expected: 'mesh-bin v5 producer to accept the canonical FBX mesh projection',
-              hint: 're-cook the FBX source with its Meta sidecar after fixing the mesh payload',
-              detail: { reason: `${packed.error.code}: ${packed.error.actual}` },
-            });
+            throw ImportError.internal(
+              'mesh-bin v5 producer to accept the canonical FBX mesh projection',
+              { reason: `${packed.error.code}: ${packed.error.actual}` },
+              're-cook the FBX source with its Meta sidecar after fixing the mesh payload',
+            );
           }
           return packed.value;
         })(),
@@ -520,7 +517,6 @@ function lodGroupLevels(
     throw new ImportError({
       code: 'mesh-lod-contract-invalid',
       expected: 'FBX LODGroup child meshes to form a valid decreasing coverage sequence',
-      hint: IMPORT_ERROR_HINTS['mesh-lod-contract-invalid'],
       detail: { reason: projected.error.reason },
     });
   }

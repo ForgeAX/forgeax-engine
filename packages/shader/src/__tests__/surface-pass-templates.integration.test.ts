@@ -17,16 +17,24 @@ describe('Standard Surface pass templates', () => {
     }
   });
 
-  it('keeps alpha clip in the shared shadow template without vertex mutation', () => {
+  it('keeps alpha clip in the shared shadow template and moves vertices only by morph and deform_vertex', () => {
     const shader = source('shadow_caster.wgsl');
     expect(shader).toContain('#pragma material_slot surface');
     expect(shader).toContain('#import forgeax_material::surface_v1');
     expect(shader).toContain('alphaClipThreshold');
     expect(shader).toContain('fn fs_shadow');
-    // The only position write is the engine-owned scene-index morph deformation.
+    // Position is written by the engine-owned scene-index morph and by the
+    // Surface's own deform_vertex, which casts the shadow of what it draws.
     const morph = /\bin\.position\s*=\s*sceneIndexMorphPosition\(/g;
+    const hook = /\bin\.position\s*=\s*moved\.positionOS;/g;
     expect(shader.match(morph)).toHaveLength(1);
-    expect(shader.replace(morph, '')).not.toMatch(/\bin\.position\s*=|\bin\.positionWS\s*=/);
+    expect(shader.match(hook)).toHaveLength(1);
+    expect(shader).toMatch(
+      /#ifdef SURFACE_VERTEX_AVAILABLE[\s\S]*?in\.position = moved\.positionOS;[\s\S]*?#else\n {2}return authored;/,
+    );
+    expect(shader.replace(morph, '').replace(hook, '')).not.toMatch(
+      /\bin\.position\s*=|\bin\.positionWS\s*=/,
+    );
   });
 
   it('addresses Skin tasks by the actual candidate, separately from the material row', () => {

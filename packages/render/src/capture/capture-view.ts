@@ -1,3 +1,4 @@
+import { encodeMipmapLevel } from '@forgeax/engine-assets-runtime';
 import { RenderGraphError } from '@forgeax/engine-render-graph';
 import { err, ok } from '@forgeax/engine-types';
 import {
@@ -109,6 +110,12 @@ export function createCaptureViewPipeline(state: CubeCaptureGraphState): Capture
           accesses: buffers.value === null ? [] : standardClusterReadAccesses(buffers.value),
         },
         { gpuDriven: gpuDriven.value },
+        ({ pass, resources, source, format }) => {
+          const sourceView = resources.textureView(source);
+          if (!sourceView.ok) throw sourceView.error;
+          const encoded = encodeMipmapLevel(work.physical.device, pass, sourceView.value, format);
+          if (!encoded.ok) throw encoded.error;
+        },
       );
       if (!face.ok) return face;
       return ok(undefined);

@@ -376,10 +376,11 @@ export function prepareConvoyAssets(resolution: number, packageId: PackageId) {
     'rig/player-skin': { kind: 'skin', skeletonGuid: guid('rig/player-skeleton'), jointPaths: [...PLAYER_JOINT_NAMES] } satisfies SkinAsset,
     'animation/player-transform': { ...transformation, channels: [...transformation.channels, ...restRotations] },
     'animation/player-wheels': retarget(finished.value['animation-clip/player/wheels'] as AnimationClip, true),
-    'material/convoy': skinMaterial(Materials.standard({
+    'material/convoy': skinMaterial(Materials.surface({
+      shadingModel: 'clear-coat',
       baseColor: [1, 1, 1, 1], metallic: 1, roughness: 1,
       baseColorTexture: { texture: guid('texture/convoy-base-color') },
-      staticSwitches: { clearcoat: true }, clearcoat: 0.85, clearcoatRoughness: 1,
+      clearcoat: 0.85, clearcoatRoughness: 1,
       clearcoatTexture: { texture: guid('texture/convoy-coat') }, clearcoatRoughnessTexture: { texture: guid('texture/convoy-coat') },
       normalTexture: { texture: guid('texture/convoy-normal') },
       metallicRoughnessTexture: { texture: guid('texture/convoy-ormh') },

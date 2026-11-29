@@ -92,6 +92,10 @@ describe('TilesetAsset POD shape (M0 baseline)', () => {
     ): string {
       const ordinaryAssetKind = a.kind;
       switch (ordinaryAssetKind) {
+        case 'cloth':
+          return 'cloth';
+        case 'soft-body':
+          return 'soft-body';
         case 'mesh':
           return 'mesh';
         case 'texture':
@@ -117,6 +121,8 @@ describe('TilesetAsset POD shape (M0 baseline)', () => {
                 return 'animation-graph';
               case 'audio':
                 return 'audio';
+              case 'subsurface-profile':
+                return 'subsurface-profile';
               case 'ies-profile':
                 return 'ies-profile';
               case 'font':

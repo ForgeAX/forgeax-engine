@@ -3,11 +3,13 @@ import { evaluateTextureOracle, type TextureOracleInput } from '../evidence/orac
 import { canonicalPresentation, createCanonicalPreviewRecipe } from '../kit/canonical.js';
 import { isRecord } from '../request-schema.js';
 import {
+  invalidSubjectField,
   type ResourcePreviewArgs,
   type ResourcePreviewInput,
   type ResourceSubject,
   readResourceSubject,
   subjectFailure,
+  subjectKindMismatch,
 } from './subject.js';
 
 export interface TextureSubjectInspection {
@@ -116,14 +118,7 @@ function observationPayloadClass(
 
 export function inspectTextureSubject(input: ResourceSubject): InspectionResult {
   if (!isRecord(input.asset) || input.asset.kind !== 'texture') {
-    return subjectFailure('resource-preview-kind-mismatch', 'a TextureAsset with kind texture', {
-      phase: 'subject',
-      guid: input.guid,
-      actualKind:
-        isRecord(input.asset) && typeof input.asset.kind === 'string'
-          ? input.asset.kind
-          : 'unknown',
-    });
+    return subjectKindMismatch(input, 'a TextureAsset with kind texture');
   }
   const asset = input.asset;
   const inlineOwner = asset.ownerFacts;
@@ -156,11 +151,7 @@ export function inspectTextureSubject(input: ResourceSubject): InspectionResult 
     authoredMips?.kind === 'packed' &&
     (packedLevelCount === undefined || !Number.isInteger(packedLevelCount) || packedLevelCount <= 0)
   ) {
-    return subjectFailure('resource-preview-subject-invalid', 'TextureAsset packed mip metadata', {
-      phase: 'subject',
-      guid: input.guid,
-      field: 'mips.levelCount',
-    });
+    return invalidSubjectField(input.guid, 'mips.levelCount', 'TextureAsset packed mip metadata');
   }
   const mipCount =
     authoredMipCount(asset, shapeDimensions) ??
@@ -187,14 +178,10 @@ export function inspectTextureSubject(input: ResourceSubject): InspectionResult 
     mipCount <= 0 ||
     !isTexturePayloadClass(payloadClass)
   ) {
-    return subjectFailure(
-      'resource-preview-subject-invalid',
+    return invalidSubjectField(
+      input.guid,
+      'digest/dimensions/format/colorSpace/mipCount/uv/filter/binding',
       'TextureAsset dimensions and owner binding facts',
-      {
-        phase: 'subject',
-        guid: input.guid,
-        field: 'digest/dimensions/format/colorSpace/mipCount/uv/filter/binding',
-      },
     );
   }
   const [width = 0, height = 0] = dimensions;

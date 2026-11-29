@@ -45,7 +45,7 @@ The output is the same Pack v2 durable payload used by ordinary importers. The
 `SCRIPTABLE_PACK_ASSET_KINDS` declares `plugin`, `mesh`, `material`, `scene`, `texture`, `texture-generator`,
 `gpu-texture`, `equirect`, `sampler`, `font`, `render-pipeline`, `tileset`,
 `video`, `skeleton`, `skin`, `animation-clip`, `animation-graph`, `audio`,
-`particle-effect`, `ies-profile`, `terrain`, `navigation-mesh`, `water-body`,
+`cloth`, `soft-body`, `particle-effect`, `ies-profile`, `subsurface-profile`, `terrain`, `navigation-mesh`, `water-body`,
 `water-zone`, `water-wave-set`, `water-brush-recipe`, and `water-simulation-recipe`.
 These Water kinds use the closed [Types contracts](../types/README.md) and the
 ordinary Pack producer bridge. All are loadable by GUID;

@@ -1,4 +1,5 @@
-import { err, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
+import { AssetGuid, isValidPackSourceKey, type PackageId } from '@forgeax/engine-pack/guid';
+import { err, type MaterialAsset, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
 import { getModelingKernelWasm } from '@forgeax/modeling-kernel';
 import { type ArrayOptions, arrayCopies } from './array';
 import { maxOf, replaceAll } from './arrays';
@@ -343,6 +344,12 @@ import {
 
 /** A shell flange; `at` limits it to the open boundary edges of those faces (default all). */
 type SelectedFlange = ShellFlange & { readonly at?: FaceSelector };
+
+export interface MaterialFinishOptions extends FinishOptions {
+  readonly packageId: PackageId;
+  /** An authored material or an existing Pack source key per used slot, as in rig.finish. */
+  readonly materials: Readonly<Record<string, MaterialAsset | string>>;
+}
 
 interface Placement {
   readonly label?: string;
@@ -3363,8 +3370,14 @@ export class Model {
     return ok(exported.value);
   }
 
-  /** Pack build output: `{ 'mesh/<key>': MeshAsset }`. */
-  finish(options: FinishOptions): Result<Readonly<Record<string, MeshAsset>>, ModelingError> {
+  /** Export the mesh with its used Pack materials, or just the mesh when no palette is supplied. */
+  finish(
+    options: MaterialFinishOptions,
+  ): Result<Readonly<Record<string, MeshAsset | MaterialAsset>>, ModelingError>;
+  finish(options: FinishOptions): Result<Readonly<Record<string, MeshAsset>>, ModelingError>;
+  finish(
+    options: FinishOptions | MaterialFinishOptions,
+  ): Result<Readonly<Record<string, MeshAsset | MaterialAsset>>, ModelingError> {
     if (!/^[a-z0-9][a-z0-9_.-]*$/.test(options.key)) {
       return err(
         modelingError('model-invalid-argument', 'key is a lowercase source key segment', {
@@ -3385,9 +3398,36 @@ export class Model {
         ),
       );
     }
+    const key = `mesh/${options.key}`;
+    const mesh = exported.value.mesh;
+    const outputs: Record<string, MeshAsset | MaterialAsset> = { [key]: mesh };
+    if ('materials' in options) {
+      const slots = [];
+      for (const slot of mesh.materialSlots) {
+        const name = slot.slotName;
+        const material = options.materials[name];
+        const sourceKey = typeof material === 'string' ? material : `material/${name}`;
+        if (
+          !isValidPackSourceKey(sourceKey) ||
+          !Object.hasOwn(options.materials, name) ||
+          (typeof material !== 'string' && material?.kind !== 'material')
+        ) {
+          return err(
+            modelingError(
+              'model-invalid-argument',
+              'each used slot names a material with a valid Pack source key',
+              { output: key, slot: name },
+            ),
+          );
+        }
+        if (typeof material !== 'string') outputs[sourceKey] = material;
+        slots.push({ ...slot, defaultMaterial: AssetGuid.derive(options.packageId, sourceKey) });
+      }
+      outputs[key] = { ...mesh, materialSlots: slots };
+    }
     this._recordExportNormals(options.normals ?? { mode: 'weighted' });
-    this.output = `mesh/${options.key}`;
-    return ok({ [this.output]: exported.value.mesh });
+    this.output = key;
+    return ok(outputs);
   }
 
   // ---- internals ----------------------------------------------------------------------

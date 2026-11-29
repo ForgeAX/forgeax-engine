@@ -779,6 +779,33 @@ describe('subsurface receiver-channel attachment admission', () => {
   });
 
   it.each([
+    36, 40,
+  ])('admits full colored custom data at its actual byte cost (%i bytes)', async (bytes) => {
+    const result = await build(
+      { ...DEFAULT_STANDARD_PROFILE, renderPath: 'deferred' },
+      {
+        extendedLightingContext: true,
+        lane: {
+          compute: true,
+          storageBuffer: true,
+          multisample: false,
+          maxColorAttachments: 8,
+          maxColorAttachmentBytesPerSample: bytes,
+        },
+      },
+    );
+    expect(result.ok).toBe(bytes === 40);
+    if (!result.ok) return;
+    try {
+      const info = result.value.inspect();
+      expect(info.passes.some((p) => p.name === 'subsurface-compose')).toBe(false);
+      expect(info.passes.some((p) => p.name === 'lighting')).toBe(true);
+    } finally {
+      (await result.value.retire()).unwrap();
+    }
+  });
+
+  it.each([
     [false, 39, false, false],
     [false, 40, true, false],
     [false, 44, true, false],
@@ -818,7 +845,7 @@ describe('subsurface receiver-channel attachment admission', () => {
       expect(
         gbuffer?.accesses.some((access) => access.resource === 'standard-scene-temporal'),
       ).toBe(merged);
-      expect(info.passes.find((pass) => pass.name === 'subsurface-vertical')).toBeDefined();
+      expect(info.passes.find((pass) => pass.name === 'subsurface-compose')).toBeDefined();
       expect(info.passes.find((pass) => pass.name === 'standard-scene-data')).toBeDefined();
     } finally {
       (await result.value.retire()).unwrap();
@@ -1181,9 +1208,11 @@ describe('forgeax::standard graph', () => {
       expect(names.indexOf('final-display-observation')).toBeGreaterThan(debug);
     }
     expect(names.filter((name) => name.startsWith('post-effect-'))).toHaveLength(0);
-    expect(info.resources.map((resource) => resource.label)).toContain(
-      'standard-barrel-distortion',
-    );
+    expect(
+      info.resources.find((resource) => resource.label === 'standard-barrel-distortion'),
+    ).toMatchObject({
+      descriptor: { format: 'rgba16float', domain: 'linear-ldr' },
+    });
   });
 
   it('keeps the last-known-good graph for each explicit surface failure', () => {

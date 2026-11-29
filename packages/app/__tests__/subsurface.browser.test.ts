@@ -82,9 +82,7 @@ it('publishes skinned Standard diffusion through both real Worker layouts', asyn
         );
         expect(entryPoints, 'actual Renderer realm capture must contain the diffusion stages')
           .toEqual(expect.arrayContaining([
-            'cs_subsurface_setup',
-            'cs_subsurface_horizontal',
-            'cs_subsurface_vertical',
+            'fs_subsurface',
           ]));
         await advance((await request('disable')).revision);
         expect(difference(baseline, await image(canvas, `${mode}-${renderWorker}-disabled`))).toBeLessThanOrEqual(.005);

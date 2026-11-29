@@ -60,6 +60,8 @@ import type {
   KernelBlendMode,
   KernelBufferDesc,
   KernelCreateShaderModuleImmediate,
+  KernelDirectClearDesc,
+  KernelDirectCustomDrawDesc,
   KernelMaterialDesc,
   KernelMeshDesc,
   KernelReadbackResult,
@@ -85,12 +87,14 @@ import {
   PASS_TAG_DEPTH_PREPASS,
   PASS_TAG_SHADOW_DEPTH,
   psoKeyBigInt,
+  RENDER_STATE_ADDITIVE_BLEND,
   RENDER_STATE_ALPHA_BLEND,
 } from './pso-key.js';
-import { RhiScene4BglState } from './rhi-scene-4bgl.js';
+import { FrameBindGroupCache, RhiScene4BglState } from './rhi-scene-4bgl.js';
 
 interface RhiMeshRecord {
-  readonly vb: Buffer;
+  vb: Buffer;
+  vbCapacityBytes: number;
   readonly ib?: Buffer;
   readonly isUint32Index: boolean;
   readonly desc: KernelMeshDesc;
@@ -99,9 +103,12 @@ interface RhiMeshRecord {
 interface RhiTexRecord {
   texture: Texture;
   view: TextureView;
+  cubeView?: TextureView;
+  depthView?: TextureView;
   width: number;
   height: number;
   format: GPUTextureFormat;
+  samples: number;
   mipLevelCount: number;
   arrayLayerCount: number;
 }
@@ -110,6 +117,8 @@ interface RhiShaderRecord {
   readonly module: ShaderModule;
   readonly desc: KernelShaderProgramDesc;
   fullscreenPipeline?: RenderPipeline;
+  fullscreenPipelineMsaa?: RenderPipeline;
+  directPipeline?: RenderPipeline;
   computePipeline?: ComputePipeline;
 }
 
@@ -190,15 +199,28 @@ function toGpuBlendState(mode?: KernelBlendMode): GPUBlendState | undefined {
       alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
     };
   }
+  if (mode === 'multiply') {
+    return {
+      color: { srcFactor: 'zero', dstFactor: 'src', operation: 'add' },
+      alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' },
+    };
+  }
+  if (mode === 'subtractive') {
+    return {
+      color: { srcFactor: 'zero', dstFactor: 'one-minus-src', operation: 'add' },
+      alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' },
+    };
+  }
   return undefined;
 }
 
 function buildRhiColorTargets(desc: KernelShaderProgramDesc): GPUColorTargetState[] {
-  const defaultBlend = toGpuBlendState(desc.blendMode);
+  const defaultBlend = desc.blendState ?? toGpuBlendState(desc.blendMode);
   if (desc.colorTargets !== undefined && desc.colorTargets.length > 0) {
     return desc.colorTargets.map((ct) => {
       const blend =
-        ct.blendMode === 'none' ? undefined : (toGpuBlendState(ct.blendMode) ?? defaultBlend);
+        ct.blendState ??
+        (ct.blendMode === 'none' ? undefined : (toGpuBlendState(ct.blendMode) ?? defaultBlend));
       return {
         format: ct.format,
         ...(blend === undefined ? {} : { blend }),
@@ -279,6 +301,7 @@ function buildRhiRenderPipelineDesc(
   passTag: number,
   renderStateBits: number,
   pipelineLayout: import('@forgeax/engine-rhi').PipelineLayout | 'auto',
+  sampleCountOverride?: 1 | 4,
 ): Parameters<RhiDevice['createRenderPipeline']>[0] {
   const { desc, module } = shader;
   const depthOnly =
@@ -293,9 +316,14 @@ function buildRhiRenderPipelineDesc(
       ? { ...rawDepthStencil, depthBias: 2, depthBiasSlopeScale: 2.0, depthBiasClamp: 0.0 }
       : rawDepthStencil;
   const alphaBlendDesc =
-    (renderStateBits & RENDER_STATE_ALPHA_BLEND) !== 0 && desc.blendMode === undefined
-      ? { ...desc, blendMode: 'alpha' as const }
-      : desc;
+    desc.blendMode !== undefined || desc.blendState !== undefined
+      ? desc
+      : (renderStateBits & RENDER_STATE_ADDITIVE_BLEND) !== 0
+        ? { ...desc, blendMode: 'additive' as const }
+        : (renderStateBits & RENDER_STATE_ALPHA_BLEND) !== 0
+          ? { ...desc, blendMode: 'alpha' as const }
+          : desc;
+  const effectiveSamples = desc.sampleCount ?? sampleCountOverride ?? 1;
   const label = desc.label ? `${desc.label}.pso.${slotId}` : `kernel.pso.${slotId}`;
   return {
     label,
@@ -316,7 +344,7 @@ function buildRhiRenderPipelineDesc(
         }),
     primitive: buildRhiPrimitiveState(desc, renderStateBits),
     ...(depthStencil === undefined ? {} : { depthStencil }),
-    multisample: { count: desc.sampleCount ?? 1 },
+    multisample: { count: effectiveSamples },
   };
 }
 
@@ -328,6 +356,9 @@ function alignBufferBytes4(bytes: Uint8Array): Uint8Array {
   return padded;
 }
 
+const MAX_DENSE_HANDLE_SLOT = 65_536;
+const HANDLE_SLOT_MASK = 0xfffff;
+
 /**
  * Owns physical `@forgeax/engine-rhi` handles indexed by kernel `u32` IDs and executes
  * resolved `PHYS_*` streams from either `TsRenderKernel` or `WasmRenderKernel`.
@@ -336,12 +367,16 @@ export class RhiPhysicalExecutor {
   readonly device: RhiDevice;
   private readonly createShaderModuleImmediateFn: KernelCreateShaderModuleImmediate | undefined;
   private readonly meshes = new Map<number, RhiMeshRecord>();
+  private readonly meshBySlot: (RhiMeshRecord | undefined)[] = [];
+  private readonly meshIdBySlot: number[] = [];
   private readonly textures = new Map<number, RhiTexRecord>();
   private readonly dynamicTextures = new Map<number, RhiTexRecord>();
   private readonly buffers = new Map<number, Buffer>();
   private readonly samplers = new Map<number, Sampler>();
   private readonly shaders = new Map<number, RhiShaderRecord>();
   private readonly materials = new Map<number, RhiMaterialRecord>();
+  private readonly matBgBySlot: (BindGroup | undefined)[] = [];
+  private readonly matIdBySlot: number[] = [];
   private readonly poolTextures = new Map<number, RhiPoolTexRecord>();
   private readonly externalSurfaces = new Map<
     number,
@@ -356,6 +391,16 @@ export class RhiPhysicalExecutor {
     number,
     { readonly pipeline: RenderPipeline; readonly is4Bgl: boolean }
   >();
+  private readonly psoBySlotArr: (
+    | { readonly pipeline: RenderPipeline; readonly is4Bgl: boolean }
+    | undefined
+  )[] = [];
+  private readonly psoBySlotMsaa = new Map<
+    number,
+    { readonly pipeline: RenderPipeline; readonly is4Bgl: boolean }
+  >();
+  private readonly frameBgCache = new FrameBindGroupCache();
+  private readonly viewOffsetScratch = [0];
   private readonly frameBindingSets = new Map<
     number,
     readonly { slot: number; kind: number; handle: number; offset: number }[]
@@ -363,7 +408,12 @@ export class RhiPhysicalExecutor {
   private readonly scene4Bgl: RhiScene4BglState | undefined;
   private frameUniformBuffer: Buffer | undefined;
   private frameUniformCapacity = 0;
+  private batchEncoder: RhiCommandEncoder | undefined;
+  private batchUniformBuf: Buffer | undefined;
+  private batchUniformCapacity = 0;
+  private batchUniformOffset = 0;
   private activeRenderPass: RhiRenderPassEncoder | undefined;
+  private activePassSampleCount: 1 | 4 = 1;
   private activeRenderPipeline: RenderPipeline | undefined;
   private activePsoIs4Bgl = false;
   private boundScene4BglGroups = false;
@@ -387,6 +437,14 @@ export class RhiPhysicalExecutor {
     return this.scene4Bgl !== undefined;
   }
 
+  ensureSceneObjectsCapacity(totalBytes: number): boolean {
+    return this.scene4Bgl?.ensureSceneObjectsCapacity(totalBytes) ?? false;
+  }
+
+  uploadSceneObjectsRange(byteOffset: number, packedBytes: Uint8Array): void {
+    this.scene4Bgl?.uploadSceneObjectsRange(byteOffset, packedBytes);
+  }
+
   uploadSceneObjects(packedBytes: Uint8Array): void {
     this.scene4Bgl?.uploadSceneObjects(packedBytes);
   }
@@ -405,6 +463,7 @@ export class RhiPhysicalExecutor {
   }
 
   updateMaterialParams(id: number, paramBytes: Uint8Array): Result<void, KernelError> {
+    this.flushDeferredCommands();
     const rec = this.materials.get(id);
     if (rec === undefined) {
       return kernelErr(
@@ -439,6 +498,16 @@ export class RhiPhysicalExecutor {
     const id = this.nextSurfaceId++;
     this.externalSurfaces.set(id, { texture, view, width, height });
     return id;
+  }
+
+  updateExternalSurface(
+    id: number,
+    texture: Texture,
+    view: TextureView,
+    width: number,
+    height: number,
+  ): void {
+    this.externalSurfaces.set(id, { texture, view, width, height });
   }
 
   registerExternalPipeline(pipeline: RenderPipeline): number {
@@ -521,21 +590,81 @@ export class RhiPhysicalExecutor {
       }
       ib = ibRes.value;
     }
-    this.meshes.set(id, {
+    const rec: RhiMeshRecord = {
       vb: vbRes.value,
+      vbCapacityBytes: Math.max(4, (vertexBytes.byteLength + 3) & ~3),
       ...(ib === undefined ? {} : { ib }),
       isUint32Index: desc.isUint32Index === true,
       desc,
-    });
+    };
+    this.meshes.set(id, rec);
+    const slot = id & HANDLE_SLOT_MASK;
+    if (slot < MAX_DENSE_HANDLE_SLOT) {
+      this.meshBySlot[slot] = rec;
+      this.meshIdBySlot[slot] = id;
+    }
+    return ok(undefined);
+  }
+
+  updateMeshVertices(id: number, vertexBytes: Uint8Array): Result<void, KernelError> {
+    this.flushDeferredCommands();
+    const rec = this.meshes.get(id);
+    if (rec === undefined) {
+      return kernelErr(
+        'kernel-handle-invalid',
+        'RhiPhysicalExecutor.updateMeshVertices',
+        'live mesh handle',
+        `mesh ${id} not found`,
+        id,
+      );
+    }
+    const alignedLen = Math.max(4, (vertexBytes.byteLength + 3) & ~3);
+    if (alignedLen > rec.vbCapacityBytes) {
+      const nextVb = this.device.createBuffer({
+        label: rec.desc.label ? `${rec.desc.label}.vb` : 'kernel.mesh.vb',
+        size: alignedLen,
+        usage: GPU_USAGE_VERTEX | GPU_USAGE_COPY_DST,
+      });
+      if (!nextVb.ok) {
+        return kernelErr(
+          'kernel-backend-runtime-error',
+          'RhiPhysicalExecutor.updateMeshVertices',
+          'vertex buffer grow',
+          nextVb.error.hint,
+          id,
+        );
+      }
+      this.device.destroyBuffer(rec.vb);
+      rec.vb = nextVb.value;
+      rec.vbCapacityBytes = alignedLen;
+    }
+    if (vertexBytes.byteLength > 0) {
+      const wVb = this.device.queue.writeBuffer(rec.vb, 0, alignBufferBytes4(vertexBytes));
+      if (!wVb.ok) {
+        return kernelErr(
+          'kernel-backend-runtime-error',
+          'RhiPhysicalExecutor.updateMeshVertices',
+          'vertex buffer write',
+          wVb.error.hint,
+          id,
+        );
+      }
+    }
     return ok(undefined);
   }
 
   destroyMesh(id: number): void {
+    this.flushDeferredCommands();
     const rec = this.meshes.get(id);
     if (rec === undefined) return;
     this.device.destroyBuffer(rec.vb);
     if (rec.ib !== undefined) this.device.destroyBuffer(rec.ib);
     this.meshes.delete(id);
+    const slot = id & HANDLE_SLOT_MASK;
+    if (slot < MAX_DENSE_HANDLE_SLOT && this.meshIdBySlot[slot] === id) {
+      this.meshBySlot[slot] = undefined;
+      this.meshIdBySlot[slot] = 0;
+    }
   }
 
   createTexture(
@@ -581,11 +710,19 @@ export class RhiPhysicalExecutor {
     }
     if (initialBytes !== undefined && initialBytes.byteLength > 0) {
       const bpp = textureFormatBytesPerPixel(format);
+      const w = Math.max(1, desc.width);
+      const h = Math.max(1, desc.height);
+      const requestedLayers = Math.max(1, desc.arrayLayerCount ?? 1);
+      const layerBytes = w * h * bpp;
+      const uploadLayers =
+        requestedLayers > 1 && initialBytes.byteLength >= layerBytes * requestedLayers
+          ? requestedLayers
+          : 1;
       this.device.queue.writeTexture(
         { texture: texRes.value },
         initialBytes,
-        { bytesPerRow: Math.max(1, desc.width) * bpp, rowsPerImage: Math.max(1, desc.height) },
-        { width: Math.max(1, desc.width), height: Math.max(1, desc.height), depthOrArrayLayers: 1 },
+        { bytesPerRow: w * bpp, rowsPerImage: h },
+        { width: w, height: h, depthOrArrayLayers: uploadLayers },
       );
     }
     this.textures.set(id, {
@@ -594,6 +731,7 @@ export class RhiPhysicalExecutor {
       width: Math.max(1, desc.width),
       height: Math.max(1, desc.height),
       format,
+      samples: desc.sampleCount ?? 1,
       mipLevelCount: Math.max(1, desc.mipLevelCount ?? 1),
       arrayLayerCount: Math.max(1, desc.arrayLayerCount ?? 1),
     });
@@ -601,6 +739,7 @@ export class RhiPhysicalExecutor {
   }
 
   destroyTexture(id: number): void {
+    this.flushDeferredCommands();
     const rec = this.textures.get(id);
     if (rec === undefined) return;
     this.device.destroyTexture(rec.texture);
@@ -646,6 +785,7 @@ export class RhiPhysicalExecutor {
       width: Math.max(1, desc.width),
       height: Math.max(1, desc.height),
       format,
+      samples: 1,
       mipLevelCount: 1,
       arrayLayerCount: 1,
     });
@@ -659,6 +799,7 @@ export class RhiPhysicalExecutor {
     height: number,
     source: DynamicTextureUploadSource,
   ): Result<void, KernelError> {
+    this.flushDeferredCommands();
     const rec = this.dynamicTextures.get(id);
     if (rec === undefined) {
       return kernelErr(
@@ -733,6 +874,7 @@ export class RhiPhysicalExecutor {
   }
 
   destroyDynamicTexture(id: number): void {
+    this.flushDeferredCommands();
     const rec = this.dynamicTextures.get(id);
     if (rec === undefined) return;
     this.device.destroyTexture(rec.texture);
@@ -777,6 +919,7 @@ export class RhiPhysicalExecutor {
   }
 
   writeBuffer(id: number, offset: number, bytes: Uint8Array): Result<void, KernelError> {
+    this.flushDeferredCommands();
     const buf = this.buffers.get(id);
     if (buf === undefined) {
       return kernelErr(
@@ -801,6 +944,7 @@ export class RhiPhysicalExecutor {
   }
 
   destroyBuffer(id: number): void {
+    this.flushDeferredCommands();
     const buf = this.buffers.get(id);
     if (buf === undefined) return;
     this.device.destroyBuffer(buf);
@@ -832,6 +976,7 @@ export class RhiPhysicalExecutor {
   }
 
   destroySampler(id: number): void {
+    this.flushDeferredCommands();
     this.samplers.delete(id);
   }
 
@@ -875,6 +1020,7 @@ export class RhiPhysicalExecutor {
   }
 
   destroyShaderProgram(id: number): void {
+    this.flushDeferredCommands();
     this.shaders.delete(id);
   }
 
@@ -920,10 +1066,16 @@ export class RhiPhysicalExecutor {
   }
 
   destroyMaterial(id: number): void {
+    this.flushDeferredCommands();
     const rec = this.materials.get(id);
     if (rec === undefined) return;
     this.device.destroyBuffer(rec.uniformBuffer);
     this.materials.delete(id);
+    const slot = id & HANDLE_SLOT_MASK;
+    if (slot < MAX_DENSE_HANDLE_SLOT && this.matIdBySlot[slot] === id) {
+      this.matBgBySlot[slot] = undefined;
+      this.matIdBySlot[slot] = 0;
+    }
   }
 
   private resolveTextureMeta(handle: number):
@@ -1001,6 +1153,17 @@ export class RhiPhysicalExecutor {
       Math.max(0, meta.arrayLayerCount - 1),
     );
     const aspectCode = (packedSubresource >>> 28) & 0x3;
+    if (aspectCode === 1 && baseMipLevel === 0 && rawMipCount === 0 && baseArrayLayer === 0) {
+      const texRec = this.textures.get(handle);
+      if (texRec !== undefined) {
+        if (texRec.depthView !== undefined) return texRec.depthView;
+        const dRes = this.device.createTextureView(texRec.texture, { aspect: 'depth-only' });
+        if (dRes.ok) {
+          texRec.depthView = dRes.value;
+          return dRes.value;
+        }
+      }
+    }
     const aspect: GPUTextureAspect =
       aspectCode === 1 ? 'depth-only' : aspectCode === 2 ? 'stencil-only' : 'all';
     const viewRes = this.device.createTextureView(meta.texture, {
@@ -1013,6 +1176,14 @@ export class RhiPhysicalExecutor {
     return viewRes.ok ? viewRes.value : meta.view;
   }
 
+  private resolveAttachmentSampleCount(handle: number): 1 | 4 {
+    if (handle === INVALID_HANDLE) return 1;
+    if ((handle & TEMP_TEXTURE_TAG_BIT) !== 0) {
+      return this.poolTextures.get(handle & ~TEMP_TEXTURE_TAG_BIT)?.samples === 4 ? 4 : 1;
+    }
+    return this.textures.get(handle)?.samples === 4 ? 4 : 1;
+  }
+
   private getOrCreateRenderPipeline(
     w0: number,
     w1: number,
@@ -1020,14 +1191,25 @@ export class RhiPhysicalExecutor {
     w3: number,
     slotId: number,
   ): { readonly pipeline: RenderPipeline; readonly is4Bgl: boolean } | undefined {
+    const useMsaa = this.activePassSampleCount === 4;
+    const bySlot = useMsaa
+      ? this.psoBySlotMsaa.get(slotId)
+      : slotId < 65536
+        ? this.psoBySlotArr[slotId]
+        : this.psoBySlot.get(slotId);
+    if (bySlot !== undefined) return bySlot;
     const ext = this.externalPipelines.get(slotId);
     if (ext !== undefined) return { pipeline: ext, is4Bgl: false };
-    const bySlot = this.psoBySlot.get(slotId);
-    if (bySlot !== undefined) return bySlot;
-    const key = psoKeyBigInt(w0, w1, w2, w3);
+    const baseKey = psoKeyBigInt(w0, w1, w2, w3);
+    const key = useMsaa ? baseKey | (4n << 128n) : baseKey;
     const cached = this.psoByKey.get(key);
     if (cached !== undefined) {
-      this.psoBySlot.set(slotId, cached);
+      if (useMsaa) {
+        this.psoBySlotMsaa.set(slotId, cached);
+      } else {
+        this.psoBySlot.set(slotId, cached);
+        if (slotId < 65536) this.psoBySlotArr[slotId] = cached;
+      }
       return cached;
     }
     const shaderId = (w1 >>> 8) & 0x00ff_ffff;
@@ -1042,19 +1224,33 @@ export class RhiPhysicalExecutor {
     if (is4Bgl && this.scene4Bgl === undefined) return undefined;
     const layout = is4Bgl && this.scene4Bgl !== undefined ? this.scene4Bgl.pipelineLayout : 'auto';
     const psoRes = this.device.createRenderPipeline(
-      buildRhiRenderPipelineDesc(shader, slotId, passTag, renderStateBits, layout),
+      buildRhiRenderPipelineDesc(
+        shader,
+        slotId,
+        passTag,
+        renderStateBits,
+        layout,
+        this.activePassSampleCount,
+      ),
     );
     if (!psoRes.ok) return undefined;
     const entry = { pipeline: psoRes.value, is4Bgl };
     this.psoByKey.set(key, entry);
-    this.psoBySlot.set(slotId, entry);
+    if (useMsaa) {
+      this.psoBySlotMsaa.set(slotId, entry);
+    } else {
+      this.psoBySlot.set(slotId, entry);
+      if (slotId < 65536) this.psoBySlotArr[slotId] = entry;
+    }
     return entry;
   }
 
   private getOrCreateFullscreenPipeline(shaderId: number): RenderPipeline | undefined {
     const shader = this.shaders.get(shaderId);
     if (shader === undefined) return undefined;
-    if (shader.fullscreenPipeline !== undefined) return shader.fullscreenPipeline;
+    const useMsaa = this.activePassSampleCount === 4 && shader.desc.sampleCount === undefined;
+    const cached = useMsaa ? shader.fullscreenPipelineMsaa : shader.fullscreenPipeline;
+    if (cached !== undefined) return cached;
     const colorTargets = buildRhiColorTargets(shader.desc);
     const depthStencil = buildRhiDepthStencil(shader.desc, false, 'always');
     const res = this.device.createRenderPipeline({
@@ -1071,10 +1267,14 @@ export class RhiPhysicalExecutor {
         targets: colorTargets,
       },
       ...(depthStencil === undefined ? {} : { depthStencil }),
-      multisample: { count: shader.desc.sampleCount ?? 1 },
+      multisample: { count: useMsaa ? 4 : (shader.desc.sampleCount ?? 1) },
     });
     if (!res.ok) return undefined;
-    shader.fullscreenPipeline = res.value;
+    if (useMsaa) {
+      shader.fullscreenPipelineMsaa = res.value;
+    } else {
+      shader.fullscreenPipeline = res.value;
+    }
     return res.value;
   }
 
@@ -1247,6 +1447,12 @@ export class RhiPhysicalExecutor {
     const meta = physCmds[cursor + 2] as number;
     const colorCount = meta & 0xff;
     const hasDepth = ((meta >>> 8) & 1) !== 0;
+    this.activePassSampleCount =
+      colorCount > 0
+        ? this.resolveAttachmentSampleCount(physCmds[cursor + 3] as number)
+        : hasDepth
+          ? this.resolveAttachmentSampleCount(physCmds[cursor + 3 + colorCount * 8] as number)
+          : 1;
     const colorAttachments: RenderPassColorAttachment[] = [];
     for (let c = 0; c < colorCount; c++) {
       const b = cursor + 3 + c * 8;
@@ -1723,6 +1929,7 @@ export class RhiPhysicalExecutor {
   }
 
   async readbackTicket(ticketId: number): Promise<Result<KernelReadbackResult, KernelError>> {
+    this.flushDeferredCommands();
     const pending = this.pendingReadbacks.get(ticketId);
     if (pending === undefined) {
       return kernelErr(
@@ -1798,9 +2005,356 @@ export class RhiPhysicalExecutor {
     return undefined;
   }
 
+  private execHotRenderPassOp(
+    pass: RhiRenderPassEncoder,
+    opcode: number,
+    physCmds: Uint32Array,
+    cursor: number,
+  ): boolean {
+    if (opcode === PHYS_DRAW_INDEXED) {
+      pass.drawIndexed(
+        physCmds[cursor + 1] as number,
+        physCmds[cursor + 2] as number,
+        physCmds[cursor + 3] as number,
+        (physCmds[cursor + 4] as number) | 0,
+        physCmds[cursor + 5] as number,
+      );
+      return true;
+    }
+    if (opcode === PHYS_SET_BIND_GROUP) {
+      if ((physCmds[cursor + 1] as number) !== BGL_SLOT_MATERIAL || !this.activePsoIs4Bgl) {
+        return false;
+      }
+      const matId = physCmds[cursor + 2] as number;
+      const slot = matId & HANDLE_SLOT_MASK;
+      const matBg =
+        this.matIdBySlot[slot] === matId
+          ? this.matBgBySlot[slot]
+          : this.getOrCreateMaterialBindGroup(matId);
+      if (matBg !== undefined) pass.setBindGroup(BGL_SLOT_MATERIAL, matBg);
+      return true;
+    }
+    if (opcode === PHYS_SET_VB) {
+      const meshOrBuf = physCmds[cursor + 2] as number;
+      const slot = meshOrBuf & HANDLE_SLOT_MASK;
+      const mesh = this.meshIdBySlot[slot] === meshOrBuf ? this.meshBySlot[slot] : undefined;
+      const buf =
+        mesh !== undefined
+          ? mesh.vb
+          : (this.meshes.get(meshOrBuf)?.vb ?? this.buffers.get(meshOrBuf));
+      if (buf !== undefined) {
+        pass.setVertexBuffer(physCmds[cursor + 1] as number, buf, physCmds[cursor + 3] as number);
+      }
+      return true;
+    }
+    if (opcode === PHYS_SET_IB) {
+      const meshOrBuf = physCmds[cursor + 1] as number;
+      const slot = meshOrBuf & HANDLE_SLOT_MASK;
+      const mesh = this.meshIdBySlot[slot] === meshOrBuf ? this.meshBySlot[slot] : undefined;
+      const buf =
+        mesh !== undefined
+          ? mesh.ib
+          : (this.meshes.get(meshOrBuf)?.ib ?? this.buffers.get(meshOrBuf));
+      if (buf !== undefined) {
+        pass.setIndexBuffer(
+          buf,
+          (physCmds[cursor + 2] as number) !== 0 ? 'uint32' : 'uint16',
+          physCmds[cursor + 3] as number,
+        );
+      }
+      return true;
+    }
+    return false;
+  }
+
+  private ensureBatchEncoder(): Result<RhiCommandEncoder, KernelError> {
+    if (this.batchEncoder !== undefined) return ok(this.batchEncoder);
+    const encRes = this.device.createCommandEncoder({ label: 'kernel.direct-batch' });
+    if (!encRes.ok) {
+      return kernelErr(
+        'kernel-backend-runtime-error',
+        'RhiPhysicalExecutor',
+        'batch command encoder',
+        encRes.error.hint,
+      );
+    }
+    this.batchEncoder = encRes.value;
+    return ok(encRes.value);
+  }
+
+  private ensureBatchUniformSlice(
+    bytes: Uint8Array,
+  ): Result<
+    { readonly buffer: Buffer; readonly offset: number; readonly size: number },
+    KernelError
+  > {
+    const aligned = (bytes.byteLength + 255) & ~255;
+    if (
+      this.batchUniformBuf === undefined ||
+      this.batchUniformOffset + aligned > this.batchUniformCapacity
+    ) {
+      if (this.batchEncoder !== undefined) {
+        const flushRes = this.flushDeferredCommands();
+        if (!flushRes.ok) return flushRes;
+      }
+      if (this.batchUniformBuf === undefined || aligned > this.batchUniformCapacity) {
+        if (this.batchUniformBuf !== undefined) {
+          this.device.destroyBuffer(this.batchUniformBuf);
+        }
+        const cap = Math.max(65_536, this.batchUniformCapacity * 2, aligned * 2);
+        const bufRes = this.device.createBuffer({
+          label: 'kernel.direct-batch-uniforms',
+          size: cap,
+          usage: GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST,
+        });
+        if (!bufRes.ok) {
+          return kernelErr(
+            'kernel-backend-runtime-error',
+            'RhiPhysicalExecutor',
+            'batch uniform ring',
+            bufRes.error.hint,
+          );
+        }
+        this.batchUniformBuf = bufRes.value;
+        this.batchUniformCapacity = cap;
+      }
+    }
+    const offset = this.batchUniformOffset;
+    this.batchUniformOffset += aligned;
+    const w = this.device.queue.writeBuffer(this.batchUniformBuf, offset, alignBufferBytes4(bytes));
+    if (!w.ok) {
+      return kernelErr(
+        'kernel-backend-runtime-error',
+        'RhiPhysicalExecutor',
+        'batch uniform write',
+        w.error.hint,
+      );
+    }
+    return ok({ buffer: this.batchUniformBuf, offset, size: bytes.byteLength });
+  }
+
+  private getOrCreateDirectPipeline(shaderId: number): RenderPipeline | undefined {
+    const shader = this.shaders.get(shaderId);
+    if (shader === undefined) return undefined;
+    if (shader.directPipeline !== undefined) return shader.directPipeline;
+    const res = this.device.createRenderPipeline(
+      buildRhiRenderPipelineDesc(shader, shaderId, 0, 0, 'auto', 1),
+    );
+    if (!res.ok) return undefined;
+    shader.directPipeline = res.value;
+    return res.value;
+  }
+
+  private resolveDirectTexView(texId: number, depthAspect: boolean): TextureView | undefined {
+    const rec = this.textures.get(texId) ?? this.dynamicTextures.get(texId);
+    if (rec === undefined) return undefined;
+    if (!depthAspect) return rec.view;
+    if (rec.depthView !== undefined) return rec.depthView;
+    const viewRes = this.device.createTextureView(rec.texture, { aspect: 'depth-only' });
+    if (!viewRes.ok) return rec.view;
+    rec.depthView = viewRes.value;
+    return viewRes.value;
+  }
+
+  private buildDirectCustomBindGroup(
+    pso: RenderPipeline,
+    desc: KernelDirectCustomDrawDesc,
+    uniformSlice:
+      | { readonly buffer: Buffer; readonly offset: number; readonly size: number }
+      | undefined,
+  ): BindGroup | undefined {
+    const ops = pso as RenderPipeline & Partial<RhiRenderPipelineOps>;
+    if (typeof ops.getBindGroupLayout !== 'function') return undefined;
+    const entries: BindGroupEntry[] = [];
+    if (uniformSlice !== undefined && desc.uniformSlot !== undefined) {
+      entries.push({
+        binding: desc.uniformSlot,
+        resource: {
+          kind: 'buffer',
+          value: {
+            buffer: uniformSlice.buffer,
+            offset: uniformSlice.offset,
+            size: uniformSlice.size,
+          },
+        },
+      });
+    }
+    for (let i = 0; i < desc.textures.length; i++) {
+      const t = desc.textures[i] as KernelDirectCustomDrawDesc['textures'][number];
+      const view = this.resolveDirectTexView(t.textureId, t.depthAspect === true);
+      if (view !== undefined) {
+        entries.push({ binding: t.slot, resource: { kind: 'textureView', value: view } });
+      }
+      if (t.samplerSlot !== undefined && t.samplerId !== undefined) {
+        const smp = this.samplers.get(t.samplerId);
+        if (smp !== undefined) {
+          entries.push({ binding: t.samplerSlot, resource: { kind: 'sampler', value: smp } });
+        }
+      }
+    }
+    if (entries.length === 0) return undefined;
+    return this.frameBgCache.getOrCreate(
+      this.device,
+      pso as unknown as object,
+      0,
+      ops.getBindGroupLayout(0),
+      entries,
+    );
+  }
+
+  /** Flushes any deferred batched direct commands to the GPU queue in a single submit. */
+  flushDeferredCommands(): Result<void, KernelError> {
+    const encoder = this.batchEncoder;
+    if (encoder === undefined) return ok(undefined);
+    this.batchEncoder = undefined;
+    this.batchUniformOffset = 0;
+    const finRes = encoder.finish();
+    if (!finRes.ok) {
+      return kernelErr(
+        'kernel-backend-runtime-error',
+        'RhiPhysicalExecutor',
+        'batch encoder.finish',
+        finRes.error.hint,
+      );
+    }
+    const subRes = this.device.queue.submit([finRes.value]);
+    if (!subRes.ok) {
+      return kernelErr(
+        'kernel-backend-runtime-error',
+        'RhiPhysicalExecutor',
+        'batch queue.submit',
+        subRes.error.hint,
+      );
+    }
+    return ok(undefined);
+  }
+
+  private buildDirectColorAttachments(
+    targets: readonly number[],
+    loadOp: 'clear' | 'load',
+    clearColor: readonly [number, number, number, number],
+  ): RenderPassColorAttachment[] {
+    const out: RenderPassColorAttachment[] = [];
+    for (let i = 0; i < targets.length; i++) {
+      const view = this.resolveAttachmentView(targets[i] as number, 0, 0);
+      if (view !== undefined) {
+        out.push({
+          view,
+          loadOp,
+          storeOp: 'store',
+          clearValue: {
+            r: clearColor[0],
+            g: clearColor[1],
+            b: clearColor[2],
+            a: clearColor[3],
+          },
+        });
+      }
+    }
+    return out;
+  }
+
+  private buildDirectDepthAttachment(
+    depthTarget: number | undefined,
+    loadOp: 'clear' | 'load',
+  ): RenderPassDepthStencilAttachment | undefined {
+    if (depthTarget === undefined) return undefined;
+    const view = this.resolveAttachmentView(depthTarget, 0, 0);
+    if (view === undefined) return undefined;
+    return {
+      view,
+      depthLoadOp: loadOp,
+      depthStoreOp: 'store',
+      depthClearValue: 1.0,
+    };
+  }
+
+  /** Records a batched render-target clear pass without FrameRecorder or WASM planning overhead. */
+  executeDirectClear(desc: KernelDirectClearDesc): Result<void, KernelError> {
+    const colorAttachments = this.buildDirectColorAttachments(
+      desc.colorTargets,
+      desc.clearColor ? 'clear' : 'load',
+      desc.clearValue,
+    );
+    if (colorAttachments.length === 0) return ok(undefined);
+    const depthStencilAttachment = this.buildDirectDepthAttachment(
+      desc.depthTarget,
+      desc.clearDepth ? 'clear' : 'load',
+    );
+    const encRes = this.ensureBatchEncoder();
+    if (!encRes.ok) return encRes;
+    const pass = encRes.value.beginRenderPass({
+      label: 'kernel.direct-clear',
+      colorAttachments,
+      ...(depthStencilAttachment === undefined ? {} : { depthStencilAttachment }),
+    });
+    pass.end();
+    return desc.flush === true ? this.flushDeferredCommands() : ok(undefined);
+  }
+
+  /**
+   * Records a batched single-draw custom GLSL pass (e.g. EffectComposer FullScreenQuad)
+   * directly into the deferred command encoder, skipping FrameRecorder & RenderGraph.
+   */
+  executeDirectCustomDraw(desc: KernelDirectCustomDrawDesc): Result<void, KernelError> {
+    const pso = this.getOrCreateDirectPipeline(desc.shaderId);
+    const mesh = this.meshes.get(desc.meshId);
+    if (pso === undefined || mesh === undefined) return ok(undefined);
+    let uniformSlice:
+      | { readonly buffer: Buffer; readonly offset: number; readonly size: number }
+      | undefined;
+    if (desc.uniformBytes !== undefined && desc.uniformBytes.byteLength > 0) {
+      const uRes = this.ensureBatchUniformSlice(desc.uniformBytes);
+      if (!uRes.ok) return uRes;
+      uniformSlice = uRes.value;
+    }
+    const colorAttachments = this.buildDirectColorAttachments(
+      desc.colorTargets,
+      desc.clearColorOp,
+      desc.clearColor,
+    );
+    if (colorAttachments.length === 0) return ok(undefined);
+    const depthStencilAttachment = this.buildDirectDepthAttachment(
+      desc.depthTarget,
+      desc.clearDepthOp ?? 'load',
+    );
+    const encRes = this.ensureBatchEncoder();
+    if (!encRes.ok) return encRes;
+    const pass = encRes.value.beginRenderPass({
+      label: 'kernel.direct-custom',
+      colorAttachments,
+      ...(depthStencilAttachment === undefined ? {} : { depthStencilAttachment }),
+    });
+    if (desc.viewport !== undefined) {
+      pass.setViewport(
+        desc.viewport[0],
+        desc.viewport[1],
+        desc.viewport[2],
+        desc.viewport[3],
+        0,
+        1,
+      );
+    }
+    if (desc.scissor !== undefined) {
+      pass.setScissorRect(desc.scissor[0], desc.scissor[1], desc.scissor[2], desc.scissor[3]);
+    }
+    pass.setPipeline(pso);
+    const bg = this.buildDirectCustomBindGroup(pso, desc, uniformSlice);
+    if (bg !== undefined) pass.setBindGroup(0, bg);
+    pass.setVertexBuffer(0, mesh.vb, 0);
+    if (desc.indexCount > 0 && mesh.ib !== undefined) {
+      pass.setIndexBuffer(mesh.ib, desc.isUint32Index ? 'uint32' : 'uint16', 0);
+      pass.drawIndexed(desc.indexCount, 1, desc.firstIndex, desc.baseVertex, 0);
+    } else if (desc.vertexCount > 0) {
+      pass.draw(desc.vertexCount, 1, desc.firstVertex, 0);
+    }
+    pass.end();
+    return desc.flush === true ? this.flushDeferredCommands() : ok(undefined);
+  }
+
   /**
    * Replays one resolved physical command stream (`PHYS_*`) onto `this.device`
-   * and submits a single command buffer.
+   * and submits a single command buffer (coalescing any prior deferred direct passes).
    */
   executePhysicalStream(physCmds: Uint32Array, uniformData: Uint8Array): Result<void, KernelError> {
     const uniformErr = this.uploadFrameUniforms(uniformData);
@@ -1808,26 +2362,34 @@ export class RhiPhysicalExecutor {
     this.scene4Bgl?.uploadViewUniforms(uniformData);
 
     this.frameBindingSets.clear();
-    const encRes = this.device.createCommandEncoder({ label: 'kernel.frame' });
-    if (!encRes.ok) {
-      return kernelErr(
-        'kernel-backend-runtime-error',
-        'RhiPhysicalExecutor',
-        'command encoder',
-        encRes.error.hint,
-      );
+    let encoder = this.batchEncoder;
+    if (encoder !== undefined) {
+      this.batchEncoder = undefined;
+      this.batchUniformOffset = 0;
+    } else {
+      const encRes = this.device.createCommandEncoder({ label: 'kernel.frame' });
+      if (!encRes.ok) {
+        return kernelErr(
+          'kernel-backend-runtime-error',
+          'RhiPhysicalExecutor',
+          'command encoder',
+          encRes.error.hint,
+        );
+      }
+      encoder = encRes.value;
     }
-    const encoder = encRes.value;
 
     this.activeRenderPass = undefined;
     this.activeComputePass = undefined;
     try {
+      const physLen = physCmds.length;
       let cursor = 0;
-      while (cursor < physCmds.length) {
+      let pass: RhiRenderPassEncoder | undefined;
+      while (cursor < physLen) {
         const hdr = physCmds[cursor] as number;
         const opcode = hdr & 0xffff;
         const wordLen = hdr >>> 16;
-        if (wordLen === 0 || cursor + wordLen > physCmds.length) {
+        if (wordLen === 0 || cursor + wordLen > physLen) {
           return kernelErr(
             'kernel-command-stream-malformed',
             'RhiPhysicalExecutor',
@@ -1835,12 +2397,16 @@ export class RhiPhysicalExecutor {
             'word length out of bounds',
           );
         }
-        const cmdErr = this.executeCommand(encoder, opcode, physCmds, cursor);
-        if (cmdErr !== undefined) return cmdErr;
+        if (pass === undefined || !this.execHotRenderPassOp(pass, opcode, physCmds, cursor)) {
+          const cmdErr = this.executeCommand(encoder, opcode, physCmds, cursor);
+          if (cmdErr !== undefined) return cmdErr;
+          pass = this.activeRenderPass;
+        }
         cursor += wordLen;
       }
     } finally {
       this.activeRenderPass = undefined;
+      this.activePassSampleCount = 1;
       this.activeComputePass = undefined;
     }
 
@@ -1910,24 +2476,49 @@ export class RhiPhysicalExecutor {
     return entries.length > 0 ? entries : undefined;
   }
 
-  private resolveShadowViewFromBindingSet(setId: number): TextureView | undefined {
-    if (setId === INVALID_HANDLE) return undefined;
+  private resolveEnvCubeTextureView(handle: number): TextureView | undefined {
+    const tex = this.textures.get(handle);
+    if (tex === undefined || tex.arrayLayerCount < 6) return undefined;
+    if (tex.cubeView !== undefined) return tex.cubeView;
+    const viewRes = this.device.createTextureView(tex.texture, {
+      dimension: 'cube',
+      baseArrayLayer: 0,
+      arrayLayerCount: 6,
+      baseMipLevel: 0,
+      mipLevelCount: tex.mipLevelCount,
+    });
+    if (!viewRes.ok) return undefined;
+    tex.cubeView = viewRes.value;
+    return viewRes.value;
+  }
+
+  private resolveExtraSceneViews(setId: number): {
+    readonly shadowView: TextureView | undefined;
+    readonly envCubeView: TextureView | undefined;
+  } {
+    if (setId === INVALID_HANDLE) return { shadowView: undefined, envCubeView: undefined };
     const raw = this.frameBindingSets.get(setId);
-    if (raw === undefined) return undefined;
+    if (raw === undefined) return { shadowView: undefined, envCubeView: undefined };
+    let shadowView: TextureView | undefined;
+    let envCubeView: TextureView | undefined;
     for (const e of raw) {
-      if (e.kind === BINDING_KIND_TEXTURE || e.kind === BINDING_KIND_TEMP_TEXTURE) {
-        return this.resolveBindingTextureView(e.handle, e.offset);
+      if (e.kind !== BINDING_KIND_TEXTURE && e.kind !== BINDING_KIND_TEMP_TEXTURE) continue;
+      if (e.slot === 0) {
+        shadowView = this.resolveBindingTextureView(e.handle, e.offset);
+      } else if (e.slot === 1) {
+        envCubeView = this.resolveEnvCubeTextureView(e.handle);
       }
     }
-    return undefined;
+    return { shadowView, envCubeView };
   }
 
   private bindScene4BglPassGroups(pass: RhiRenderPassEncoder): void {
     const s4 = this.scene4Bgl;
     if (s4 === undefined) return;
-    pass.setBindGroup(BGL_SLOT_VIEW, s4.viewBindGroup, [this.currentViewOffset]);
-    const shadowView = this.resolveShadowViewFromBindingSet(this.currentExtraBindings);
-    const sceneBg = s4.createMeshSceneBindGroup(shadowView);
+    this.viewOffsetScratch[0] = this.currentViewOffset;
+    pass.setBindGroup(BGL_SLOT_VIEW, s4.viewBindGroup, this.viewOffsetScratch);
+    const { shadowView, envCubeView } = this.resolveExtraSceneViews(this.currentExtraBindings);
+    const sceneBg = s4.createMeshSceneBindGroup(shadowView, envCubeView);
     if (sceneBg !== undefined) pass.setBindGroup(BGL_SLOT_MESH_SCENE, sceneBg);
     pass.setBindGroup(BGL_SLOT_INSTANCES, s4.instancesBindGroup);
     this.boundScene4BglGroups = true;
@@ -1961,7 +2552,14 @@ export class RhiPhysicalExecutor {
           : this.textures.get(d.occlusionTextureId)?.view,
       sampler: d.samplerId === undefined ? undefined : this.samplers.get(d.samplerId),
     });
-    if (bg !== undefined) mat.bindGroup = bg;
+    if (bg !== undefined) {
+      mat.bindGroup = bg;
+      const slot = matId & HANDLE_SLOT_MASK;
+      if (slot < MAX_DENSE_HANDLE_SLOT) {
+        this.matBgBySlot[slot] = bg;
+        this.matIdBySlot[slot] = matId;
+      }
+    }
     return bg;
   }
 
@@ -2004,9 +2602,14 @@ export class RhiPhysicalExecutor {
     if (entries === undefined) return;
     const ops = pso as RenderPipeline & Partial<RhiRenderPipelineOps>;
     if (typeof ops.getBindGroupLayout !== 'function') return;
-    const layout = ops.getBindGroupLayout(groupIndex);
-    const bgRes = this.device.createBindGroup({ layout, entries });
-    if (bgRes.ok) pass.setBindGroup(groupIndex, bgRes.value);
+    const bg = this.frameBgCache.getOrCreate(
+      this.device,
+      pso as unknown as object,
+      groupIndex,
+      ops.getBindGroupLayout(groupIndex),
+      entries,
+    );
+    if (bg !== undefined) pass.setBindGroup(groupIndex, bg);
   }
 
   private bindFrameSetToComputePass(
@@ -2018,9 +2621,14 @@ export class RhiPhysicalExecutor {
     if (entries === undefined) return;
     const ops = pso as ComputePipeline & Partial<RhiComputePipelineOps>;
     if (typeof ops.getBindGroupLayout !== 'function') return;
-    const layout = ops.getBindGroupLayout(0);
-    const bgRes = this.device.createBindGroup({ layout, entries });
-    if (bgRes.ok) pass.setBindGroup(0, bgRes.value);
+    const bg = this.frameBgCache.getOrCreate(
+      this.device,
+      pso as unknown as object,
+      0,
+      ops.getBindGroupLayout(0),
+      entries,
+    );
+    if (bg !== undefined) pass.setBindGroup(0, bg);
   }
 
   dispose(): void {
@@ -2038,20 +2646,34 @@ export class RhiPhysicalExecutor {
       this.device.destroyBuffer(this.frameUniformBuffer);
       this.frameUniformBuffer = undefined;
     }
+    if (this.batchUniformBuf !== undefined) {
+      this.device.destroyBuffer(this.batchUniformBuf);
+      this.batchUniformBuf = undefined;
+    }
+    this.batchEncoder = undefined;
+    this.batchUniformCapacity = 0;
+    this.batchUniformOffset = 0;
     this.scene4Bgl?.dispose();
     this.pendingReadbacks.clear();
     this.mipgenPipelines.clear();
     this.mipgenShader = undefined;
     this.mipgenSampler = undefined;
     this.meshes.clear();
+    this.meshBySlot.length = 0;
+    this.meshIdBySlot.length = 0;
     this.textures.clear();
     this.dynamicTextures.clear();
     this.buffers.clear();
     this.samplers.clear();
     this.shaders.clear();
     this.materials.clear();
+    this.matBgBySlot.length = 0;
+    this.matIdBySlot.length = 0;
     this.poolTextures.clear();
     this.psoByKey.clear();
     this.psoBySlot.clear();
+    this.psoBySlotArr.length = 0;
+    this.psoBySlotMsaa.clear();
+    this.frameBgCache.clear();
   }
 }

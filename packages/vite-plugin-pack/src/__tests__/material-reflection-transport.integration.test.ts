@@ -26,13 +26,21 @@ vi.mock('@forgeax/engine-naga', async (original) => {
       const fingerprint = (await actual.getCompilerFingerprint()).unwrap();
       return ok(`${fingerprint}:${native.legacy ? 'legacy' : 'current'}`);
     },
-    parseReflectionWire(json: string) {
-      const wire = actual.parseReflectionWire(json);
-      if (!native.legacy || wire.entryPoints === undefined) return wire;
-      return {
-        ...wire,
-        entryPoints: wire.entryPoints.map(({ effects: _, ...entry }) => entry),
-      };
+    async prepareNagaCompiler(): ReturnType<typeof actual.prepareNagaCompiler> {
+      const compiler = await actual.prepareNagaCompiler();
+      if (!compiler.ok) return compiler;
+      return ok({
+        ...compiler.value,
+        emitReflection(module, options) {
+          const result = compiler.value.emitReflection(module, options);
+          if (!native.legacy || !result.ok) return result;
+          const reflection = JSON.parse(result.value) as {
+            entryPoints?: Record<string, unknown>[];
+          };
+          for (const entry of reflection.entryPoints ?? []) delete entry.effects;
+          return ok(JSON.stringify(reflection));
+        },
+      });
     },
   };
 });
@@ -112,7 +120,10 @@ it('replaces cached Pack metadata when native reflection changes without changin
     const entries = (value: ReturnType<typeof record>) =>
       value.programs
         .flatMap((program) =>
-          program.selections.flatMap((selection) => selection.abi.entryPoints ?? []),
+          program.selections.flatMap((selection) => {
+            if (!selection.abi) throw new Error('Missing ABI in cooked material selection');
+            return selection.abi.entryPoints ?? [];
+          }),
         )
         .filter((entry) => entry.stage === 'fragment');
     native.legacy = true;

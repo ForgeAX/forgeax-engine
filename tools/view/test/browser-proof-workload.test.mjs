@@ -116,6 +116,13 @@ test('the workflow uses every Engine-owned shard and rejects invalid matrix IDs'
   const selected = ids.flatMap(id => plan('--shard', String(id), '--dry-run').filter(([owner]) => owner !== 'prepare').map(step => JSON.stringify(step))).sort();
   assert.deepEqual(selected, all);
   assert.match(workflow, /FORGEAX_BROWSER_CI_LIGHTWEIGHT: '1'/);
+  assert.match(workflow, /uses: \.\/\.github\/actions\/install-playwright-chrome$/m);
+  assert.doesNotMatch(workflow, /chrome-beta/);
+  const [build, browser] = workflow.split('\n  build:\n')[1].split('\n  browser:\n');
+  assert.match(build, /prepare-shader-release-inputs\.mjs --build --profile base-ssao --output paired-view-shaders/);
+  assert.match(build, /path: \|[\s\S]*?paired-view-shaders/);
+  assert.match(browser, /git rev-parse HEAD[\s\S]*?sha256sum --check paired-view-shaders\/profile\.sha256[\s\S]*?mv paired-view-shaders\/profiles\.json\.gz/);
+  assert.doesNotMatch(browser, /prepare-shader-release-inputs\.mjs|build-shared-inputs\.mjs/);
   assert.match(workflow, /view_shards: \$\{\{ steps\.view-shards\.outputs\.shards \|\| needs\.context\.outputs\.view_shards \}\}/);
   assert.match(workflow, /shard: \$\{\{ fromJSON\(needs.build.outputs.view_shards\) \}\}/);
   assert.match(workflow, /run: xvfb-run -a pnpm test:view -- --candidate --shard \$\{\{ matrix.shard \}\}/);

@@ -58,13 +58,13 @@ const entry: ExecutionBootstrapEntry = (mode) => {
         }
         const data = new Uint8Array(128 * 128 * 4);
         for (let y = 0; y < 128; y++) for (let x = 0; x < 128; x++)
-          data.set([x >= 64 ? 255 : 0, 0, 0, 255], (y * 128 + x) * 4);
+          data.set([x >= 64 ? 158 : 98, 128, 251, 255], (y * 128 + x) * 4);
         const texture: TextureAsset = { kind: 'texture', shape: { viewDimension: '2d', extent: { width: 128, height: 128 } },
           format: 'rgba8unorm', colorSpace: 'linear', mips: { kind: 'none' }, data };
         const textureHandle = assets.create(texture).unwrap();
         const material = (radius: number, weight: number): MaterialAsset => {
-          const value = Materials.standard({ baseColor: [1, 1, 1, 1], baseColorTexture: { texture: textureHandle },
-            roughness: 1, specular: 0, subsurfaceRadius: [radius, radius, radius], subsurfaceWeight: weight });
+          const value = Materials.standard({ baseColor: [1, 1, 1, 1], normalTexture: { texture: textureHandle },
+            roughness: 1, specular: 0, profileShapeMm: [radius, radius, radius], scatterMask: weight });
           if (!skinned) return value;
           if (!value.passes) throw new Error('Missing native Standard passes');
           const convert = (pass: typeof value.passes[number]) => ({ ...pass, program: { ...pass.program,
@@ -86,7 +86,7 @@ const entry: ExecutionBootstrapEntry = (mode) => {
           projection: 1, left: -1, right: 1, top: 1, bottom: -1, near: .1, far: 30,
           aspect: 1, antialias: 0, bloom: 0, exposure: 1, tonemap: 0,
         } }).unwrap();
-        world.spawn({ component: DirectionalLight, data: { intensity: 3, direction: [0, 0, -1], castShadow: false } }).unwrap();
+        world.spawn({ component: DirectionalLight, data: { intensity: 3, direction: [-1, 0, 0], castShadow: false } }).unwrap();
         const port = ctx.executionBootstrapHost.port;
         if (port) {
           port.onmessage = (event) => {

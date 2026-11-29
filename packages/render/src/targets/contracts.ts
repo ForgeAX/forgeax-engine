@@ -7,7 +7,25 @@ import {
 } from '../errors/render';
 import type { RenderResult } from '../render-contract';
 
-export type RenderTargetFormat = 'rgba16float' | 'rgba8unorm' | 'rgba8unorm-srgb';
+export type RenderTargetFormat =
+  | 'rgba16float'
+  | 'rgba8unorm'
+  | 'rgba8unorm-srgb'
+  | 'r8unorm'
+  | 'rg8unorm'
+  | 'r16float'
+  | 'rg16float'
+  | 'r32float'
+  | 'rg32float'
+  | 'rgba32float';
+
+/**
+ * 32-bit float color: WebGPU filters, blends and multisamples it only with
+ * `float32-filterable` and `float32-blendable`, and never with 4 samples.
+ */
+export function isFloat32TargetFormat(format: RenderTargetFormat): boolean {
+  return format === 'r32float' || format === 'rg32float' || format === 'rgba32float';
+}
 /**
  * Closed target storage shapes. `3d` is a volume whose writers select one
  * depth slice; `2d-array` is a layered 2D texture whose writers select one
@@ -30,6 +48,12 @@ interface RenderTargetDescriptorFacts {
   readonly mipLevels: RenderTargetMipLevels;
   readonly sampleCount: RenderTargetSampleCount;
   readonly depth?: RenderTargetDepthFormat;
+  /**
+   * A material samples the depth attachment (`aspect: 'depth'`). A
+   * multisampled target resolves its depth after each level-0 scene write
+   * only when this is set.
+   */
+  readonly sampledDepth?: boolean;
   readonly sampled: boolean;
   readonly readback: boolean;
 }
@@ -72,12 +96,22 @@ export interface RenderTarget {
   readonly [RenderTargetBrand]: 'RenderTarget';
 }
 
-export type RenderTargetTextureAspect = 'color';
+/**
+ * `depth` samples the depth a 2D target's last scene write left (a multisampled one's sample 0):
+ * reversed, 1 at the near plane, unfilterable, so its material parameter
+ * declares `sampleType: 'unfilterable-float'` and loads texels.
+ */
+export type RenderTargetTextureAspect = 'color' | 'depth';
 
 export interface RenderTargetTextureSourceOptions {
   readonly aspect: RenderTargetTextureAspect;
   readonly dimension: RenderTargetShape;
   readonly mipLevel: number;
+  /**
+   * `'chain'` samples every level of a 2D target from level 0, for receivers
+   * that filter across mips. Omitted, the source views `mipLevel` alone.
+   */
+  readonly mipLevels?: 'chain';
 }
 
 /** Renderer-local runtime material source; it is not an asset handle. */
@@ -161,10 +195,17 @@ export interface RenderTargetAdmissionLimits {
   readonly depthFormats: readonly RenderTargetDepthFormat[];
 }
 
-const FORMAT_BYTES: Readonly<Record<RenderTargetFormat, number>> = {
+export const RENDER_TARGET_FORMAT_BYTES: Readonly<Record<RenderTargetFormat, number>> = {
   rgba16float: 8,
   rgba8unorm: 4,
   'rgba8unorm-srgb': 4,
+  r8unorm: 1,
+  rg8unorm: 2,
+  r16float: 2,
+  rg16float: 4,
+  r32float: 4,
+  rg32float: 8,
+  rgba32float: 16,
 };
 
 /** Shared writer depth/stencil storage, including targets with no authored depth input. */
@@ -200,7 +241,7 @@ export function renderTargetAllocationBytes(descriptor: RenderTargetDescriptor):
   // separate base-level color attachment per layer, plus shared depth.
   if (descriptor.sampleCount > 1) colorPixels += basePixels * descriptor.sampleCount;
   return (
-    colorPixels * layers * FORMAT_BYTES[descriptor.format] +
+    colorPixels * layers * RENDER_TARGET_FORMAT_BYTES[descriptor.format] +
     basePixels * RENDER_TARGET_DEPTH_ATTACHMENT.bytesPerPixel * descriptor.sampleCount
   );
 }
@@ -216,40 +257,11 @@ function invalid(
   };
 }
 
-/** Validate descriptor facts before a renderer allocates a physical target. */
-export function admitRenderTargetDescriptor(
+/** The checks each target shape adds: square cubes and bounded layers or slices. */
+function admitRenderTargetShape(
   descriptor: RenderTargetDescriptor,
   limits: RenderTargetAdmissionLimits,
-): RenderResult<RenderTargetDescriptor, RenderError> {
-  if (!Number.isInteger(descriptor.width) || descriptor.width < 1) {
-    return invalid('width', descriptor.width, 'an integer >= 1');
-  }
-  if (!Number.isInteger(descriptor.height) || descriptor.height < 1) {
-    return invalid('height', descriptor.height, 'an integer >= 1');
-  }
-  const layered = descriptor.shape === '3d' || descriptor.shape === '2d-array';
-  if (!layered && descriptor.depthOrArrayLayers !== undefined) {
-    return invalid(
-      'depthOrArrayLayers',
-      descriptor.depthOrArrayLayers,
-      `omitted for a ${descriptor.shape} target`,
-    );
-  }
-  if (
-    layered &&
-    (!Number.isInteger(descriptor.depthOrArrayLayers) || descriptor.depthOrArrayLayers < 1)
-  ) {
-    return invalid('depthOrArrayLayers', descriptor.depthOrArrayLayers, 'an integer >= 1');
-  }
-  const maxExtent =
-    descriptor.shape === '3d' ? limits.maxTextureDimension3D : limits.maxTextureDimension2D;
-  if (descriptor.width > maxExtent || descriptor.height > maxExtent) {
-    return invalid(
-      'extent',
-      { width: descriptor.width, height: descriptor.height },
-      `width and height <= ${maxExtent}`,
-    );
-  }
+): RenderResult<never, RenderError> | undefined {
   switch (descriptor.shape) {
     case '2d':
       break;
@@ -291,6 +303,45 @@ export function admitRenderTargetDescriptor(
       }
       break;
   }
+  return undefined;
+}
+
+/** Validate descriptor facts before a renderer allocates a physical target. */
+export function admitRenderTargetDescriptor(
+  descriptor: RenderTargetDescriptor,
+  limits: RenderTargetAdmissionLimits,
+): RenderResult<RenderTargetDescriptor, RenderError> {
+  if (!Number.isInteger(descriptor.width) || descriptor.width < 1) {
+    return invalid('width', descriptor.width, 'an integer >= 1');
+  }
+  if (!Number.isInteger(descriptor.height) || descriptor.height < 1) {
+    return invalid('height', descriptor.height, 'an integer >= 1');
+  }
+  const layered = descriptor.shape === '3d' || descriptor.shape === '2d-array';
+  if (!layered && descriptor.depthOrArrayLayers !== undefined) {
+    return invalid(
+      'depthOrArrayLayers',
+      descriptor.depthOrArrayLayers,
+      `omitted for a ${descriptor.shape} target`,
+    );
+  }
+  if (
+    layered &&
+    (!Number.isInteger(descriptor.depthOrArrayLayers) || descriptor.depthOrArrayLayers < 1)
+  ) {
+    return invalid('depthOrArrayLayers', descriptor.depthOrArrayLayers, 'an integer >= 1');
+  }
+  const maxExtent =
+    descriptor.shape === '3d' ? limits.maxTextureDimension3D : limits.maxTextureDimension2D;
+  if (descriptor.width > maxExtent || descriptor.height > maxExtent) {
+    return invalid(
+      'extent',
+      { width: descriptor.width, height: descriptor.height },
+      `width and height <= ${maxExtent}`,
+    );
+  }
+  const shape = admitRenderTargetShape(descriptor, limits);
+  if (shape !== undefined) return shape;
   if (!limits.renderableFormats.includes(descriptor.format)) {
     return {
       ok: false,
@@ -301,6 +352,9 @@ export function admitRenderTargetDescriptor(
         actual: limits.renderableFormats.join(', '),
       }),
     };
+  }
+  if (descriptor.sampleCount === 4 && isFloat32TargetFormat(descriptor.format)) {
+    return invalid('sampleCount', descriptor.sampleCount, `1 for a ${descriptor.format} target`);
   }
   if (!limits.sampleCounts.includes(descriptor.sampleCount)) {
     return {

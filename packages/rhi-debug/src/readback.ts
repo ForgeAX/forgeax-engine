@@ -16,8 +16,8 @@ import type {
   Texture,
 } from '@forgeax/engine-rhi';
 import type { Result } from '@forgeax/engine-types';
-import { err, ok } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugErrorFor } from './errors';
+import { ok } from '@forgeax/engine-types';
+import { debugFailure, type RhiDebugErrorFor } from './errors';
 import type { TextureLayout } from './texel-layout';
 
 // GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ = 8 | 1 = 9.
@@ -114,13 +114,11 @@ export async function readbackBufferBytes(
   // A successful batch returns exactly one result per request.
   const bytes = result.value.get('buffer');
   if (bytes === undefined)
-    return err(
-      createRhiDebugError('readback-failed', {
-        stage: 'readback',
-        phase: 'map',
-        cause: 'buffer readback returned no bytes',
-      }),
-    );
+    return debugFailure('readback-failed', {
+      stage: 'readback',
+      phase: 'map',
+      cause: 'buffer readback returned no bytes',
+    });
   return ok(bytes);
 }
 
@@ -244,13 +242,11 @@ async function readbackBatch(
   if (firstRequest === undefined) return ok(new Map());
 
   const fail = (handleId: string, phase: 'copy' | 'map', cause: string) =>
-    err(
-      createRhiDebugError('readback-failed', {
-        stage: 'readback',
-        phase,
-        cause: `${handleId}: ${cause}`,
-      }),
-    );
+    debugFailure('readback-failed', {
+      stage: 'readback',
+      phase,
+      cause: `${handleId}: ${cause}`,
+    });
   const staging: Array<{
     readonly handleId: string;
     readonly buffer: Buffer;

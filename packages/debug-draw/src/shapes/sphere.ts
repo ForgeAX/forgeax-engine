@@ -7,10 +7,6 @@
 
 import type { Vec3 } from '@forgeax/engine-math';
 
-function a(v: { readonly [index: number]: number }, i: number): number {
-  return v[i] as number;
-}
-
 /**
  * Generate vertices for a wireframe sphere.
  * Returns 3 * 2 * segments vertices (pairs forming line segments).
@@ -20,55 +16,29 @@ export function sphereVertices(
   radius: number,
   segments: number,
 ): [number, number, number][] {
-  const cx = a(center, 0);
-  const cy = a(center, 1);
-  const cz = a(center, 2);
+  if (!Number.isFinite(segments) || segments <= 0) return [];
+  const cx = center[0] as number;
+  const cy = center[1] as number;
+  const cz = center[2] as number;
   const step = (2 * Math.PI) / segments;
-
-  const result: [number, number, number][] = [];
-
+  const vertices: [number, number, number][] = [];
   for (let plane = 0; plane < 3; plane++) {
-    for (let i = 0; i < segments; i++) {
-      const angle0 = i * step;
-      const angle1 = (i + 1) % segments;
-
-      let p0x: number;
-      let p0y: number;
-      let p0z: number;
-      let p1x: number;
-      let p1y: number;
-      let p1z: number;
-
-      if (plane === 0) {
-        // XY plane
-        p0x = cx + radius * Math.cos(angle0);
-        p0y = cy + radius * Math.sin(angle0);
-        p0z = cz;
-        p1x = cx + radius * Math.cos(angle1);
-        p1y = cy + radius * Math.sin(angle1);
-        p1z = cz;
-      } else if (plane === 1) {
-        // XZ plane
-        p0x = cx + radius * Math.cos(angle0);
-        p0y = cy;
-        p0z = cz + radius * Math.sin(angle0);
-        p1x = cx + radius * Math.cos(angle1);
-        p1y = cy;
-        p1z = cz + radius * Math.sin(angle1);
-      } else {
-        // YZ plane
-        p0x = cx;
-        p0y = cy + radius * Math.cos(angle0);
-        p0z = cz + radius * Math.sin(angle0);
-        p1x = cx;
-        p1y = cy + radius * Math.cos(angle1);
-        p1z = cz + radius * Math.sin(angle1);
-      }
-
-      result.push([p0x, p0y, p0z]);
-      result.push([p1x, p1y, p1z]);
+    const first: [number, number, number] =
+      plane === 2 ? [cx, cy + radius, cz] : [cx + radius, cy, cz];
+    let previous = first;
+    for (let i = 1; i < segments; i++) {
+      const a = radius * Math.cos(i * step);
+      const b = radius * Math.sin(i * step);
+      const next: [number, number, number] =
+        plane === 0
+          ? [cx + a, cy + b, cz]
+          : plane === 1
+            ? [cx + a, cy, cz + b]
+            : [cx, cy + a, cz + b];
+      vertices.push(previous, next);
+      previous = next;
     }
+    vertices.push(previous, first);
   }
-
-  return result;
+  return vertices;
 }

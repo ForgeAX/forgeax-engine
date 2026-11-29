@@ -18,14 +18,7 @@ export {
   type AudioErrorCode,
   type AudioErrorDetail,
 } from '@forgeax/engine-types';
-export {
-  type AcousticEnvironment,
-  type AcousticParameter,
-  type AcousticRoutes,
-  acousticFailure,
-  validateAcousticEnvironment,
-  validateAcousticRoutes,
-} from './acoustic-controls';
+export * from './acoustic-controls';
 export { AcousticRegion, AcousticShapeValue, createAcousticRegionSystem } from './acoustic-regions';
 export { audioContribution } from './assets/audio-decoder';
 export type {
@@ -40,41 +33,13 @@ export {
   type AudioBackend,
   type BusName,
 } from './audio-backend';
-export {
-  type AudioBus,
-  type AudioBusSend,
-  DEFAULT_AUDIO_BUSES,
-  prepareAudioBuses,
-} from './audio-buses';
-export {
-  type AudioIntent,
-  type AudioIntentBackend,
-  type AudioIntentBackendOptions,
-  createAudioIntentBackend,
-} from './audio-intent';
+export * from './audio-buses';
+export * from './audio-intent';
 export { admitAudioStream, validAudioStream } from './audio-stream';
-export {
-  audioTickSystem,
-  listenerPoseFromWorldMatrix,
-  sourcePoseFromWorldMatrix,
-} from './audio-tick-system';
+export * from './audio-tick-system';
 export type { AudioClipIdentity } from './clip-publication';
 export { AudioListener, AudioSource } from './components';
-export {
-  isMusicState,
-  loadMusicScore,
-  MUSIC_LIMITS,
-  type MusicCommand,
-  type MusicFailure,
-  type MusicFailureCode,
-  type MusicPreparation,
-  type MusicReceipt,
-  type MusicScore,
-  type MusicState,
-  musicFailure,
-  validMusicBpm,
-  validMusicScore,
-} from './music';
+export * from './music';
 export { type AudioPlaybackRateLease, acquireAudioPlaybackRate } from './playback-rate';
 export { audioPlugin } from './plugin-factory';
 export { audioBackendPlugin } from './plugin-service';

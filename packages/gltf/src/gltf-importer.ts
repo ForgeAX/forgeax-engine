@@ -70,7 +70,6 @@ import type {
   MeshMaterialSlotTopologyEntry,
 } from '@forgeax/engine-types';
 import {
-  IMPORT_ERROR_HINTS,
   ImportError,
   readConservativeAnimatedBounds,
   reconcileMeshMaterialSlotTopology,
@@ -146,7 +145,6 @@ function previousMaterialSlotTopology(
     throw new ImportError({
       code: 'invalid-source-override-payload',
       expected: `${meshSourceKey}.materialSlots to be an array`,
-      hint: IMPORT_ERROR_HINTS['invalid-source-override-payload'],
       detail: {
         sourceKey: meshSourceKey,
         declaredSourceKeys: ctx.subAssets.flatMap((entry) => entry.sourceKey ?? []),
@@ -160,7 +158,6 @@ function previousMaterialSlotTopology(
       throw new ImportError({
         code: 'invalid-source-override-payload',
         expected: `${meshSourceKey}.materialSlots[${index}] to be an object`,
-        hint: IMPORT_ERROR_HINTS['invalid-source-override-payload'],
         detail: {
           sourceKey: meshSourceKey,
           declaredSourceKeys: ctx.subAssets.flatMap((entry) => entry.sourceKey ?? []),
@@ -173,7 +170,6 @@ function previousMaterialSlotTopology(
       throw new ImportError({
         code: 'invalid-source-override-payload',
         expected: `${meshSourceKey}.materialSlots[${index}].slotName to be non-empty`,
-        hint: IMPORT_ERROR_HINTS['invalid-source-override-payload'],
         detail: {
           sourceKey: meshSourceKey,
           declaredSourceKeys: ctx.subAssets.flatMap((entry) => entry.sourceKey ?? []),
@@ -214,7 +210,6 @@ function stabilizeMeshMaterialSlots(
     throw new ImportError({
       code: 'mesh-material-slot-topology-change',
       expected: `unambiguous material slot identity for mesh ${meshGuid}`,
-      hint: IMPORT_ERROR_HINTS['mesh-material-slot-topology-change'],
       detail: {
         meshGuid,
         ...(meshSourceKey === undefined ? {} : { meshSourceKey }),
@@ -236,7 +231,6 @@ function stabilizeMeshMaterialSlots(
     throw new ImportError({
       code: 'invalid-source-override-payload',
       expected: `${meshSourceKey}.materialSlotDefaultOverrides to be an object`,
-      hint: IMPORT_ERROR_HINTS['invalid-source-override-payload'],
       detail: {
         sourceKey: meshSourceKey,
         declaredSourceKeys: [],
@@ -573,12 +567,11 @@ function meshCookError(
   sourceIndex: number,
   error: { readonly expected: string; readonly hint: string; readonly detail?: unknown },
 ): ImportError {
-  return new ImportError({
-    code: 'import-internal-error',
-    expected: error.expected,
-    hint: error.hint,
-    detail: { reason: `mesh ${sourceIndex}: ${JSON.stringify(error.detail)}` },
-  });
+  return ImportError.internal(
+    error.expected,
+    { reason: `mesh ${sourceIndex}: ${JSON.stringify(error.detail)}` },
+    error.hint,
+  );
 }
 
 /** Names, GUIDs and sourceKeys the mesh material slot table derives from glTF materials. */
@@ -655,7 +648,6 @@ function lodSectionError(sub: ImportSubAsset, reason: string): ImportError {
   return new ImportError({
     code: 'mesh-lod-contract-invalid',
     expected: 'every MSFT_lod level to draw through the root mesh material sections',
-    hint: IMPORT_ERROR_HINTS['mesh-lod-contract-invalid'],
     detail: { ...(sub.sourceKey === undefined ? {} : { meshLodSourceKey: sub.sourceKey }), reason },
   });
 }
@@ -936,12 +928,11 @@ function packMeshBody(
     materialRefs.map((ref) => ref.guid),
   );
   if (!packed.ok) {
-    throw new ImportError({
-      code: 'import-internal-error',
-      expected: 'mesh-bin v5 producer to accept the canonical mesh projection',
-      hint: 're-cook the source with its Meta sidecar after fixing the mesh payload',
-      detail: { reason: `${packed.error.code}: ${packed.error.actual}` },
-    });
+    throw ImportError.internal(
+      'mesh-bin v5 producer to accept the canonical mesh projection',
+      { reason: `${packed.error.code}: ${packed.error.actual}` },
+      're-cook the source with its Meta sidecar after fixing the mesh payload',
+    );
   }
   return packed.value;
 }

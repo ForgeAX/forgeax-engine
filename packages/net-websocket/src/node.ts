@@ -114,9 +114,12 @@ export function listenWebSocketEndpoint(
 
     const endpoint: NetEndpoint = {
       poll: () => {
-        const events: EndpointEvent[] = [];
+        let events: EndpointEvent[] = [];
         for (const [peerId, peer] of peers) {
-          events.push(...peer.queue.drain());
+          const batch = peer.queue.drain();
+          if (events.length === 0) events = batch;
+          else if (batch.length <= DEFAULT_MAX_QUEUED_EVENTS) events.push(...batch);
+          else for (const event of batch) events.push(event);
           if (peer.queue.closed && peer.socket.readyState === peer.socket.CLOSED) {
             events.push({ kind: 'peer-disconnected', peerId });
             peers.delete(peerId);

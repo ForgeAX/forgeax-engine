@@ -547,6 +547,26 @@ fn inject_standard_builtins(
                 ))
             }
         }
+        "modf" => {
+            // `genType modf(genType x, out genType i)`
+            for size in [
+                None,
+                Some(VectorSize::Bi),
+                Some(VectorSize::Tri),
+                Some(VectorSize::Quad),
+            ] {
+                let ty = || match size {
+                    Some(size) => TypeInner::Vector {
+                        size,
+                        scalar: Scalar::F32,
+                    },
+                    None => TypeInner::Scalar(Scalar::F32),
+                };
+                let mut overload = module.add_builtin(vec![ty(), ty()], MacroCall::Modf);
+                overload.parameters_info[1].qualifier = ParameterQualifier::Out;
+                declaration.overloads.push(overload);
+            }
+        }
         "sin" | "exp" | "exp2" | "sinh" | "cos" | "cosh" | "tan" | "tanh" | "acos" | "asin"
         | "log" | "log2" | "radians" | "degrees" | "asinh" | "acosh" | "atanh"
         | "floatBitsToInt" | "floatBitsToUint" | "dFdx" | "dFdxFine" | "dFdxCoarse" | "dFdy"
@@ -1559,6 +1579,8 @@ pub enum MacroCall {
         multi: bool,
     },
     ImageStore,
+    /// `modf`: writes the whole part through its `out` argument.
+    Modf,
     MathFunction(MathFunction),
     FindLsbUint,
     FindMsbUint,
@@ -1580,6 +1602,211 @@ pub enum MacroCall {
         /// The size of the splat operation if some
         splatted: Option<VectorSize>,
     },
+}
+
+impl Frontend {
+    /// The coordinates a normalized lookup of `image` samples at.
+    ///
+    /// GLSL addresses an image from its bottom-left corner. A WebGL sampler
+    /// declared over a top-left image reads the same texel at `1 - v`.
+    fn webgl_lookup_coords(
+        &mut self,
+        ctx: &mut Context,
+        image: Handle<Expression>,
+        coords: Handle<Expression>,
+        meta: Span,
+    ) -> Result<Handle<Expression>> {
+        let flipped = match (self.webgl.as_ref(), &ctx.expressions[image]) {
+            (Some(state), &Expression::GlobalVariable(handle)) => state.flipped.contains(&handle),
+            _ => false,
+        };
+        // A sampler parameter is flipped when its caller's image is.
+        let flag = ctx.webgl_flips.get(&image).copied();
+        if !flipped && flag.is_none() {
+            return Ok(coords);
+        }
+        let (size, scalar) = match *ctx.resolve_type(coords, meta)? {
+            TypeInner::Vector { size, scalar } => (size, scalar),
+            _ => return Ok(coords),
+        };
+        let ty = ctx.module.types.insert(
+            Type {
+                name: None,
+                inner: TypeInner::Vector { size, scalar },
+            },
+            meta,
+        );
+        let mut components = Vec::with_capacity(size as usize);
+        for index in 0..size as u32 {
+            let component = ctx.add_expression(
+                Expression::AccessIndex {
+                    base: coords,
+                    index,
+                },
+                meta,
+            )?;
+            components.push(if index == 1 {
+                let one =
+                    ctx.add_expression(Expression::Literal(crate::Literal::F32(1.0)), meta)?;
+                ctx.add_expression(
+                    Expression::Binary {
+                        op: BinaryOperator::Subtract,
+                        left: one,
+                        right: component,
+                    },
+                    meta,
+                )?
+            } else {
+                component
+            });
+        }
+        let flipped_coords = ctx.add_expression(Expression::Compose { ty, components }, meta)?;
+        match flag {
+            Some(condition) => ctx.add_expression(
+                Expression::Select {
+                    condition,
+                    accept: flipped_coords,
+                    reject: coords,
+                },
+                meta,
+            ),
+            None => Ok(flipped_coords),
+        }
+    }
+
+    /// The value of a normalized lookup of a reversed depth attachment, or
+    /// `None` when `image` is an ordinary sampler.
+    ///
+    /// A depth attachment cannot be filtered: the texel under `coords` is
+    /// loaded, and WebGL's depth is one minus the stored one.
+    fn webgl_depth_lookup(
+        &mut self,
+        ctx: &mut Context,
+        image: Handle<Expression>,
+        coords: Handle<Expression>,
+        meta: Span,
+    ) -> Result<Option<Handle<Expression>>> {
+        let reversed = match (self.webgl.as_ref(), &ctx.expressions[image]) {
+            (Some(state), &Expression::GlobalVariable(handle)) => {
+                state.reversed_depth.contains(&handle)
+            }
+            _ => false,
+        };
+        if !reversed {
+            return Ok(None);
+        }
+        let float = |ctx: &mut Context, value: f32| {
+            ctx.add_expression(Expression::Literal(crate::Literal::F32(value)), meta)
+        };
+        let size = ctx.add_expression(
+            Expression::ImageQuery {
+                image,
+                query: ImageQuery::Size { level: None },
+            },
+            meta,
+        )?;
+        let size = ctx.add_expression(
+            Expression::As {
+                expr: size,
+                kind: Sk::Float,
+                convert: Some(4),
+            },
+            meta,
+        )?;
+        let texel = ctx.add_expression(
+            Expression::Binary {
+                op: BinaryOperator::Multiply,
+                left: coords,
+                right: size,
+            },
+            meta,
+        )?;
+        let one = float(ctx, 1.0)?;
+        let zero = float(ctx, 0.0)?;
+        let low = ctx.add_expression(
+            Expression::Splat {
+                size: VectorSize::Bi,
+                value: zero,
+            },
+            meta,
+        )?;
+        let ones = ctx.add_expression(
+            Expression::Splat {
+                size: VectorSize::Bi,
+                value: one,
+            },
+            meta,
+        )?;
+        let high = ctx.add_expression(
+            Expression::Binary {
+                op: BinaryOperator::Subtract,
+                left: size,
+                right: ones,
+            },
+            meta,
+        )?;
+        let texel = ctx.add_expression(
+            Expression::Math {
+                fun: MathFunction::Clamp,
+                arg: texel,
+                arg1: Some(low),
+                arg2: Some(high),
+                arg3: None,
+            },
+            meta,
+        )?;
+        let coordinate = ctx.add_expression(
+            Expression::As {
+                expr: texel,
+                kind: Sk::Sint,
+                convert: Some(4),
+            },
+            meta,
+        )?;
+        let level = ctx.add_expression(Expression::Literal(crate::Literal::I32(0)), meta)?;
+        let stored = ctx.add_expression(
+            Expression::ImageLoad {
+                image,
+                coordinate,
+                array_index: None,
+                sample: None,
+                level: Some(level),
+            },
+            meta,
+        )?;
+        let stored = ctx.add_expression(
+            Expression::AccessIndex {
+                base: stored,
+                index: 0,
+            },
+            meta,
+        )?;
+        let depth = ctx.add_expression(
+            Expression::Binary {
+                op: BinaryOperator::Subtract,
+                left: one,
+                right: stored,
+            },
+            meta,
+        )?;
+        let ty = ctx.module.types.insert(
+            Type {
+                name: None,
+                inner: TypeInner::Vector {
+                    size: VectorSize::Quad,
+                    scalar: Scalar::F32,
+                },
+            },
+            meta,
+        );
+        Ok(Some(ctx.add_expression(
+            Expression::Compose {
+                ty,
+                components: vec![depth, zero, zero, one],
+            },
+            meta,
+        )?))
+    }
 }
 
 impl MacroCall {
@@ -1650,6 +1877,11 @@ impl MacroCall {
                         },
                         Span::default(),
                     )?;
+                }
+
+                coords = frontend.webgl_lookup_coords(ctx, args[0], coords, meta)?;
+                if let Some(depth) = frontend.webgl_depth_lookup(ctx, args[0], coords, meta)? {
+                    return Ok(Some(depth));
                 }
 
                 let extra = args.get(2).copied();
@@ -1830,6 +2062,35 @@ impl MacroCall {
                     meta,
                 );
                 return Ok(None);
+            }
+            MacroCall::Modf => {
+                // Both parts keep the sign of `x`: the whole part truncates toward zero.
+                let whole = ctx.add_expression(
+                    Expression::Math {
+                        fun: MathFunction::Trunc,
+                        arg: args[0],
+                        arg1: None,
+                        arg2: None,
+                        arg3: None,
+                    },
+                    meta,
+                )?;
+                ctx.emit_restart();
+                ctx.body.push(
+                    crate::Statement::Store {
+                        pointer: args[1],
+                        value: whole,
+                    },
+                    meta,
+                );
+                ctx.add_expression(
+                    Expression::Binary {
+                        op: BinaryOperator::Subtract,
+                        left: args[0],
+                        right: whole,
+                    },
+                    meta,
+                )?
             }
             MacroCall::MathFunction(fun) => ctx.add_expression(
                 Expression::Math {

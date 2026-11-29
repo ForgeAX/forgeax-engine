@@ -43,12 +43,11 @@ interface BusState {
 
 function failure(reason: string): Result<never, AudioError> {
   return err(
-    new AudioError({
-      code: 'control-failed',
-      expected: 'a valid Host bus graph',
-      hint: 'inspect the bus references and supply exclusive nodes from this AudioContext',
-      detail: { code: 'control-failed', reason },
-    }),
+    AudioError.fromDetail(
+      'a valid Host bus graph',
+      { code: 'control-failed', reason },
+      'inspect the bus references and supply exclusive nodes from this AudioContext',
+    ),
   );
 }
 

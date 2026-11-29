@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { attachRecorder } from '@forgeax/engine-rhi-debug';
 import * as backend from '@forgeax/engine-rhi-webgpu';
 import { expect, it } from 'vitest';
+import { brdfShaderImports } from '../../../shader/src/__tests__/shader-library.fixture';
 import { DeviceScope } from '../device/device-scope';
 import { publishIblProgramDeclarations } from '../ibl/IblPipelineCache';
 import { filterTargetEnvironment, resolveTargetEnvironment } from '../targets/environment';
@@ -19,7 +20,7 @@ it('filters a completed HDR cube on the GPU and publishes retained native lighti
   const imports = {
     'forgeax_pbr::ibl_shared': source('ibl-shared'),
     'forgeax_pbr::pmrem': source('ibl-pmrem'),
-    'forgeax_pbr::brdf': source('brdf'),
+    ...brdfShaderImports,
   };
   const shaders: Record<string, import('@forgeax/engine-types').ManifestEntry> = {};
   for (const [name, file] of [

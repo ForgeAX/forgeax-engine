@@ -1,30 +1,32 @@
+import { buildVisibilityDistanceField, createBoxGeometry } from '@forgeax/engine-geometry';
 import { qualificationBoxes80 } from './irradiance-field-clearance-qualification.fixture';
+import { canonicalVisibilityPublisher } from './irradiance-field-visibility.fixture';
 
 export const clearanceQuery = `
 #import forgeax_ray::irradiance_field_sample::{sampleIrradianceField,fieldSegmentVisibility,irradianceField}
 @group(0) @binding(0) var<storage,read_write> results: array<vec4f>;
-@compute @workgroup_size(1) fn verifyClearanceQualification() {
+@compute @workgroup_size(1) fn verifyClearanceQualification(@builtin(workgroup_id) id:vec3u) {
  let p=vec3f(1.0625,1.5,1.0625);let n=vec3f(-0.6,0,0.8);
  let wedge=irradianceField.bias.y==1.0;let v=select(vec3f(0,0,1),n,wedge);
  let anchor=p+n*0.25;let biased=anchor+v*irradianceField.bias.y;
- results[0]=sampleIrradianceField(p,n,v);
- results[1]=vec4f(fieldSegmentVisibility(biased,anchor),0,0,1);
- results[2]=vec4f(fieldSegmentVisibility(biased,vec3f(0,1,1)),0,0,1);
- if(wedge){
-  results[3]=vec4f(fieldSegmentVisibility(anchor,vec3f(0,1,1)),0,0,1);
-  results[4]=vec4f(0);results[5]=vec4f(0);
- }else{
-  results[3]=vec4f(fieldSegmentVisibility(biased,vec3f(0,2,1)),0,0,1);
-  results[4]=vec4f(fieldSegmentVisibility(biased,vec3f(0,1,2)),0,0,1);
-  results[5]=vec4f(fieldSegmentVisibility(biased,vec3f(0,2,2)),0,0,1);
+ if (id.x == 0u) { results[0] = sampleIrradianceField(p,n,v); return; }
+ if (wedge && id.x >= 4u) { results[id.x] = vec4f(0); return; }
+ var origin = biased;
+ var endpoint = anchor;
+ switch id.x {
+  case 2u: { endpoint = vec3f(0,1,1); }
+  case 3u: {
+   endpoint = select(vec3f(0,2,1),vec3f(0,1,1),wedge);
+   if (wedge) { origin = anchor; }
+  }
+  case 4u: { endpoint = vec3f(0,1,2); }
+  case 5u: { endpoint = vec3f(0,2,2); }
+  default: {}
  }
+ results[id.x] = vec4f(fieldSegmentVisibility(origin,endpoint),0,0,1);
 }`;
-export const clearanceThirdEdgeBlock = `    if (clearanceProof) {
-      let anchorSegment = fieldSegmentVisibility(lightingPosition, probePosition);
-      if (anchorSegment < 0.0) { (*corners).incomplete = true; return 0.0; }
-      if (anchorSegment == 0.0) { continue; }
-    }
-`;
+// Ending the loop after its primary segment disables only the anchor-to-probe proof.
+export const clearanceThirdEdgeBlock = 'if (!clearanceProof) { break; }';
 export const clearanceCaseNames = [
   'pending',
   'inside',
@@ -38,7 +40,8 @@ export const clearanceCaseNames = [
   'third-edge-wedge',
 ] as const;
 export type ClearanceCaseName = (typeof clearanceCaseNames)[number];
-type Box = readonly [readonly number[], readonly number[]];
+type Point = readonly [number, number, number];
+type Box = readonly [Point, Point];
 function boxDistance(p: readonly number[], box: Box): number {
   const q = p.map(
     (v, i) =>
@@ -84,10 +87,7 @@ export function clearanceInputs(name: ClearanceCaseName) {
   if (name === 'alternative-untraced') meta.set([0, 0, 0, 0], 20 * 4);
   if (name === 'third-edge-wedge')
     for (const probe of [24, 36, 40]) meta.set([1, 2, 0, 0], probe * 4);
-  const grid = new Uint8Array(48);
-  new Float32Array(grid.buffer).set([-1, -1, 0, 0.125]);
-  new Uint32Array(grid.buffer).set([33, 41, 33, 33 * 41 * 33], 4);
-  return { field, radiance, moments, meta, grid, visibility: clearanceVisibility(name) };
+  return { field, radiance, moments, meta, visibility: clearanceVisibility(name) };
 }
 
 function clearanceBoxes(name: ClearanceCaseName): Box[] {
@@ -145,12 +145,56 @@ function clearanceVisibility(name: ClearanceCaseName) {
   return visibility;
 }
 
+async function clearanceSource(boxes: readonly Box[]) {
+  return Promise.all(
+    boxes.map(async ([lo, hi], index) => {
+      const mesh = createBoxGeometry(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]).unwrap();
+      if (!(mesh.attributes.position instanceof Float32Array) || !mesh.indices)
+        throw Error('Indexed clearance box required');
+      const field = (
+        await buildVisibilityDistanceField(mesh.attributes.position, mesh.indices, {
+          voxelSize: 0.25,
+          triangleSidedness: new Uint8Array(mesh.indices.length / 3),
+        })
+      ).unwrap();
+      return {
+        instanceId: index,
+        geometryId: index,
+        mask: 255,
+        field,
+        surfaceCoverage: 'opaque' as const,
+        transform: [
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          (lo[0] + hi[0]) / 2,
+          (lo[1] + hi[1]) / 2,
+          (lo[2] + hi[2]) / 2,
+          1,
+        ],
+      };
+    }),
+  );
+}
 export async function runClearanceQualification(
   device: GPUDevice,
   code: string,
   save: (
     name: ClearanceCaseName,
-    input: ReturnType<typeof clearanceInputs>,
+    input: ReturnType<typeof clearanceInputs> & {
+      grid: Uint8Array;
+      instances: Uint8Array;
+      fields: Uint8Array;
+    },
     output: Uint8Array,
   ) => void,
   cases: readonly ClearanceCaseName[] = clearanceCaseNames,
@@ -166,7 +210,6 @@ export async function runClearanceQualification(
     radiance = buffer(64 * 144 * 16, 128 | 8),
     moments = buffer(64 * 64 * 8, 128 | 8),
     meta = buffer(64 * 16, 128 | 8),
-    grid = buffer(48, 64 | 8),
     output = buffer(96, 128 | 4),
     staging = buffer(96, 1 | 8);
   const texture = device.createTexture({
@@ -179,74 +222,76 @@ export async function runClearanceQualification(
     phase('createShaderModule.begin');
     const module = device.createShaderModule({ code });
     phase('createShaderModule.end');
-    const fieldEntries: GPUBindGroupEntry[] = [
-      ...[field, radiance, moments, meta, grid].map((b, binding) => ({
-        binding,
-        resource: { buffer: b },
-      })),
-      { binding: 5, resource: texture.createView() },
-    ];
-    const pipelines = new Map<string, { pipeline: GPUComputePipeline; groups: GPUBindGroup[] }>();
-    const prepare = async (entryPoint: string) => {
-      const cached = pipelines.get(entryPoint);
-      if (cached) return cached;
-      phase('createComputePipeline.begin');
-      const pipeline = await device.createComputePipelineAsync({
-        layout: 'auto',
-        compute: { module, entryPoint },
-      });
-      phase('createComputePipeline.end');
-      const groups = [
-        device.createBindGroup({
-          layout: pipeline.getBindGroupLayout(0),
-          entries: [{ binding: 0, resource: { buffer: output } }],
-        }),
-        device.createBindGroup({ layout: pipeline.getBindGroupLayout(1), entries: fieldEntries }),
-      ];
-      const value = { pipeline, groups };
-      pipelines.set(entryPoint, value);
-      return value;
-    };
+    const modulePipeline = await device.createComputePipelineAsync({
+      layout: 'auto',
+      compute: { module, entryPoint: 'verifyClearanceQualification' },
+    });
+    const publish = await canonicalVisibilityPublisher(device);
     const result: Record<string, number[]> = {};
+    const outputs = device.createBindGroup({
+      layout: modulePipeline.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer: output } }],
+    });
     for (const name of cases) {
-      const { pipeline, groups } = await prepare('verifyClearanceQualification');
-      const input = clearanceInputs(name);
-      for (const [b, data] of [
-        [field, input.field],
-        [radiance, input.radiance],
-        [moments, input.moments],
-        [meta, input.meta],
-        [grid, input.grid],
-      ] as const)
-        device.queue.writeBuffer(
-          b,
-          0,
-          new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
-        );
-      device.queue.writeTexture(
-        { texture },
-        input.visibility as Float32Array<ArrayBuffer>,
-        { bytesPerRow: 33 * 8, rowsPerImage: 41 },
-        [33, 41, 33],
-      );
-      const encoder = device.createCommandEncoder(),
-        pass = encoder.beginComputePass();
-      pass.setPipeline(pipeline);
-      groups.forEach((g, index) => {
-        pass.setBindGroup(index, g);
+      const canonical = publish(await clearanceSource(clearanceBoxes(name)), {
+        origin: [-1, -1, 0],
+        dimensions: [33, 41, 33],
+        spacing: 0.125,
+        maxDistance: 4,
+        coverageDistance: 0.125,
       });
-      pass.dispatchWorkgroups(1);
-      pass.end();
-      encoder.copyBufferToBuffer(output, 0, staging, 0, 96);
-      phase('submit', name);
-      device.queue.submit([encoder.finish()]);
-      phase('map.begin', name);
-      await staging.mapAsync(1);
-      phase('map.end', name);
-      const bytes = new Uint8Array(staging.getMappedRange().slice(0));
-      staging.unmap();
-      save(name, input, bytes);
-      result[name] = Array.from(new Float32Array(bytes.buffer));
+      try {
+        const { instances, fields, settings } = canonical.packed.data;
+        const input = { ...clearanceInputs(name), instances, fields, grid: settings };
+        const bindings = device.createBindGroup({
+          layout: modulePipeline.getBindGroupLayout(1),
+          entries: [
+            ...[field, radiance, moments, meta, canonical.settings].map((buffer, binding) => ({
+              binding,
+              resource: { buffer },
+            })),
+            { binding: 5, resource: texture.createView() },
+            { binding: 6, resource: canonical.view },
+          ],
+        });
+        for (const [b, data] of [
+          [field, input.field],
+          [radiance, input.radiance],
+          [moments, input.moments],
+          [meta, input.meta],
+        ] as const)
+          device.queue.writeBuffer(
+            b,
+            0,
+            new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+          );
+        device.queue.writeTexture(
+          { texture },
+          input.visibility as Float32Array<ArrayBuffer>,
+          { bytesPerRow: 33 * 8, rowsPerImage: 41 },
+          [33, 41, 33],
+        );
+        const encoder = device.createCommandEncoder();
+        canonical.record(encoder);
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(modulePipeline);
+        pass.setBindGroup(0, outputs);
+        pass.setBindGroup(1, bindings);
+        pass.dispatchWorkgroups(6);
+        pass.end();
+        encoder.copyBufferToBuffer(output, 0, staging, 0, 96);
+        phase('submit', name);
+        device.queue.submit([encoder.finish()]);
+        phase('map.begin', name);
+        await staging.mapAsync(1);
+        phase('map.end', name);
+        const bytes = new Uint8Array(staging.getMappedRange().slice(0));
+        staging.unmap();
+        save(name, input, bytes);
+        result[name] = Array.from(new Float32Array(bytes.buffer));
+      } finally {
+        canonical.dispose();
+      }
     }
     return result;
   } finally {

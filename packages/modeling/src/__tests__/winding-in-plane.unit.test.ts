@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { atan2 } from '../dmath';
 import type { Tuple3 } from '../geom';
-import { windingNumber } from '../geom';
+import { cross, dot, length, sub, windingNumber } from '../geom';
 import { EditMesh } from '../mesh';
 import { type Model, model } from '../model';
 import type { Point2 } from '../primitives';
@@ -71,6 +72,26 @@ function boxMesh(): EditMesh {
   return mesh;
 }
 
+function referenceWinding(mesh: EditMesh, faces: readonly number[], point: Tuple3): number {
+  let sum = 0;
+  for (const face of faces) {
+    const corners = mesh.faceVertices(face).map((v) => sub(mesh.position(v), point));
+    const anchor = corners[0] as Tuple3;
+    for (let i = 1; i + 1 < corners.length; i++) {
+      const b = corners[i] as Tuple3;
+      const c = corners[i + 1] as Tuple3;
+      const la = length(anchor);
+      const lb = length(b);
+      const lc = length(c);
+      const num = dot(anchor, cross(b, c));
+      if (Math.abs(num) <= 1e-12 * la * lb * lc) continue;
+      const den = la * lb * lc + dot(anchor, b) * lc + dot(anchor, c) * lb + dot(b, c) * la;
+      sum += 2 * atan2(num, den);
+    }
+  }
+  return sum / (4 * Math.PI);
+}
+
 /** A block under the bar, seated on both sides of the notch, with a 0.01 wide tenon rising at `x`. */
 function seatWithTenon(x: number, rise: number): Point2[] {
   return [
@@ -97,6 +118,24 @@ function interferenceOf(build: (m: Model) => void) {
 }
 
 describe('winding number of a point in the plane of a face', () => {
+  it('preserves every bit of the ordered solid-angle sum for concave faces', () => {
+    const points: Tuple3[] = [
+      [0.04, 0.02, 0.01],
+      [0.1, 0.01, 0],
+      [0.1, 0.02, 0.01],
+      [0.1, 0.02000000001, 0.01],
+      [0.1, 0.01999999999, 0.01],
+      [-0.01, 0.01, 0.01],
+    ];
+    for (let start = 0; start < NOTCHED_BAR.length; start++) {
+      const mesh = notchedBarMesh(start);
+      const faces = mesh.faces();
+      for (const point of points) {
+        expect(windingNumber(mesh, faces, point)).toBe(referenceWinding(mesh, faces, point));
+      }
+    }
+  });
+
   it('reads outside in the notch void, in the plane of the concave side faces', () => {
     for (let start = 0; start < NOTCHED_BAR.length; start++) {
       const mesh = notchedBarMesh(start);

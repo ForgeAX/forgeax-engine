@@ -1,0 +1,13 @@
+[package]
+name = "forgeax-codec-native"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Zero-WASM native Basis Universal KTX2 transcoder for @forgeax/engine-codec (desktop & mobile)."
+
+[lib]
+name = "forgeax_codec_native"
+path = "src/lib.rs"
+
+[build-dependencies]
+cc = "1.2"

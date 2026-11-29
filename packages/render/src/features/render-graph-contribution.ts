@@ -7,6 +7,7 @@ import type {
 } from '@forgeax/engine-render-graph';
 import type { Buffer } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { addDeformationTextureGraph } from '../deformation/texture-graph';
 import { type RenderError, RenderFeatureStageFailedError } from '../errors/render';
 import {
   createRenderFeatureGraphTextureTargets,
@@ -326,10 +327,12 @@ export function projectRenderFeaturePlans<FrameCtx extends RenderGraphFrame>(
   for (const execution of executions) {
     if (!matchesFeaturePlacement(execution, options.placement)) continue;
     for (let index = 0; index < execution.passes.length; index++) {
-      const pass = execution.passes[index];
+      const pass = pendingProjectionPass(
+        execution.passes[index],
+        state.projected,
+        options.passNames,
+      );
       if (pass === undefined) continue;
-      if (state.projected.has(pass)) continue;
-      if (!selectedProjectionPass(pass, options.passNames)) continue;
       if (pass.shadowCaster)
         return err(
           new RenderFeatureStageFailedError(
@@ -339,6 +342,18 @@ export function projectRenderFeaturePlans<FrameCtx extends RenderGraphFrame>(
             'next-frame',
           ),
         );
+      if (pass.deformationTexture !== undefined) {
+        const added = addDeformationTextureGraph(
+          builder,
+          buffers,
+          pass,
+          pass.deformationTexture,
+          execution.scope,
+        );
+        if (!added.ok) return added;
+        state.projected.add(pass);
+        continue;
+      }
       if (pass.resolvedGpuCopies !== undefined) {
         const added = projectRenderFeatureCopies(
           builder,
@@ -421,6 +436,9 @@ function selectedProjectionPass(
 function pendingProjectionPass(
   pass: RenderFeaturePlanExecutionPass | undefined,
   projected: ReadonlySet<RenderFeaturePlanExecutionPass>,
+  names?: ReadonlySet<string>,
 ): RenderFeaturePlanExecutionPass | undefined {
-  return pass === undefined || projected.has(pass) ? undefined : pass;
+  return pass === undefined || projected.has(pass) || !selectedProjectionPass(pass, names)
+    ? undefined
+    : pass;
 }

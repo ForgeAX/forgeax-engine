@@ -1,9 +1,40 @@
-import { type MeshDistanceField, validateMeshDistanceField } from '@forgeax/engine-geometry';
+import {
+  createBoxGeometry,
+  type MeshDistanceField,
+  validateMeshDistanceField,
+} from '@forgeax/engine-geometry';
 import { CANONICAL_RECEIVER_RECONSTRUCTION_BODY_WGSL } from '@forgeax/engine-shader';
 
 /** Private per-tile snapshot: source tuple, row/geometry facts, actual VP and forward. */
 export const CARD_RECEIVER_FACT_BYTES = 160;
 export const CARD_RECEIVER_FACT_TAG = 0x43524601;
+
+// A positive axis-wise affine image of this indexed surface has disjoint face
+// interiors, outward winding, and no extra triangles at the receiver contact.
+let boxReference: ReturnType<typeof createBoxGeometry> | undefined;
+function isOutwardBox(positions: ArrayLike<number>, indices: ArrayLike<number>): boolean {
+  if (indices.length !== 36 || positions.length !== 72) return false;
+  boxReference ??= createBoxGeometry(2, 2, 2);
+  const reference = boxReference.unwrap();
+  const corners = reference.attributes.position as Float32Array;
+  for (let i = 0; i < indices.length; i++) {
+    if (indices[i] !== reference.indices?.[i]) return false;
+  }
+  for (let axis = 0; axis < 3; axis++) {
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (let i = axis; i < positions.length; i += 3) {
+      const value = positions[i] as number;
+      lo = Math.min(lo, value);
+      hi = Math.max(hi, value);
+    }
+    if (!(lo < hi) || !Number.isFinite(lo) || !Number.isFinite(hi)) return false;
+    for (let i = axis; i < positions.length; i += 3) {
+      if (positions[i] !== (corners[i] === -1 ? lo : hi)) return false;
+    }
+  }
+  return true;
+}
 
 /** Derived once in the existing accepted Mesh geometry cache, never a row registry.
  * It binds the actual captured local arrays to the validated canonical packet's
@@ -15,6 +46,7 @@ export class CardReceiverGeometry {
     readonly indices: ArrayLike<number>,
     readonly primitiveCount: number,
     readonly meshDigest: string,
+    readonly outwardBox: boolean,
     private readonly canonicalPositions: ArrayLike<number>,
     private readonly canonicalIndices: ArrayLike<number>,
   ) {}
@@ -42,6 +74,7 @@ export class CardReceiverGeometry {
       indices,
       indices.length / 3,
       field.meshDigest,
+      isOutwardBox(positions, indices),
       surface.positions,
       surface.indices,
     );
@@ -61,7 +94,9 @@ export class CardReceiverGeometry {
       if (!Object.is(positions[i], this.canonicalPositions[i])) return false;
     for (let i = 0; i < indices.length; i++)
       if (indices[i] !== this.canonicalIndices[i]) return false;
-    return true;
+    // The caller may retain both mutable arrays. Requalify this bounded shape
+    // when accepting another capture, even when the canonical arrays alias it.
+    return !this.outwardBox || isOutwardBox(positions, indices);
   }
 }
 
@@ -98,7 +133,7 @@ export function packCardReceiverFacts(
       return bytes;
   }
   const words = new Uint32Array(bytes.buffer);
-  words.set([row, geometry.primitiveCount, 1, CARD_RECEIVER_FACT_TAG], 4);
+  words.set([row, geometry.primitiveCount, geometry.outwardBox ? 2 : 1, CARD_RECEIVER_FACT_TAG], 4);
   bytes.set(context.subarray(0, 64), 32);
   bytes.set(new Uint8Array(matrix.buffer), 96);
   return bytes;
@@ -108,7 +143,7 @@ export function packCardReceiverFacts(
  * Actual integer raster identity and the producer snapshot qualify the caller;
  * reconstruction's rasterQualified=0 is deliberately never promoted on its own. */
 export const CARD_RECEIVER_WGSL = `${CANONICAL_RECEIVER_RECONSTRUCTION_BODY_WGSL}
-struct CardCanonicalReceiver { point:SdfIntervalVector, row:u32, primitive:u32, valid:u32 }
+struct CardCanonicalReceiver { point:SdfIntervalVector, row:u32, primitive:u32, valid:u32, outwardBox:u32 }
 struct CardLightSegment { world:SdfSurfaceRay, state:u32 }
 fn cardReceiver(tile:u32,pixel:vec2u,localPixel:vec2u,resolution:u32)->CardCanonicalReceiver {
  var none:CardCanonicalReceiver;
@@ -116,7 +151,7 @@ fn cardReceiver(tile:u32,pixel:vec2u,localPixel:vec2u,resolution:u32)->CardCanon
  let length=arrayLength(&cardReceivers);
  if(length<10u||tile>(length-10u)/10u||any(textureDimensions(cardPrimitiveIndex)!=vec2u(frame.atlas.x,textureDimensions(cardDepth).y))){return none;}
  let at=tile*10u;let source=cardReceivers[at];let control=cardReceivers[at+1u];
- if(any(source!=frame.expectedSource)||control.z!=1u||control.w!=${CARD_RECEIVER_FACT_TAG}u||control.x!=cards[tile].ids.x||control.x>=source.z){return none;}
+ if(any(source!=frame.expectedSource)||(control.z!=1u&&control.z!=2u)||control.w!=${CARD_RECEIVER_FACT_TAG}u||control.x!=cards[tile].ids.x||control.x>=source.z){return none;}
  let primitive=textureLoad(cardPrimitiveIndex,vec2i(pixel),0).x;
  if(primitive==0xffffffffu||primitive>=control.y||!sdfInstanceValid(control.x)||!sdfSurfaceRowAssociated(control.x)||(sdfInstanceMask(control.x)&1u)==0u){return none;}
  if(sdfSurfaceExpectedDirectory(source.z,source).valid!=1u){return none;}
@@ -134,7 +169,7 @@ fn cardReceiver(tile:u32,pixel:vec2u,localPixel:vec2u,resolution:u32)->CardCanon
  input.pixel=localPixel;input.extent=vec2u(resolution);input.sampleOffset=vec2u(0x3f000000u);
  let point=canonicalReceiverReconstruct(input);
  if(point.state!=1u||point.rasterQualified!=0u){return none;}
- return CardCanonicalReceiver(point.point,control.x,primitive,1u);
+ return CardCanonicalReceiver(point.point,control.x,primitive,1u,select(0u,1u,control.z==2u));
 }
 fn cardLightSegment(receiver:CardCanonicalReceiver,light:Light,incoming:vec3f,limit:f32)->CardLightSegment {
  var none:CardLightSegment;
@@ -176,6 +211,9 @@ fn cardReceiverContact(receiver:CardCanonicalReceiver,world:SdfSurfaceRay)->SdfS
  let e1=sdfIntervalVectorSubtract(sdfIntervalVector(bBits,bBits),a);let e2=sdfIntervalVectorSubtract(sdfIntervalVector(cBits,cBits),a);
  let direction=sdfIntervalVector(local.directionLo,local.directionHi);let det=sdfIntervalDot(e1,sdfIntervalCross(direction,e2));
  if(det.valid!=1u||(det.lo<=0.0&&det.hi>=0.0)){return none;}
- return SdfSurfaceContact(receiver.row,receiver.primitive,1u);
+ // det = -dot(outward normal, local direction). Strict interior reconstruction
+ // excludes edges, so an outward ray leaves a qualified box at t=0.
+ let leavesBox=receiver.outwardBox==1u&&det.hi<0.0;
+ return SdfSurfaceContact(receiver.row,receiver.primitive,select(1u,2u,leavesBox));
 }
 `;

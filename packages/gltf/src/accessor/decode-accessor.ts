@@ -1,4 +1,4 @@
-import { err, type GltfError, gltfErr, ok, type Result } from '../errors.js';
+import { type GltfError, gltfFailure, ok, type Result } from '../errors.js';
 import { accessorShape, accessorStorage, COMPONENT_TYPE } from './layout.js';
 
 export interface AccessorJson {
@@ -71,7 +71,7 @@ type AccessorOutput = Float32Array | Uint8Array | Uint16Array | Uint32Array;
 export function decodeAccessor(input: DecodeAccessorInput): Result<DecodedAccessor, GltfError> {
   const { accessorIndex, accessor, role } = input;
   const fail = (reason: AccessorFailure) =>
-    err(gltfErr('gltf-accessor-type-mismatch', { accessorIndex, reason }));
+    gltfFailure('gltf-accessor-type-mismatch', { accessorIndex, reason });
   if (accessor == null || typeof accessor !== 'object') return fail('layout');
   const layout = elementLayout(accessor);
   if (layout === undefined) return fail('unknownComponentType');
@@ -285,14 +285,12 @@ function byteRange(
     offset + bytes > bv.byteLength ||
     (bv.byteOffset ?? 0) + bv.byteLength > buffer.byteLength
   ) {
-    return err(
-      gltfErr('gltf-buffer-out-of-bounds', {
-        accessor: input.accessorIndex,
-        byteOffset: start,
-        byteLength: bytes,
-        bufferIndex: bv?.buffer ?? -1,
-      }),
-    );
+    return gltfFailure('gltf-buffer-out-of-bounds', {
+      accessor: input.accessorIndex,
+      byteOffset: start,
+      byteLength: bytes,
+      bufferIndex: bv?.buffer ?? -1,
+    });
   }
   return ok({ view: new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength), start });
 }
@@ -431,9 +429,10 @@ export function decodeF32Accessor(
     ? QUANTIZED_COMPONENT_TYPES.includes(accessor.componentType)
     : accessor.componentType === COMPONENT_TYPE.F32;
   if (!componentAdmitted || !allowedTypes.includes(accessor.type))
-    return err(
-      gltfErr('gltf-accessor-type-mismatch', { accessorIndex, reason: 'unknownComponentType' }),
-    );
+    return gltfFailure('gltf-accessor-type-mismatch', {
+      accessorIndex,
+      reason: 'unknownComponentType',
+    });
   const result = decodeAccessor({
     accessorIndex,
     accessor,
@@ -443,7 +442,8 @@ export function decodeF32Accessor(
   });
   if (!result.ok) return result;
   if (result.value.kind === 'f32') return ok(result.value.data);
-  return err(
-    gltfErr('gltf-accessor-type-mismatch', { accessorIndex, reason: 'unknownComponentType' }),
-  );
+  return gltfFailure('gltf-accessor-type-mismatch', {
+    accessorIndex,
+    reason: 'unknownComponentType',
+  });
 }

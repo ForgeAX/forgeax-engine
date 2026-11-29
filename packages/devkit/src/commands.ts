@@ -131,7 +131,7 @@ function invalidPackageOptions(options: PackageOptions): CommandResult<never> | 
     return failCommand(
       'package-options-invalid',
       'native installer options only with the native format',
-      'Use --format native with --platform windows or macos.',
+      'Use --format native with --platform windows, macos, android, or ios.',
       {},
     );
   }

@@ -28,23 +28,14 @@ function screenReceiverBuffers(device: GPUDevice) {
   let beforeScreenHistory: GPUBuffer | undefined;
   let corruptRevision = false;
   let wrongShortcut = false;
+  let restoreExpectedSource: GPUBuffer | undefined;
   let source = new Uint8Array();
   device.queue.writeBuffer = function (...args) {
-    if (wrongShortcut && args[0].label === 'screen-probe.frame') {
-      const data = args[2];
-      const bytes = (
-        ArrayBuffer.isView(data)
-          ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
-          : new Uint8Array(data)
-      ).slice();
-      new Uint32Array(bytes.buffer)[9] = 32;
-      args[2] = bytes;
-    }
     const result = Reflect.apply(writeBuffer, this, args);
     const [buffer, offset, data, first = 0, count] = args;
     if (
       offset === 0 &&
-      (buffer.label === 'screen-probe.frame' || /^view:.*:camera$/.test(buffer.label))
+      (buffer.label === 'screen-probe.frame' || buffer.label === 'pbr-view-ubo')
     ) {
       const bytes = ArrayBuffer.isView(data)
         ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
@@ -100,6 +91,29 @@ function screenReceiverBuffers(device: GPUDevice) {
         }
         // Preserve the history actually read, before this frame's storeScene.
         encoder.copyBufferToBuffer(history, 0, beforeScreenHistory, 0, history.size);
+        if (wrongShortcut) {
+          const frame = buffers.get('screen-probe.frame');
+          const uploaded = uploads.get('screen-probe.frame');
+          assert(frame && uploaded);
+          // Disable canonical proposals only during Screen. World and all
+          // other passes still receive the original revision and geometry.
+          const offset = 47 * Uint32Array.BYTES_PER_ELEMENT;
+          assert(new DataView(uploaded.buffer, uploaded.byteOffset).getUint32(offset, true) !== 0);
+          restoreExpectedSource ??= device.createBuffer({
+            size: 4,
+            usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+          });
+          device.queue.writeBuffer(restoreExpectedSource, 0, uploaded, offset, 4);
+          encoder.clearBuffer(frame, offset, 4);
+          const pass = Reflect.apply(begin, this, passArgs);
+          const end = pass.end;
+          const restore = restoreExpectedSource;
+          pass.end = function () {
+            Reflect.apply(end, this, []);
+            encoder.copyBufferToBuffer(restore, 0, frame, offset, 4);
+          };
+          return pass;
+        }
       }
       if (passArgs[0]?.label === 'screen-probe.trace-world') {
         const rays = buffers.get('screen-probe.rays');
@@ -149,13 +163,12 @@ function screenReceiverBuffers(device: GPUDevice) {
           return bytes;
         });
         const frame = uploads.get('screen-probe.frame');
-        const views = [...uploads].filter(([label]) => /^view:.*:camera$/.test(label));
+        const view = uploads.get('pbr-view-ubo');
         assert(
-          frame && views.length === 1 && source.length > 0,
+          frame && view && source.length > 0,
           'One actual frame/view/source upload is required',
         );
-        const view = views[0]?.[1];
-        assert(view && view.byteLength >= 64);
+        assert(view.byteLength >= 64);
         assert(beforeWorld, 'The default graph World boundary must really execute');
         await beforeWorld.mapAsync(1);
         const before = beforeWorld.getMappedRange().slice(0);
@@ -182,6 +195,7 @@ function screenReceiverBuffers(device: GPUDevice) {
       device.createCommandEncoder = createEncoder;
       beforeWorld?.destroy();
       beforeScreenHistory?.destroy();
+      restoreExpectedSource?.destroy();
       beforeWorld = undefined;
       beforeScreenHistory = undefined;
       buffers.clear();
@@ -253,10 +267,10 @@ export async function screenCanonicalScene(manifest: string, id: string) {
       authored,
       setWrongReceiverRevision: observed.setWrongRevision,
       setWrongScreenShortcut: observed.setWrongShortcut,
-      async receiverImage(name: string, diagnose = false) {
+      async receiverImage(name: string, mode: 'replay' | 'readback' | 'world-hit' = 'replay') {
         // Observation and all following buffer copies belong to this completed
         // frame. No extra Renderer draw occurs between identity and transport.
-        const image = await h.captureFrameImage(name);
+        const image = mode === 'readback' ? await h.image(name) : await h.captureFrameImage(name);
         const raw = await observed.read();
         const [probes, rays, previousScene] = raw.read;
         const { frame, view, source, before } = raw;
@@ -272,7 +286,8 @@ export async function screenCanonicalScene(manifest: string, id: string) {
         h.save(`${name}-actual-view.f32`, new Uint8Array(view));
         h.save(`${name}-actual-source.u32`, source);
         h.save(`${name}-before-world.raw`, new Uint8Array(before));
-        const diagnostic = diagnose ? await hitObserver.dispatch(before, rays) : undefined;
+        const diagnostic =
+          mode === 'world-hit' ? await hitObserver.dispatch(before, rays) : undefined;
         if (diagnostic) {
           h.save(`${name}-world-hit.raw`, diagnostic.bytes);
           h.save(`${name}-world-hit.json`, diagnostic.metadata);

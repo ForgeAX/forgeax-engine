@@ -15,4 +15,5 @@ export * from './clipboard';
 export * from './panel-visibility';
 export * from './PreviewStatsOverlay';
 export * from './ColorPicker';
+export * from './ViewportOutputMenu';
 export { colorHex, parseColorHex, roundColorValue, toColorValue } from './color-picker-model';

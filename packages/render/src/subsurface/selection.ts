@@ -16,8 +16,8 @@ function radiusByte(radius: number): number {
 
 function profile(material: MaterialSnapshot | undefined): SubsurfaceProfile {
   if (material === undefined) return 'missing-material';
-  const radius = material.paramSnapshot?.subsurfaceRadius ?? ZERO_RADIUS;
-  const weight = material.paramSnapshot?.subsurfaceWeight ?? 0;
+  const radius = material.paramSnapshot?.profileShapeMm ?? ZERO_RADIUS;
+  const weight = material.paramSnapshot?.scatterMask ?? 0;
   if (
     !Array.isArray(radius) ||
     radius.length !== 3 ||
@@ -28,7 +28,7 @@ function profile(material: MaterialSnapshot | undefined): SubsurfaceProfile {
     weight > 1
   )
     return 'invalid-values';
-  if (Math.floor(Math.fround(0.5 + Math.fround(Math.fround(weight) * 255))) === 0) return 0;
+  if (weight <= 0.1) return 0;
   const key = radiusByte(radius[0]) | (radiusByte(radius[1]) << 8) | (radiusByte(radius[2]) << 16);
   if (key === 0) return 0;
   if (

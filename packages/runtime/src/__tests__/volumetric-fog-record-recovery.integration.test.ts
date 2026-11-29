@@ -18,7 +18,7 @@ import { describe, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import {
   nativeOutputShaderFixture,
-  renderLifecycleManifestUrl,
+  renderLifecycleManifestJson,
   standardPbrManifestRow,
   waterInfoShaderFixture,
 } from '../../../render/src/__tests__/shader-manifest-fixture';
@@ -307,9 +307,7 @@ it.each([
   'encode',
   'submit',
 ] as const)('rolls back a shared volume, DoF and barrel resize after %s failure, then accepts the retry', async (stage) => {
-  const manifest = JSON.parse(
-    decodeURIComponent(renderLifecycleManifestUrl().slice('data:application/json,'.length)),
-  );
+  const manifest = JSON.parse(renderLifecycleManifestJson());
   const volume = JSON.parse(
     decodeURIComponent(VOLUME_MANIFEST.slice('data:application/json,'.length)),
   );

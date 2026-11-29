@@ -539,15 +539,24 @@ test('aggregate fails closed for missing, duplicate, stale, skipped, and short-f
   );
 });
 
-test('the complete Bloom carrier and evidence use measured headroom on Smoke lane 2', () => {
+test('complete Bloom and M7 carriers and their failure evidence share Smoke lane 1', () => {
   const ci = readFileSync('.github/workflows/ci.yml', 'utf8');
   const steps = parse(ci).jobs['smoke-fleet'].steps;
   const carrier = steps.find((step) => step.name === 'Hello-bloom headless smoke (dawn-node)');
   const evidence = steps.find((step) => step.name === 'Upload Hello-bloom smoke evidence');
-  assert.equal(carrier.if, "steps.ci-repair.outputs.reused != 'true' && (matrix.group == 2)");
+  assert.equal(carrier.if, "steps.ci-repair.outputs.reused != 'true' && (matrix.group == 1)");
   assert.equal(
     evidence.if,
-    "steps.ci-repair.outputs.reused != 'true' && (failure() && matrix.group == 2)",
+    "steps.ci-repair.outputs.reused != 'true' && (failure() && matrix.group == 1)",
+  );
+  const deviceLoss = steps.find(
+    (step) => step.name === 'Hello-m7-backend-recovery device-loss smoke',
+  );
+  assert.equal(deviceLoss.if, carrier.if);
+  assert.match(deviceLoss.run, /pnpm --filter @forgeax\/hello-m7-backend-recovery smoke/);
+  assert.equal(
+    steps.find((step) => step.name === 'Upload M7 device-loss evidence').if,
+    evidence.if,
   );
   assert.match(ci, /pnpm --filter @forgeax\/hello-bloom smoke:all/);
   const ssr = steps.find(

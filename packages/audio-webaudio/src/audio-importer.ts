@@ -2,7 +2,6 @@
 // The validated topology names exactly one output under its author-owned GUID.
 
 import {
-  IMPORT_ERROR_HINTS,
   type ImportContext,
   ImportError,
   type ImportedAsset,
@@ -27,25 +26,13 @@ function validateAudioOutputTopology(ctx: ImportContext): ImportError | undefine
       ? 'subAssets[] is empty'
       : ctx.subAssets.map((sub, index) => `subAssets[${index}]=${sub.kind}:${sub.guid}`).join(', ');
 
-  return new ImportError({
-    code: 'source-validation-failed',
+  return ImportError.sourceDiagnostic({
+    code: 'audio-subasset-topology',
+    sourcePath: `${ctx.source}#subAssets`,
+    rule: 'audio-required-single-output',
     expected: 'exactly one subAssets[] entry with kind "audio"',
     actual,
-    hint: IMPORT_ERROR_HINTS['source-validation-failed'],
-    detail: {
-      diagnostics: [
-        {
-          code: 'audio-subasset-topology',
-          severity: 'error',
-          sourcePath: `${ctx.source}#subAssets`,
-          sourceRange: { start: 0, end: 0, line: 1, column: 1 },
-          rule: 'audio-required-single-output',
-          expected: 'exactly one subAssets[] entry with kind "audio"',
-          actual,
-          hint: 'declare exactly one audio sub-asset and remove foreign or duplicate entries',
-        },
-      ],
-    },
+    hint: 'declare exactly one audio sub-asset and remove foreign or duplicate entries',
   });
 }
 
@@ -62,15 +49,11 @@ async function importAudio(ctx: ImportContext): Promise<ImportResult> {
   if (!read.ok) {
     return {
       ok: false,
-      error: new ImportError({
-        code: 'source-read-failed',
-        expected: `readable source file at meta.source "${ctx.source}"`,
-        hint: IMPORT_ERROR_HINTS['source-read-failed'],
-        detail: {
-          source: ctx.source,
-          reason: read.error instanceof Error ? read.error.message : String(read.error),
-        },
-      }),
+      error: ImportError.readFailed(
+        `readable source file at meta.source "${ctx.source}"`,
+        ctx.source,
+        read.error instanceof Error ? read.error.message : String(read.error),
+      ),
     };
   }
 

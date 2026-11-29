@@ -31,17 +31,19 @@ export const MATERIAL_SCENE_ADDRESS_UNIT_BYTES = 16 as const;
 
 export type MaterialProgramAddress = 'direct' | 'scene-index';
 
-export type MaterialProgramBindingContract =
-  | 'group-0'
-  | 'group-0-resource'
-  | 'view-only'
-  | 'view-and-scene-depth'
-  | 'render-material-with-scene-depth'
-  | 'render-material-and-scene-depth'
-  | 'render-standard-material-and-scene-depth'
-  | 'render-lit-material-and-scene-depth'
-  | 'post-process'
-  | 'render-material';
+const BINDING_CONTRACTS = [
+  'group-0',
+  'group-0-resource',
+  'view-only',
+  'view-and-scene-depth',
+  'render-material-with-scene-depth',
+  'render-material-and-scene-depth',
+  'render-standard-material-and-scene-depth',
+  'render-lit-material-and-scene-depth',
+  'post-process',
+  'render-material',
+] as const;
+export type MaterialProgramBindingContract = (typeof BINDING_CONTRACTS)[number];
 
 export type MaterialSceneDepth = 'read-only' | 'before-pass';
 
@@ -99,21 +101,7 @@ export function isMaterialPostProcessContract(
 export function isMaterialProgramBindingContract(
   value: unknown,
 ): value is MaterialProgramBindingContract {
-  return (
-    typeof value === 'string' &&
-    [
-      'group-0',
-      'group-0-resource',
-      'view-only',
-      'view-and-scene-depth',
-      'render-material-with-scene-depth',
-      'render-material-and-scene-depth',
-      'render-standard-material-and-scene-depth',
-      'render-lit-material-and-scene-depth',
-      'post-process',
-      'render-material',
-    ].includes(value)
-  );
+  return typeof value === 'string' && (BINDING_CONTRACTS as readonly string[]).includes(value);
 }
 
 export interface MaterialProgramResourceSlot {
@@ -239,11 +227,14 @@ export interface MaterialProgramAbi {
   readonly compactGbuffer?: CompactGBufferLayout;
   /** Producer-owned color-stage fog semantics; independent of the binding layout. */
   readonly forwardFog?: 'height-vertex/1';
-  /** Certified template position = input + bounded Standard displacement,
-   * followed by the stock linear Skin transform when Skin inputs are present.
-   * Omission makes position bounds unknown; vertex inputs alone grant no proof.
+  /** `standard-input`: certified template position = input + bounded Standard
+   * displacement, followed by the stock linear Skin transform when Skin inputs
+   * are present. `standard-surface`: the same path behind the Surface's own
+   * `deform_vertex`; every entry of the program still agrees on the position,
+   * so depth written by one covers another, but the mesh no longer bounds it.
+   * Omission makes the position unknown; vertex inputs alone grant no proof.
    */
-  readonly positionBounds?: 'standard-input';
+  readonly positionBounds?: 'standard-input' | 'standard-surface';
   readonly entryPoints?: readonly ShaderEntryPointReads[];
   /** Omitted selects the ordinary Render material interface. Never inferred from WGSL text. */
   readonly bindings?: MaterialProgramBindingContract;
@@ -538,7 +529,9 @@ export function isMaterialProgramAbi(value: unknown): value is MaterialProgramAb
     (abi.gbuffer === undefined || abi.gbuffer === STANDARD_GBUFFER_V2_LAYOUT) &&
     (abi.compactGbuffer === undefined || abi.compactGbuffer === STANDARD_GBUFFER_COMPACT_LAYOUT) &&
     (abi.forwardFog === undefined || abi.forwardFog === 'height-vertex/1') &&
-    (abi.positionBounds === undefined || abi.positionBounds === 'standard-input') &&
+    (abi.positionBounds === undefined ||
+      abi.positionBounds === 'standard-input' ||
+      abi.positionBounds === 'standard-surface') &&
     (abi.entryPoints === undefined || isShaderEntryPointReads(abi.entryPoints)) &&
     (abi.bindings === undefined || isMaterialProgramBindingContract(abi.bindings)) &&
     (abi.systemInputs === undefined || isMaterialProgramSystemInputs(abi.systemInputs)) &&

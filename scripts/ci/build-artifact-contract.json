@@ -101,7 +101,7 @@
       "requiredArtifactClasses": ["engine-dist", "wasm-runtime", "shared-engine-shaders"]
     },
     "coverage-perf": {
-      "description": "Uninstrumented ECS and render performance ratio gates",
+      "description": "CPU performance, allocation and app typechecks against the prepared package outputs",
       "requiredArtifactClasses": ["engine-dist", "wasm-runtime"]
     },
     "vitest-browser": {

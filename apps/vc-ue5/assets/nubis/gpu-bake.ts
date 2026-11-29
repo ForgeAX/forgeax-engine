@@ -339,10 +339,15 @@ fn bake(@builtin(global_invocation_id) id: vec3u) {
   }
 }
 
-export async function bakeCloudTextures<K extends string>(recipes: Readonly<Record<K, CloudBake>>) {
+export async function bakeCloudTextures<K extends string>(
+  recipes: Readonly<Record<K, CloudBake>>,
+  adapterPolicy: 'hardware' | 'ci-lavapipe' = process.env.VC_BAKE_LAVAPIPE === '1' ? 'ci-lavapipe' : 'hardware',
+) {
   const gpu = create(process.platform === 'darwin' ? ['backend=metal'] : []);
   const adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' });
-  if (!adapter || adapter.info.isFallbackAdapter)
+  const ciLavapipe = adapterPolicy === 'ci-lavapipe' && process.platform === 'linux' &&
+    adapter?.info.vendor === 'mesa' && /\bllvmpipe\b/i.test(adapter.info.description);
+  if (!adapter || (adapter.info.isFallbackAdapter && !ciLavapipe))
     throw new Error('Cloud texture cooking requires a hardware WebGPU adapter. Enable GPU access on the build host.');
   const device = await adapter.requestDevice();
   try {

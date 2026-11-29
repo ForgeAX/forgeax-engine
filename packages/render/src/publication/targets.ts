@@ -77,6 +77,7 @@ export function publicationTargetSources(
           aspect: 'color',
           dimension: binding.view.dimension,
           mipLevel: binding.view.mipLevel,
+          ...(binding.view.mipChain ? { mipLevels: 'chain' as const } : {}),
         },
       });
     }

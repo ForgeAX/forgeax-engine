@@ -12,5 +12,7 @@ export default defineConfig({
     compare: fileURLToPath(new URL('./compare.html', import.meta.url)),
     mixed: fileURLToPath(new URL('./mixed.html', import.meta.url)),
     textures: fileURLToPath(new URL('./textures.html', import.meta.url)),
+    anisotropy: fileURLToPath(new URL('./anisotropy.html', import.meta.url)),
+    kettles: fileURLToPath(new URL('./kettles.html', import.meta.url)),
   } } },
 });

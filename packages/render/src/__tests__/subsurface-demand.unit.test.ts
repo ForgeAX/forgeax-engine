@@ -13,7 +13,7 @@ const material = (radius: number[] = [9, 6, 3], weight = 1): MaterialSnapshot =>
   roughness: 0.5,
   surfaceModel: 'standard',
   deferredPass: true,
-  paramSnapshot: { subsurfaceRadius: radius, subsurfaceWeight: weight },
+  paramSnapshot: { profileShapeMm: radius, scatterMask: weight },
 });
 describe('subsurface publication admission', () => {
   it('derives demand from the published values and restores zero/no-SSS', () => {
@@ -48,13 +48,13 @@ describe('subsurface publication admission', () => {
     { radius: [1, 1] },
   ])('refuses invalid published radius $radius', ({ radius }) => {
     expect(() => subsurfaceDemand(subsurfaceSelection([material(radius)]).demand)).toThrow(
-      'subsurfaceRadius',
+      'profileShapeMm',
     );
   });
   it.each([NaN, -0.1, 1.1])('refuses invalid published weight %s', (weight) => {
     expect(() =>
       subsurfaceDemand(subsurfaceSelection([material([3, 2, 1], weight)]).demand),
-    ).toThrow('subsurfaceRadius');
+    ).toThrow('profileShapeMm');
   });
   it('refuses opaque roster changes rather than silently rendering a Forward/translucent SSS material', () => {
     expect(() =>
@@ -78,8 +78,8 @@ describe('subsurface publication admission', () => {
             {
               ...unsupported,
               paramSnapshot: {
-                subsurfaceRadius: [9, 6, 3],
-                subsurfaceWeight: 0,
+                profileShapeMm: [9, 6, 3],
+                scatterMask: 0,
               },
             },
           ]).demand,
@@ -147,8 +147,8 @@ describe('subsurface view topology admission', () => {
       ...eligible,
       limits: { ...eligible.limits, maxStorageTexturesPerShaderStage: 2 },
     };
-    expect(() =>
+    expect(
       subsurfaceTopology(subsurfaceSelection([material()]).demand, deferred, constrained, false),
-    ).toThrow('RGBA16F storage targets');
+    ).toEqual({ quality: 'high' });
   });
 });

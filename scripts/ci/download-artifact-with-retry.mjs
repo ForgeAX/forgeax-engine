@@ -335,7 +335,13 @@ export async function downloadArtifact(
         });
     if (bytes !== null) return bytes;
   } catch (error) {
-    if (!(error instanceof ArtifactRangesUnavailable)) throw error;
+    if (!(error instanceof ArtifactRangesUnavailable) && !isRetryableTransportError(error))
+      throw error;
+    // Range writers have closed. Refresh the signed route and stream the whole
+    // archive against the original digest rather than retrying the same ranges.
+    console.warn(
+      `[artifact-download] artifact ${artifactId} switching from ranges to a full stream`,
+    );
     responseResult = await responseFor(archiveUrl, requestTimeoutMs);
   }
   const { response, controller } = responseResult;
@@ -367,29 +373,40 @@ export function artifactDestination(path, artifactName, mergeMultiple = false) {
   return mergeMultiple ? path : join(path, artifactName);
 }
 
-async function hydrateArtifact(repository, artifactId, path, transportOptions) {
+export async function hydrateArtifacts(repository, artifactIds, path, transportOptions) {
   const root = await mkdtemp(join(process.env.RUNNER_TEMP ?? tmpdir(), 'forgeax-artifact-'));
-  const archive = join(root, `${artifactId}.zip`);
   try {
     await ensureArtifactDestination(path);
-    const hydrated = await retryArtifact(
-      async () => {
-        const bytes = await downloadArtifact(repository, artifactId, archive, transportOptions);
-        execFileSync('unzip', ['-q', '-o', archive, '-d', path], { stdio: 'inherit' });
-        return bytes;
-      },
-      {
-        onRetry: async ({ attempt, error }) => {
-          await rm(archive, { force: true });
-          process.stdout.write(
-            `artifact ${artifactId} transport retry ${attempt}/${RETRY_DELAYS_SECONDS.length}: ${errorText(error)}\n`,
+    // Consumers can accept up to four independent archives. Download each batch
+    // within the consumer deadline, then apply overlays in the declared order.
+    for (let start = 0; start < artifactIds.length; start += 4) {
+      const batch = artifactIds.slice(start, start + 4);
+      const downloads = await Promise.allSettled(
+        batch.map(async (id, index) => {
+          const archive = join(root, `${index}.zip`);
+          const downloaded = await retryArtifact(
+            () => downloadArtifact(repository, id, archive, transportOptions),
+            {
+              onRetry: async ({ attempt, error }) => {
+                await rm(archive, { force: true });
+                process.stdout.write(
+                  `artifact ${id} transport retry ${attempt}/${RETRY_DELAYS_SECONDS.length}: ${errorText(error)}\n`,
+                );
+              },
+            },
           );
-        },
-      },
-    );
-    process.stdout.write(
-      `artifact ${artifactId} hydrated on attempt ${hydrated.attempt} (${hydrated.value} bytes)\n`,
-    );
+          return { archive, id, ...downloaded };
+        }),
+      );
+      const failure = downloads.find((item) => item.status === 'rejected');
+      if (failure) throw failure.reason;
+      for (const downloaded of downloads) {
+        const { archive, id, attempt, value } = downloaded.value;
+        execFileSync('unzip', ['-q', '-o', archive, '-d', path], { stdio: 'inherit' });
+        await rm(archive, { force: true });
+        process.stdout.write(`artifact ${id} hydrated on attempt ${attempt} (${value} bytes)\n`);
+      }
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -403,10 +420,7 @@ async function main() {
   const expectedCountArgument = argument('--expected-count');
   const path = resolve(argument('--path') ?? '.');
   const idleTimeout = argument('--idle-timeout-ms');
-  const minimumRange = argument('--range-minimum-bytes');
   const transportOptions = {
-    minimumRangeBytes:
-      minimumRange === null ? undefined : positiveInteger(minimumRange, 'range minimum'),
     idleTimeoutMs: idleTimeout === null ? undefined : positiveInteger(idleTimeout, 'idle timeout'),
   };
   const mergeMultiple = process.argv.includes('--merge-multiple');
@@ -428,17 +442,16 @@ async function main() {
     await sleep(staggerSeconds);
   }
   if (exactIdMode) {
-    for (const artifactId of parseArtifactIds(artifactIds))
-      await hydrateArtifact(repository, artifactId, path, transportOptions);
+    await hydrateArtifacts(repository, parseArtifactIds(artifactIds), path, transportOptions);
     return;
   }
   const runId = positiveInteger(runIdArgument, 'run ID');
   const expectedCount = positiveInteger(expectedCountArgument, 'expected count');
   const artifacts = await discoverRunArtifacts(repository, runId, pattern, expectedCount);
   for (const artifact of artifacts) {
-    await hydrateArtifact(
+    await hydrateArtifacts(
       repository,
-      String(artifact.id),
+      [String(artifact.id)],
       artifactDestination(path, artifact.name, mergeMultiple),
       transportOptions,
     );

@@ -5,7 +5,7 @@
 import type { Result, Texture } from '@forgeax/engine-rhi';
 import { err as makeErr, ok as makeOk } from '@forgeax/engine-types';
 import { recordReplayCapabilities } from '../capabilities';
-import { createRhiDebugError, type RhiDebugError } from '../errors';
+import { createRhiDebugError, debugFailure, type RhiDebugError } from '../errors';
 import { digestBytesAsync } from '../protocol/codec';
 import { createdHandles, handleAccess } from '../protocol/event-semantics';
 import {
@@ -76,20 +76,16 @@ export function createRecorderLifecycle(
       s.state === RecorderState.Snapshotting ||
       s.state === RecorderState.Recording
     ) {
-      return makeErr(
-        createRhiDebugError('capture-busy', {
-          stage: 'capture',
-          cause: 'arm() called while the recorder is already capturing',
-        }),
-      );
+      return debugFailure('capture-busy', {
+        stage: 'capture',
+        cause: 'arm() called while the recorder is already capturing',
+      });
     }
     if (s.state === RecorderState.Error) {
-      return makeErr(
-        createRhiDebugError('capture-unavailable', {
-          stage: 'capture',
-          cause: 'the recorder is in an error state; dispose the failed capture before re-arming',
-        }),
-      );
+      return debugFailure('capture-unavailable', {
+        stage: 'capture',
+        cause: 'the recorder is in an error state; dispose the failed capture before re-arming',
+      });
     }
 
     flushDeferredAccelerationStructureBuilds(s);
@@ -328,13 +324,11 @@ export function createRecorderLifecycle(
       _expected: string,
       hint: string,
     ): SnapshotResult =>
-      makeErr(
-        createRhiDebugError('capture-snapshot-failed', {
-          stage: 'snapshot',
-          cause: `${stage}: ${hint}`,
-          handleId,
-        }),
-      );
+      debugFailure('capture-snapshot-failed', {
+        stage: 'snapshot',
+        cause: `${stage}: ${hint}`,
+        handleId,
+      });
 
     const entry = s.descriptorTable.get(handleId);
     if (entry === undefined) {
@@ -365,14 +359,12 @@ export function createRecorderLifecycle(
       (snapshotGeneration === undefined ||
         (s.state === RecorderState.Snapshotting && s.snapshotGeneration === snapshotGeneration));
     const cancelled = () =>
-      makeErr(
-        createRhiDebugError('capture-snapshot-failed', {
-          stage: 'snapshot',
-          cause:
-            'snapshot was cancelled after a timeout or recorder error; discard this capture and retry',
-          handleId,
-        }),
-      );
+      debugFailure('capture-snapshot-failed', {
+        stage: 'snapshot',
+        cause:
+          'snapshot was cancelled after a timeout or recorder error; discard this capture and retry',
+        handleId,
+      });
 
     let bytes: ArrayBuffer;
     const prevSkip = s._skipRecord;
@@ -514,12 +506,10 @@ export function createRecorderLifecycle(
     maxResourceBytes = Number.POSITIVE_INFINITY,
   ): Promise<Result<void, RhiDebugError>> {
     if (s.state !== RecorderState.Armed && s.state !== RecorderState.Snapshotting) {
-      return makeErr(
-        createRhiDebugError('capture-unavailable', {
-          stage: 'capture',
-          cause: `snapshotAllLiveResources called while recorder is in '${s.state}' state; arm() before the frame-header snapshot`,
-        }),
-      );
+      return debugFailure('capture-unavailable', {
+        stage: 'capture',
+        cause: `snapshotAllLiveResources called while recorder is in '${s.state}' state; arm() before the frame-header snapshot`,
+      });
     }
     const snapshotGeneration = s.snapshotGeneration;
     s.state = RecorderState.Snapshotting;
@@ -560,13 +550,11 @@ export function createRecorderLifecycle(
       if (s.state === RecorderState.Snapshotting && s.snapshotGeneration === snapshotGeneration) {
         transitionToError();
       }
-      return makeErr(
-        createRhiDebugError('capture-snapshot-failed', {
-          stage: 'snapshot',
-          cause: String(error),
-          ...(progress === undefined ? {} : { progress }),
-        }),
-      );
+      return debugFailure('capture-snapshot-failed', {
+        stage: 'snapshot',
+        cause: String(error),
+        ...(progress === undefined ? {} : { progress }),
+      });
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
@@ -665,24 +653,20 @@ export function createRecorderLifecycle(
       }
       advanceProgress(() => ({ stage: 'resource-readback' }));
       if (s.state !== RecorderState.Snapshotting || s.snapshotGeneration !== snapshotGeneration) {
-        return makeErr(
-          createRhiDebugError('capture-snapshot-failed', {
-            stage: 'snapshot',
-            cause: 'snapshot was cancelled while queued GPU work was draining',
-          }),
-        );
+        return debugFailure('capture-snapshot-failed', {
+          stage: 'snapshot',
+          cause: 'snapshot was cancelled while queued GPU work was draining',
+        });
       }
     }
 
     const snapshotIsActive = () =>
       s.state === RecorderState.Snapshotting && s.snapshotGeneration === snapshotGeneration;
     const cancelledResult = () =>
-      makeErr(
-        createRhiDebugError('capture-snapshot-failed', {
-          stage: 'snapshot',
-          cause: 'snapshot was cancelled while live resources were being seeded',
-        }),
-      );
+      debugFailure('capture-snapshot-failed', {
+        stage: 'snapshot',
+        cause: 'snapshot was cancelled while live resources were being seeded',
+      });
 
     // No captured device is an existing error path for snapshotResource. Keep
     // it serial and deterministic rather than manufacturing a batch surface.
@@ -774,26 +758,22 @@ export function createRecorderLifecycle(
           for (const [handleId] of batchEntries) {
             const shadow = s.indexBufferShadow.get(handleId);
             if (s.indexBufferShadow.has(handleId) && (shadow === null || shadow === undefined)) {
-              return makeErr(
-                createRhiDebugError('capture-snapshot-failed', {
-                  stage: 'snapshot',
-                  cause:
-                    'WebGL2 INDEX buffer was modified outside queue.writeBuffer; its GPU copy readback is unreliable',
-                  handleId,
-                  resourceKind: 'buffer',
-                }),
-              );
+              return debugFailure('capture-snapshot-failed', {
+                stage: 'snapshot',
+                cause:
+                  'WebGL2 INDEX buffer was modified outside queue.writeBuffer; its GPU copy readback is unreliable',
+                handleId,
+                resourceKind: 'buffer',
+              });
             }
             const bytes = shadow?.slice().buffer ?? batch.value.get(handleId);
             if (bytes === undefined) {
-              return makeErr(
-                createRhiDebugError('capture-snapshot-failed', {
-                  stage: 'snapshot',
-                  cause: 'the batched GPU readback returned no bytes for a live buffer',
-                  handleId,
-                  resourceKind: 'buffer',
-                }),
-              );
+              return debugFailure('capture-snapshot-failed', {
+                stage: 'snapshot',
+                cause: 'the batched GPU readback returned no bytes for a live buffer',
+                handleId,
+                resourceKind: 'buffer',
+              });
             }
             const dataHash = await storeSnapshotBlob(handleId, 'buffer', bytes, snapshotIsActive);
             if (dataHash === undefined) return cancelledResult();
@@ -875,14 +855,12 @@ export function createRecorderLifecycle(
             if (shadow !== undefined) startProgressResource(handleId, 'texture', null);
             const bytes = shadow?.slice().buffer ?? batch.value.get(handleId);
             if (bytes === undefined) {
-              return makeErr(
-                createRhiDebugError('capture-snapshot-failed', {
-                  stage: 'snapshot',
-                  cause: 'the batched GPU readback returned no bytes for a live texture',
-                  handleId,
-                  resourceKind: 'texture',
-                }),
-              );
+              return debugFailure('capture-snapshot-failed', {
+                stage: 'snapshot',
+                cause: 'the batched GPU readback returned no bytes for a live texture',
+                handleId,
+                resourceKind: 'texture',
+              });
             }
             const dataHash = await storeSnapshotBlob(handleId, 'texture', bytes, snapshotIsActive);
             if (dataHash === undefined) return cancelledResult();
@@ -899,12 +877,10 @@ export function createRecorderLifecycle(
       advanceProgress(() => NO_CURRENT_RESOURCE);
 
       if (s.state !== RecorderState.Snapshotting || s.snapshotGeneration !== snapshotGeneration) {
-        return makeErr(
-          createRhiDebugError('capture-snapshot-failed', {
-            stage: 'snapshot',
-            cause: 'snapshot was cancelled before the full live-resource table was seeded',
-          }),
-        );
+        return debugFailure('capture-snapshot-failed', {
+          stage: 'snapshot',
+          cause: 'snapshot was cancelled before the full live-resource table was seeded',
+        });
       }
       s.state = RecorderState.Recording;
       return makeOk(undefined);

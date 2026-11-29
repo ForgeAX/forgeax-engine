@@ -5,6 +5,25 @@ import type { ScreenProbeExtent } from './renderer-screen-probe';
 import { type ScreenProbeLayout, screenProbeAllocationSizes } from './screen-probe-plan';
 import { screenProbeReceiverDescriptor } from './screen-probe-receiver-source';
 
+function createRoughHistoryTexture(
+  device: RhiDevice,
+  label: string,
+  width: number,
+  height: number,
+  ownedTextures: Texture[],
+) {
+  const descriptor = {
+    label,
+    size: { width, height },
+    format: 'rgba16float' as const,
+    usage: 4 | 8,
+  };
+  const texture = device.createTexture(descriptor).unwrap();
+  ownedTextures.push(texture);
+  const view = device.createTextureView(texture, { dimension: '2d' }).unwrap();
+  return { texture, view, descriptor };
+}
+
 /** Allocate one complete replacement before retiring its predecessor. Failed
  * buffer/texture/view creation releases every partial success immediately. */
 export function createScreenProbeExtent(
@@ -13,6 +32,7 @@ export function createScreenProbeExtent(
   paidRoot: boolean,
   source: FieldReceiverGpuSource | undefined,
   screenDepthHistory = false,
+  roughSpecularHistory = false,
 ): ScreenProbeExtent {
   const sizes = screenProbeAllocationSizes(
     layout,
@@ -20,12 +40,13 @@ export function createScreenProbeExtent(
     paidRoot,
     source?.bytes,
     screenDepthHistory,
+    roughSpecularHistory,
   );
   const created: Buffer[] = [];
-  let texture: Texture | undefined;
+  const createdTextures: Texture[] = [];
   const destroy = () => {
     for (const buffer of created) device.destroyBuffer(buffer);
-    if (texture !== undefined) device.destroyTexture(texture);
+    for (const tex of createdTextures) device.destroyTexture(tex);
   };
   try {
     const buffers = Object.fromEntries(
@@ -39,13 +60,14 @@ export function createScreenProbeExtent(
           return [slot, { buffer, size }];
         }),
     ) as ScreenProbeExtent['buffers'] &
-      Pick<ScreenProbeExtent, 'rootRequests' | 'previousScreenDepth'>;
+      Pick<ScreenProbeExtent, 'rootRequests' | 'previousScreenDepth' | 'roughOutput'>;
     const receiverSource =
       source === undefined
         ? undefined
         : (() => {
             const descriptor = screenProbeReceiverDescriptor(source);
-            texture = device.createTexture(descriptor).unwrap();
+            const texture = device.createTexture(descriptor).unwrap();
+            createdTextures.push(texture);
             return {
               texture,
               view: device.createTextureView(texture, { dimension: '2d' }).unwrap(),
@@ -53,6 +75,26 @@ export function createScreenProbeExtent(
               bytes: source.bytes,
             };
           })();
+    const roughHistory =
+      buffers.roughOutput === undefined
+        ? undefined
+        : {
+            roughOutput: buffers.roughOutput,
+            roughHistoryTexA: createRoughHistoryTexture(
+              device,
+              'screen-probe.roughHistoryTexA',
+              layout.width,
+              layout.height,
+              createdTextures,
+            ),
+            roughHistoryTexB: createRoughHistoryTexture(
+              device,
+              'screen-probe.roughHistoryTexB',
+              layout.width,
+              layout.height,
+              createdTextures,
+            ),
+          };
     return {
       layout,
       buffers,
@@ -60,6 +102,7 @@ export function createScreenProbeExtent(
       ...(buffers.previousScreenDepth === undefined
         ? {}
         : { previousScreenDepth: buffers.previousScreenDepth }),
+      ...(roughHistory ?? {}),
       ...(receiverSource === undefined ? {} : { receiverSource }),
       lifetime: new ResidencyLifetime(destroy),
     };

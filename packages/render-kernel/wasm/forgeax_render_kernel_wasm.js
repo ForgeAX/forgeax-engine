@@ -313,6 +313,13 @@ export class WasmRenderKernel {
         }
     }
     /**
+     * @returns {number}
+     */
+    dirty_ranges_ptr() {
+        const ret = wasm.wasmrenderkernel_dirty_ranges_ptr(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
      * @param {number} min_words
      * @returns {number}
      */
@@ -343,6 +350,13 @@ export class WasmRenderKernel {
         const ret = wasm.wasmrenderkernel_instance_rows_ptr(this.__wbg_ptr);
         return ret >>> 0;
     }
+    /**
+     * @returns {boolean}
+     */
+    lights_dirty() {
+        const ret = wasm.wasmrenderkernel_lights_dirty(this.__wbg_ptr);
+        return ret !== 0;
+    }
     constructor() {
         const ret = wasm.wasmrenderkernel_new();
         this.__wbg_ptr = ret;
@@ -354,6 +368,16 @@ export class WasmRenderKernel {
      */
     object_count() {
         const ret = wasm.wasmrenderkernel_object_count(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * Packs only dirty scene object ranges from the latest `commit_scene_delta` into a compact
+     * staging buffer. Returns the number of contiguous ranges; each range is encoded as 3 u32s
+     * `[dst_byte_offset, byte_len, src_byte_offset]` at `dirty_ranges_ptr()`.
+     * @returns {number}
+     */
+    pack_dirty_scene_objects_gpu() {
+        const ret = wasm.wasmrenderkernel_pack_dirty_scene_objects_gpu(this.__wbg_ptr);
         return ret >>> 0;
     }
     /**
@@ -493,8 +517,23 @@ export class WasmRenderKernel {
     /**
      * @returns {number}
      */
+    scene_objects_gpu_dirty_ptr() {
+        const ret = wasm.wasmrenderkernel_scene_objects_gpu_dirty_ptr(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @returns {number}
+     */
     scene_objects_gpu_ptr() {
         const ret = wasm.wasmrenderkernel_scene_objects_gpu_ptr(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * Total packed GPU byte size of all live scene objects (`object_count * 96`).
+     * @returns {number}
+     */
+    scene_objects_total_bytes() {
+        const ret = wasm.wasmrenderkernel_scene_objects_total_bytes(this.__wbg_ptr);
         return ret >>> 0;
     }
     /**

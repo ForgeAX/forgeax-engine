@@ -104,7 +104,7 @@ export const DIFFUSE_GI_TIER_BUDGETS: Readonly<Record<DiffuseGiTier, DiffuseGiTi
         cardRadiosity: Object.freeze({
           probeSpacing: 8,
           hemisphereResolution: 3,
-          updateFactor: 128,
+          updateFactor: 64,
         }),
         clipmapLevels: 3,
         resolution: 'half',

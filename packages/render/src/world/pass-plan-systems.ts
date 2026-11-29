@@ -106,6 +106,7 @@ export interface ViewPassPlan {
   readonly requestedLateOcclusion?: boolean;
   /** The accepted material frame has opaque draws that opt out of analytic fog. */
   readonly unfoggedOpaque: boolean;
+  readonly coloredSubsurface?: true;
   /** A visible material samples the renderer-owned scene depth. */
   readonly materialSceneDepth?: true;
   readonly forwardColorWritesDepth?: true;
@@ -218,6 +219,7 @@ export class ViewPassPlanQueue {
         ? {}
         : { requestedLateOcclusion: this.requestedLateOcclusion }),
       unfoggedOpaque: staged.materials.hasUnfoggedOpaque,
+      ...(staged.materials.hasColoredSubsurface ? { coloredSubsurface: true as const } : {}),
       ...(staged.materialSceneDepth === true ? { materialSceneDepth: true } : {}),
       ...(staged.forwardColorWritesDepth === true ? { forwardColorWritesDepth: true } : {}),
       ...(staged.forwardShadowCoverage === true ? { forwardShadowCoverage: true } : {}),
@@ -323,6 +325,7 @@ export function planSourcePasses(
 ): ViewPassPlan {
   return {
     unfoggedOpaque: input.materials.hasUnfoggedOpaque,
+    ...(input.materials.hasColoredSubsurface ? { coloredSubsurface: true as const } : {}),
     ...(input.forwardShadowCoverage === true ? { forwardShadowCoverage: true } : {}),
     opaque: planOpaque({ ...input, clearOnly: false }),
     transparent: resolveTransparencyView({

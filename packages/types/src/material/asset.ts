@@ -245,6 +245,7 @@ export type MaterialPassList = readonly [MaterialPass, ...MaterialPass[]];
  * descendants select it through `parent` and may only author runtime values.
  */
 export interface MaterialRootAsset {
+  readonly subsurfaceProfile?: string;
   readonly kind: 'material';
   /**
    * Transfer function override for all authored color parameters. Omitted
@@ -269,6 +270,7 @@ export interface MaterialRootAsset {
  * passes, and parameters during resolution; a child can only override values.
  */
 export interface MaterialChildAsset {
+  readonly subsurfaceProfile?: string;
   readonly kind: 'material';
   /** Source GUID; inheritance is resolved before runtime adoption. */
   readonly parent: AssetGuid | string;
@@ -359,6 +361,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 const MATERIAL_ASSET_FIELDS = [
+  'subsurfaceProfile',
   'kind',
   'colorSpace',
   'parent',

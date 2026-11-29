@@ -187,12 +187,11 @@ export function createAudioIntentBackend(options: AudioIntentBackendOptions): Au
         ) ||
         buffered.reduce((size, clip) => size + clip.bytes.byteLength, 0) > maxBytes
       ) {
-        const error = new AudioError({
-          code: 'control-failed',
-          expected: 'fresh request ID and bounded distinct buffered clips',
-          hint: 'prepare ordinary buffered clips within the configured source and byte budgets',
-          detail: { code: 'control-failed', reason: 'invalid audio preparation' },
-        });
+        const error = AudioError.fromDetail(
+          'fresh request ID and bounded distinct buffered clips',
+          { code: 'control-failed', reason: 'invalid audio preparation' },
+          'prepare ordinary buffered clips within the configured source and byte budgets',
+        );
         fail(error);
         rejectedPreparation = {
           requestId,
@@ -279,16 +278,15 @@ export function createAudioIntentBackend(options: AudioIntentBackendOptions): Au
       if (!same) {
         if (clip.stream && !validAudioStream(clip.stream)) {
           fail(
-            new AudioError({
-              code: 'stream-failed',
-              expected: 'a bounded PCM16 stream manifest',
-              hint: 'load the verified stream through the audio asset owner',
-              detail: {
+            AudioError.fromDetail(
+              'a bounded PCM16 stream manifest',
+              {
                 code: 'stream-failed',
                 reason: 'unsupported-format',
                 message: 'invalid stream publication',
               },
-            }),
+              'load the verified stream through the audio asset owner',
+            ),
           );
           return;
         }
@@ -298,15 +296,14 @@ export function createAudioIntentBackend(options: AudioIntentBackendOptions): Au
           publishedBytes - (previous?.size ?? 0) + size > maxBytes
         ) {
           fail(
-            new AudioError({
-              code: 'control-failed',
-              expected: 'a bounded audio publication set',
-              hint: 'reuse asset handles or reduce source bytes; streaming assets publish only their bounded index',
-              detail: {
+            AudioError.fromDetail(
+              'a bounded audio publication set',
+              {
                 code: 'control-failed',
                 reason: 'audio Worker publication budget exceeded',
               },
-            }),
+              'reuse asset handles or reduce source bytes; streaming assets publish only their bounded index',
+            ),
           );
           return;
         }

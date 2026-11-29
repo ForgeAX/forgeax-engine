@@ -75,11 +75,10 @@ function operation<T>(name: string, run: () => T): Result<T, RhiError> {
     return ok(run());
   } catch (cause) {
     return err(
-      new RhiError({
-        code: 'rhi-not-available',
-        expected: `a live native window can ${name}`,
-        hint: cause instanceof Error ? cause.message : String(cause),
-      }),
+      RhiError.unavailable(
+        `a live native window can ${name}`,
+        cause instanceof Error ? cause.message : String(cause),
+      ),
     );
   }
 }

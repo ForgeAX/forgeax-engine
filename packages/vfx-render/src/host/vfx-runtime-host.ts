@@ -179,8 +179,8 @@ function failure(
   expected: string,
   hint: string,
   cause: unknown,
-): VfxRuntimeHostError {
-  return { code, expected, hint, detail: { cause } };
+) {
+  return err<VfxRuntimeHostError>({ code, expected, hint, detail: { cause } });
 }
 
 function controlFailure(
@@ -188,8 +188,8 @@ function controlFailure(
   expected: string,
   hint: string,
   detail: VfxRuntimeHostControlError['detail'] = {},
-): VfxRuntimeHostControlError {
-  return { code, expected, hint, detail };
+) {
+  return err<VfxRuntimeHostControlError>({ code, expected, hint, detail });
 }
 
 export function createVfxRuntimeHost(options: VfxRuntimeHostOptions): VfxRuntimeHost {
@@ -328,12 +328,10 @@ export function createVfxRuntimeHost(options: VfxRuntimeHostOptions): VfxRuntime
     acquireControl: (world) => {
       const attached = worlds.get(world);
       if (attached === undefined) {
-        return err(
-          controlFailure(
-            'vfx-host-control-world-detached',
-            'an attached VFX Runtime World',
-            'attach the World to this VfxRuntimeHost before acquiring controls',
-          ),
+        return controlFailure(
+          'vfx-host-control-world-detached',
+          'an attached VFX Runtime World',
+          'attach the World to this VfxRuntimeHost before acquiring controls',
         );
       }
       const requestedGeneration = attached.generation;
@@ -343,43 +341,35 @@ export function createVfxRuntimeHost(options: VfxRuntimeHostOptions): VfxRuntime
       ): Result<T, VfxRuntimeHostControlError> => {
         const current = worlds.get(world);
         if (current === undefined) {
-          return err(
-            controlFailure(
-              'vfx-host-control-world-detached',
-              `VFX host generation ${requestedGeneration} to remain attached`,
-              'reacquire controls after the World is attached again',
-              { requestedGeneration },
-            ),
+          return controlFailure(
+            'vfx-host-control-world-detached',
+            `VFX host generation ${requestedGeneration} to remain attached`,
+            'reacquire controls after the World is attached again',
+            { requestedGeneration },
           );
         }
         if (current.generation !== requestedGeneration) {
-          return err(
-            controlFailure(
-              'vfx-host-control-stale-generation',
-              `VFX host generation ${requestedGeneration}`,
-              'discard this stale control lease and acquire one from the current host generation',
-              { requestedGeneration, currentGeneration: current.generation },
-            ),
+          return controlFailure(
+            'vfx-host-control-stale-generation',
+            `VFX host generation ${requestedGeneration}`,
+            'discard this stale control lease and acquire one from the current host generation',
+            { requestedGeneration, currentGeneration: current.generation },
           );
         }
         if (!world.hasResource(VFX_GPU_RUNTIME_RESOURCE_KEY)) {
-          return err(
-            controlFailure(
-              'vfx-host-control-runtime-unavailable',
-              'the attached World to own its VFX GPU runtime resource',
-              'repair the host attachment before retrying the preview command',
-              { requestedGeneration, currentGeneration: current.generation },
-            ),
+          return controlFailure(
+            'vfx-host-control-runtime-unavailable',
+            'the attached World to own its VFX GPU runtime resource',
+            'repair the host attachment before retrying the preview command',
+            { requestedGeneration, currentGeneration: current.generation },
           );
         }
         if (!world.get(player, ParticleEffectPlayer).ok) {
-          return err(
-            controlFailure(
-              'vfx-host-control-player-unavailable',
-              'a live entity with ParticleEffectPlayer in the attached World',
-              'discard the stale player handle or target a VFX player owned by this World',
-              { requestedGeneration, currentGeneration: current.generation, player },
-            ),
+          return controlFailure(
+            'vfx-host-control-player-unavailable',
+            'a live entity with ParticleEffectPlayer in the attached World',
+            'discard the stale player handle or target a VFX player owned by this World',
+            { requestedGeneration, currentGeneration: current.generation, player },
           );
         }
         return ok(action(world.getResource(VFX_GPU_RUNTIME_RESOURCE_KEY)));
@@ -403,18 +393,16 @@ export function createVfxRuntimeHost(options: VfxRuntimeHostOptions): VfxRuntime
         });
         if (!result.ok) return result;
         if (result.value.kind === 'error') {
-          return err(
-            controlFailure(
-              'vfx-host-control-instance-rejected',
-              'the live typed VFX instance to accept this control input',
-              'allow player admission and repair the current reflected contract before retrying',
-              {
-                requestedGeneration,
-                currentGeneration: requestedGeneration,
-                player,
-                causeCode: result.value.causeCode,
-              },
-            ),
+          return controlFailure(
+            'vfx-host-control-instance-rejected',
+            'the live typed VFX instance to accept this control input',
+            'allow player admission and repair the current reflected contract before retrying',
+            {
+              requestedGeneration,
+              currentGeneration: requestedGeneration,
+              player,
+              causeCode: result.value.causeCode,
+            },
           );
         }
         return ok(result.value.value);
@@ -475,23 +463,19 @@ export function createVfxRuntimeHost(options: VfxRuntimeHostOptions): VfxRuntime
     attachWorld: async ({ world, assets }) => {
       if (worlds.has(world)) return ok({ state: 'already-attached' });
       if (world.hasResource(VFX_GPU_RUNTIME_RESOURCE_KEY))
-        return err(
-          failure(
-            'vfx-host-world-attach-failed',
-            'one VFX runtime owner per World',
-            'detach the active VFX host before attaching a replacement',
-            undefined,
-          ),
+        return failure(
+          'vfx-host-world-attach-failed',
+          'one VFX runtime owner per World',
+          'detach the active VFX host before attaching a replacement',
+          undefined,
         );
       const bound = world.bindAssets(assets);
       if (!bound.ok)
-        return err(
-          failure(
-            'vfx-host-world-attach-failed',
-            'the World asset owner',
-            'attach VFX using the World asset Registry',
-            bound.error,
-          ),
+        return failure(
+          'vfx-host-world-attach-failed',
+          'the World asset owner',
+          'attach VFX using the World asset Registry',
+          bound.error,
         );
       let decoder: AssetDecoderLease;
       try {
@@ -500,13 +484,11 @@ export function createVfxRuntimeHost(options: VfxRuntimeHostOptions): VfxRuntime
           particleEffectContribution.decoder,
         );
       } catch (cause) {
-        return err(
-          failure(
-            'vfx-host-loader-install-failed',
-            'the Program v3 VFX loader to be registered once',
-            'remove a conflicting particle-effect loader and retry attachWorld',
-            cause,
-          ),
+        return failure(
+          'vfx-host-loader-install-failed',
+          'the Program v3 VFX loader to be registered once',
+          'remove a conflicting particle-effect loader and retry attachWorld',
+          cause,
         );
       }
       const releaseLoaders = () => {
@@ -521,13 +503,11 @@ export function createVfxRuntimeHost(options: VfxRuntimeHostOptions): VfxRuntime
         ]);
       } catch (cause) {
         releaseLoaders();
-        return err(
-          failure(
-            'vfx-host-world-attach-failed',
-            'the World Update VFX intent producer to install',
-            'repair the reported World registration conflict and retry',
-            cause,
-          ),
+        return failure(
+          'vfx-host-world-attach-failed',
+          'the World Update VFX intent producer to install',
+          'repair the reported World registration conflict and retry',
+          cause,
         );
       }
       const attached = {
@@ -545,13 +525,11 @@ export function createVfxRuntimeHost(options: VfxRuntimeHostOptions): VfxRuntime
       try {
         await attached.pluginContext.fiber.dispose();
       } catch (cause) {
-        return err(
-          failure(
-            'vfx-host-world-detach-failed',
-            'the VFX Update producer to detach exactly once',
-            'inspect the World schedule and retry detachWorld',
-            cause,
-          ),
+        return failure(
+          'vfx-host-world-detach-failed',
+          'the VFX Update producer to detach exactly once',
+          'inspect the World schedule and retry detachWorld',
+          cause,
         );
       }
       pausedPlayers.delete(world);

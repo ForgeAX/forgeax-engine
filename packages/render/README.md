@@ -2386,7 +2386,10 @@ The recorder selects a View slot from each material's fog policy and blend
 state. `renderState: { fog: false }` uses the existing disabled slot; ordinary
 Forward keeps these opaque draws in `main` without a `main-unfogged` pass.
 Depth, shadow, velocity and nearest-layer writers also use a disabled slot to
-avoid computing unused vertex fog. Full Atmosphere retains its existing
+avoid computing unused vertex fog. A raw scene capture fogs its surfaces inline
+and keeps the same disabled slot in its own View buffer, so a `fog: false`
+material draws unfogged in a render target as it does on the display. Full
+Atmosphere retains its existing
 opaque screen composition and Forward unfogged-material separation; Deferred
 opaque still uses screen fog. VolumetricFog remains a separate integrated
 volume after translucency.
@@ -5621,6 +5624,13 @@ graph as the sole recording, without acquiring the canvas or adding another draw
 `targetWrite` names the target, optional `layer`/`mipLevel`, independent
 `clearColor`/`clearDepth`/`clearStencil` flags and optional `clearOnly`. Explicit
 writes reject sampled destination feedback instead of dropping the offending draw.
+A premultiplied forward output runs the same display-encoded effect tail as
+Standard: `after-output` fullscreen programs follow its output transform in plan
+order as `encoded-output-effect-N` passes.
+`generateMipmaps` on a level-0 write of a 2D target fills the rest of its chain in
+the same submission, through the mip passes a planar mirror uses. A receiver that
+filters across levels binds a source created with `mipLevels: 'chain'`; a source
+without it views its one `mipLevel`.
 Each call has its own ordinary FrameReceipt and preparation barrier; a pending
 receipt does not establish that the write executed. Submitted replacements can be
 sampled by subsequent ordered queue work; completed promotion remains unchanged.
@@ -5659,6 +5669,24 @@ before post-processing and tonemap). Pass the ticket through
 source extent) only after `receipt.completed`. Sample the target through an ordinary
 `createRenderTargetTextureSource`; it keeps the frame-N pixels until another writer
 replaces them.
+
+`aspect: 'depth'` on level 0 of a 2D target with a depth attachment sources the
+depth its last scene write left: reversed, 1 at the near plane, and
+unfilterable, so the material parameter it binds declares
+`sampleType: 'unfilterable-float'` and its program loads texels. A multisampled
+target sampled this way resolves sample 0 into a single-sample depth after each
+level-0 scene write, as WebGL's framebuffer blit does.
+
+Target colors are `rgba16float`, `rgba8unorm`, `rgba8unorm-srgb`, `r8unorm`,
+`rg8unorm`, `r16float`, `rg16float`, `r32float`, `rg32float` and `rgba32float`;
+scene pipelines render in the target's own format. WebGPU never multisamples
+32-bit float color. A `RenderTargetWrite` may name a `viewport` and a `scissor`
+(pixels from the top-left of the written level): draws fill the viewport and are
+clipped to the scissor, while a clear still clears the whole level.
+
+`DrawOptions.displayComposition` composes a frame's views over the display
+instead of replacing it: the display keeps its pixels outside them, a
+`clearColor` fills the whole display first, and a `scissor` clips every view.
 
 - **Color domain: linear-HDR `rgba16float` scene color**, a bit-exact
   `copyTextureToTexture`. The snapshot re-enters the scene as material input, so tonemap
@@ -6066,73 +6094,50 @@ and stays fail-closed at material pipeline admission below that limit.
 The limit is a per-stage sum, so moving the backdrop into the View group would not
 free a slot; the shared-slot variant is the whole low-limit answer.
 
-## Subsurface surface diffusion
+## Preintegrated Skin
 
-Opaque Standard materials author `subsurfaceRadius` as RGB support radii in presentation pixels
-(each finite 0..12) and `subsurfaceWeight` as a finite 0..1 factor. The ordinary parameter schema,
-MaterialAsset values, cook receipt, Catalog loading and render publication carry these values;
-there is no separate profile registry. RGB radii are quantized to 12/255 pixels and weight to 1/255.
-The submitted view accepts at most 16 distinct active RGB tuples; weights do not create profiles.
-The existing cull query records each view's shared material selection. Later asset adoption
-updates only changed paths in the fixed material tree and the selected profile counts; it never
-rescans renderables to discover demand. Source captures, author-visible auxiliary captures and
-the admitted display roster retain their own selection, including existing GPU-owned and
-shadow-only admission. Earlier frames keep their original demand when a later edit is adopted.
+Select `shadingModel: 'preintegrated-skin'` through `Materials.surface`. Each direct light adds a preintegrated RGB scattering response controlled by linear `subsurfaceColor` and `subsurfaceOpacity` in [0, 1] (default 0.35). Higher opacity narrows scattering. RGB zero gives an exact Default Lit control. Both mesh and skinned Surface programs use the same `surface.subsurface` multiplier. The compact Deferred base attachments stay at 24 B/pixel. Full Deferred widens the lighting context from one word to two while a colored subsurface writer is present. The skin model alone schedules no screen-space diffusion. [Scanned head comparison](../../apps/preview/research-head/README.md)
+
+## Subsurface Profile
+
+Use this opaque Surface shading model for skin in single-sample Deferred views.
+The built-in profile is sufficient for a first material. A shared
+`subsurface-profile` asset can supply linear RGB surface albedo and RGB mean
+free path in millimetres. A material instance can override the profile GUID.
+The optional linear red-channel `scatterMaskTexture` multiplies `scatterMask`.
+Values at or below 0.10 select ordinary surface lighting at that pixel.
 
 ```ts
-const material = Materials.standard({
-  baseColor: [1, 0.47, 0.32, 1],
-  roughness: 0.3,
-  subsurfaceRadius: [9, 6, 3],
-  subsurfaceWeight: 1,
+Materials.surface({
+  shadingModel: 'subsurface-profile',
+  baseColor: [1, 1, 1, 1],
+  baseColorTexture: faceAlbedoGuid,
+  normalTexture: faceNormalGuid,
+  roughness: 0.43,
+  profile: skinProfileGuid,
 });
-const selected = renderer.setProfile({ ...renderer.inspect().profile, renderPath: 'deferred', subsurfaceQuality: 'high' });
-if (!selected.ok) throw selected.error;
 ```
 
-The Renderer derives demand from published material values. Zero effective radius or weight adds
-no diffusion pass or target. Standard geometry stores the RGB profile and weight in a second uint
-lane of the lighting-context attachment; its first lane retains the existing lighting identity.
-Deferred lighting writes specular and emissive to RGBA16F SceneColor. It writes the diffuse of
-active subsurface pixels to a separate full-resolution target. Setup prepares a half-resolution
-diffuse image and an 8-byte guide per half pixel, and builds the horizontal and vertical GPU tile
-lists with the required vertical halo. Two indirect filters produce the half-resolution result.
-Recombination adds a weighted mix of original and filtered diffuse to SceneColor before
-temporal and post processing. It uses the original diffuse at mixed or incompatible cells.
-Empty GPU work lists skip filtering and recombination. The graph has four main stages at any
-resolution and a preparation pass that clears the indirect commands and tile counters.
-Active diffusion requires RGBA16F storage targets and indirect execution. The setup stage uses
-three writable storage textures and three storage buffers. Unsupported devices report a
-structured capability error.
-
-The GBuffer retains receiver light channels and uses 40 bytes per sample, or 56 with visible
-surface identity. Combining temporal outputs in the same pass takes 48 or 64 bytes respectively.
-Lower supported attachment capacity keeps the separate temporal producer.
-
-Support is single-sample opaque native Standard Deferred, including rigid/skinned and CPU/instanced
-lanes. Forward, MSAA, blended materials, depth-write-disabled surfaces, GI and cube/planar capture
-combinations fail explicitly. Positive demand also requires the existing Standard surface model;
-unknown/custom and medium surfaces are refused. Other material shaders must publish the same
-Standard root contract and Standard surface semantics.
-Ordinary display and camera target views keep private depth, normal, profile and diffuse carriers.
-The graph scales presentation radii by each internal/output dimension and owns fence retirement.
-
-Neighbour taps and reconstruction samples share the quantized RGB profile. Their normals
-agree within a 0.8 dot product, with a depth tolerance of 0.001 m or 1% of view distance,
-whichever is greater. Rejected filter taps use the center radiance. High uses at most
-19 half-resolution Gaussian taps per axis. Low truncates the kernel to two sigma and
-uses at most 13 taps per axis. A channel without effective filter support retains its
-original full-resolution diffuse.
-
-The [ordinary resource example](../../scripts/dev-verify/roi-25-subsurface/project/assets/surfaces.pack.ts)
-authors skin, wax and jade through public subpaths and procedural mesh/SceneAsset sources.
-Validation contract and fixed source study records
-units, budgets, oracle and unsupported combinations. Those contracts are not a backend PASS receipt.
+The renderer evaluates direct and indirect diffuse lighting without pigment,
+integrates normalized Burley diffusion in screen space, multiplies the result by
+the center pixel's linear pigment, and adds it to the unfiltered specular and
+emission. Projection uses physical depth, camera lens and render extent. Low
+and high quality use 24 and 48 deterministic radial taps respectively. Both
+run at render resolution. The active view uses a full-size RGBA16F separated
+lighting target and a small uniform buffer. With the default GBuffer, the lighting
+pass stores the validated Profile row in the alpha channel of that target.
+The diffusion kernel reuses it when checking neighboring taps. The default GBuffer remains
+24 bytes per sample. Up to 16 distinct quantized spectral shapes are admitted
+per view. Scene units are metres. Supported shape distances are quantized to
+12/255 mm. Forward, MSAA and blended surfaces have no screen-space profile
+path. The separate `subsurface` model supplies ordinary per-light transmission.
 
 ## Diffuse transmission (thin foliage)
 
 `diffuseTransmission`, `diffuseTransmissionColor`, and their two optional textures are a Standard
-physical layer following `KHR_materials_diffuse_transmission`, the thin-surface model of the Three.js
+physical layer following `KHR_materials_diffuse_transmission` on ordinary Standard materials. For
+UE-style leaf lighting, select `Materials.surface({ shadingModel: 'two-sided-foliage', ... })`.
+The glTF layer implements the thin-surface model of the Three.js
 diffuse-transmission ports. Light arriving at the back face
 (`N·L < 0`) contributes `tint · max(-N·L, 0) / π` times the light radiance, and the environment adds
 irradiance sampled along `-N`. Energy is split, not added: the front diffuse lobe keeps
@@ -6635,6 +6640,57 @@ Render owns this consumption route:
 | `cook` output | Record only validated shader artifacts. |
 | `recovery` | Preserve the structured failure so the source contract or cooked module can be repaired. |
 
+## Surface shading models
+
+Use `Materials.surface` from `@forgeax/engine/render` to choose a root lighting model. The choices follow Unreal’s conventional material shading models in `EngineTypes.h`. Unreal selects `DefaultLitBxDF` and `ClearCoatBxDF` in `ShadingModels.ush`. ForgeAX uses its own lighting programs.
+
+| `shadingModel` | Lighting and inputs |
+| --- | --- |
+| `unlit` | Displays the authored color independently of scene lights. |
+| `eye` | Opaque forward eye with a GGX cornea and independently lit, refracted iris. Use a +Z-facing mesh with the iris on UV0. `irisRegion` is [center U, center V, radius] (default [0.5, 0.5, 0.14]). `irisDepth` is central depth in iris radii (default 0.35, range 0 to 1). Roughness defaults to 0.16 and IOR to 1.336. Custom Surfaces set `SurfaceData.iris` to the world-space iris plane normal and mask. [U2Eyes comparison](../../apps/preview/research-eye/README.md) |
+| `default-lit` | Standard metallic/roughness PBR, including diffuse light and base specular reflections. |
+| `clear-coat` | Adds a dielectric reflection over the base. Coverage defaults to 1 and coat roughness to 0.1. Zero coverage preserves the selected program for animation. |
+| `two-sided-foliage` | Draws both faces with full front reflection, wrapped backlighting and view-dependent scatter. Defaults to a 0.55 transmission factor and a green tint. Use `diffuseTransmissionColor` for a different tint and the alpha channel of `diffuseTransmissionTexture` for veins. |
+| `subsurface` | Opaque wax, stone and similar scattering solids. `subsurfaceColor` is the transmitted light color (default white). `subsurfaceOpacity` runs from 0 for strong backlighting to 1 for dense material (default 1). |
+| `hair` | Double-sided opaque or alpha-tested hair cards. Author root-to-tip tangents or unwrap roots to tips along increasing U. Base color is the fiber pigment, roughness sets the highlight width (default 0.35), and `backlit` controls transmission (0–1, default 1). Custom Surfaces may supply `hairTangentWS`. Hair uses the forward pass, including with a deferred camera. |
+| `thin-translucent` | Tinted single-sheet glass. `transmittanceColor` is linear RGB at normal incidence. `surfaceCoverage` controls the fraction covered, and `coatingOpacity` controls diffuse coating over the sheet. Both range from 0 to 1 and default to 1 and 0 respectively. |
+| `cloth` | Blends ordinary specular with a tinted fiber response. `clothWeight` controls coverage from 0 to 1 (default 1), `sheenColor` controls tint (default neutral [0.4, 0.4, 0.4]), and `sheenRoughness` controls fiber width (default 0.65). |
+
+```ts
+const paint = Materials.surface({
+  shadingModel: 'clear-coat', baseColor: [0.27, 0.012, 0.022, 1],
+  metallic: 0.3, roughness: 0.5, clearcoatRoughness: 0.06,
+});
+```
+
+For an amber cabinet door, assign one material to a single plane. The renderer filters the background and adds reflection at the plane's transparent sort position. The model preserves destination alpha and uses two forward draws per submesh. Custom WGSL can assign `surface.thinSheet = vec4f(tintMultiplier, coverageMultiplier)` in `evaluate_surface`. Initialize it to `vec4f(1.0)` for a uniform pane. An optional `finish_surface` modifies the additive sheet radiance before coverage and fog. Crossing transparent surfaces share the renderer's object-sorting limits.
+
+```ts
+const amberGlass = Materials.surface({
+  shadingModel: 'thin-translucent', transmittanceColor: [0.9, 0.51, 0.14],
+  roughness: 0.14, ior: 1.5,
+});
+```
+
+All lit models accept a custom `surfaceModule` with its own `parameters` and `values`. For custom Clear Coat, the factory supplies the two coat scalar parameters and defaults. Override their values through `values`. Features such as anisotropy remain composable. The factory projects the choice into existing MaterialAsset passes, parameters and static switches before cooking. A value-only child can animate coat coverage.
+
+Start the procedural reflection-card studio with `pnpm --filter @forgeax/preview dev:shading-models`. Use the two controls to change the material or lighting. Run `node apps/preview/scripts/check-shading-model-studio.mjs http://localhost:5173 /tmp/shading-models` against that server for the full comparisons, or append `--specimens` for the leaf and folded velvet swatch. The sphere, studio panorama, and paint stripe are generated in code. The lighting controls exercise the behavior of Unreal’s Unlit and Default Lit models. The sharp reflection above rough paint and the zero-coverage control exercise the layered response of Unreal’s Clear Coat model. [Epic shading models](https://dev.epicgames.com/documentation/unreal-engine/shading-models-in-unreal-engine) · [Khronos ClearCoatTest](https://github.com/KhronosGroup/glTF-Sample-Assets/blob/main/Models/ClearCoatTest/README.md)
+
+Ordinary Subsurface adds the Unreal `SubsurfaceBxDF` wrap and view-dependent inscatter to each directional, point and spot light. Move a white lamp behind the object to see its transmitted color. Keep scene units in meters for projected shadow thickness. The stock Surface uses material values directly. A custom `evaluate_surface` sets `SurfaceData.subsurface` under `#ifdef SUBSURFACE_SHADING_MODEL`, with linear RGB and opacity multipliers. Use `vec4f(1.0)` to use the material values as authored. Material instances override `subsurfaceColor` and `subsurfaceOpacity`. Surface coverage has its own `opacity` channel.
+
+The compact Deferred layout keeps SceneColor and four 32-bit words (24 bytes per sample). The B alpha low nibble stores model 2. D stores square-root-encoded linear RGB and scattering opacity as UNORM8. Screen-space diffusion reads model 5 and its profile table. The ordinary model runs without a diffusion pass. In the procedural studio, compare `wax` or `jade` with its `-base` control under the same light. Use `--subsurface` with `apps/preview/scripts/check-shading-model-studio.mjs` to capture both specimens.
+
+The reference is Unreal’s conventional raster path in `ShadingModels.ush` and `BRDF.ush` at revision `71fe36aac5a8df5ccd66c763ffc902b29b6a9c43`. The foliage model follows `TwoSidedBxDF` for directional, point and spot lights. Its wrapped incidence and GGX scatter term add tinted light to full front reflection. Standard and imported glTF diffuse transmission keep the energy split described in the thin-foliage section. Cloth uses the inverse-GGX distribution, cloth visibility and independently weighted fuzz tint from `ClothBxDF`. ForgeAX keeps its separate fiber roughness, direct energy approximation, broad environment term and rectangle-light LTC response. Set `clothWeight: 0` to recover the base specular under the same lighting.
+
+```ts
+const leaf = Materials.surface({ shadingModel: 'two-sided-foliage', baseColor: '#507d28' });
+const wax = Materials.surface({
+  shadingModel: 'subsurface', baseColor: '#e0ac69', roughness: 0.41,
+  subsurfaceColor: '#f89145', subsurfaceOpacity: 0.52,
+});
+const velvet = Materials.surface({ shadingModel: 'cloth', baseColor: '#592233', sheenColor: '#db8797' });
+```
+
 ## Standard physical material authoring
 
 `Materials.standard` is the public authoring entry point for the Standard
@@ -6671,8 +6727,8 @@ The layer contract and texture semantics are fixed at the root:
 | Layer / slot | Defaults | Texture facts | Pass / frame rule |
 |:--|:--|:--|:--|
 | `clearcoat`, `clearcoatRoughness` | `0`, `0` | `clearcoatTexture.R`, `clearcoatRoughnessTexture.G`, `clearcoatNormalTexture.RG` | coat normal needs `NORMAL + UV + tangent`; coat energy attenuates the base |
-| `anisotropyStrength`, `anisotropyRotation` | `0`, `0` radians | `anisotropyTexture.RG` direction, `.B` strength | always needs a tangent frame; rotation changes the GGX highlight axis |
-| `sheenColor`, `sheenRoughness` | `[0,0,0]`, `0` | color RGB is sRGB; roughness A is linear | Charlie lobe stays below clearcoat and uses existing IBL resources |
+| `anisotropyStrength`, `anisotropyRotation` | `0`, `0` radians | linear `anisotropyTexture.RG` direction in tangent space, `.B` strength multiplier | always needs a tangent frame; rotation adds to the map direction |
+| `sheenColor`, `sheenRoughness` | `[0,0,0]`, `0` | color RGB is sRGB; roughness A is linear | Charlie/Neubelt direct sheen for Standard, glTF and Three.js physical materials. Black sheen leaves base lighting intact. Named Cloth blends inverse-GGX fuzz using explicit coverage. Environment sheen uses existing irradiance and stays below clearcoat |
 | `iridescence`, `iridescenceIor`, `iridescenceThickness*` | `0`, `1.3`, `100..400 nm` | strength R, thickness G; min may exceed max | bounded thin-film Fresnel modifies base reflection |
 | `specular`, `specularColor`, `ior` | `1`, `[1,1,1]`, `1.5` | `specularTexture.A` and `specularColorTexture.RGB` (sRGB for color) | dielectric F0 uses valid IOR; metallic uses the base metal response |
 
@@ -6683,6 +6739,26 @@ The layer contract and texture semantics are fixed at the root:
 > `NORMAL`, the selected UV set, and triangle topology so the importer can
 > generate and persist the frame. Do not substitute an identity or derivative
 > fallback.
+
+Positive strength widens the base GGX lobe along the authored axis. Negative
+Standard strength widens it along the perpendicular axis. Strength magnitude
+is clamped to one. glTF uses nonnegative strength and the same RG/B texture
+layout. With no map, zero rotation uses the mesh tangent. For brushed metal,
+the positive-strength axis is perpendicular to the micro-grooves.
+
+Directional, point, and spot lighting use two GGX widths with height-correlated
+Smith visibility. The narrow width is the existing anti-aliased roughness
+squared. The wide width interpolates from that value to one by strength
+squared. Directional lights with an active anisotropic lobe use the central
+light direction. Rectangular LTC and multiple scattering retain their
+isotropic response.
+
+Skylight and local reflection captures bend the base specular sampling normal
+towards the view projected perpendicular to the narrow axis. Diffuse irradiance, Fresnel, and
+shadow bias use the ordinary surface/receiver normals. This uses one
+prefiltered lookup at the existing roughness. Standard Forward materials that
+declare anisotropy, clearcoat, or iridescence opt out of screen-space
+reflections. The deferred material buffer carries no anisotropy frame.
 
 `Materials.standard({ normalScale: [x, y], bumpTexture, bumpScale })` uses
 one default Surface for rigid/skinned Forward and Deferred rendering. Normal
@@ -8196,7 +8272,9 @@ mesh-node transform is not applied a second time to world-space Skin results.
 
 Cook certifies `MaterialProgramAbi.positionBounds: 'standard-input'` only for
 trusted Engine vertex templates with their validated input/displacement and
-linear Skin contract. Every selected Pass must carry that proof. Paired Skin
+linear Skin contract. Every selected Pass must carry that proof. A Surface with
+its own `deform_vertex` publishes `'standard-surface'` instead: it stays in the
+depth prepass, whose entry runs the same vertex function, and is uncullable. Paired Skin
 vertex inputs establish layout capability alone. Unknown custom vertex programs,
 missing poses, active morphs and unsupported weights or arithmetic remain
 uncullable; bind-pose bounds never substitute for missing proof. The former
@@ -8803,6 +8881,18 @@ choose `rgba8unorm` / `display-encoded`, and present through
 graph-owned endpoint when the context requests that domain, including surfaces
 whose native canvas cannot be copied. A normal visualization uses identity output;
 ordinary colors apply their tone and transfer operation before attachment blending.
+
+## Canvas composition
+
+`surfaceAlphaMode` is chosen at construction: `'premultiplied'` (default) blends
+the canvas over the page with the alpha the frame wrote, and `'opaque'` makes the
+page ignore that alpha. A premultiplied request keeps its fallback to the one mode
+a surface advertises; an opaque request is never widened to a blending mode and
+fails surface configuration instead.
+
+```ts
+const renderer = await createRenderer(canvas, { surfaceAlphaMode: 'opaque' });
+```
 
 ## Display-P3 output colour space
 
@@ -11654,7 +11744,7 @@ after device destruction, publication failures and unchanged direct HDR.
 
 ### Native Card support for Global probe hits
 
-Card direct-light visibility shares the world traversal's `worldSurfaceOrigin` policy. Ray Query uses exact receiver precision rather than the field voxel clearance, preserving nearby blockers; Global SDF keeps its authored field bias. Point-light endpoint clearance derives from the actual origin displacement. Both ordinary probe lanes consume this same Card producer.
+Card direct-light visibility shares the world traversal's `worldSurfaceOrigin` policy. Ray Query uses exact receiver precision rather than the field voxel clearance, preserving nearby blockers; Global SDF keeps its authored field bias within a single receiver volume. When the offset segment enters another instance bound or crosses overlapping bounds, it uses the shorter precision offset to preserve nearby occluders. Point-light endpoint clearance derives from the actual origin displacement. Both ordinary probe lanes consume this same Card producer.
 
 Global SDF Card radiance admits an associated instance only when the traced ray
 enters its retained local mesh bounds within `[tMin, tMax]`. The inverse instance
@@ -12239,16 +12329,22 @@ slots per uniform tile. Probe radiance history is retained before spatial filter
 then per-pixel history follows integration; both use the same submission transaction. In this lane the shared field allocates no per-pixel diffuse gather; its
 view extent holds only the Lite reflection records when `reflections` is set.
 
-Angular jitter combines the eight-phase Hammersley sequence with a progressive
-base-3/base-5 rotation per complete cycle and independent angular-cell scrambling.
-A uniform tile keeps its sequence while its placed pixel jitters; an adaptive
-receiver follows its packed pixel through compaction. Complete aligned cycles
-retain eight strata in each coordinate; arbitrary sliding windows across a cycle
-boundary need not. `screen-probe-ray-sequence.dawn.test.ts` checks two complete
-cycles around frames 0, 47 and 101, unit directions, the original 64-ray budget,
-same-frame adaptive slot invariance and continued angular exploration after eight frames.
-This changes neither storage bindings nor authored settings. Kernel stratification
-is distinct from whole-scene noise, bias, motion and physical cost acceptance.
+Angular jitter uses an eight-phase Hammersley sequence seeded by the receiver's
+screen tile. Uniform rays apply a digital shift per angular cell. BRDF-guided
+rays use a shared subcell offset on triangle Ray Query and mirror adjacent cells
+when tracing the software distance field's voxel lattice. Generation and scatter
+derive the same offset from the ray's angular cell. The ray budget stays at 64
+and each angular coordinate visits all eight strata per aligned cycle.
+`screen-probe-ray-sequence.dawn.test.ts` checks the eight-frame repeat and
+adaptive slot invariance. The complete renderer compares motion recovery and
+compact-source energy against its reference images.
+
+Card radiosity places probes on captured texels. For an even-sized cell the
+point-sampled Global SDF path uses the texel containing its midpoint. Exact
+triangle traversal rounds midpoint ties toward opposite edges on mirrored
+halves of the Card, avoiding a systematic shift of compact light sources.
+Both paths derive interpolation weights and visibility links from the selected
+texels, including partial edge cells.
 
 Software world tracing retains the authored field-clearance origin for both
 Cards and G-buffer receivers. A positive coarse interpolated distance does not

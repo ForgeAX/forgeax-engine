@@ -560,8 +560,7 @@ export function registerTsrFeedbackCases(
         const a = compact.draw(input),
           b = reference.draw(input);
         if (i >= 96) {
-          const av = await compact.read(a.color),
-            bv = await reference.read(b.color);
+          const [av, bv] = await Promise.all([compact.read(a.color), reference.read(b.color)]);
           for (let lane = 0; lane < 3; lane++)
             errors.push(
               Math.abs((av[lane] ?? NaN) - (bv[lane] ?? NaN)) / Math.max(1, bv[lane] ?? 1),

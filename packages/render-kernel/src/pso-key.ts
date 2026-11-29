@@ -21,6 +21,7 @@ export const RENDER_STATE_CULL_NONE = 0 << 3;
 export const RENDER_STATE_CULL_BACK = 1 << 3;
 export const RENDER_STATE_CULL_FRONT = 2 << 3;
 export const RENDER_STATE_ALPHA_BLEND = 1 << 5;
+export const RENDER_STATE_ADDITIVE_BLEND = 1 << 6;
 
 export const VIEW_UNIFORM_BYTES = 1392;
 export const VIEW_UNIFORM_SLOT_STRIDE = 1536;

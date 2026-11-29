@@ -1,4 +1,10 @@
 import { fnv1aUtf16 } from '@forgeax/engine-types';
+import {
+  type AttributeFormat,
+  type AttributeKey,
+  CANONICAL_ATTRIBUTE_KEYS,
+  defaultFormatForKey,
+} from '@forgeax/modeling-kernel';
 // @forgeax/engine-runtime - Vertex attribute layout SSOT (14-key closed set
 // to GPUVertexBufferLayout derived function).
 //
@@ -47,26 +53,6 @@ import {
   type VertexAttributeStorage,
 } from '@forgeax/engine-types';
 
-const ATTRIBUTE_FORMAT_MAP = {
-  position: 'float32x3' as const,
-  normal: 'float32x3' as const,
-  uv: 'float32x2' as const,
-  tangent: 'float32x4' as const,
-  skinIndex: 'uint16x4' as const,
-  skinWeight: 'float32x4' as const,
-  uv1: 'float32x2' as const,
-  uv2: 'float32x2' as const,
-  uv3: 'float32x2' as const,
-  uv4: 'float32x2' as const,
-  uv5: 'float32x2' as const,
-  uv6: 'float32x2' as const,
-  uv7: 'float32x2' as const,
-  color: 'float32x4' as const,
-  tangentFrame: 'uint32' as const,
-} as const;
-
-type AttributeKey = keyof typeof ATTRIBUTE_FORMAT_MAP;
-type AttributeFormat = (typeof ATTRIBUTE_FORMAT_MAP)[AttributeKey] | 'unorm8x4' | 'unorm16x4';
 const SKIN_WEIGHT_PRESENT = 1 << 5;
 const SKIN_WEIGHT_FORMAT_BITS = SKIN_WEIGHT_UNORM8 | SKIN_WEIGHT_UNORM16;
 
@@ -80,10 +66,7 @@ export interface GpuVertexBufferLayoutEntry {
   readonly stepMode?: 'vertex' | 'instance' | undefined;
 }
 
-const isAttributeKey = (key: string): key is AttributeKey => key in ATTRIBUTE_FORMAT_MAP;
-
-export const CANONICAL_KEYS: readonly AttributeKey[] =
-  Object.keys(ATTRIBUTE_FORMAT_MAP).filter(isAttributeKey);
+export const CANONICAL_KEYS: readonly AttributeKey[] = CANONICAL_ATTRIBUTE_KEYS;
 const UV_KEYS: readonly AttributeKey[] = CANONICAL_KEYS.filter(
   (key) => key === 'uv' || key.startsWith('uv'),
 );
@@ -235,7 +218,7 @@ export function deriveVertexBufferLayoutFromProjection(
       layouts[stream]?.attributes.push({
         shaderLocation,
         offset,
-        format: ATTRIBUTE_FORMAT_MAP[key],
+        format: defaultFormatForKey(key),
       });
     },
   );
@@ -669,7 +652,7 @@ function layoutFromMask(mask: number): VertexLayoutProjection {
   for (let index = 0; index < CANONICAL_KEYS.length; index += 1) {
     const key = CANONICAL_KEYS[index];
     if (key === undefined || (mask & (1 << index)) === 0) continue;
-    let format: AttributeFormat = ATTRIBUTE_FORMAT_MAP[key];
+    let format: AttributeFormat = defaultFormatForKey(key);
     if (key === 'skinWeight') {
       if (mask & SKIN_WEIGHT_UNORM8) format = 'unorm8x4';
       else if (mask & SKIN_WEIGHT_UNORM16) format = 'unorm16x4';

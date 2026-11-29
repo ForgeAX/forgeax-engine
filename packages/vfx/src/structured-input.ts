@@ -11,13 +11,13 @@ export function isVfxStructuredInputData(value: unknown): value is Uint8Array {
     value.byteLength % 16 === 0
   );
 }
-function invalid(message: string): VfxDataInterfaceError {
-  return {
+function invalid(message: string) {
+  return err<VfxDataInterfaceError>({
     code: 'vfx-data-interface-wrong-type',
     expected: message,
     hint: 'publish bounded author observations rather than particle state',
     detail: { token: 'vfx:structured-input' },
-  };
+  });
 }
 export interface VfxStructuredInputBank {
   readonly recordStrideBytes: number;
@@ -44,7 +44,7 @@ export function createVfxStructuredInputBank(options: {
     !Number.isSafeInteger(size) ||
     size > VFX_STRUCTURED_INPUT_BYTES_LIMIT
   )
-    return err(invalid('a positive 16-aligned record stride and capacity within 64 KiB'));
+    return invalid('a positive 16-aligned record stride and capacity within 64 KiB');
   let data: Uint8Array | undefined = new Uint8Array(size);
   const validIndex = (index: number) =>
     Number.isSafeInteger(index) && index >= 0 && index < capacity;
@@ -52,23 +52,23 @@ export function createVfxStructuredInputBank(options: {
     recordStrideBytes,
     capacity,
     write(index, bytes) {
-      if (!data) return err(invalid('a live structured input bank'));
+      if (!data) return invalid('a live structured input bank');
       if (
         !validIndex(index) ||
         !(bytes instanceof Uint8Array) ||
         bytes.byteLength !== recordStrideBytes
       )
-        return err(invalid('an in-range record and exact record byte count'));
+        return invalid('an in-range record and exact record byte count');
       data.set(bytes, index * recordStrideBytes);
       return ok(undefined);
     },
     clear(index) {
-      if (!data) return err(invalid('a live structured input bank'));
+      if (!data) return invalid('a live structured input bank');
       if (index === undefined) {
         data.fill(0);
         return ok(undefined);
       }
-      if (!validIndex(index)) return err(invalid('an in-range record index'));
+      if (!validIndex(index)) return invalid('an in-range record index');
       data.fill(0, index * recordStrideBytes, (index + 1) * recordStrideBytes);
       return ok(undefined);
     },

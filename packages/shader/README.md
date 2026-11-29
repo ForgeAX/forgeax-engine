@@ -608,14 +608,45 @@ For the complete source-to-runtime example, see the
 [`game-3d` rusted-iron fixture](../../templates/game-3d/docs/guide.md#import-first-surface-material-example).
 
 > [!CAUTION]
-> Surface is a base-facts function only. Do not add `clearcoat`,
+> `evaluate_surface` returns base facts only. Do not add `clearcoat`,
 > `clearcoatRoughness`, other physical-layer fields, stage entries, resource
-> bindings, Engine entry points, or vertex-position mutation. Physical layers
-> and pass admission remain Engine-owned.
+> bindings or Engine entry points. Physical layers and pass admission remain
+> Engine-owned.
+
+### Optional Surface functions
+
+A Surface module may declare two more functions beside `evaluate_surface`.
+The compiler finds them by name and the Standard templates call each only
+where it is declared, so a Surface without them compiles to the same program
+as before.
+
+| Function | Stage | Contract |
+|:--|:--|:--|
+| `deform_vertex(input : SurfaceVertexInput) -> SurfaceVertex` | Vertex | Runs once per vertex on the authored object-space vertex, after morph targets and before texture displacement and skinning. Its position and normal are used by the color, depth, shadow and velocity entries alike. The eight UV sets it returns are what `evaluate_surface` reads as `uv0`..`uv7`, so a set the material does not sample carries two vertex-computed values to the fragment stage. Start from `surfaceVertex(input)`. |
+| `finish_surface(input : SurfaceInput, surface : SurfaceData, lighting : SurfaceLighting) -> vec3<f32>` | Fragment | Returns the color the pass writes, before fog and output encoding. `lighting.color` is what the engine would have written; the direct and indirect, diffuse and specular terms and the emission are the parts it was summed from, ahead of any physical layer. |
+
+```wgsl
+fn deform_vertex(input : SurfaceVertexInput) -> SurfaceVertex {
+  var vertex = surfaceVertex(input);
+  vertex.positionOS += input.normalOS * sin(input.frameTime + input.uv0.x * 6.0) * material.sway;
+  return vertex;
+}
+
+fn finish_surface(input : SurfaceInput, surface : SurfaceData, lighting : SurfaceLighting) -> vec3<f32> {
+  let rim = pow(1.0 - max(dot(surface.normalWS, input.viewDirectionWS), 0.0), 4.0);
+  return lighting.color + vec3<f32>(rim) * material.rim;
+}
+```
+
+| Consequence | Rule |
+|:--|:--|
+| `deform_vertex` | The material gives up the position-only depth and shadow streams and the proof that its vertices stay inside the mesh bounds (`positionBounds: 'standard-surface'`). It keeps the depth prepass, whose entry runs the same function. Its velocity is that of the object: the hook's own motion writes none. Where the hook animates, raise `SurfaceData.reactive` so temporal antialiasing keeps less history there instead of trailing. |
+| `finish_surface` | Forward passes only. A deferred resolve lights every material with one program, so a finishing Surface declares no deferred pass; the compiler rejects one that does. |
+| Both | Standard Surfaces only; the single-layer medium and water models keep their own contracts. A wrong signature is `material-surface-abi-mismatch`. |
 
 Progressive navigation: `Materials.standard()` → `moduleSlots.surface` → build-time
 `#import` composition / reflection → Pack cook → runtime GUID readiness。
-Surface source declares no stage entries, `@group/@binding` or vertex mutations.
+Surface source declares no stage entries or `@group/@binding`; it moves vertices only through `deform_vertex`.
 Parameter resources derive from the same `MaterialAsset.parameters` contract.
 On compile or cook failure, read `code`, `detail` and `hint`, repair authored
 source or the producer and recook; never load raw WGSL or create app-local artifacts at runtime.

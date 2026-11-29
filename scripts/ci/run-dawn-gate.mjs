@@ -12,14 +12,19 @@ import {
   DAWN_VITEST_CONFIG,
   dawnAuthoringCapturesOutsideCi,
   dawnGateGroupPriority,
+  dawnGateShards,
+  dawnMatrixOwnsGroup,
+  dawnNativeConcurrency,
   dawnNativeExecutionOrder,
+  dawnProfileGroup,
+  nightlyDawnSmokeFiles,
 } from './dawn-gate-roster.mjs';
 import { graphicsEnvironment, verifyBundle } from './local-graphics.mjs';
 import { isRetryableOutput, runBrowserCommand } from './run-browser-gate-with-retry.mjs';
 import { DAWN_TEST_PARTITIONS, runDawnPartitions } from './run-dawn-partitions.mjs';
 import { runDirectLightDawn } from './run-direct-light-dawn.mjs';
 
-export { dawnNativeExecutionOrder } from './dawn-gate-roster.mjs';
+export { dawnNativeConcurrency, dawnNativeExecutionOrder } from './dawn-gate-roster.mjs';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const VITEST = resolve(ROOT, 'node_modules/vitest/vitest.mjs');
@@ -74,14 +79,6 @@ export function dawnVitestArgs(group, { ordinaryWorkers = 1 } = {}) {
     ...(group.vitestShard === undefined ? [] : [`--shard=${group.vitestShard}`]),
     ...group.files,
   ];
-}
-
-export function dawnNativeConcurrency(environment, ordinaryWorkers) {
-  return ordinaryWorkers === 2 &&
-    environment.FORGEAX_CI_CORE_VALIDATION === '1' &&
-    environment.FORGEAX_DAWN_LIGHTWEIGHT === '1'
-    ? 2
-    : 1;
 }
 
 async function dawnCapacityGroups(groups, nativeConcurrency, environment) {
@@ -147,7 +144,7 @@ export async function executeDawnGroups(
 }
 
 export function dawnGroupEnvironment(group, environment, ordinaryWorkers, nativeConcurrency = 1) {
-  const rasterThreads = Number(environment.LP_NUM_THREADS);
+  const rasterThreads = Number(group.env?.LP_NUM_THREADS ?? environment.LP_NUM_THREADS);
   const limitSoftwareGpuWorkers =
     group.limitSoftwareGpuWorkers || (nativeConcurrency === 2 && group.nativeProcessSlots === 1);
   const rasterThreadLimit =
@@ -168,7 +165,9 @@ export function dawnGroupEnvironment(group, environment, ordinaryWorkers, native
               : rasterThreadLimit,
           ),
         }),
-    ...(limitSoftwareGpuWorkers ? { FORGEAX_SHADER_COMPILE_WORKERS: '1' } : {}),
+    ...(limitSoftwareGpuWorkers
+      ? { FORGEAX_SHADER_COMPILE_WORKERS: group.env?.FORGEAX_SHADER_COMPILE_WORKERS ?? '1' }
+      : {}),
     ...(group.softwareGpuHeapRasterThreads !== undefined
       ? { MALLOC_ARENA_MAX: '2', MALLOC_TRIM_THRESHOLD_: '131072' }
       : {}),
@@ -189,18 +188,18 @@ export function dawnGroupEnvironment(group, environment, ordinaryWorkers, native
   return selected;
 }
 
-export function selectDawnGroups(id, shard) {
+export function selectDawnGroups(id, shard, environment = process.env) {
   if (id !== undefined && shard !== undefined) {
     throw new Error('Dawn group and shard selectors are mutually exclusive');
   }
-  if (shard !== undefined) return selectDawnShard(shard);
+  if (shard !== undefined) return selectDawnShard(shard, environment);
   if (id === undefined) return DAWN_GATE_GROUPS;
   const group = DAWN_GATE_GROUPS.find((candidate) => candidate.id === id);
   if (!group) throw new Error(`unknown Dawn group: ${id}`);
   return [group];
 }
 
-export function selectDawnShard(value) {
+export function selectDawnShard(value, environment = process.env) {
   const match = /^(\d+)\/(\d+)$/.exec(value ?? '');
   if (match === null) throw new Error('Dawn shard must use INDEX/TOTAL');
   const index = Number(match[1]);
@@ -210,7 +209,7 @@ export function selectDawnShard(value) {
       `Dawn shard ${value} is outside the configured ${DAWN_GATE_SHARDS.length} lanes`,
     );
   }
-  const ids = new Set(DAWN_GATE_SHARDS[index - 1]);
+  const ids = new Set(dawnGateShards(environment)[index - 1]);
   return DAWN_GATE_GROUPS.filter((group) => ids.has(group.id)).sort(dawnGateGroupPriority);
 }
 
@@ -221,11 +220,14 @@ function dawnExecutionEnvironment(id, environment) {
 export function dawnExecutionGroups(id, shard, environment = process.env) {
   const selectionEnvironment = dawnExecutionEnvironment(id, environment);
   const authoringOnly = new Set(
-    id === undefined ? dawnAuthoringCapturesOutsideCi(environment) : [],
+    id === undefined
+      ? [...dawnAuthoringCapturesOutsideCi(environment), ...nightlyDawnSmokeFiles(environment)]
+      : [],
   );
-  return selectDawnGroups(id, shard)
+  return selectDawnGroups(id, shard, environment)
+    .filter((group) => id !== undefined || dawnMatrixOwnsGroup(group.id, environment))
     .map((group) => ({
-      ...group,
+      ...dawnProfileGroup(group, selectionEnvironment),
       files: coreValidationFiles(group.files, selectionEnvironment).filter(
         (file) => !authoringOnly.has(file),
       ),
@@ -237,8 +239,8 @@ export function dawnOrdinaryInvocations(group, env, ordinaryWorkers) {
   if (
     !group.serialOrdinary ||
     ordinaryWorkers !== 2 ||
-    env.FORGEAX_CI_CORE_VALIDATION !== '1' ||
-    env.FORGEAX_DAWN_LIGHTWEIGHT !== '1'
+    (!group.fullMemoryPhases &&
+      (env.FORGEAX_CI_CORE_VALIDATION !== '1' || env.FORGEAX_DAWN_LIGHTWEIGHT !== '1'))
   )
     return [{ group, env, label: `Dawn ${group.id}` }];
 

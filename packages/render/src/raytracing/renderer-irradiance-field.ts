@@ -8,7 +8,7 @@ import {
   type RhiRenderPassEncoder,
   type ShaderModule,
 } from '@forgeax/engine-rhi';
-import { ok, type Result } from '@forgeax/engine-types';
+import { err, ok, type Result } from '@forgeax/engine-types';
 import type { RendererGenerationFence } from '../assembly/renderer-frame-transaction';
 import { ResidencyLifetime } from '../device/residency-lifetime';
 import type { SceneContentCursor } from '../gpu-scene-content-boxes';
@@ -52,6 +52,7 @@ import {
   IRRADIANCE_FIELD_ORIGIN_BYTES,
   IRRADIANCE_FIELD_OUTSIDE_EMPTY,
   IRRADIANCE_FIELD_RAY_BYTES,
+  IRRADIANCE_FIELD_REFLECTION_ARGS_BYTES,
   IRRADIANCE_FIELD_REFLECTION_HISTORY_BYTES,
   IRRADIANCE_FIELD_REFLECTION_RAY_BYTES,
   IRRADIANCE_FIELD_SURFACE_BYTES,
@@ -59,6 +60,8 @@ import {
   type IrradianceFieldKernelStage,
   irradianceFieldDepthClamp,
   irradianceFieldKernelWgsl,
+  irradianceFieldReflectionListBytes,
+  irradianceFieldReflectionRoughSize,
   packIrradianceFieldFrame,
   packIrradianceFieldUniform,
 } from './irradiance-field';
@@ -126,7 +129,8 @@ interface FieldReflectionBundle {
   >['value'];
 }
 type FieldReflectionPreparation =
-  | { readonly state: 'unrequested' | 'preparing' }
+  | { readonly state: 'unrequested' }
+  | { readonly state: 'preparing'; readonly completion: Promise<Result<void, RhiError>> }
   | { readonly state: 'ready'; readonly value: FieldReflectionBundle }
   | { readonly state: 'failed'; readonly cause: RhiError };
 
@@ -368,8 +372,13 @@ export interface IrradianceFieldExtent extends FieldGatherExtent {
         readonly rays: Buffer;
         readonly signal: Buffer;
         readonly denoised: Buffer;
+        readonly rough: Buffer;
+        readonly args: Buffer;
+        readonly lists: Buffer;
         /** `previous` is the last committed frame; a commit swaps the pair. */
         readonly history: () => { readonly previous: Buffer; readonly current: Buffer };
+        /** Temporal luminance second moment E[L^2] ping-pong (UE SpecularSecondMoment). */
+        readonly moments: () => { readonly previous: Buffer; readonly current: Buffer };
       }
     | undefined;
   readonly lifetime: ResidencyLifetime;
@@ -400,6 +409,7 @@ export interface PreparedIrradianceField {
   readonly clipmap: ProbeClipmapScheduler;
   readonly tileCount: number;
   readonly half: boolean;
+  readonly indirect: boolean;
   readonly traversal: WorldTraversal;
   readonly traversalFallback: WorldTraversalFallback | undefined;
   /** Present exactly when `traversal === 'ray-query'`. */
@@ -568,7 +578,7 @@ export class RendererIrradianceField {
   #input: IrradianceFieldFrameInput | undefined;
   #key = '';
   #generation = 0;
-  #pending = false;
+  #pending: Promise<Result<void, RhiError>> | undefined;
   #ready: PreparedIrradianceField | undefined;
   #error:
     | {
@@ -609,6 +619,15 @@ export class RendererIrradianceField {
     const ready = this.#current();
     if (this.#input?.gatherView && ready?.view.gatherField === undefined) return undefined;
     return ready;
+  }
+
+  /** A receipt can wait through the whole native build, including work scheduled
+   * after its first shader or pipeline promise settles. */
+  pendingCompletion(): Promise<Result<void, RhiError>> | undefined {
+    if (this.#input === undefined) return undefined;
+    if (this.#pending !== undefined) return this.#pending;
+    const reflection = this.#input.profile.reflections && this.#ready?.reflection();
+    return reflection?.state === 'preparing' ? reflection.completion : undefined;
   }
 
   /** Pipeline demand only: this is not a ready resource or receiver credential.
@@ -856,7 +875,6 @@ export class RendererIrradianceField {
       }
     }
     if (this.#pending || this.#ready || this.#error) return;
-    this.#pending = true;
     this.#pendingScope = input.sourceScope;
     const generation = this.#generation;
     let cards: ProbeCardCapture | undefined;
@@ -880,7 +898,7 @@ export class RendererIrradianceField {
         }
       },
     };
-    void this.#build(
+    this.#pending = this.#build(
       input,
       fence,
       (value) => {
@@ -903,6 +921,7 @@ export class RendererIrradianceField {
               this.#sync(candidate, current)
             ) {
               candidate.prepareGather(current.gatherView);
+              candidate.prepareReflections(current.profile.reflections !== undefined);
               this.#ready = candidate;
             } else candidate.retire();
           } catch (cause) {
@@ -918,8 +937,12 @@ export class RendererIrradianceField {
           if (sourceCurrent()) this.#fail(input, cause);
         },
       )
+      .then(() => {
+        const error = this.#generation === generation ? this.#error : undefined;
+        return error === undefined ? ok(undefined) : err(error.cause);
+      })
       .finally(() => {
-        this.#pending = false;
+        this.#pending = undefined;
         this.#pendingScope = undefined;
         this.#pendingAssets.clear();
       });
@@ -1262,8 +1285,7 @@ export class RendererIrradianceField {
           return;
         }
         if (reflection.state !== 'unrequested' || !reflectionCurrent()) return;
-        reflection = { state: 'preparing' };
-        void buildFieldReflections(
+        const completion = buildFieldReflections(
           (this.#input ?? input).runtime,
           traversal,
           sources.traceReflections,
@@ -1272,16 +1294,19 @@ export class RendererIrradianceField {
         ).then(
           (value) => {
             if (value !== undefined && reflectionCurrent()) reflection = { state: 'ready', value };
+            return ok(undefined);
           },
           (cause) => {
-            if (!reflectionCurrent()) return;
+            if (!reflectionCurrent()) return ok(undefined);
             const error = fieldPreparationError(cause);
             reflection = reflectionRequested
               ? { state: 'failed', cause: error }
               : { state: 'unrequested' };
             if (reflectionRequested) (this.#input ?? input).runtime.errorRegistry.fire(error);
+            return reflectionRequested ? err(error) : ok(undefined);
           },
         );
+        reflection = { state: 'preparing', completion };
       };
       const lifetime = new ResidencyLifetime(() => {
         extent?.lifetime.retire();
@@ -1442,6 +1467,7 @@ export class RendererIrradianceField {
               frameIndex,
               captureSchedule.tiles,
               capture.width,
+              traversal,
             ),
           )
           .unwrap();
@@ -1491,9 +1517,13 @@ export class RendererIrradianceField {
         )
           throw new Error('irradiance field view buffers exceed the storage binding limit');
         const created: Buffer[] = [];
-        const make = (label: string, size: number) => {
+        const make = (label: string, size: number, extraUsage = 0) => {
           const buffer = device
-            .createBuffer({ label: `irradiance-field.${label}`, size, usage: storage })
+            .createBuffer({
+              label: `irradiance-field.${label}`,
+              size,
+              usage: storage | extraUsage,
+            })
             .unwrap();
           created.push(buffer);
           return buffer;
@@ -1507,6 +1537,12 @@ export class RendererIrradianceField {
               ),
             )
           : [];
+        const moments = reflections
+          ? ([0, 1] as const).map((index) =>
+              make(`reflection-moments-${index}`, width * height * 4),
+            )
+          : [];
+        const roughSize = irradianceFieldReflectionRoughSize(width, height);
         extent = {
           width,
           height,
@@ -1522,11 +1558,25 @@ export class RendererIrradianceField {
                 ),
                 signal: make('reflection-signal', width * height * 16),
                 denoised: make('reflection-denoised', width * height * 16),
+                rough: make('reflection-rough', roughSize.width * roughSize.height * 16),
+                args: make(
+                  'reflection-args',
+                  IRRADIANCE_FIELD_REFLECTION_ARGS_BYTES,
+                  device.caps.indirectDrawing ? 0x100 : 0,
+                ),
+                lists: make('reflection-lists', irradianceFieldReflectionListBytes(width, height)),
                 history: () => {
                   const previous = history[historyIndex];
                   const current = history[1 - historyIndex];
                   if (previous === undefined || current === undefined)
                     throw new Error('irradiance field lost its reflection history');
+                  return { previous, current };
+                },
+                moments: () => {
+                  const previous = moments[historyIndex];
+                  const current = moments[1 - historyIndex];
+                  if (previous === undefined || current === undefined)
+                    throw new Error('irradiance field lost its reflection moments');
                   return { previous, current };
                 },
               }
@@ -1557,6 +1607,7 @@ export class RendererIrradianceField {
           return captureSchedule.tiles;
         },
         half,
+        indirect: device.caps.indirectDrawing,
         traversal,
         traversalFallback: selection.traversal === 'global-sdf' ? selection.fallback : undefined,
         acceleration,

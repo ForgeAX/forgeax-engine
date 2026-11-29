@@ -25,6 +25,8 @@ both template seeds. Follow the
 [Core validation policy](../../scripts/ci/README.md#core-validation-policy)
 for compact admission, full fallback and release boundaries.
 
+If an SDK seed requests Cargo for the Modeling kernel, check the exact Core archive for both files in `packages/modeling-kernel-wasm/dist`. The SDK verifies and restores that native pair independently of the package build receipt.
+
 For a PR seed canceled during `build:engine`, inspect its live stage output.
 The same-head Core compiler admission runs before the unchanged 30-minute seed
 window. Verify the original WASM/glue pair and its source provenance before

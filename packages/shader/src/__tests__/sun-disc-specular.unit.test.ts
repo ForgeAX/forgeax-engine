@@ -185,8 +185,9 @@ describe('sun disc specular WGSL wiring', () => {
   it('only the directional sun reads sunSourceRadius, and 0 takes the point branch', () => {
     expect(directional).toMatch(/if \(view\.sunSourceRadius > 0\.0\)/);
     expect(directional).toMatch(/else \{\s*let halfTerms = halfVectorTerms\(/);
+    expect(directional).toContain('let viewDotLight = dot(viewDir, l);');
     expect(directional).toMatch(
-      /sunDiscSpecularTerms\(signedNDotL, signedNDotV, dot\(viewDir, l\), view\.sunSourceRadius, directAlpha\)/,
+      /sunDiscSpecularTerms\(signedNDotL, signedNDotV, viewDotLight, view\.sunSourceRadius, directAlpha\)/,
     );
   });
 

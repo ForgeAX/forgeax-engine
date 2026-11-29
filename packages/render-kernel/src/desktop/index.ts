@@ -98,6 +98,10 @@ export interface NativeWindowFacts {
   readonly height: number;
   readonly scaleFactor: number;
   readonly visible: boolean;
+  readonly safeAreaTop?: number;
+  readonly safeAreaRight?: number;
+  readonly safeAreaBottom?: number;
+  readonly safeAreaLeft?: number;
 }
 
 export interface NativeWindowEvent {
@@ -161,6 +165,9 @@ export interface NativeThreadStats {
   readonly surfaceFormat?: string;
   readonly adapterName: string;
   readonly backendName: string;
+  readonly textureCompressionBc?: boolean;
+  readonly textureCompressionEtc2?: boolean;
+  readonly textureCompressionAstc?: boolean;
 }
 
 interface NativeAddonHandle {
@@ -233,6 +240,41 @@ interface NativeAddonModule {
     maxInFlight?: number,
     windowOptionsJson?: string | null,
   ) => NativeAddonHandle;
+  NativeUiDocument?: {
+    with_resources(
+      html: string,
+      width: number,
+      height: number,
+      scale: number,
+      font: Uint8Array,
+      fontFamily?: string | null,
+      baseUrl?: string | null,
+    ): unknown;
+  };
+  NativeCanvas2D?: new (width: number, height: number) => unknown;
+  decodeImageRgba?: (bytes: Uint8Array) => {
+    readonly width: number;
+    readonly height: number;
+    readonly data: Uint8Array;
+  };
+  transcodeKtx2NativeAsync?: (
+    bytes: Uint8Array,
+    targetFormat: string,
+  ) => Promise<{
+    readonly format: string;
+    readonly width: number;
+    readonly height: number;
+    readonly isSrgb: boolean;
+    readonly hasAlpha: boolean;
+    readonly levels: readonly {
+      readonly level: number;
+      readonly width: number;
+      readonly height: number;
+      readonly byteOffset: number;
+      readonly byteLength: number;
+    }[];
+    readonly data: Uint8Array;
+  }>;
 }
 
 const cachedAddons = new Map<string, NativeAddonModule | null>();
@@ -278,8 +320,16 @@ function loadNativeAddon(overridePath?: string): Result<NativeAddonModule, Kerne
     );
   }
   try {
-    const req = createRequire(import.meta.url);
-    const mod = req(addonPath) as NativeAddonModule;
+    let mod: NativeAddonModule;
+    if (addonPath.endsWith('.node')) {
+      const req = createRequire(import.meta.url);
+      mod = req(addonPath) as NativeAddonModule;
+    } else {
+      // Mobile native addons (iOS framework binary or Android lib*.so) lack a `.node` suffix.
+      const nativeMod = { exports: {} as NativeAddonModule };
+      process.dlopen(nativeMod as unknown as NodeModule, addonPath);
+      mod = nativeMod.exports;
+    }
     cachedAddons.set(addonPath, mod);
     return ok(mod);
   } catch (error) {
@@ -295,6 +345,130 @@ function loadNativeAddon(overridePath?: string): Result<NativeAddonModule, Kerne
 
 export function isNativeRenderKernelAvailable(addonPath?: string): boolean {
   return loadNativeAddon(addonPath).ok;
+}
+
+export function loadNativeUiDocumentBinding(
+  addonPath?: string,
+): Result<NonNullable<NativeAddonModule['NativeUiDocument']>, KernelError> {
+  const addonRes = loadNativeAddon(addonPath);
+  if (!addonRes.ok) return addonRes;
+  if (!addonRes.value.NativeUiDocument) {
+    return kernelErr(
+      'kernel-capability-unsupported',
+      'loadNativeUiDocumentBinding',
+      'NativeUiDocument native export',
+      'rebuild @forgeax/engine-render-kernel native addon with ui-blitz',
+    );
+  }
+  return ok(addonRes.value.NativeUiDocument);
+}
+
+export function loadNativeCanvas2DBinding(
+  addonPath?: string,
+): Result<NonNullable<NativeAddonModule['NativeCanvas2D']>, KernelError> {
+  const addonRes = loadNativeAddon(addonPath);
+  if (!addonRes.ok) return addonRes;
+  if (!addonRes.value.NativeCanvas2D) {
+    return kernelErr(
+      'kernel-capability-unsupported',
+      'loadNativeCanvas2DBinding',
+      'NativeCanvas2D native export',
+      'rebuild @forgeax/engine-render-kernel native addon with ui-blitz Canvas2D',
+    );
+  }
+  return ok(addonRes.value.NativeCanvas2D);
+}
+
+export interface NativeCodecTranscoderBridge {
+  transcodeKtx2Async(
+    bytes: Uint8Array,
+    targetFormat: GPUTextureFormat,
+  ): Promise<{
+    readonly format: GPUTextureFormat;
+    readonly width: number;
+    readonly height: number;
+    readonly isSrgb: boolean;
+    readonly hasAlpha: boolean;
+    readonly levels: readonly {
+      readonly width: number;
+      readonly height: number;
+      readonly byteLength: number;
+    }[];
+    readonly data: Uint8Array;
+  }>;
+}
+
+/**
+ * Loads the Zero-WASM multi-threaded native Basis Universal KTX2 transcoder
+ * co-located in the native addon. Register the returned bridge with
+ * `registerNativeBasisTranscoder()` from `@forgeax/engine-codec`.
+ */
+export function loadNativeCodecTranscoder(
+  addonPath?: string,
+): Result<NativeCodecTranscoderBridge, KernelError> {
+  const addonRes = loadNativeAddon(addonPath);
+  if (!addonRes.ok) return addonRes;
+  const fn = addonRes.value.transcodeKtx2NativeAsync;
+  if (typeof fn !== 'function') {
+    return kernelErr(
+      'kernel-capability-unsupported',
+      'loadNativeCodecTranscoder',
+      'transcodeKtx2NativeAsync native export',
+      'rebuild @forgeax/engine-render-kernel native addon with forgeax-codec-native',
+    );
+  }
+  return ok({
+    async transcodeKtx2Async(bytes: Uint8Array, targetFormat: GPUTextureFormat) {
+      const out = await fn(bytes, targetFormat);
+      return {
+        format: out.format as GPUTextureFormat,
+        width: out.width,
+        height: out.height,
+        isSrgb: out.isSrgb,
+        hasAlpha: out.hasAlpha,
+        levels: out.levels.map((l) => ({
+          width: l.width,
+          height: l.height,
+          byteLength: l.byteLength,
+        })),
+        data: out.data instanceof Uint8Array ? out.data : new Uint8Array(out.data),
+      };
+    },
+  });
+}
+
+export function decodeNativeImageRgba(
+  bytes: Uint8Array,
+  addonPath?: string,
+): Result<
+  { readonly width: number; readonly height: number; readonly data: Uint8Array },
+  KernelError
+> {
+  const addonRes = loadNativeAddon(addonPath);
+  if (!addonRes.ok) return addonRes;
+  if (typeof addonRes.value.decodeImageRgba !== 'function') {
+    return kernelErr(
+      'kernel-capability-unsupported',
+      'decodeNativeImageRgba',
+      'decodeImageRgba native export',
+      'rebuild @forgeax/engine-render-kernel native addon',
+    );
+  }
+  try {
+    const img = addonRes.value.decodeImageRgba(bytes);
+    return ok({
+      width: img.width,
+      height: img.height,
+      data: img.data instanceof Uint8Array ? img.data : new Uint8Array(img.data),
+    });
+  } catch (error) {
+    return kernelErr(
+      'kernel-backend-runtime-error',
+      'decodeNativeImageRgba',
+      'valid PNG or JPEG image bytes',
+      String(error),
+    );
+  }
 }
 
 export interface CreateNativeRenderKernelOptions {
@@ -685,6 +859,10 @@ export class NativeRenderKernel {
 
   getThreadStats(): Result<NativeThreadStats, KernelError> {
     return this.wrap('getThreadStats', () => this.handle.stats());
+  }
+
+  get rawNativeHandle(): unknown {
+    return this.handle;
   }
 
   dispose(): void {

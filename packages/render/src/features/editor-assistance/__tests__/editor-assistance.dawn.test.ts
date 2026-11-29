@@ -30,6 +30,7 @@ it.each([0, 2])('renders detached helpers, same-frame depth and independent outl
     height: 128,
     getContext: () => ({
       configure(options: GPUCanvasConfiguration) {
+        target?.destroy();
         target = options.device.createTexture({
           size: [128, 128],
           format: options.format,
@@ -37,7 +38,10 @@ it.each([0, 2])('renders detached helpers, same-frame depth and independent outl
           viewFormats: [options.format === 'bgra8unorm' ? 'bgra8unorm-srgb' : 'rgba8unorm-srgb'],
         });
       },
-      unconfigure() {},
+      unconfigure() {
+        target?.destroy();
+        target = undefined;
+      },
       getCurrentTexture: () => target,
     }),
   };
@@ -149,7 +153,7 @@ it.each([0, 2])('renders detached helpers, same-frame depth and independent outl
     expect([...world.query({ with: [Transform] }).unwrap()]).toHaveLength(2);
     expect(errors).toEqual([]);
   } finally {
-    await renderer.dispose();
-    target?.destroy();
+    value(await renderer.dispose());
+    expect(target).toBeUndefined();
   }
 });

@@ -7,7 +7,7 @@ import type {
 import type { RhiRenderPassEncoder } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import type { PlanarCapture } from '../capture/planar-state';
-import { planarReflectionLevels } from '../capture/planar-target';
+import { captureFaceMipConfig, planarReflectionLevels } from '../capture/planar-target';
 import { addAtmosphereBackground } from '../environment/background';
 import { atmosphereAccesses, atmosphereVolumeViews } from '../environment/luts';
 import { atmosphereStorage } from '../environment/storage';
@@ -24,6 +24,7 @@ import {
   renderTargetLayerCount,
   renderTargetMipCount,
 } from '../targets/contracts';
+import { encodeTargetDepthResolve, RESOLVED_DEPTH_FORMAT } from '../targets/depth-resolve';
 import { resolveRenderTargetMaterialSource } from '../targets/material-source';
 import { type RenderTargetPhysical, renderTargetMipPhysical } from '../targets/physical';
 import { isCanvasTextureSource } from '../textures/canvas-texture';
@@ -172,6 +173,11 @@ export function encodeCaptureScenePass(
   environmentIbl?: _InternalRenderPipelineContext['environmentIbl'],
   capturedAtmosphere?: _InternalRenderPipelineContext['capturedAtmosphere'],
 ): void {
+  // A target write may draw into part of the level and clip its draws.
+  const { viewport, scissor } = face.write ?? {};
+  if (viewport !== undefined) pass.setViewport(...viewport, 0, 1);
+  const clip = scissor ?? viewport;
+  if (clip !== undefined) pass.setScissorRect(...clip);
   const dispatch = captureDispatch(internal, face.target, face.write);
   // The main pass reads an empty dispatch as "no roster" and draws
   // every row. When the exclusion removed all of them, no CPU row
@@ -199,6 +205,9 @@ export function encodeCaptureScenePass(
     transparentColorFormat: face.physical.descriptor.format as GPUTextureFormat,
     msaaActive: face.physical.descriptor.sampleCount === 4,
     viewBindGroupDynamicOffset: 0,
+    // The display route's height fog is not this view's: a capture fogs inline or not at all.
+    vertexHeightFog: false,
+    captureInlineFog: face.sceneInput !== true,
     splitLdrSprite: false,
   };
   delete captureContext.planarReflectionView;
@@ -585,6 +594,8 @@ export function addTargetCaptureGraphPasses(
       lighting,
     });
     if (!featured.ok) return featured;
+    const resolved = addTargetDepthResolvePass(builder, initial, current, depth.value, label, slot);
+    if (!resolved.ok) return resolved;
     const mipped = addGraphColorMipPasses(
       builder,
       `${label}.${slot}`,
@@ -596,15 +607,20 @@ export function addTargetCaptureGraphPasses(
       initial.physical.device.caps.backendKind,
     );
     if (!mipped.ok) return mipped;
-    planarView = mipped.value;
+    if (initial.faceCamera.planarReflection !== undefined) planarView = mipped.value;
   }
+  return planarViewOrRetained(builder, state, planarView);
+}
+
+/** This frame's planar capture, else the retained one a receiver keeps sampling. */
+function planarViewOrRetained(
+  builder: RenderGraphBuilder<RenderPipelineFrame>,
+  state: CubeCaptureGraphState,
+  planarView: GraphTextureView | undefined,
+): Result<GraphTextureView | undefined, RenderGraphError> {
   const retained = state.planar?.current();
-  if (planarView === undefined && retained !== undefined) {
-    const imported = importRetainedPlanarView(builder, state, retained);
-    if (!imported.ok) return imported;
-    planarView = imported.value;
-  }
-  return ok(planarView);
+  if (planarView !== undefined || retained === undefined) return ok(planarView);
+  return importRetainedPlanarView(builder, state, retained);
 }
 
 /** Import the previous planar mirror when this frame's update interval skipped the capture. */
@@ -648,6 +664,67 @@ export function importPlanarCaptureView(
   );
 }
 
+/** A multisampled target whose depth a receiver samples resolves it after its level-0 write. */
+function addTargetDepthResolvePass(
+  builder: RenderGraphBuilder<RenderPipelineFrame>,
+  initial: CubeCaptureGraphWork,
+  current: () => CubeCaptureGraphWork,
+  depth: GraphTextureView,
+  label: string,
+  slot: number,
+): Result<void, RenderGraphError> {
+  const physical = initial.physical;
+  if (physical.depthResolve === undefined || (initial.mipLevel ?? 0) !== 0) return ok(undefined);
+  const resolveOf = () => {
+    const resolve = current().physical.depthResolve;
+    if (resolve === undefined) throw new Error('missing resolved depth');
+    return resolve;
+  };
+  const texture = builder.importTexture(
+    `${label}.${slot}.depth-resolve`,
+    {
+      format: RESOLVED_DEPTH_FORMAT,
+      size: {
+        width: physical.descriptor.width,
+        height: physical.descriptor.height,
+        depthOrArrayLayers: 1,
+      },
+      mipLevelCount: 1,
+      sampleCount: 1,
+      dimension: '2d',
+      usage: 0x10 | 0x04,
+    },
+    () => resolveOf().texture,
+  );
+  if (!texture.ok) return texture;
+  const view = builder.importView(
+    texture.value,
+    { label: `${label}.${slot}.depth-resolve.view`, dimension: '2d' },
+    () => resolveOf().attachment,
+  );
+  if (!view.ok) return view;
+  const added = builder.addRasterPass(`${label}.${slot}-depth-resolve`, {
+    accesses: [
+      { resource: depth, usage: 'sampled-read' },
+      { resource: view.value, usage: 'depth-stencil-write' },
+    ],
+    colorAttachments: [],
+    depthStencilAttachment: {
+      view: view.value,
+      depthClearValue: 0,
+      depthLoadOp: 'clear',
+      depthStoreOp: 'store',
+    },
+    encodeDirect: (pass, frame) =>
+      encodeTargetDepthResolve(
+        pass,
+        (frame as _InternalRenderPipelineContext).runtime as RenderSystemInternals,
+        current().physical,
+      ),
+  });
+  return added.ok ? ok(undefined) : added;
+}
+
 export function captureLabel(work: CubeCaptureGraphWork): string {
   if (work.sceneInput) return 'feature-scene-depth';
   return work.faceCamera.planarReflection === undefined ? 'cube-capture' : 'planar-reflection';
@@ -662,7 +739,7 @@ function planarMipPlan(
   const levels =
     encodeMip === undefined
       ? 1
-      : planarReflectionLevels(work.physical.device, work.faceCamera.planarReflection, descriptor);
+      : planarReflectionLevels(work.physical.device, captureFaceMipConfig(work), descriptor);
   // WebGPU writes disjoint mip attachments; WebGL2 copies back from scratch.
   return {
     levels,

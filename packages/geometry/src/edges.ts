@@ -1,6 +1,5 @@
 import { box3 } from '@forgeax/engine-math';
 import {
-  ASSET_ERROR_HINTS,
   AssetError,
   err,
   type MeshAsset,
@@ -44,13 +43,14 @@ interface SurfaceEdge {
   readonly normals: Vec3[];
 }
 
-function parseFailure(field: string, value: unknown, reason: string): AssetError {
-  return new AssetError({
-    code: 'asset-parse-failed',
-    expected: `a valid triangle-list MeshAsset: ${reason}`,
-    hint: ASSET_ERROR_HINTS['asset-parse-failed'],
-    detail: { field, value, reason },
-  });
+function parseFailure(field: string, value: unknown, reason: string) {
+  return err<AssetError>(
+    new AssetError({
+      code: 'asset-parse-failed',
+      expected: `a valid triangle-list MeshAsset: ${reason}`,
+      detail: { field, value, reason },
+    }),
+  );
 }
 
 function f32Bits(value: number): number {
@@ -111,7 +111,7 @@ function readPosition(raw: Float32Array | ArrayBuffer): Float32Array {
 
 function validatePosition(source: MeshAsset): Result<Float32Array, AssetError> {
   if (source === null || typeof source !== 'object' || source.kind !== 'mesh') {
-    return err(parseFailure('kind', source?.kind, 'kind must be mesh'));
+    return parseFailure('kind', source?.kind, 'kind must be mesh');
   }
   const attributes = source.attributes;
   const raw =
@@ -119,41 +119,35 @@ function validatePosition(source: MeshAsset): Result<Float32Array, AssetError> {
       ? copyMeshAttribute(source, 'position')
       : attributes?.position;
   if (raw === undefined) {
-    return err(parseFailure('attributes.position', undefined, 'position is required'));
+    return parseFailure('attributes.position', undefined, 'position is required');
   }
   if (raw instanceof ArrayBuffer) {
     if (raw.byteLength % 4 !== 0) {
-      return err(
-        parseFailure(
-          'attributes.position',
-          raw.byteLength,
-          'ArrayBuffer byte length must align to f32',
-        ),
+      return parseFailure(
+        'attributes.position',
+        raw.byteLength,
+        'ArrayBuffer byte length must align to f32',
       );
     }
   } else if (!(raw instanceof Float32Array)) {
-    return err(
-      parseFailure(
-        'attributes.position',
-        raw === null ? null : typeof raw,
-        'position storage must be Float32Array or ArrayBuffer',
-      ),
+    return parseFailure(
+      'attributes.position',
+      raw === null ? null : typeof raw,
+      'position storage must be Float32Array or ArrayBuffer',
     );
   }
   const position = readPosition(raw);
   if (position.length % 3 !== 0) {
-    return err(
-      parseFailure(
-        'attributes.position',
-        position.length,
-        'position length must be divisible by 3',
-      ),
+    return parseFailure(
+      'attributes.position',
+      position.length,
+      'position length must be divisible by 3',
     );
   }
   for (let index = 0; index < position.length; index += 1) {
     const value = position[index] as number;
     if (!Number.isFinite(value)) {
-      return err(parseFailure('attributes.position', value, `position[${index}] must be finite`));
+      return parseFailure('attributes.position', value, `position[${index}] must be finite`);
     }
   }
   return ok(position);
@@ -161,8 +155,10 @@ function validatePosition(source: MeshAsset): Result<Float32Array, AssetError> {
 
 function validateThreshold(threshold: number): Result<number, AssetError> {
   if (!Number.isFinite(threshold) || threshold < 0 || threshold > 180) {
-    return err(
-      parseFailure('thresholdAngleDegrees', threshold, 'threshold must be finite and in [0, 180]'),
+    return parseFailure(
+      'thresholdAngleDegrees',
+      threshold,
+      'threshold must be finite and in [0, 180]',
     );
   }
   return ok(threshold);
@@ -170,50 +166,44 @@ function validateThreshold(threshold: number): Result<number, AssetError> {
 
 function validateSubmeshShape(source: MeshAsset, positionCount: number): Result<void, AssetError> {
   if (!Array.isArray(source.submeshes) || source.submeshes.length === 0) {
-    return err(parseFailure('submeshes', source.submeshes, 'at least one submesh is required'));
+    return parseFailure('submeshes', source.submeshes, 'at least one submesh is required');
   }
   const indexed = source.indices !== undefined;
   if (!indexed && source.submeshes.length !== 1) {
-    return err(
-      parseFailure('submeshes', source.submeshes.length, 'non-indexed meshes require one submesh'),
+    return parseFailure(
+      'submeshes',
+      source.submeshes.length,
+      'non-indexed meshes require one submesh',
     );
   }
   if (!indexed && positionCount % 3 !== 0) {
-    return err(
-      parseFailure(
-        'attributes.position',
-        positionCount,
-        'non-indexed positions require triangle cardinality',
-      ),
+    return parseFailure(
+      'attributes.position',
+      positionCount,
+      'non-indexed positions require triangle cardinality',
     );
   }
   for (let index = 0; index < source.submeshes.length; index += 1) {
     const submesh = source.submeshes[index];
     if (submesh === undefined || submesh === null || submesh.topology !== 'triangle-list') {
-      return err(
-        parseFailure(
-          `submeshes[${index}].topology`,
-          submesh?.topology,
-          'topology must be triangle-list',
-        ),
+      return parseFailure(
+        `submeshes[${index}].topology`,
+        submesh?.topology,
+        'topology must be triangle-list',
       );
     }
     if (!Number.isInteger(submesh.indexOffset) || submesh.indexOffset < 0) {
-      return err(
-        parseFailure(
-          `submeshes[${index}].indexOffset`,
-          submesh.indexOffset,
-          'index offset must be a non-negative integer',
-        ),
+      return parseFailure(
+        `submeshes[${index}].indexOffset`,
+        submesh.indexOffset,
+        'index offset must be a non-negative integer',
       );
     }
     if (!Number.isInteger(submesh.indexCount) || submesh.indexCount < 0) {
-      return err(
-        parseFailure(
-          `submeshes[${index}].indexCount`,
-          submesh.indexCount,
-          'index count must be a non-negative integer',
-        ),
+      return parseFailure(
+        `submeshes[${index}].indexCount`,
+        submesh.indexCount,
+        'index count must be a non-negative integer',
       );
     }
     if (
@@ -221,48 +211,38 @@ function validateSubmeshShape(source: MeshAsset, positionCount: number): Result<
       submesh.vertexCount < 0 ||
       submesh.vertexCount > positionCount
     ) {
-      return err(
-        parseFailure(
-          `submeshes[${index}].vertexCount`,
-          submesh.vertexCount,
-          'vertex count must be an integer within position count',
-        ),
+      return parseFailure(
+        `submeshes[${index}].vertexCount`,
+        submesh.vertexCount,
+        'vertex count must be an integer within position count',
       );
     }
     if (submesh.indexCount % 3 !== 0) {
-      return err(
-        parseFailure(
-          `submeshes[${index}].indexCount`,
-          submesh.indexCount,
-          'index count must be divisible by 3',
-        ),
+      return parseFailure(
+        `submeshes[${index}].indexCount`,
+        submesh.indexCount,
+        'index count must be divisible by 3',
       );
     }
     if (!indexed && submesh.indexOffset !== 0) {
-      return err(
-        parseFailure(
-          `submeshes[${index}].indexOffset`,
-          submesh.indexOffset,
-          'non-indexed submesh index offset must be zero',
-        ),
+      return parseFailure(
+        `submeshes[${index}].indexOffset`,
+        submesh.indexOffset,
+        'non-indexed submesh index offset must be zero',
       );
     }
     if (!indexed && submesh.indexCount !== 0) {
-      return err(
-        parseFailure(
-          `submeshes[${index}].indexCount`,
-          submesh.indexCount,
-          'non-indexed submesh index count must be zero',
-        ),
+      return parseFailure(
+        `submeshes[${index}].indexCount`,
+        submesh.indexCount,
+        'non-indexed submesh index count must be zero',
       );
     }
     if (!indexed && submesh.vertexCount !== positionCount) {
-      return err(
-        parseFailure(
-          `submeshes[${index}].vertexCount`,
-          submesh.vertexCount,
-          'non-indexed submesh must span all positions',
-        ),
+      return parseFailure(
+        `submeshes[${index}].vertexCount`,
+        submesh.vertexCount,
+        'non-indexed submesh must span all positions',
       );
     }
   }
@@ -273,16 +253,16 @@ function validateIndices(source: MeshAsset, positionCount: number): Result<void,
   const indices = source.indices;
   if (indices === undefined) return ok(undefined);
   if (!(indices instanceof Uint16Array) && !(indices instanceof Uint32Array)) {
-    return err(
-      parseFailure('indices', indices, 'indices storage must be Uint16Array or Uint32Array'),
-    );
+    return parseFailure('indices', indices, 'indices storage must be Uint16Array or Uint32Array');
   }
   for (let index = 0; index < source.submeshes.length; index += 1) {
     const submesh = source.submeshes[index];
     if (submesh === undefined) continue;
     if (submesh.indexOffset + submesh.indexCount > indices.length) {
-      return err(
-        parseFailure(`submeshes[${index}]`, submesh, 'submesh index range exceeds indices length'),
+      return parseFailure(
+        `submeshes[${index}]`,
+        submesh,
+        'submesh index range exceeds indices length',
       );
     }
     for (
@@ -292,9 +272,7 @@ function validateIndices(source: MeshAsset, positionCount: number): Result<void,
     ) {
       const value = indices[offset] as number;
       if (!Number.isInteger(value) || value < 0 || value >= positionCount) {
-        return err(
-          parseFailure(`indices[${offset}]`, value, 'index must address a position vertex'),
-        );
+        return parseFailure(`indices[${offset}]`, value, 'index must address a position vertex');
       }
     }
   }

@@ -72,13 +72,11 @@ export function prepareDerivedBodyTypes(
       [...owner.candidates.values()].map((record) => record.batch ?? record),
     );
     if (preparations.size >= DERIVED_PHYSICS_LIMITS.maxCandidates)
-      return err(
-        new DerivedPhysicsError(
-          'derived-candidate-budget-exceeded',
-          'type-only preparations share the existing in-flight credit budget',
-          'cancel or publish another preparation before retrying',
-          { reason: 'in-flight' },
-        ),
+      return DerivedPhysicsError.failure(
+        'derived-candidate-budget-exceeded',
+        'type-only preparations share the existing in-flight credit budget',
+        'cancel or publish another preparation before retrying',
+        { reason: 'in-flight' },
       );
     const entities = new Set<number>();
     for (let index = 0; index < count; index++) {
@@ -107,12 +105,10 @@ export function prepareDerivedBodyTypes(
         owner.publications.get(entity) !== publication ||
         publicationGeneration !== owner.generation
       )
-        return err(
-          new DerivedPhysicsError(
-            'derived-candidate-stale',
-            'the exact current publication belongs to this PhysicsWorld generation',
-            'read the current publication from the owning PhysicsWorld',
-          ),
+        return DerivedPhysicsError.failure(
+          'derived-candidate-stale',
+          'the exact current publication belongs to this PhysicsWorld generation',
+          'read the current publication from the owning PhysicsWorld',
         );
       if (records.some((record) => owner.candidates.get(record.token.candidateId) !== record))
         return err(invalid('the preparation was invalidated while reading caller inputs'));
@@ -128,38 +124,30 @@ export function prepareDerivedBodyTypes(
         return err(invalid('invalid body type'));
       const validateNativeBodyAdmission = () => {
         if (active.sourceTransform !== undefined && bodyType !== 'static')
-          return err(
-            new DerivedPhysicsError(
-              'derived-candidate-invalid',
-              'source-owned affine geometry remains on a static derived body',
-              'replace the complete source-owned body before transferring pose ownership',
-              { entity: active.entity, actual: bodyType },
-            ),
+          return DerivedPhysicsError.failure(
+            'derived-candidate-invalid',
+            'source-owned affine geometry remains on a static derived body',
+            'replace the complete source-owned body before transferring pose ownership',
+            { entity: active.entity, actual: bodyType },
           );
         if (!owner.healthy)
-          return err(
-            new DerivedPhysicsError(
-              'derived-recovery-invalid',
-              'type-only updates require a healthy committed PhysicsWorld',
-              'rebuild the PhysicsWorld before retrying',
-            ),
+          return DerivedPhysicsError.failure(
+            'derived-recovery-invalid',
+            'type-only updates require a healthy committed PhysicsWorld',
+            'rebuild the PhysicsWorld before retrying',
           );
         if (!owner.hasBody(active.entity))
-          return err(
-            new DerivedPhysicsError(
-              'derived-body-not-found',
-              'the accepted body still has a live native owner',
-              'reconcile physics before retrying',
-            ),
+          return DerivedPhysicsError.failure(
+            'derived-body-not-found',
+            'the accepted body still has a live native owner',
+            'reconcile physics before retrying',
           );
         for (const id of owner.pending)
           if (owner.candidates.get(id)?.input.entity === active.entity)
-            return err(
-              new DerivedPhysicsError(
-                'derived-candidate-pending',
-                'the body has no queued replacement',
-                'wait for its current preparation to publish',
-              ),
+            return DerivedPhysicsError.failure(
+              'derived-candidate-pending',
+              'the body has no queued replacement',
+              'wait for its current preparation to publish',
             );
 
         return undefined;
@@ -217,14 +205,12 @@ export function prepareDerivedBodyTypes(
     complete = true;
     return ok(Object.freeze(records.map((record) => record.token)));
   } catch (cause) {
-    return err(
-      new DerivedPhysicsError(
-        'derived-candidate-stale',
-        'caller-owned candidate getters complete without re-entering the Native PhysicsWorld',
-        'read immutable candidate data before preparation and do not call Physics mutation APIs from getters',
-        { reason: cause instanceof Error ? cause.message : String(cause) },
-        { cause },
-      ),
+    return DerivedPhysicsError.failure(
+      'derived-candidate-stale',
+      'caller-owned candidate getters complete without re-entering the Native PhysicsWorld',
+      'read immutable candidate data before preparation and do not call Physics mutation APIs from getters',
+      { reason: cause instanceof Error ? cause.message : String(cause) },
+      { cause },
     );
   } finally {
     if (!complete) for (const record of records) owner.release(record.token.candidateId);

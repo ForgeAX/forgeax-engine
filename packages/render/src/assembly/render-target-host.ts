@@ -74,7 +74,18 @@ const DEFAULT_LIMITS: RenderTargetAdmissionLimits = {
   maxTextureDimension3D: 2048,
   maxTextureArrayLayers: 256,
   maxBytesPerTarget: 256 * 1024 * 1024,
-  renderableFormats: ['rgba16float', 'rgba8unorm', 'rgba8unorm-srgb'],
+  renderableFormats: [
+    'rgba16float',
+    'rgba8unorm',
+    'rgba8unorm-srgb',
+    'r8unorm',
+    'rg8unorm',
+    'r16float',
+    'rg16float',
+    'r32float',
+    'rg32float',
+    'rgba32float',
+  ],
   sampleCounts: [1, 4],
   depthFormats: ['depth24plus-stencil8', 'depth32float'],
 };
@@ -620,8 +631,13 @@ export function createRenderTargetHost(options: RenderTargetHostOptions = {}): R
           ? candidate
           : activePhysical.get(binding.target);
       if (physical === undefined) return binding;
-      const view = physical.mipViews[binding.view.mipLevel] ?? physical.view;
-      if (binding.generation !== physical.generation) return binding;
+      const view =
+        binding.aspect === 'depth'
+          ? physical.depthSampleView
+          : binding.view.mipChain
+            ? physical.view
+            : (physical.mipViews[binding.view.mipLevel] ?? physical.view);
+      if (binding.generation !== physical.generation || view === undefined) return binding;
       return { ...binding, textureView: view };
     },
     requestTargetReadback(

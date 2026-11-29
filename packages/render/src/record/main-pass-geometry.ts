@@ -30,6 +30,7 @@ import {
   geometryPipelineRequestContext,
   prepareGeometryPipelineRequests,
 } from './geometry-pipeline-requests';
+import { geometryVertexBuffer } from './geometry-vertex-buffer';
 import { ordinaryMaterialViewGroup } from './ordinary-material-depth';
 import { selectStandardForwardScreenEntry } from './standard-opaque-entry';
 
@@ -1379,25 +1380,8 @@ function recordGeometryDrawsWithWorkspace(
   ): boolean => {
     meshGroup2DynamicOffsets[0] = meshBinding.byteOffset;
     const gpuVertex = entry.source.gpuVertexSource;
-    let vertexBuffer = entry.mesh.vertexBuffer.handle;
-    if (gpuVertex) {
-      const output = runtime.viewOwner?.preparedResolver.gpuWork.resolveNamedBuffer(
-        gpuVertex.feature,
-        gpuVertex.resource,
-      );
-      if (!output || output.size < entry.mesh.vboBytes || (output.physicalUsage & 32) === 0) {
-        runtime.errorRegistry.fire(
-          new RhiError({
-            code: 'rhi-not-available',
-            expected:
-              'current feature vertex output matches the actual MeshAsset layout and extent',
-            hint: 'prepare the declared storage/vertex buffer through the native RenderFeature before rendering this mesh',
-          }),
-        );
-        return false;
-      }
-      vertexBuffer = output.buffer;
-    }
+    const vertexBuffer = geometryVertexBuffer(runtime, entry);
+    if (!vertexBuffer) return false;
     if (gpuVertex !== undefined || entry.mesh.vertexStreams === undefined)
       vertexBindings.bindSingle(vertexBuffer);
     // feat-20260604 M4 / w11: vertex-only meshes (indexed === false) carry no

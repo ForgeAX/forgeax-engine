@@ -10,7 +10,7 @@ describe('skinning binding contract', () => {
   });
 
   it('returns the canonical error and retries with only the Name map repaired', () => {
-    const jointPaths = ['Root/Arm', 'Root/Missing', 'Root/Hand'];
+    const jointPaths = ['', '///', 'Root//Arm/', '/Root///Missing//', 'Hand'];
     const names = new Map([
       ['Arm', 4 as never],
       ['Root', 5 as never],

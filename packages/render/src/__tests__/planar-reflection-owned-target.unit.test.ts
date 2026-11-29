@@ -5,6 +5,7 @@ import type { RhiDevice } from '@forgeax/engine-rhi';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  captureFaceMipConfig,
   type PlanarTargetHost,
   PlanarTargetLease,
   planarReflectionLevels,
@@ -177,6 +178,23 @@ describe('PlanarReflection renderer-owned target', () => {
       planarReflectionLevels(device, { generateMipmaps: true }, { ...game, mipLevels: 1 }),
     ).toBe(1);
     expect(compile).not.toHaveBeenCalled();
+  });
+
+  it('lets an explicit target write demand its chain ahead of the face camera', () => {
+    const mirror = { generateMipmaps: false, resolutionScale: 1 } as NonNullable<
+      CameraSnapshot['planarReflection']
+    >;
+    expect(captureFaceMipConfig({ faceCamera: {} })).toBeUndefined();
+    expect(captureFaceMipConfig({ faceCamera: { planarReflection: mirror } })).toBe(mirror);
+    expect(
+      captureFaceMipConfig({ write: { generateMipmaps: false }, faceCamera: {} }),
+    ).toBeUndefined();
+    expect(
+      captureFaceMipConfig({
+        write: { generateMipmaps: true },
+        faceCamera: { planarReflection: mirror },
+      }),
+    ).toEqual({ generateMipmaps: true });
   });
 
   it('falls back to mip 0 with one warning when the mipmap pipeline is not prewarmed', () => {

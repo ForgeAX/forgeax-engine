@@ -164,6 +164,7 @@ pub struct RetainedRenderScene {
     pub shaders: SlotTable<u32>,
     pub materials: SlotTable<MaterialMeta>,
     pub lights: Vec<LightRecord>,
+    pub lights_dirty: bool,
     pub environment: EnvironmentState,
     /// Flat GPU joint palette storage updated incrementally by `OP_SET_SKIN_JOINTS`.
     pub skin_joints: Vec<[f32; 16]>,
@@ -212,6 +213,7 @@ impl RetainedRenderScene {
             shaders: SlotTable::with_capacity(64),
             materials: SlotTable::with_capacity(256),
             lights: Vec::with_capacity(64),
+            lights_dirty: false,
             environment: EnvironmentState::default(),
             skin_joints: Vec::with_capacity(64),
             skin_dirty_ranges: Vec::with_capacity(16),
@@ -364,9 +366,11 @@ impl RetainedRenderScene {
         if !is_baseline && (epoch != self.epoch || base_revision != self.revision) {
             return Err(DeltaError::BaseMismatch);
         }
+        self.lights_dirty = false;
         if is_baseline || (flags & DELTA_FLAG_CLEAR_SCENE) != 0 {
             self.clear_objects();
             self.lights.clear();
+            self.lights_dirty = true;
         }
 
         self.epoch = epoch;
@@ -526,6 +530,7 @@ impl RetainedRenderScene {
                         return Err(DeltaError::MalformedPayload);
                     }
                     self.lights.clear();
+                    self.lights_dirty = true;
                     for i in 0..count_or_len {
                         let base = cursor + i * LIGHT_RECORD_WORDS * 4;
                         let light_id = read_u32(bytes, base);
@@ -704,6 +709,7 @@ impl RetainedRenderScene {
         self.world_aabb_max.push(local_max);
         self.draw_params.push([0.0; 8]);
         self.object_to_row.insert(object_id, row);
+        self.mark_row_dirty(row);
     }
 
     fn remove_object(&mut self, object_id: u32) {

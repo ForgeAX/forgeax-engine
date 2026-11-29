@@ -1,12 +1,11 @@
 import type { BufferViewJson } from './accessor/decode-accessor.js';
 import {
-  err,
   GLTF_MESHOPT_FILTERS,
   GLTF_MESHOPT_MODES,
   type GltfError,
   type GltfMeshoptFilter,
   type GltfMeshoptMode,
-  gltfErr,
+  gltfFailure,
   ok,
   type Result,
 } from './errors.js';
@@ -105,27 +104,23 @@ export async function projectMeshoptBufferViews(
       !Number.isInteger(extension.byteLength) ||
       extension.byteLength <= 0
     ) {
-      return err(
-        gltfErr('gltf-meshopt-decode-failed', {
-          bufferView: index,
-          actual: 'invalid mode/filter/stride/count/byteLength',
-          mode: validMode(extension.mode) ? extension.mode : 'ATTRIBUTES',
-          filter: validFilter(filter) ? filter : 'NONE',
-        }),
-      );
+      return gltfFailure('gltf-meshopt-decode-failed', {
+        bufferView: index,
+        actual: 'invalid mode/filter/stride/count/byteLength',
+        mode: validMode(extension.mode) ? extension.mode : 'ATTRIBUTES',
+        filter: validFilter(filter) ? filter : 'NONE',
+      });
     }
 
     const fallback = viewBytes(view, buffers);
     const required = extensionsRequired.includes('EXT_meshopt_compression');
     if (capability === undefined && !required && fallback !== undefined) continue;
     if (capability === undefined) {
-      return err(
-        gltfErr('gltf-meshopt-decoder-required', {
-          bufferView: index,
-          actual: required ? 'required' : 'compressed-only',
-          hasCoreFallback: fallback !== undefined,
-        }),
-      );
+      return gltfFailure('gltf-meshopt-decoder-required', {
+        bufferView: index,
+        actual: required ? 'required' : 'compressed-only',
+        hasCoreFallback: fallback !== undefined,
+      });
     }
 
     const compressedBuffer = buffers[extension.buffer];
@@ -136,14 +131,12 @@ export async function projectMeshoptBufferViews(
       compressedOffset < 0 ||
       compressedOffset + extension.byteLength > compressedBuffer.length
     ) {
-      return err(
-        gltfErr('gltf-meshopt-decode-failed', {
-          bufferView: index,
-          actual: 'compressed range out of bounds',
-          mode: extension.mode,
-          filter,
-        }),
-      );
+      return gltfFailure('gltf-meshopt-decode-failed', {
+        bufferView: index,
+        actual: 'compressed range out of bounds',
+        mode: extension.mode,
+        filter,
+      });
     }
 
     let decoded: Uint8Array;
@@ -159,26 +152,22 @@ export async function projectMeshoptBufferViews(
         filter,
       });
     } catch (cause) {
-      return err(
-        gltfErr('gltf-meshopt-decode-failed', {
-          bufferView: index,
-          actual: `decoder rejected compressed range: ${cause instanceof Error ? cause.message : String(cause)}`,
-          mode: extension.mode,
-          filter,
-        }),
-      );
+      return gltfFailure('gltf-meshopt-decode-failed', {
+        bufferView: index,
+        actual: `decoder rejected compressed range: ${cause instanceof Error ? cause.message : String(cause)}`,
+        mode: extension.mode,
+        filter,
+      });
     }
 
     const expectedLength = extension.count * extension.byteStride;
     if (!(decoded instanceof Uint8Array) || decoded.byteLength !== expectedLength) {
-      return err(
-        gltfErr('gltf-meshopt-decode-failed', {
-          bufferView: index,
-          actual: `decoded byteLength=${decoded?.byteLength ?? 'invalid'}, expected=${expectedLength}`,
-          mode: extension.mode,
-          filter,
-        }),
-      );
+      return gltfFailure('gltf-meshopt-decode-failed', {
+        bufferView: index,
+        actual: `decoded byteLength=${decoded?.byteLength ?? 'invalid'}, expected=${expectedLength}`,
+        mode: extension.mode,
+        filter,
+      });
     }
 
     const decodedBufferIndex = buffers.length;

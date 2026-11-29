@@ -212,6 +212,377 @@ struct ParseErrorPayload {
     line_pos: Option<u32>,
 }
 
+// === GLSL stage translation ========================================================
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GlslStageOptions {
+    /// `vertex` or `fragment`.
+    stage: String,
+    /// Preprocessor definitions, as `#define key value`.
+    #[serde(default)]
+    defines: std::collections::BTreeMap<String, String>,
+    /// Parse the WebGL dialect (GLSL ES 1.00 / 3.00) instead of Vulkan GLSL.
+    webgl: Option<WebGlDialect>,
+    /// Name of the emitted entry point; `main` when omitted.
+    entry_point: Option<String>,
+}
+
+/// Mirrors `naga::front::glsl::WebGlOptions`; see it for each field's contract.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WebGlDialect {
+    group: u32,
+    uniform_binding: u32,
+    next_binding: u32,
+    #[serde(default)]
+    sampler_bindings: std::collections::BTreeMap<String, u32>,
+    #[serde(default)]
+    input_locations: std::collections::BTreeMap<String, u32>,
+    #[serde(default)]
+    flipped_samplers: Vec<String>,
+    #[serde(default)]
+    reversed_depth_samplers: Vec<String>,
+    #[serde(default)]
+    host_uniforms: Vec<String>,
+    render_height_uniform: Option<String>,
+    #[serde(default)]
+    sampler_first: bool,
+    vertex_function: Option<String>,
+    fragment_function: Option<String>,
+    uniform_rows: Option<UniformRowsOption>,
+}
+
+/// Mirrors `naga::front::glsl::UniformRows`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UniformRowsOption {
+    variable: String,
+    #[serde(rename = "type")]
+    ty: String,
+    prefix: String,
+    #[serde(default)]
+    trailing: Vec<String>,
+}
+
+impl From<WebGlDialect> for naga::front::glsl::WebGlOptions {
+    fn from(webgl: WebGlDialect) -> Self {
+        Self {
+            group: webgl.group,
+            uniform_binding: webgl.uniform_binding,
+            next_binding: webgl.next_binding,
+            sampler_bindings: webgl.sampler_bindings.into_iter().collect(),
+            input_locations: webgl.input_locations.into_iter().collect(),
+            flipped_samplers: webgl.flipped_samplers.into_iter().collect(),
+            reversed_depth_samplers: webgl.reversed_depth_samplers.into_iter().collect(),
+            host_uniforms: webgl.host_uniforms.into_iter().collect(),
+            render_height_uniform: webgl.render_height_uniform,
+            sampler_first: webgl.sampler_first,
+            vertex_function: webgl.vertex_function,
+            fragment_function: webgl.fragment_function,
+            uniform_rows: webgl
+                .uniform_rows
+                .map(|rows| naga::front::glsl::UniformRows {
+                    variable: rows.variable,
+                    ty: rows.ty,
+                    prefix: rows.prefix,
+                    trailing: rows.trailing,
+                }),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct GlslInterfaceVariable {
+    name: String,
+    /// The variable's WGSL type, such as `vec2<f32>`.
+    #[serde(rename = "type")]
+    ty: String,
+    location: u32,
+    input: bool,
+}
+
+#[derive(Serialize)]
+struct GlslStageOutput {
+    /// Validated WGSL with one entry point.
+    wgsl: String,
+    /// Located stage inputs and outputs by their GLSL names.
+    interface: Vec<GlslInterfaceVariable>,
+    /// The module's bindings and uniform layout, as `emit_reflection` reports them.
+    reflection: ReflectionOutput,
+}
+
+/// One GLSL stage -> validated WGSL and its interface, as JSON.
+///
+/// Vulkan GLSL must declare explicit locations and bindings. With `webgl` the
+/// frontend resolves a WebGL program's loose interface itself: bare uniforms,
+/// combined samplers, unlocated varyings and `gl_FragColor`. A parse failure
+/// throws the `parse` payload shape for the first diagnostic with every
+/// diagnostic in `summary`; a validation failure throws the validator's prose.
+#[wasm_bindgen]
+pub fn translate_glsl_stage(source: &str, options_json: &str) -> Result<String, JsError> {
+    use naga::front::glsl;
+
+    let options: GlslStageOptions =
+        serde_json::from_str(options_json).map_err(|e| JsError::new(&e.to_string()))?;
+    let stage = match options.stage.as_str() {
+        "vertex" => naga::ShaderStage::Vertex,
+        "fragment" => naga::ShaderStage::Fragment,
+        other => return Err(JsError::new(&format!("unsupported GLSL stage: {other}"))),
+    };
+    let mut frontend_options = glsl::Options::from(stage);
+    frontend_options.defines = options.defines.into_iter().collect();
+    let webgl = options.webgl.map(glsl::WebGlOptions::from);
+    let mut frontend = glsl::Frontend::default();
+    let parsed = match webgl.as_ref() {
+        Some(webgl) => frontend.parse_webgl(&frontend_options, webgl, source),
+        None => frontend.parse(&frontend_options, source),
+    };
+    let mut module = parsed.map_err(|errors| {
+        let first = errors.errors.first();
+        let loc = first.map(|error| error.meta.location(source));
+        let payload = ParseErrorPayload {
+            message: first
+                .map(|error| error.kind.to_string())
+                .unwrap_or_default(),
+            summary: errors.emit_to_string(source),
+            line_num: loc.as_ref().map(|l| l.line_number),
+            line_pos: loc.as_ref().map(|l| l.line_position),
+        };
+        JsError::new(&serde_json::to_string(&payload).unwrap_or_else(|_| "parse failed".into()))
+    })?;
+    // Compaction renumbers types, so the interface is described before it.
+    let interface = frontend
+        .interface(&module)
+        .map(|(name, ty, location, input)| GlslInterfaceVariable {
+            name: name.to_owned(),
+            ty: reflection_type_name(&module, ty),
+            location,
+            input,
+        })
+        .collect::<Vec<_>>();
+    if let (Some(name), Some(entry)) = (options.entry_point, module.entry_points.first_mut()) {
+        entry.name = name;
+    }
+    // The dialect's uniform block supersedes its struct type as it grows.
+    naga::compact::compact(&mut module, naga::compact::KeepUnused::No);
+    let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+        .validate(&module)
+        .map_err(|err| JsError::new(&format!("validate failed: {err}")))?;
+    let output = GlslStageOutput {
+        wgsl: naga::back::wgsl::write_string(
+            &module,
+            &info,
+            naga::back::wgsl::WriterFlags::empty(),
+        )
+        .map_err(|err| JsError::new(&err.to_string()))?,
+        interface,
+        reflection: reflection_output(&module, &info, &ReflectionOptions::default())
+            .map_err(|err| JsError::new(&err))?,
+    };
+    serde_json::to_string(&output).map_err(|e| JsError::new(&e.to_string()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GlslProgramOptions {
+    /// Preprocessor definitions shared by both stages.
+    #[serde(default)]
+    defines: std::collections::BTreeMap<String, String>,
+    webgl: WebGlDialect,
+    /// Name of the emitted fragment entry point; `main` when omitted.
+    fragment_entry: Option<String>,
+    /// Struct types and global variables the host declares itself: the
+    /// output uses them and declares none of them.
+    #[serde(default)]
+    external: Vec<String>,
+}
+
+/// One input of a hosted stage function, in argument order.
+#[derive(Serialize)]
+struct GlslStageArgument {
+    name: String,
+    #[serde(rename = "type")]
+    ty: String,
+    /// Absent for a built-in, which `name` identifies.
+    location: Option<u32>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GlslProgramOutput {
+    /// Validated WGSL holding both stages.
+    wgsl: String,
+    /// The vertex stage's located inputs and outputs by their GLSL names. With
+    /// `vertexFunction`, its inputs are that function's arguments in order.
+    vertex_interface: Vec<GlslInterfaceVariable>,
+    fragment_interface: Vec<GlslInterfaceVariable>,
+    /// Every input of each stage in the order its hosted function takes them.
+    vertex_arguments: Vec<GlslStageArgument>,
+    fragment_arguments: Vec<GlslStageArgument>,
+    /// The GLSL uniforms as the std140 block lays them out, whether the block
+    /// is bound as itself or as rows.
+    uniforms: Vec<ReflectionMember>,
+    reflection: ReflectionOutput,
+}
+
+/// A WebGL program's two stages -> one validated WGSL module, as JSON.
+///
+/// The stages are linked as a WebGL program links them: uniforms are shared by
+/// name in one block, and the fragment stage reads the vertex stage's outputs
+/// by name. Failures throw as `translate_glsl_stage` does; a parse position
+/// refers to the stage that failed.
+#[wasm_bindgen]
+pub fn translate_glsl_program(
+    vertex: &str,
+    fragment: &str,
+    options_json: &str,
+) -> Result<String, JsError> {
+    use naga::front::glsl;
+
+    let options: GlslProgramOptions =
+        serde_json::from_str(options_json).map_err(|e| JsError::new(&e.to_string()))?;
+    let hosted = [
+        options.webgl.vertex_function.clone(),
+        options.webgl.fragment_function.clone(),
+    ];
+    let webgl = glsl::WebGlOptions::from(options.webgl);
+    let defines = options.defines.into_iter().collect();
+    let mut frontend = glsl::Frontend::default();
+    let mut module = frontend
+        .parse_webgl_program(&defines, &webgl, vertex, fragment)
+        .map_err(|errors| {
+            let first = errors.errors.first();
+            let payload = ParseErrorPayload {
+                message: first
+                    .map(|error| error.kind.to_string())
+                    .unwrap_or_default(),
+                summary: errors
+                    .errors
+                    .iter()
+                    .map(|error| error.kind.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                line_num: None,
+                line_pos: None,
+            };
+            JsError::new(&serde_json::to_string(&payload).unwrap_or_else(|_| "parse failed".into()))
+        })?;
+    // Compaction renumbers types, so the interfaces are described before it.
+    let describe = |module: &naga::Module, name: &str, ty, location, input| GlslInterfaceVariable {
+        name: name.to_owned(),
+        ty: reflection_type_name(module, ty),
+        location,
+        input,
+    };
+    let vertex_interface = frontend
+        .vertex_interface()
+        .iter()
+        .map(|&(ref name, ty, location, input)| describe(&module, name, ty, location, input))
+        .collect::<Vec<_>>();
+    let fragment_interface = frontend
+        .interface(&module)
+        .map(|(name, ty, location, input)| describe(&module, name, ty, location, input))
+        .collect::<Vec<_>>();
+    let argument = |module: &naga::Module, name: &str, ty, location| GlslStageArgument {
+        name: name.to_owned(),
+        ty: reflection_type_name(module, ty),
+        location,
+    };
+    let vertex_arguments = frontend
+        .vertex_arguments()
+        .iter()
+        .map(|&(ref name, ty, location)| argument(&module, name, ty, location))
+        .collect::<Vec<_>>();
+    let fragment_arguments = frontend
+        .arguments(&module)
+        .map(|(name, ty, location)| argument(&module, name, ty, location))
+        .collect::<Vec<_>>();
+    // Bound as rows, the block is no longer a variable any function reads.
+    let uniforms = {
+        let mut layouter = Layouter::default();
+        layouter
+            .update(module.to_ctx())
+            .map_err(|err| JsError::new(&err.to_string()))?;
+        match module
+            .global_variables
+            .iter()
+            .find(|(_, global)| global.name.as_deref() == Some("webgl_uniforms"))
+        {
+            Some((_, global)) => {
+                reflected_struct_members(&module, &layouter, global.ty)
+                    .map_err(|err| JsError::new(&err))?
+                    .0
+            }
+            None => Vec::new(),
+        }
+    };
+    if let (Some(name), Some(entry)) = (options.fragment_entry, module.entry_points.last_mut()) {
+        entry.name = name;
+    }
+    let entries = module.entry_points.len();
+    // The dialect's uniform block supersedes its struct type as it grows, so
+    // unused types are dropped. A hosted vertex function has no caller yet;
+    // a temporary entry point keeps it through compaction.
+    for name in hosted.iter().flatten() {
+        let function = module
+            .functions
+            .iter()
+            .find(|(_, function)| function.name.as_deref() == Some(name.as_str()))
+            .map(|(handle, _)| handle);
+        let Some(function) = function else { continue };
+        let mut body = naga::Block::new();
+        body.push(
+            naga::Statement::Call {
+                function,
+                arguments: Vec::new(),
+                result: None,
+            },
+            naga::Span::default(),
+        );
+        module.entry_points.push(naga::EntryPoint {
+            name: String::new(),
+            stage: naga::ShaderStage::Vertex,
+            early_depth_test: None,
+            workgroup_size: [0; 3],
+            workgroup_size_overrides: None,
+            function: naga::Function {
+                body,
+                ..Default::default()
+            },
+            mesh_info: None,
+            task_payload: None,
+            incoming_ray_payload: None,
+        });
+    }
+    naga::compact::compact(&mut module, naga::compact::KeepUnused::No);
+    module.entry_points.truncate(entries);
+    let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+        .validate(&module)
+        .map_err(|err| JsError::new(&format!("validate failed: {err}")))?;
+    let output = GlslProgramOutput {
+        wgsl: naga::back::wgsl::write_string_with_external(
+            &module,
+            &info,
+            naga::back::wgsl::WriterFlags::empty(),
+            &options
+                .external
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|err| JsError::new(&err.to_string()))?,
+        vertex_interface,
+        fragment_interface,
+        vertex_arguments,
+        fragment_arguments,
+        uniforms,
+        reflection: reflection_output(&module, &info, &ReflectionOptions::default())
+            .map_err(|err| JsError::new(&err))?,
+    };
+    serde_json::to_string(&output).map_err(|e| JsError::new(&e.to_string()))
+}
+
 // === Phase 2: validate =============================================================
 
 /// `naga::Module` -> `ModuleInfo`. On failure throws a `JsError` whose message is the
@@ -397,7 +768,6 @@ fn compute_interface(module: &Module, info: &ModuleInfo) -> Result<serde_json::V
 struct ReflectionOptions {
     #[serde(default)]
     dynamic_offsets: Vec<DynamicOffsetSpec>,
-    #[serde(default)]
     value_member_reads: Option<String>,
 }
 

@@ -1,11 +1,4 @@
-import {
-  ASSET_ERROR_HINTS,
-  AssetError,
-  type AssetReferenceOwner,
-  err,
-  ok,
-  type Result,
-} from '@forgeax/engine-types';
+import { AssetError, type AssetReferenceOwner, err, ok, type Result } from '@forgeax/engine-types';
 import {
   type ArrayFieldPlan,
   type Component,
@@ -239,7 +232,6 @@ export function invalidAssetBinding(expected: string): AssetError {
   return new AssetError({
     code: 'asset-reference-invalid',
     expected,
-    hint: ASSET_ERROR_HINTS['asset-reference-invalid'],
   });
 }
 

@@ -20,11 +20,14 @@ import {
   clearSurfaceProgramSelection,
   type NormalizedSurface,
   normalizeThreeSurface,
+  SURFACE_ROOTS,
   type SurfaceExpression,
+  surfaceDependencies,
   ThreeSurfaceError,
   type ThreeSurfaceRecipe,
 } from '../node-surface';
 import { packMaterialPrograms } from './program-publication';
+import { materialXPerlinWgsl } from './surface-noise';
 
 const wgslType = (type: SurfaceExpression['type']) =>
   type === 'float' ? 'f32' : type === 'bool' ? 'bool' : `${type}<f32>`;
@@ -49,60 +52,113 @@ function lowerConstruct(
   else return `${wgslType(type)}(${args.map((_, i) => arg(i, false)).join(', ')})`;
 }
 
-/** Lower the already-admitted DAG; there is no second node support table. */
-export function lowerThreeSurface(graph: NormalizedSurface, module: string): string {
-  const lines: string[] = [];
-  graph.expressions.forEach((expression, index) => {
-    const { op, type, args, data } = expression;
-    const operandWidth = Math.max(
-      width(type),
-      ...args.map((i) => width(graph.expressions[i]?.type ?? 'float')),
-    );
-    const operandType = operandWidth === 1 ? 'f32' : `vec${operandWidth}<f32>`;
-    const arg = (i: number, promote = true) => {
-      const id = args[i];
-      const inputType = graph.expressions[id ?? -1]?.type ?? 'float';
-      if (!promote || width(inputType) === operandWidth) return `n${id}`;
-      if (width(inputType) === 1) return `${operandType}(n${id})`;
-      return `${operandType}(n${id}, ${Array.from({ length: operandWidth - width(inputType) }, (_, k) => (width(inputType) + k === 3 ? '1.0' : '0.0')).join(', ')})`;
-    };
-    let value: string;
-    if (op === 'const')
-      value =
-        type === 'bool'
-          ? String(data)
-          : `${wgslType(type)}(${(data as readonly number[]).map(float).join(', ')})`;
-    else if (op === 'input') value = `material.${data}`;
-    else if (op === 'uv') value = `input.uv${data}`;
-    else if (op === 'texture') {
-      const name = String(data);
-      const uv =
-        args.length === 0
-          ? `surfaceUv(input, material.${name}CoordinatesTransform, material.${name}CoordinatesMetadata, material.${name}CoordinatesRotation)`
-          : arg(0, false);
-      value = `sampleSurfaceTexture(${name}, ${name}_sampler, (${uv}) * material.${name}CoordinatesMetadata.zw, surfaceTextureFootprint(input, material.${name}CoordinatesTransform, material.${name}CoordinatesMetadata), input.materialTextureMipBias)`;
-    } else if (op === 'split') value = `${arg(0, false)}.${data}`;
-    else if (op === 'construct') value = lowerConstruct(expression, graph, arg);
-    else if (op === 'select')
-      value = `select(${arg(2, false)}, ${arg(1, false)}, ${arg(0, false)})`;
-    else if (['+', '-', '*', '/', '<', '<=', '>', '>=', '==', '!='].includes(op))
-      value = `${arg(0)} ${op} ${arg(1)}`;
-    else if (op === 'negate') value = `-${arg(0)}`;
-    else if (op === 'oneMinus') value = `${operandType}(1.0) - ${arg(0)}`;
-    else if (op === 'saturate')
-      value = `clamp(${arg(0)}, ${operandType}(0.0), ${operandType}(1.0))`;
-    else if (op === 'mod') value = `${arg(0)} - ${arg(1)} * floor(${arg(0)} / ${arg(1)})`;
-    else value = `${op}(${args.map((_, i) => arg(i)).join(', ')})`;
-    lines.push(`  let n${index}: ${wgslType(type)} = ${value};`);
-  });
+/** surfaceUv for the vertex stage: the texture's UV set and transform, from the authored vertex. */
+const VERTEX_SURFACE_UV = `fn vertexSurfaceUv(input: SurfaceVertexInput, transform: vec4<f32>, metadata: vec4<f32>, rotation: vec4<f32>) -> vec2<f32> {
+  var source = input.uv0;
+  if (metadata.x >= 1.0) { source = input.uv1; }
+  if (metadata.x >= 2.0) { source = input.uv2; }
+  if (metadata.x >= 3.0) { source = input.uv3; }
+  if (metadata.x >= 4.0) { source = input.uv4; }
+  if (metadata.x >= 5.0) { source = input.uv5; }
+  if (metadata.x >= 6.0) { source = input.uv6; }
+  if (metadata.x >= 7.0) { source = input.uv7; }
+  return materialUvLinear(source, transform, rotation) + transform.xy;
+}
+`;
+
+function lowerTextureSample(
+  expression: SurfaceExpression,
+  arg: (index: number, promote?: boolean) => string,
+  vertex: boolean,
+): string {
+  const name = String(expression.data);
+  const uv =
+    expression.args.length === 0
+      ? `${vertex ? 'vertexSurfaceUv' : 'surfaceUv'}(input, material.${name}CoordinatesTransform, material.${name}CoordinatesMetadata, material.${name}CoordinatesRotation)`
+      : arg(0, false);
+  // A vertex stage has no derivatives: r187 reads level 0 there.
+  return vertex
+    ? `textureSampleLevel(${name}, ${name}_sampler, (${uv}) * material.${name}CoordinatesMetadata.zw, 0.0)`
+    : `sampleSurfaceTexture(${name}, ${name}_sampler, (${uv}) * material.${name}CoordinatesMetadata.zw, surfaceTextureFootprint(input, material.${name}CoordinatesTransform, material.${name}CoordinatesMetadata), input.materialTextureMipBias)`;
+}
+
+function lowerOperatorExpression(
+  expression: SurfaceExpression,
+  operandType: string,
+  arg: (index: number, promote?: boolean) => string,
+): string {
+  const { op, args } = expression;
+  if (['+', '-', '*', '/', '<', '<=', '>', '>=', '==', '!='].includes(op))
+    return `${arg(0)} ${op} ${arg(1)}`;
+  if (op === 'negate') return `-${arg(0)}`;
+  if (op === 'oneMinus') return `${operandType}(1.0) - ${arg(0)}`;
+  if (op === 'saturate') return `clamp(${arg(0)}, ${operandType}(0.0), ${operandType}(1.0))`;
+  if (op === 'mod') return `${arg(0)} - ${arg(1)} * floor(${arg(0)} / ${arg(1)})`;
+  return `${op}(${args.map((_, i) => arg(i)).join(', ')})`;
+}
+
+function lowerExpressionRhs(
+  expression: SurfaceExpression,
+  graph: NormalizedSurface,
+  operandType: string,
+  arg: (index: number, promote?: boolean) => string,
+  vertex: boolean,
+): string {
+  const { op, type, args, data } = expression;
+  if (op === 'const')
+    return type === 'bool'
+      ? String(data)
+      : `${wgslType(type)}(${(data as readonly number[]).map(float).join(', ')})`;
+  if (op === 'input') return `material.${data}`;
+  if (op === 'uv') return `input.uv${data}`;
+  if (op === 'position') return 'input.positionOS';
+  if (op === 'normal') return 'input.normalOS';
+  if (op === 'surface-input') return `input.${data}`;
+  if (op === 'normal-map') {
+    const color = `(${arg(0, false)}.rgb * 2.0 - vec3<f32>(1.0))`;
+    const scale = args.length === 2 ? arg(1, false) : 'vec2<f32>(1.0)';
+    return `applyTBN(input.vertexNormalWS, input.tangentWS, vec3<f32>(${color}.xy * ${scale}, ${color}.z)) * select(-1.0, 1.0, input.frontFacing)`;
+  }
+  if (op === 'mx-noise')
+    return `threeSurfacePerlin${data === 'vec2' ? '2' : '3'}(${arg(0, false)})`;
+  if (op === 'texture') return lowerTextureSample(expression, arg, vertex);
+  if (op === 'split') return `${arg(0, false)}.${data}`;
+  if (op === 'construct') return lowerConstruct(expression, graph, arg);
+  if (op === 'select') return `select(${arg(2, false)}, ${arg(1, false)}, ${arg(0, false)})`;
+  return lowerOperatorExpression(expression, operandType, arg);
+}
+
+function lowerSurfaceExpression(
+  expression: SurfaceExpression & { readonly index: number },
+  graph: NormalizedSurface,
+  vertex = false,
+): string {
+  const { type, args, index } = expression;
+  const operandWidth = Math.max(
+    width(type),
+    ...args.map((i) => width(graph.expressions[i]?.type ?? 'float')),
+  );
+  const operandType = operandWidth === 1 ? 'f32' : `vec${operandWidth}<f32>`;
+  const arg = (i: number, promote = true) => {
+    const id = args[i];
+    const inputType = graph.expressions[id ?? -1]?.type ?? 'float';
+    if (!promote || width(inputType) === operandWidth) return `n${id}`;
+    if (width(inputType) === 1) return `${operandType}(n${id})`;
+    return `${operandType}(n${id}, ${Array.from({ length: operandWidth - width(inputType) }, (_, k) => (width(inputType) + k === 3 ? '1.0' : '0.0')).join(', ')})`;
+  };
+  const value = lowerExpressionRhs(expression, graph, operandType, arg, vertex);
+  return `  let n${index}: ${wgslType(type)} = ${value};`;
+}
+
+function emitSurfaceRootAssignments(graph: NormalizedSurface, lines: string[]): void {
   const root = (name: keyof NormalizedSurface['roots']) => graph.roots[name];
-  const color = root('colorNode'),
-    opacity = root('opacityNode');
+  const color = root('colorNode');
+  const opacity = root('opacityNode');
   const colorAlpha =
     color !== undefined && graph.expressions[color]?.type === 'vec4' ? `n${color}.a` : '1.0';
   if (color !== undefined)
     lines.push(
-      `  surface.baseColor = n${color}${graph.expressions[color]?.type === 'vec4' ? '.rgb' : ''} * input.vertexColor.rgb;`,
+      `  surface.baseColor = n${color}${graph.expressions[color]?.type === 'vec4' ? '.rgb' : ''}${graph.explicitVertexColor === false ? '' : ' * input.vertexColor.rgb'};`,
     );
   if (color !== undefined || opacity !== undefined) {
     // Replaced maps are absent. Preserve ordinary color-map alpha and ordinary alphaMap
@@ -116,6 +172,8 @@ export function lowerThreeSurface(graph: NormalizedSurface, module: string): str
     metalnessNode: 'metallic',
     emissiveNode: 'emissive',
     alphaTestNode: 'alphaClipThreshold',
+    aoNode: 'occlusion',
+    normalNode: 'normalWS',
   } as const;
   for (const [name, target] of Object.entries(assignments)) {
     const id = root(name as keyof typeof assignments);
@@ -137,8 +195,50 @@ export function lowerThreeSurface(graph: NormalizedSurface, module: string): str
       '#endif',
     );
   lines.push('  return surface;');
+}
+
+function evaluatedExpressions(
+  graph: NormalizedSurface,
+  roots: readonly (number | undefined)[],
+): (SurfaceExpression & { readonly index: number })[] {
+  return [
+    ...new Map(
+      roots
+        .flatMap((root) => (root === undefined ? [] : surfaceDependencies(graph.expressions, root)))
+        .sort((a, b) => a.index - b.index)
+        .map((expression) => [expression.index, expression]),
+    ).values(),
+  ];
+}
+
+/** Lower the already-admitted DAG; there is no second node support table. */
+export function lowerThreeSurface(graph: NormalizedSurface, module: string): string {
+  const position = graph.roots.positionNode;
+  const lines = evaluatedExpressions(
+    graph,
+    SURFACE_ROOTS.filter((name) => name !== 'positionNode').map((name) => graph.roots[name]),
+  ).map((expression) => lowerSurfaceExpression(expression, graph));
+  emitSurfaceRootAssignments(graph, lines);
   const textures = graph.textures.map(({ name }) => `${name}, ${name}_sampler`);
-  return `#define_import_path ${module}\n#import forgeax_material::surface_v1::{SurfaceInput, SurfaceData, surfaceEmissionOnly}\n#import forgeax_material::parameters::{material${textures.length ? `, ${textures.join(', ')}` : ''}}\n#import forgeax_material::default_standard_surface::{evaluate_standard_surface${graph.textures.length ? ', surfaceUv' : ''}}\n${graph.textures.length ? '#import forgeax_material::surface_sampling::{sampleSurfaceTexture, surfaceTextureFootprint}\n' : ''}fn evaluate_surface(input: SurfaceInput) -> SurfaceData {\n  var surface = evaluate_standard_surface(input, material);\n${lines.join('\n')}\n}\n`;
+  const hasTextures = graph.textures.length > 0;
+  // r187 replaces the local position; the normal stays the authored one.
+  const deform =
+    position === undefined
+      ? ''
+      : `${hasTextures ? VERTEX_SURFACE_UV : ''}fn deform_vertex(input: SurfaceVertexInput) -> SurfaceVertex {\n  var vertex = surfaceVertex(input);\n${evaluatedExpressions(
+          graph,
+          [position],
+        )
+          .map((expression) => lowerSurfaceExpression(expression, graph, true))
+          .join('\n')}\n  vertex.positionOS = n${position};\n  return vertex;\n}\n`;
+  const normalImport =
+    graph.roots.normalNode === undefined ? '' : '#import forgeax_pbr::tbn::{applyTBN}\n';
+  const noise = graph.expressions.some(({ op }) => op === 'mx-noise') ? materialXPerlinWgsl : '';
+  const base =
+    graph.explicitVertexColor === false
+      ? '  var stockInput = input;\n  stockInput.vertexColor = vec4<f32>(1.0);\n  var surface = evaluate_standard_surface(stockInput, material);'
+      : '  var surface = evaluate_standard_surface(input, material);';
+  return `#define_import_path ${module}\n#import forgeax_material::surface_v1::{SurfaceInput, SurfaceData, surfaceEmissionOnly${position === undefined ? '' : ', SurfaceVertexInput, SurfaceVertex, surfaceVertex'}}\n#import forgeax_material::parameters::{material${textures.length ? `, ${textures.join(', ')}` : ''}}\n#import forgeax_material::default_standard_surface::{evaluate_standard_surface${hasTextures ? ', surfaceUv' : ''}}\n${normalImport}${hasTextures ? '#import forgeax_material::surface_sampling::{sampleSurfaceTexture, surfaceTextureFootprint}\n' : ''}${position !== undefined && hasTextures ? '#import forgeax_material::texture_coordinates::{materialUvLinear}\n' : ''}${noise}${deform}fn evaluate_surface(input: SurfaceInput) -> SurfaceData {\n${base}\n${lines.join('\n')}\n}\n`;
 }
 
 /** Build-only producer. Pass an explicitly constructed, host-neutral r187 graph. */

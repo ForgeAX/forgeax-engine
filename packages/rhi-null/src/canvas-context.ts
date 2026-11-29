@@ -37,11 +37,10 @@ interface CurrentTexture {
 
 function cleanupError(cause: unknown, operation: string): RhiErrorType {
   if (cause instanceof RhiErrorClass) return cause;
-  const wrapped = new RhiErrorClass({
-    code: 'rhi-not-available',
-    expected: `the configured device must ${operation}`,
-    hint: `retry the owner operation after repairing its failure: ${cause instanceof Error ? cause.message : String(cause)}`,
-  });
+  const wrapped = RhiErrorClass.unavailable(
+    `the configured device must ${operation}`,
+    `retry the owner operation after repairing its failure: ${cause instanceof Error ? cause.message : String(cause)}`,
+  );
   wrapped.cause = cause;
   return wrapped;
 }
@@ -50,8 +49,8 @@ function error(code: RhiErrorType['code'], expected: string, hint: string): RhiE
   return new RhiErrorClass({ code, expected, hint });
 }
 
-function configurationError(expected: string, hint: string): RhiErrorType {
-  return error('rhi-descriptor-invalid', expected, hint);
+function configurationError(expected: string, hint: string) {
+  return err<RhiErrorType>(error('rhi-descriptor-invalid', expected, hint));
 }
 
 function validateDevice(device: unknown): Result<RhiDevice, RhiErrorType> {
@@ -86,11 +85,9 @@ function readCanvasExtent(surface: CanvasSurface | undefined): Result<CanvasExte
     width = surface?.width;
     height = surface?.height;
   } catch {
-    return err(
-      configurationError(
-        'canvas width and height must be positive integers',
-        'the configured canvas extent could not be read',
-      ),
+    return configurationError(
+      'canvas width and height must be positive integers',
+      'the configured canvas extent could not be read',
     );
   }
 
@@ -102,11 +99,9 @@ function readCanvasExtent(surface: CanvasSurface | undefined): Result<CanvasExte
     width <= 0 ||
     height <= 0
   ) {
-    return err(
-      configurationError(
-        'canvas width and height must be positive integers',
-        `got width=${String(width)}, height=${String(height)}`,
-      ),
+    return configurationError(
+      'canvas width and height must be positive integers',
+      `got width=${String(width)}, height=${String(height)}`,
     );
   }
 
@@ -131,31 +126,25 @@ function readViewFormats(value: unknown): Result<GPUTextureFormat[], RhiErrorTyp
     (typeof value !== 'object' && typeof value !== 'string') ||
     typeof (value as Iterable<unknown>)[Symbol.iterator] !== 'function'
   ) {
-    return err(
-      configurationError(
-        'viewFormats must be an iterable of texture format strings',
-        'the canvas configuration contains an invalid viewFormats value',
-      ),
+    return configurationError(
+      'viewFormats must be an iterable of texture format strings',
+      'the canvas configuration contains an invalid viewFormats value',
     );
   }
 
   try {
     const viewFormats = Array.from(value as Iterable<unknown>);
     if (viewFormats.some((format) => typeof format !== 'string')) {
-      return err(
-        configurationError(
-          'viewFormats must be an iterable of texture format strings',
-          'the canvas configuration contains a non-string view format',
-        ),
+      return configurationError(
+        'viewFormats must be an iterable of texture format strings',
+        'the canvas configuration contains a non-string view format',
       );
     }
     return ok(viewFormats as GPUTextureFormat[]);
   } catch (cause) {
-    return err(
-      configurationError(
-        'viewFormats must be an iterable of texture format strings',
-        `reading viewFormats raised: ${cause instanceof Error ? cause.message : String(cause)}`,
-      ),
+    return configurationError(
+      'viewFormats must be an iterable of texture format strings',
+      `reading viewFormats raised: ${cause instanceof Error ? cause.message : String(cause)}`,
     );
   }
 }
@@ -170,9 +159,7 @@ function isCompatibleViewFormat(format: string, viewFormat: string): boolean {
 
 function configurationFor(desc: CanvasConfiguration): Result<CanvasConfiguration, RhiErrorType> {
   if (desc === null || typeof desc !== 'object') {
-    return err(
-      configurationError('a CanvasConfiguration object', 'configure received no descriptor'),
-    );
+    return configurationError('a CanvasConfiguration object', 'configure received no descriptor');
   }
 
   const device = validateDevice(desc.device);
@@ -196,22 +183,18 @@ function configurationFor(desc: CanvasConfiguration): Result<CanvasConfiguration
     usage > VALID_TEXTURE_USAGE ||
     (usage & ~VALID_TEXTURE_USAGE) !== 0
   ) {
-    return err(
-      configurationError(
-        'usage must contain one or more supported GPUTextureUsage flags',
-        `got usage=${String(usage)}`,
-      ),
+    return configurationError(
+      'usage must contain one or more supported GPUTextureUsage flags',
+      `got usage=${String(usage)}`,
     );
   }
 
   const viewFormats = readViewFormats(desc.viewFormats);
   if (!viewFormats.ok) return viewFormats;
   if (viewFormats.value.some((viewFormat) => !isCompatibleViewFormat(format, viewFormat))) {
-    return err(
-      configurationError(
-        'viewFormats must be compatible with the configured canvas format',
-        `format='${format}', viewFormats=${viewFormats.value.join(',')}`,
-      ),
+    return configurationError(
+      'viewFormats must be compatible with the configured canvas format',
+      `format='${format}', viewFormats=${viewFormats.value.join(',')}`,
     );
   }
 
@@ -219,31 +202,25 @@ function configurationFor(desc: CanvasConfiguration): Result<CanvasConfiguration
     (usage & TRANSIENT_ATTACHMENT) !== 0 &&
     (usage !== (RENDER_ATTACHMENT | TRANSIENT_ATTACHMENT) || viewFormats.value.length !== 0)
   ) {
-    return err(
-      configurationError(
-        'TRANSIENT_ATTACHMENT requires RENDER_ATTACHMENT and an empty viewFormats list',
-        `got usage=0x${usage.toString(16)}, viewFormats=${viewFormats.value.length}`,
-      ),
+    return configurationError(
+      'TRANSIENT_ATTACHMENT requires RENDER_ATTACHMENT and an empty viewFormats list',
+      `got usage=0x${usage.toString(16)}, viewFormats=${viewFormats.value.length}`,
     );
   }
 
   const colorSpace = desc.colorSpace ?? 'srgb';
   if (colorSpace !== 'srgb' && colorSpace !== 'display-p3') {
-    return err(
-      configurationError(
-        "colorSpace must be 'srgb' or 'display-p3'",
-        `got colorSpace='${String(colorSpace)}'`,
-      ),
+    return configurationError(
+      "colorSpace must be 'srgb' or 'display-p3'",
+      `got colorSpace='${String(colorSpace)}'`,
     );
   }
 
   const alphaMode = desc.alphaMode ?? 'opaque';
   if (alphaMode !== 'opaque' && alphaMode !== 'premultiplied') {
-    return err(
-      configurationError(
-        "alphaMode must be 'opaque' or 'premultiplied'",
-        `got alphaMode='${String(alphaMode)}'`,
-      ),
+    return configurationError(
+      "alphaMode must be 'opaque' or 'premultiplied'",
+      `got alphaMode='${String(alphaMode)}'`,
     );
   }
 
@@ -256,11 +233,9 @@ function configurationFor(desc: CanvasConfiguration): Result<CanvasConfiguration
         toneMapping.mode !== 'standard' &&
         toneMapping.mode !== 'extended'))
   ) {
-    return err(
-      configurationError(
-        "toneMapping.mode must be 'standard' or 'extended'",
-        'the canvas configuration contains an invalid toneMapping value',
-      ),
+    return configurationError(
+      "toneMapping.mode must be 'standard' or 'extended'",
+      'the canvas configuration contains an invalid toneMapping value',
     );
   }
 

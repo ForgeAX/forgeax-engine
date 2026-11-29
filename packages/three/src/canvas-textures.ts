@@ -54,9 +54,7 @@ export class CanvasTextures {
   private readonly created: CanvasBinding[] = [];
   private epoch = 0;
 
-  begin(): void {
-    this.epoch++;
-  }
+  begin(): void {}
 
   prepare(
     texture: Texture,
@@ -118,9 +116,13 @@ export class CanvasTextures {
 
   commit(sweep: boolean): void {
     this.created.length = 0;
-    if (sweep)
-      for (const entry of this.sources.values())
-        if (entry.pins === 0 && entry.seen !== this.epoch) this.release(entry);
+    if (sweep) this.sweepDeferred();
+  }
+
+  sweepDeferred(): void {
+    for (const entry of this.sources.values())
+      if (entry.pins === 0 && entry.seen !== this.epoch) this.release(entry);
+    this.epoch++;
   }
 
   abort(): void {

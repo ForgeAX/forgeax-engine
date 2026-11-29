@@ -2,11 +2,13 @@ import { evaluateVfxOracle, type VfxOracleInput } from '../evidence/oracle.js';
 import { canonicalPresentation, createCanonicalPreviewRecipe } from '../kit/canonical.js';
 import { isRecord } from '../request-schema.js';
 import {
+  invalidSubjectField,
   type ResourcePreviewArgs,
   type ResourcePreviewInput,
   type ResourceSubject,
   readResourceSubject,
   subjectFailure,
+  subjectKindMismatch,
 } from './subject.js';
 
 interface VfxSubjectInspection {
@@ -112,48 +114,21 @@ function jsonDigest(value: unknown): string | undefined {
 
 export function inspectVfxSubject(input: ResourceSubject): InspectionResult {
   if (!isRecord(input.asset) || input.asset.kind !== 'particle-effect') {
-    return subjectFailure(
-      'resource-preview-kind-mismatch',
-      'a ParticleEffectAsset with kind particle-effect',
-      {
-        phase: 'subject',
-        guid: input.guid,
-        actualKind:
-          isRecord(input.asset) && typeof input.asset.kind === 'string'
-            ? input.asset.kind
-            : 'unknown',
-      },
-    );
+    return subjectKindMismatch(input, 'a ParticleEffectAsset with kind particle-effect');
   }
   if (input.asset.schemaVersion !== 3) {
-    return subjectFailure('resource-preview-subject-invalid', 'a schema-v3 ParticleEffectAsset', {
-      phase: 'subject',
-      guid: input.guid,
-      field: 'schemaVersion',
-    });
+    return invalidSubjectField(input.guid, 'schemaVersion', 'a schema-v3 ParticleEffectAsset');
   }
   const program = input.asset.program;
   const programFingerprint = requiredString(input.asset.programFingerprint);
   if (!isRecord(program) || program.format !== 'forgeax-vfx-program-5') {
-    return subjectFailure(
-      'resource-preview-subject-invalid',
-      'a cooked forgeax-vfx-program-5 payload',
-      {
-        phase: 'subject',
-        guid: input.guid,
-        field: 'program',
-      },
-    );
+    return invalidSubjectField(input.guid, 'program', 'a cooked forgeax-vfx-program-5 payload');
   }
   if (
     programFingerprint === undefined ||
     requiredString(program.fingerprint) !== programFingerprint
   ) {
-    return subjectFailure('resource-preview-subject-invalid', 'non-empty authored VFX bounds', {
-      phase: 'subject',
-      guid: input.guid,
-      field: 'programFingerprint',
-    });
+    return invalidSubjectField(input.guid, 'programFingerprint', 'non-empty authored VFX bounds');
   }
   const rawEmitters = Array.isArray(program.emitters) ? program.emitters : [];
   const emitters = rawEmitters.filter(isRecord);
@@ -165,10 +140,10 @@ export function inspectVfxSubject(input: ResourceSubject): InspectionResult {
     emitters.length !== rawEmitters.length ||
     definitions.length !== emitters.length
   ) {
-    return subjectFailure(
-      'resource-preview-subject-invalid',
+    return invalidSubjectField(
+      input.guid,
+      'emitters',
       'the ParticleEffectAsset to publish matching cooked emitter definitions',
-      { phase: 'subject', guid: input.guid, field: 'emitters' },
     );
   }
   for (const [index, emitter] of emitters.entries()) {
@@ -191,23 +166,19 @@ export function inspectVfxSubject(input: ResourceSubject): InspectionResult {
       definitions[index].id !== id ||
       definitions[index].capacity !== capacity
     ) {
-      return subjectFailure(
-        'resource-preview-subject-invalid',
+      return invalidSubjectField(
+        input.guid,
+        `emitters[${index}]`,
         'each cooked emitter to match its ParticleEffectAsset definition',
-        { phase: 'subject', guid: input.guid, field: `emitters[${index}]` },
       );
     }
   }
   const bounds = authoredBounds(emitters);
   if (bounds === undefined) {
-    return subjectFailure(
-      'resource-preview-subject-invalid',
+    return invalidSubjectField(
+      input.guid,
+      'program.emitters[].bounds',
       'finite authored VFX emitter bounds',
-      {
-        phase: 'subject',
-        guid: input.guid,
-        field: 'program.emitters[].bounds',
-      },
     );
   }
   const emitterDigest = jsonDigest(
@@ -232,10 +203,10 @@ export function inspectVfxSubject(input: ResourceSubject): InspectionResult {
     boundsDigest === undefined ||
     indirectDigest === undefined
   ) {
-    return subjectFailure(
-      'resource-preview-subject-invalid',
+    return invalidSubjectField(
+      input.guid,
+      'program.emitters',
       'the cooked VFX program to publish stable emitter, schedule, bounds, and renderer facts',
-      { phase: 'subject', guid: input.guid, field: 'program.emitters' },
     );
   }
   const ownerFacts = isRecord(input.asset.ownerFacts) ? input.asset.ownerFacts : input.ownerFacts;

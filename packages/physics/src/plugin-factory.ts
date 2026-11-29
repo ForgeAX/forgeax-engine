@@ -64,12 +64,11 @@ export function definePhysicsPlugin<T extends PhysicsWorld | PhysicsWorld2D>(
             key in authoredOptions && authoredOptions[key as keyof PhysicsOptions] !== value,
         )
       ) {
-        throw new PhysicsError({
-          code: 'invalid-body-config',
-          expected: 'one physics constructor configuration',
-          hint: 'remove conflicting plugin arguments or project physics settings',
-          detail: { code: 'invalid-body-config', field: 'startup', value: options },
-        });
+        throw PhysicsError.fromDetail(
+          'one physics constructor configuration',
+          { code: 'invalid-body-config', field: 'startup', value: options },
+          'remove conflicting plugin arguments or project physics settings',
+        );
       }
       options = { ...options, ...startup };
       let native: unknown;

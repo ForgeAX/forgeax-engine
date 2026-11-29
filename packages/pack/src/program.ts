@@ -122,12 +122,10 @@ export function packProgramModuleIdentity(
   for (const [specifier, identity] of Object.entries(program.imports ?? {})) {
     const supplied = hostImports[specifier];
     if (!supplied || supplied.identity !== identity || !MODULE_URL.test(supplied.url))
-      return err(
-        failure(
-          'pack-program-dependency-unavailable',
-          specifier,
-          'host import identity or module URL is unavailable',
-        ),
+      return failure(
+        'pack-program-dependency-unavailable',
+        specifier,
+        'host import identity or module URL is unavailable',
       );
     bindings.push([specifier, identity, supplied.url]);
   }
@@ -158,10 +156,10 @@ export function linkPackProgram(
         local === undefined &&
         (!host || host.identity !== program.imports?.[item.specifier] || !MODULE_URL.test(host.url))
       )
-        return err(failure('pack-program-dependency-unavailable', filename, item.specifier));
+        return failure('pack-program-dependency-unavailable', filename, item.specifier);
       const url = local === undefined ? host?.url : new URL(local, baseUrl).href;
       if (url === undefined)
-        return err(failure('pack-program-dependency-unavailable', filename, item.specifier));
+        return failure('pack-program-dependency-unavailable', filename, item.specifier);
       source = source.slice(0, item.start) + JSON.stringify(url) + source.slice(item.end);
     }
     files.push({ url: new URL(filename, baseUrl).href, source });
@@ -187,13 +185,13 @@ interface ModuleImport {
   readonly specifier: string;
 }
 
-function failure(code: PackProgramError['code'], module: string, reason: string): PackProgramError {
-  return {
+function failure(code: PackProgramError['code'], module: string, reason: string) {
+  return err<PackProgramError>({
     code,
     expected: 'valid ESM bytes and their complete, identity-matched module closure',
     hint: 'repair the program or supply the recorded host imports before admitting this Pack',
     detail: { module, reason },
-  };
+  });
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -251,7 +249,7 @@ function importsOf(
     visit(root);
     return ok(imports);
   } catch (cause) {
-    return err(failure('pack-program-invalid', filename, String(cause)));
+    return failure('pack-program-invalid', filename, String(cause));
   }
 }
 
@@ -277,12 +275,10 @@ export function preparePackProgram(
     !Object.hasOwn(input.modules, input.entry) ||
     (input.imports !== undefined && !record(input.imports))
   ) {
-    return err(
-      failure(
-        'pack-program-invalid',
-        '',
-        'expected entry, export, module texts and optional host import identities',
-      ),
+    return failure(
+      'pack-program-invalid',
+      '',
+      'expected entry, export, module texts and optional host import identities',
     );
   }
   const modules: Record<string, string> = {};
@@ -296,24 +292,20 @@ export function preparePackProgram(
       !identity ||
       typeof identity !== 'string'
     )
-      return err(
-        failure(
-          'pack-program-invalid',
-          name,
-          'host imports require a bare specifier and non-empty identity',
-        ),
+      return failure(
+        'pack-program-invalid',
+        name,
+        'host imports require a bare specifier and non-empty identity',
       );
     Object.defineProperty(imports, name, { value: identity, enumerable: true });
   }
   for (const filename of Object.keys(input.modules).sort()) {
     const source = input.modules[filename];
     if (!modulePath(filename) || typeof source !== 'string')
-      return err(
-        failure(
-          'pack-program-invalid',
-          filename,
-          'expected a relative .js/.mjs path and JavaScript text',
-        ),
+      return failure(
+        'pack-program-invalid',
+        filename,
+        'expected a relative .js/.mjs path and JavaScript text',
       );
     const parsed = importsOf(source, filename);
     if (!parsed.ok) return parsed;
@@ -324,7 +316,7 @@ export function preparePackProgram(
           ? !Object.hasOwn(imports, item.specifier)
           : !local || !Object.hasOwn(input.modules, local)
       )
-        return err(failure('pack-program-dependency-unavailable', filename, item.specifier));
+        return failure('pack-program-dependency-unavailable', filename, item.specifier);
     }
     Object.defineProperty(modules, filename, { value: source, enumerable: true });
   }
@@ -340,18 +332,16 @@ export function preparePackProgram(
 
 export function verifyPackProgram(value: PackProgram): Result<PackProgram, PackProgramError> {
   if (!record(value) || typeof value.digest !== 'string')
-    return err(failure('pack-program-invalid', '', 'missing program digest'));
+    return failure('pack-program-invalid', '', 'missing program digest');
   const { digest, ...source } = value;
   const prepared = preparePackProgram(source);
   if (!prepared.ok) return prepared;
   return digest === prepared.value.digest
     ? prepared
-    : err(
-        failure(
-          'pack-program-integrity-mismatch',
-          value.entry,
-          'program bytes do not match the recorded digest',
-        ),
+    : failure(
+        'pack-program-integrity-mismatch',
+        value.entry,
+        'program bytes do not match the recorded digest',
       );
 }
 
@@ -400,6 +390,6 @@ export async function loadPackProgram(
       throw new TypeError(`missing export ${program.export}`);
     return ok(namespace[program.export]);
   } catch (cause) {
-    return err(failure('pack-program-load-failed', program.entry, String(cause)));
+    return failure('pack-program-load-failed', program.entry, String(cause));
   }
 }

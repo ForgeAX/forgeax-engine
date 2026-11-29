@@ -5,6 +5,8 @@ import { dirname, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
+import { abiDeclaration } from './abi-declaration.mjs';
+
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const PKG_ROOT = resolve(SCRIPT_DIR, '..');
 export const REPO_ROOT = resolve(PKG_ROOT, '../..');
@@ -59,6 +61,7 @@ export function writeProvenance(dirName = 'pkg') {
   if (!WebAssembly.validate(bytes)) {
     throw new Error(`modeling-kernel-wasm failed WebAssembly.validate: ${wasmPath}`);
   }
+  writeFileSync(resolve(PKG_ROOT, 'src/generated/modeling-kernel-abi.d.ts'), abiDeclaration(new WebAssembly.Module(bytes)));
   const provenance = {
     schemaVersion: 1,
     sourceSha256: computeSourceSha256(),
@@ -93,6 +96,9 @@ export function verifyCurrent(dirName = 'pkg') {
     throw new Error(
       `modeling-kernel-wasm digest mismatch: expected ${provenance.wasmSha256}, got ${actualWasm}`,
     );
+  }
+  if (readFileSync(resolve(PKG_ROOT, 'src/generated/modeling-kernel-abi.d.ts'), 'utf8') !== abiDeclaration()) {
+    throw new Error('Modeling kernel ABI declaration is stale. Run pnpm build:wasm.');
   }
   return provenance;
 }

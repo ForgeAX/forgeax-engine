@@ -1,6 +1,7 @@
 import type { Materials } from '@forgeax/engine-render';
 import { err, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
 import { getModelingKernelWasm } from '@forgeax/modeling-kernel';
+import { sin } from './dmath';
 import type { ModelingError } from './errors';
 import { kernelErrorToModelingError } from './mesh-store-rust';
 import { generateBrushed, generatePerlinFbm, rustImageToTextureAsset } from './surface-kernel';
@@ -81,6 +82,15 @@ function placed(ref: TextureReference, placement: TexturePlacement, tile: number
   } as TextureValue;
 }
 
+export interface WovenClothOptions {
+  /** Linear RGB thread dyes. The stripe is a group of contrasting warp threads. */
+  readonly ground: readonly [number, number, number];
+  readonly stripe: readonly [number, number, number];
+  readonly texture: TextureSink;
+  readonly placement?: TexturePlacement;
+  readonly key?: string;
+}
+
 export interface CarPaintOptions {
   readonly color: Color;
   readonly texture: TextureSink;
@@ -159,6 +169,45 @@ const SIZE = 256;
 
 const mipsOf = (placement: { readonly mips?: boolean } | undefined) =>
   placement?.mips === false ? { mips: false } : {};
+
+function wovenCloth(
+  o: WovenClothOptions,
+): Result<
+  Extract<Parameters<typeof Materials.surface>[0], { shadingModel: 'cloth'; baseColor: unknown }>,
+  ModelingError
+> {
+  const size = 64;
+  const period = 8;
+  const height = (x: number, y: number) => {
+    const warp = (Math.floor(x / period) + Math.floor(y / period)) % 2 === 0;
+    const across = (((warp ? x : y) % period) + 0.5) / period;
+    return sin(Math.PI * across);
+  };
+  const color = textureFrom(
+    size,
+    size,
+    (x, y) => {
+      const dye = x < 2 * period ? o.stripe : o.ground;
+      const light = 0.76 + 0.24 * height(x, y);
+      return [dye[0] * light, dye[1] * light, dye[2] * light, 1];
+    },
+    { colorSpace: 'srgb', ...mipsOf(o.placement) },
+  );
+  if (!color.ok) return color;
+  const normal = normalFromHeight(size, size, height, 0.65, mipsOf(o.placement));
+  if (!normal.ok) return normal;
+  const key = o.key ?? 'cloth';
+  const placement = o.placement ?? {};
+  return ok({
+    shadingModel: 'cloth',
+    baseColor: [1, 1, 1, 1],
+    roughness: 0.82,
+    baseColorTexture: placed(o.texture(`${key}-color`, color.value), placement, 0.32),
+    normalTexture: placed(o.texture(`${key}-normal`, normal.value), placement, 0.32),
+    sheenColor: o.ground,
+    clothWeight: 0.85,
+  });
+}
 
 function carPaint(o: CarPaintOptions): Result<StandardMaterialOptions, ModelingError> {
   const key = o.key ?? 'car-paint';
@@ -429,7 +478,16 @@ function decal(
   });
 }
 
-/** Procedural Standard material recipes; textures stay deterministic TypeScript output. */
-export const proceduralMaterials = { carPaint, carbonFiber, metal, glass, tire, emissive, decal };
+/** Procedural surface recipes; textures stay deterministic TypeScript output. */
+export const proceduralMaterials = {
+  carPaint,
+  carbonFiber,
+  metal,
+  glass,
+  tire,
+  emissive,
+  decal,
+  wovenCloth,
+};
 
 export type { Rgba };

@@ -24,7 +24,9 @@ IR；字节变化时走常规路径。不透明句柄所有权与显式渲染入
 | `parse(source)` | `(string) => Promise<Result<ParsedModule, ShaderError>>` | naga `parse_str` 透传；syntax error → `Result.err(ShaderError code='shader-compile-failed')`（含 lineNum / linePos） |
 | `validate(parsed)` | `(ParsedModule) => Promise<Result<ValidatedModule, ShaderError>>` | naga `Validator::validate` 透传；ownership 转移（消费 parsed handle） |
 | `emit_reflection(validated, optionsJson)` | `(ValidatedModule, string) => Promise<Result<string, ShaderError>>` | reflection JSON 字符串 emit；ModuleInfo 已嵌入 ValidatedModule 句柄；上层 `@forgeax/engine-shader-compiler.parseReflectionJson` 派生 `BindGroupLayoutDescriptor[]` |
-| `composeShader(entry, imports, defines)` | `Promise<string>` | 构建期透传 Naga Oil Composer，解析选中的导入，并抛出带前缀的组合错误。 |
+| `translateGlslStage(source, options)` | `(string, GlslStageOptions) => Promise<Result<TranslatedGlslStage, ShaderError>>` | 将一个 GLSL 阶段转换为已验证的 WGSL，并给出其已定位的接口与反射。`options.webgl` 选择 WebGL 方言（GLSL ES 1.00 / 3.00）：编译器自行把裸 uniform 解析进一个 std140 块，把组合采样器解析为纹理/采样器对，并按名称定位未标注位置的 varying。 |
+| `translateGlslProgram(vertex, fragment, options)` | `(string, string, GlslProgramOptions) => Promise<Result<TranslatedGlslProgram, ShaderError>>` | 将一个 WebGL 程序的两个阶段按 WebGL 的链接规则合成一个 WGSL 模块：uniform 按名称共享同一个块，片元阶段按名称读取顶点阶段的输出。`webgl.vertexFunction` 与 `webgl.fragmentFunction` 把对应阶段输出为普通函数，供自己持有入口的宿主调用，`vertexArguments` 与 `fragmentArguments` 列出各函数的参数；`external` 指明由宿主自行声明的结构体类型与全局变量；`webgl.reversedDepthSamplers` 指明绑定在反向、不可过滤深度附件上的采样器，其查找读取对应纹素并返回 WebGL 约定的深度；`webgl.hostUniforms` 指明由宿主每次绘制计算、在阶段前导中以输入或普通全局变量声明的 uniform（如 `RawShaderMaterial` 的物体矩阵）；链接程序中未被顶点阶段写入的片元 varying 只要未被读取即可链接，与 WebGL 一致；传入函数的采样器以隐藏的 `bool` 参数携带其图像是否翻转，被调函数据此翻转查找坐标；`webgl.uniformRows` 把该块绑定为 `vec4` 与标量行，供 uniform 缓冲区是参数列表的宿主使用，`uniforms` 给出这些行所承载的 std140 布局。 |
+| `composeShader(entry, imports, defines)` | `Promise<string>` | 构建期透传 Naga Oil Composer，解析选中的导入，并抛出带前缀的组合错误。入口或导入顶部的全局 `diagnostic` 指令作用于整个组合着色器，并写在其顶部。 |
 
 反射还包含 `entryPoints`，记录每个实际入口及其可达辅助调用读取的绑定和顶层结构体字段。
 此分析由原生 Naga IR 负责。辅助函数的参数和返回值保留源字段；动态聚合访问和部分聚合写入

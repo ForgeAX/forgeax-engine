@@ -11,17 +11,7 @@ import {
   contentWaterTextureGuid,
 } from './ids';
 
-export {
-  CONTENT_MESH_NAMES,
-  CONTENT_PACKAGE_IDS,
-  CONTENT_SOURCE_KEYS,
-  CONTENT_WATER_MATERIAL_NAMES,
-  CONTENT_WATER_TEXTURE_NAMES,
-  type ContentMeshName,
-  type ContentWaterTextureName,
-  contentGuid,
-  contentWaterTextureGuid,
-} from './ids';
+export * from './ids';
 
 /** The forge.json `assetLibraries` specifier that mounts this library. */
 export const ENGINE_CONTENT_LIBRARY = '@forgeax/engine/content';

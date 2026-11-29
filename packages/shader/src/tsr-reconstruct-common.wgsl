@@ -104,35 +104,37 @@ fn tsrFilteredInput(dKO: vec2<f32>, sourcePixel: vec2<i32>, sceneSize: vec2<u32>
   inputOrigin: vec2<i32>, kernelFactor: f32, exposure: f32) -> TsrFilteredInput {
   let toward = select(vec2<f32>(1.0), vec2<f32>(-1.0), dKO < vec2<f32>(0.0));
   let square = select(vec2<f32>(-1.0), vec2<f32>(1.0), abs(dKO) >= vec2<f32>(0.25));
-  var offsets = array<vec2<f32>,5>(
-    vec2<f32>(0.0),
-    vec2<f32>(toward.x, 0.0),
-    vec2<f32>(0.0, toward.y),
-    vec2<f32>(square.x*toward.x, saturate(square.x)*toward.y),
-    vec2<f32>(saturate(square.y)*toward.x, square.y*toward.y));
-  // Both moved samples land on the same corner when O is near the corner on both axes.
   let duplicated = square.x + square.y == 2.0;
-  // Accumulate offsets from the center tap so a uniform neighborhood reproduces
-  // its input bit-exactly instead of drifting by the weight-sum rounding.
+  let maxS = vec2<i32>(sceneSize) - vec2<i32>(1);
+  // Tap 0: center (read once, zero dynamic array / loop).
   let center = tsrCachedScene(sourcePixel, inputOrigin).rgb;
+  var total = tsrSampleWeight(kernelFactor, -dKO, 0.005) * tsrHdrWeight4(center, exposure);
   var delta = vec3<f32>(0.0);
-  var total = 0.0;
-  // History is clamped to the min/max of the same five taps (usf:1206-1232). The
-  // duplicated tap repeats an included pixel, so it needs no exclusion.
   var low = center;
   var high = center;
-  for (var i = 0; i < 5; i++) {
-    let offset = offsets[i];
-    let p = clamp(sourcePixel + vec2<i32>(offset), vec2<i32>(0), vec2<i32>(sceneSize) - 1);
-    let sample = tsrCachedScene(p, inputOrigin).rgb;
-    let weight = select(tsrSampleWeight(kernelFactor, offset - dKO, 0.005), 0.0, i == 4 && duplicated);
-    low = min(low, sample);
-    high = max(high, sample);
-    let toneWeight = weight*tsrHdrWeight4(sample, exposure);
-    delta += (sample - center)*toneWeight;
-    total += toneWeight;
+  // Tap 1: horizontal neighbor toward O.
+  let o1 = vec2<f32>(toward.x, 0.0);
+  let s1 = tsrCachedScene(clamp(sourcePixel + vec2<i32>(o1), vec2<i32>(0), maxS), inputOrigin).rgb;
+  let tw1 = tsrSampleWeight(kernelFactor, o1 - dKO, 0.005) * tsrHdrWeight4(s1, exposure);
+  low = min(low, s1); high = max(high, s1); delta += (s1 - center) * tw1; total += tw1;
+  // Tap 2: vertical neighbor toward O.
+  let o2 = vec2<f32>(0.0, toward.y);
+  let s2 = tsrCachedScene(clamp(sourcePixel + vec2<i32>(o2), vec2<i32>(0), maxS), inputOrigin).rgb;
+  let tw2 = tsrSampleWeight(kernelFactor, o2 - dKO, 0.005) * tsrHdrWeight4(s2, exposure);
+  low = min(low, s2); high = max(high, s2); delta += (s2 - center) * tw2; total += tw2;
+  // Tap 3: first moved/opposite tap.
+  let o3 = vec2<f32>(square.x * toward.x, saturate(square.x) * toward.y);
+  let s3 = tsrCachedScene(clamp(sourcePixel + vec2<i32>(o3), vec2<i32>(0), maxS), inputOrigin).rgb;
+  let tw3 = tsrSampleWeight(kernelFactor, o3 - dKO, 0.005) * tsrHdrWeight4(s3, exposure);
+  low = min(low, s3); high = max(high, s3); delta += (s3 - center) * tw3; total += tw3;
+  // Tap 4: second moved/opposite tap (skipped when duplicated onto corner).
+  if (!duplicated) {
+    let o4 = vec2<f32>(saturate(square.y) * toward.x, square.y * toward.y);
+    let s4 = tsrCachedScene(clamp(sourcePixel + vec2<i32>(o4), vec2<i32>(0), maxS), inputOrigin).rgb;
+    let tw4 = tsrSampleWeight(kernelFactor, o4 - dKO, 0.005) * tsrHdrWeight4(s4, exposure);
+    low = min(low, s4); high = max(high, s4); delta += (s4 - center) * tw4; total += tw4;
   }
-  return TsrFilteredInput(center + delta/total, low, high);
+  return TsrFilteredInput(center + delta / total, low, high);
 }
 
 struct TsrReconstructionInput {
@@ -178,9 +180,13 @@ fn tsrReconstruct(input: TsrReconstructionInput, size: vec2<u32>, inputOrigin: v
   // replacing the reprojection (UE OverwriteReprojectionFieldWithResurrection, TSRRejectShading.usf:
   // 334-377, and the resurrected history slice fetch, TSRUpdateHistory.usf:849, 982-983). Its speed
   // is that displacement (usf:837).
-  let snapshot = tsrResurrectionScreen(uv, temporal.viewDepth, params.clipToResurrectionClip, params.projectionZ);
-  let resurrected = params.analysisValid != 0u && params.resurrection.x != 0u && temporal.validDepth &&
-    snapshot.z > 0.0 && tsrDecisionResurrected(analysis.a);
+  var snapshot = vec3<f32>(0.0);
+  var resurrected = false;
+  if (params.analysisValid != 0u && params.resurrection.x != 0u && temporal.validDepth &&
+      tsrDecisionResurrected(analysis.a)) {
+    snapshot = tsrResurrectionScreen(uv, temporal.viewDepth, params.clipToResurrectionClip, params.projectionZ);
+    resurrected = snapshot.z > 0.0;
+  }
   // A parallax disocclusion reprojects with the velocity of the surface that covered it (UE hole
   // filling, TSRDecimateHistory.usf:435-472); it stays disoccluded for the spatial kernels below.
   let reprojection = tsrReproject(temporal, previousTemporal, uv, temporal.motionUv,

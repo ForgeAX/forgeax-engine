@@ -162,9 +162,4 @@ export function createBrowserPlatform(
 export { createBrowserFileStore } from './file-storage.js';
 export { createBrowserRecordStore, createBrowserSaveRecords } from './record-storage.js';
 export { createBrowserRuntimePackRecords } from './runtime-pack-cache.js';
-export {
-  createTauriFileStore,
-  createTauriRecordStore,
-  createTauriRuntimePackCache,
-  serveTauriStorage,
-} from './tauri-storage.js';
+export * from './tauri-storage.js';

@@ -191,6 +191,7 @@ export function screenProbeAllocationSizes(
   paidRoot = false,
   receiverSourceBytes = 0,
   screenDepthHistory = false,
+  roughSpecularHistory = false,
 ) {
   if (
     !Number.isSafeInteger(receiverSourceBytes) ||
@@ -219,6 +220,7 @@ export function screenProbeAllocationSizes(
     metaB: pixels * SCREEN_PROBE_META_BYTES,
     previousScene: pixels * 8,
     ...(screenDepthHistory ? { previousScreenDepth: pixels * 4 } : {}),
+    ...(roughSpecularHistory ? { roughOutput: pixels * 16 } : {}),
     ...(paidRoot ? { rootRequests: texels * SCREEN_PROBE_ROOT_REQUEST_BYTES } : {}),
     ...(receiverSourceBytes > 0 ? { receiverSource: receiverSourceBytes } : {}),
   };

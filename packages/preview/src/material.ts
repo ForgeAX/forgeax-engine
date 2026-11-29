@@ -2,19 +2,16 @@ import {
   defineTool,
   type SnapshotRef,
   type ToolContribution,
-  type ToolPreviewContract,
   type ToolSchema,
   type ToolSubjectRef,
 } from '@forgeax/engine-tool-runtime';
 import { executeMaterialPreview } from './domains/material.js';
-import { nativePreviewPlugin, subjectDescriptor } from './domains/subject.js';
-import { previewHostCapability } from './host/preview-host.js';
+import { nativePreviewPlugin, nativePreviewTool } from './domains/subject.js';
 import {
   domainFailure,
-  type PreviewDomainResult,
+  enginePreviewDescriptor,
   type PreviewDomainRunner,
   previewRuntimeUnavailable,
-  REQUIRED_PREVIEW_EVIDENCE,
   validateDomainValue,
 } from './host.js';
 import { isNonemptyString, isStringArray, parsePreviewRequest } from './request-schema.js';
@@ -68,36 +65,17 @@ const materialPreviewArgsSchema: ToolSchema<MaterialPreviewRequest> = {
     '{"type":"object","required":["subject","snapshot","binding"],"properties":{"subject":{"type":"object","required":["kind","guid"],"properties":{"kind":{"const":"MaterialAsset"},"guid":{"type":"string"}}},"snapshot":{"type":"object","required":["revision","digest"]},"binding":{"type":"object","required":["guid","programDigest","bindings"]}}}',
 };
 
-const materialPreviewResultSchema: ToolSchema<unknown> = {
-  parse: (value) => ({ ok: true, value }),
-  describe: '{"type":"object","required":["subject","snapshot","report","artifacts"]}',
-};
-
-export const materialPreviewDescriptor = {
-  id: 'asset.material.preview',
-  title: 'Preview material asset',
-  summary: 'Renders one bound MaterialAsset on the fixed studio sphere presentation.',
-  realm: 'engine' as const,
-  argsSchema: materialPreviewArgsSchema,
-  resultSchema: materialPreviewResultSchema,
-  evidence: REQUIRED_PREVIEW_EVIDENCE,
-  preview: {
-    realm: 'engine' as const,
-    subject: { kind: 'MaterialAsset', guid: '<request>' },
-    snapshot: { revision: 0, digest: '<request>' },
-    requiredEvidence: REQUIRED_PREVIEW_EVIDENCE,
-  } satisfies ToolPreviewContract,
-};
-
-function defaultMaterialRunner(
-  request: MaterialPreviewRequest,
-): Promise<PreviewDomainResult<MaterialPreviewReport>> {
-  return Promise.resolve(previewRuntimeUnavailable(request.subject, request.snapshot, 'material'));
-}
+export const materialPreviewDescriptor = enginePreviewDescriptor(
+  'material',
+  'Preview material asset',
+  'MaterialAsset',
+  'Renders one bound MaterialAsset on the fixed studio sphere presentation.',
+  materialPreviewArgsSchema,
+);
 
 export function createMaterialPreviewContribution(
   runner: PreviewDomainRunner<MaterialPreviewRequest, MaterialPreviewReport> = async (request) =>
-    defaultMaterialRunner(request),
+    previewRuntimeUnavailable(request.subject, request.snapshot, 'material'),
 ): ToolContribution<MaterialPreviewRequest, unknown> {
   return defineTool(materialPreviewDescriptor, async (request, context) => {
     const result = await runner(request, context);
@@ -120,18 +98,10 @@ export function createMaterialPreviewContribution(
         },
       );
     }
-    const validated = validateDomainValue(result.value, request);
-    if (!validated.ok) return validated;
-    return { ok: true, value: validated.value };
+    return validateDomainValue(result.value, request);
   });
 }
 
-export const materialPreview = defineTool(subjectDescriptor('material'), (args, context) =>
-  (async () => {
-    const host = context.require(previewHostCapability);
-    if (!host.ok) return host;
-    return host.value.withSession(async (mechanisms) => executeMaterialPreview(args, mechanisms));
-  })(),
-);
+export const materialPreview = nativePreviewTool('material', executeMaterialPreview);
 export const materialPreviewPlugin = nativePreviewPlugin('material', materialPreview);
 export default materialPreviewPlugin;

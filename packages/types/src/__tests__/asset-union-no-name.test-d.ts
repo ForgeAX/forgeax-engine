@@ -31,6 +31,7 @@ import type { Asset, ParticleEffectAsset, TilesetAsset } from '../index';
 const REPO_ROOT = resolve(import.meta.dirname ?? '.', '..', '..', '..', '..');
 const TYPES_SOURCES = [
   'mesh-contracts.ts',
+  'cloth.ts',
   'font-contracts.ts',
   'asset-union-contracts.ts',
   'scene-contracts.ts',
@@ -61,6 +62,10 @@ function describeOrdinaryAsset(
 ): string {
   const ordinaryAssetKind = asset.kind;
   switch (ordinaryAssetKind) {
+    case 'cloth':
+      return 'ClothAsset';
+    case 'soft-body':
+      return 'SoftBodyAsset';
     case 'mesh':
       return 'MeshAsset';
     case 'texture':
@@ -86,6 +91,8 @@ function describeOrdinaryAsset(
             return 'AnimationGraph';
           case 'audio':
             return 'AudioClipAsset';
+          case 'subsurface-profile':
+            return 'subsurface-profile';
           case 'ies-profile':
             return 'IesProfileAsset';
           case 'font':
@@ -131,6 +138,8 @@ const ASSET_MEMBER_NAMES = [
   'MaterialAsset',
   'SceneAsset',
   'SkeletonAsset',
+  'ClothAsset',
+  'SoftBodyAsset',
   'SkinAsset',
   'AnimationClip',
   'AnimationGraph',

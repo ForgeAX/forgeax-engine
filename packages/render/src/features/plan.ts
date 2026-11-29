@@ -2,6 +2,7 @@ import type { MaterialCookRasterContext } from '@forgeax/engine-pack/material-co
 import type { GraphBufferAccess, GraphTextureAccess } from '@forgeax/engine-render-graph';
 import type { RhiCaps, TextureFormat } from '@forgeax/engine-rhi';
 import { type Asset, type BindGroupLayoutEntry, err, ok, type Result } from '@forgeax/engine-types';
+import { deformationRasterExtent } from '../deformation/raster-layout';
 import type { RenderError } from '../errors/render';
 import { isSceneDataTarget, type SceneDataTarget } from '../temporal/scene-data';
 import {
@@ -318,6 +319,17 @@ export interface RenderFeatureDrawDeclaration {
 }
 
 export type RenderFeaturePassDeclaration = (
+  | {
+      readonly kind: 'deformation-texture';
+      readonly name: string;
+      readonly bindings: string;
+      readonly width: number;
+      readonly height: number;
+      readonly volume: boolean;
+      readonly pose: Float32Array | undefined;
+      readonly destination: string;
+      readonly vertexCount: number;
+    }
   | {
       readonly kind: 'copy';
       readonly name: string;
@@ -845,6 +857,7 @@ function signaturePayloadKey(
   frameData: SignatureFrameData,
   source: Readonly<Record<string, unknown>>,
 ): string | undefined {
+  if (frameData === 'passes' && source.kind === 'deformation-texture') return 'pose';
   if (frameData === 'passes' || frameData === 'draws' || frameData === 'copies') return 'enabled';
   return frameData === 'dispatches' && source.kind === 'direct' ? 'workgroups' : undefined;
 }
@@ -1006,6 +1019,10 @@ function bufferInitializationTopology(
 }
 
 function signaturePassValue(pass: RenderFeaturePassDeclaration): unknown {
+  if (pass.kind === 'deformation-texture') {
+    const { pose: _pose, ...topology } = pass;
+    return topology;
+  }
   if (pass.kind === 'copy') {
     const { enabled: _enabled, copies, ...topology } = pass;
     return {
@@ -1253,6 +1270,8 @@ function resourceFramePayloadKey(kind: unknown): string | undefined {
       return 'frameParams';
     case 'scene-depth':
       return 'camera';
+    case 'deformation-texture':
+      return 'pose';
     case 'compute':
     case 'copy':
     case 'raster':
@@ -1599,6 +1618,12 @@ function visitRenderFeaturePassAccess(
   resources: ReadonlyMap<string, RenderFeatureResourceDeclaration> | undefined,
   visit: RenderFeatureAccessVisitor,
 ): ReadonlyMap<string, RenderFeatureResourceDeclaration> | undefined {
+  if (pass.kind === 'deformation-texture') {
+    visit(pass.bindings, 'vertex-read');
+    visit(pass.destination, 'vertex-read');
+    visit(pass.destination, 'copy-dst');
+    return resources;
+  }
   if (pass.kind === 'copy') {
     if (pass.textureReadbacks !== undefined)
       for (const readback of pass.textureReadbacks) visit(readback.target, 'copy-src');
@@ -1827,6 +1852,28 @@ function validPlanPass(
   resources: ReadonlyMap<string, RenderFeatureResourceDeclaration>,
   targets: ReadonlySet<string>,
 ): boolean {
+  if (pass.kind === 'deformation-texture') {
+    const bindings = resources.get(pass.bindings),
+      destination = resources.get(pass.destination);
+    const extent = deformationRasterExtent(pass.vertexCount);
+    return (
+      Number.isSafeInteger(pass.vertexCount) &&
+      pass.vertexCount > 0 &&
+      bindings?.kind === 'buffer' &&
+      bindings.size >= pass.vertexCount * 64 &&
+      bindings.usage.includes('vertex') &&
+      Number.isSafeInteger(pass.width) &&
+      pass.width > 0 &&
+      Number.isSafeInteger(pass.height) &&
+      pass.height > 0 &&
+      (!pass.pose ||
+        (pass.pose.byteLength > 0 && pass.pose.byteLength <= pass.width * pass.height * 16)) &&
+      bindings !== destination &&
+      destination?.kind === 'buffer' &&
+      destination.size >= extent.width * extent.height * 16 &&
+      destination.usage.includes('vertex')
+    );
+  }
   if (pass.kind === 'copy') return validCopyPass(pass, resources);
   if (pass.kind === 'compute') return validComputePass(pass, resources);
   return validDrawPass(pass, resources, targets);

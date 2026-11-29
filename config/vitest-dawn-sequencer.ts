@@ -7,42 +7,78 @@ import {
   DAWN_ORDINARY_EXCLUSIVE_FILES,
   DAWN_ORDINARY_FILE_FAMILIES,
   dawnAuthoringCapturesOutsideCi,
+  dawnGateShards,
+  dawnMatrixOwnsGroup,
+  dawnNativeConcurrency,
   dawnNativeLaneReserve,
+  dawnProfileGroup,
+  nightlyDawnSmokeFiles,
 } from '../scripts/ci/dawn-gate-roster.mjs';
+import coreCoverageTimings from '../scripts/ci/modeling-core-coverage-file-seconds.json' with {
+  type: 'json',
+};
 import coverageTimings from '../scripts/ci/modeling-coverage-file-seconds.json' with {
   type: 'json',
 };
 
-import { dawnPlanningFileCosts, dawnPlanningOwnerCosts } from './dawn-timings.ts';
+import {
+  dawnPlanningFileCosts,
+  dawnPlanningOwnerCosts,
+  dawnSplitSmokeOwnerCosts,
+} from './dawn-timings.ts';
+
+// Timings from the full instrumented Modeling roster qualify only that profile.
+const modelingCoverageCosts = new Map(
+  Object.entries({
+    ...coverageTimings.files,
+    ...(process.env.FORGEAX_CI_CORE_VALIDATION === '1' ? {} : coverageTimings.fullProfile.files),
+  }),
+);
 
 const fileSeconds = dawnPlanningFileCosts();
+// A completed full run can identify a long ordinary file before its first
+// daily receipt. Use that cost only for ordering within the assigned shard.
+const fullFileSeconds = dawnPlanningFileCosts({
+  FORGEAX_CI_CORE_VALIDATION: '0',
+  FORGEAX_DAWN_LIGHTWEIGHT: '0',
+});
 const tailSeconds = dawnPlanningOwnerCosts();
+const splitSmokeOwnerSeconds = dawnSplitSmokeOwnerCosts();
 const unmeasuredFileSeconds = Math.max(...fileSeconds.values());
 // New complete owners use the existing conservative file forecast until a
 // completed run supplies an owner measurement. This does not change deadlines.
-const localAuthoringOnly = new Set(dawnAuthoringCapturesOutsideCi());
+const localAuthoringOnly = new Set([
+  ...dawnAuthoringCapturesOutsideCi(),
+  ...nightlyDawnSmokeFiles(),
+]);
 for (const group of DAWN_GATE_GROUPS) {
   if (group.files.length > 0) {
     tailSeconds.set(
       group.id,
       tailSeconds.get(group.id) ??
-        group.files.reduce(
-          (sum, file) => sum + (fileSeconds.get(file) ?? unmeasuredFileSeconds),
-          0,
-        ),
+        coreValidationFiles(group.files)
+          .filter((file) => !localAuthoringOnly.has(file))
+          .reduce((sum, file) => sum + (fileSeconds.get(file) ?? unmeasuredFileSeconds), 0),
     );
   }
-  // A placement reserve keeps long native journeys from accumulating ordinary
-  // backfill. It never changes a test deadline or lowers a measured forecast.
-  if ('placementReserveSeconds' in group && typeof group.placementReserveSeconds === 'number') {
+  // The split nightly has measured its remaining native work after smoke moves.
+  // Other profiles retain their existing owner forecasts and placement reserves.
+  const observedSplitCost = splitSmokeOwnerSeconds.get(group.id);
+  if (observedSplitCost !== undefined) {
+    tailSeconds.set(group.id, observedSplitCost);
+  } else if (
+    'placementReserveSeconds' in group &&
+    typeof group.placementReserveSeconds === 'number'
+  ) {
     tailSeconds.set(
       group.id,
       Math.max(tailSeconds.get(group.id) ?? 0, group.placementReserveSeconds),
     );
   }
   if (
-    group.files.length > 0 &&
-    coreValidationFiles(group.files).every((file) => localAuthoringOnly.has(file))
+    !dawnMatrixOwnsGroup(group.id) ||
+    (group.files.length > 0 &&
+      coreValidationFiles(group.files).every((file) => localAuthoringOnly.has(file)))
   ) {
     tailSeconds.set(group.id, 0);
   }
@@ -86,30 +122,31 @@ function planDawnFileOwners(
 ): TestSpecification[][] {
   if (ordinaryWorkers !== 1 && ordinaryWorkers !== 2)
     throw new Error('Dawn planning requires exactly one or two ordinary workers');
-  const weights = new Map(
-    [...fileSeconds].map(([file, seconds]) => [file, seconds / ordinaryWorkers]),
-  );
-  const bins = DAWN_GATE_SHARDS.map((owners) => ({
+  const bins = dawnGateShards().map((owners) => ({
+    acceptsExclusive: DAWN_GATE_GROUPS.some(
+      (group) => owners.includes(group.id) && group.fullMemoryPhases === true,
+    ),
     files: [] as TestSpecification[],
     seconds: dawnNativeLaneReserve(
-      DAWN_GATE_GROUPS.filter(({ id }) => owners.includes(id)),
+      DAWN_GATE_GROUPS.filter(
+        ({ id, files, vitestShard }) =>
+          owners.includes(id) &&
+          (vitestShard || files.some((file) => !localAuthoringOnly.has(file))),
+      ).map((group) => dawnProfileGroup(group, process.env)),
       tailSeconds,
-      ordinaryWorkers === 2 &&
-        process.env.FORGEAX_CI_CORE_VALIDATION === '1' &&
-        process.env.FORGEAX_DAWN_LIGHTWEIGHT === '1'
-        ? 2
-        : 1,
+      dawnNativeConcurrency(process.env, ordinaryWorkers),
     ),
   }));
-  return partitionFiles(files, root, bins, weights, true);
+  return partitionFiles(files, root, bins, fileSeconds, true, ordinaryWorkers);
 }
 
 function partitionFiles(
   files: TestSpecification[],
   root: string,
-  bins: { files: TestSpecification[]; seconds: number }[],
+  bins: { files: TestSpecification[]; seconds: number; acceptsExclusive?: boolean }[],
   weights: ReadonlyMap<string, number>,
   spreadFirstWave = false,
+  workers: DawnOrdinaryWorkers = 1,
 ): TestSpecification[][] {
   const fallback = Math.max(...weights.values());
   const ranked = files
@@ -118,10 +155,16 @@ function partitionFiles(
       return {
         specification,
         path,
+        exclusive: workers === 2 && DAWN_ORDINARY_EXCLUSIVE_FILES.has(path),
         seconds: weights.get(path) ?? fallback,
       };
     })
-    .sort((a, b) => b.seconds - a.seconds || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    .sort(
+      (a, b) =>
+        b.seconds - a.seconds ||
+        Number(b.exclusive) - Number(a.exclusive) ||
+        (a.path < b.path ? -1 : a.path > b.path ? 1 : 0),
+    );
   // Preserve qualified placement when discovery adds unmeasured files. New
   // owners retain the full fallback cost and backfill the established loads.
   const cohorts = spreadFirstWave
@@ -141,32 +184,62 @@ function partitionFiles(
     );
     const firstWave = new Set(spreadFirstWave ? bins.filter((bin) => !occupied.has(bin)) : []);
     for (const file of cohort) {
-      const eligible = firstWave.size > 0 ? [...firstWave] : bins;
+      const candidates = file.exclusive ? bins.filter((bin) => bin.acceptsExclusive) : bins;
+      const unoccupied = candidates.filter((bin) => firstWave.has(bin));
+      const eligible = unoccupied.length > 0 ? unoccupied : candidates;
       const target = eligible.reduce((best, bin) => (bin.seconds < best.seconds ? bin : best));
       firstWave.delete(target);
       target.files.push(file.specification);
-      target.seconds += file.seconds;
+      target.seconds += file.exclusive ? file.seconds : file.seconds / workers;
     }
   }
   return bins.map((bin) => bin.files);
+}
+
+function modelingCoveragePartition(
+  files: TestSpecification[],
+  root: string,
+  shard: { index: number; count: number },
+): TestSpecification[] {
+  const bins = Array.from({ length: shard.count }, () => ({ files: [], seconds: 0 }));
+  const timings =
+    process.env.FORGEAX_CI_CORE_VALIDATION === '1'
+      ? new Map(Object.entries(coreCoverageTimings.files))
+      : modelingCoverageCosts;
+  const selected = partitionFiles(files, root, bins, timings)[shard.index - 1];
+  if (!selected) throw new Error(`Modeling shard index is outside ${shard.count} partitions`);
+  return selected;
 }
 
 export class DawnSequencer extends BaseSequencer {
   override async sort(files: TestSpecification[]): Promise<TestSpecification[]> {
     const ordered = await super.sort(files);
     if (
+      this.ctx.config.shard &&
+      this.ctx.config.coverage?.enabled &&
+      process.env.FORGEAX_CI_CORE_VALIDATION !== '1' &&
+      files.every((file) => file.project.name === '@forgeax/engine-modeling')
+    ) {
+      const cost = ({ moduleId }: TestSpecification) =>
+        modelingCoverageCosts.get(relative(this.ctx.config.root, moduleId).replaceAll('\\', '/')) ??
+        0;
+      return ordered.sort((left, right) => cost(right) - cost(left));
+    }
+    if (
       !this.ctx.config.shard ||
-      process.env.FORGEAX_CI_CORE_VALIDATION !== '1' ||
-      process.env.FORGEAX_DAWN_LIGHTWEIGHT !== '1' ||
+      !['0', '1'].includes(process.env.FORGEAX_CI_CORE_VALIDATION ?? '') ||
+      process.env.FORGEAX_DAWN_LIGHTWEIGHT !== process.env.FORGEAX_CI_CORE_VALIDATION ||
       files.some((file) => file.project.name !== 'dawn')
     ) {
       return ordered;
     }
-    // On a cold runner, Vitest sorts uncached tests by driver source size.
-    // Use measured work for ordinary CI so a small driver cannot strand a
-    // complete GPU journey at the end of the shard.
-    const cost = ({ moduleId }: TestSpecification) =>
-      fileSeconds.get(relative(this.ctx.config.root, moduleId).replaceAll('\\', '/')) ?? 0;
+    // Both native profiles have their own timings. Start unmeasured full
+    // journeys early so a long first observation can overlap ordinary files.
+    const fallback = process.env.FORGEAX_CI_CORE_VALIDATION === '0' ? unmeasuredFileSeconds : 0;
+    const cost = ({ moduleId }: TestSpecification) => {
+      const file = relative(this.ctx.config.root, moduleId).replaceAll('\\', '/');
+      return fileSeconds.get(file) ?? fullFileSeconds.get(file) ?? fallback;
+    };
     return ordered.sort((left, right) => cost(right) - cost(left));
   }
 
@@ -178,15 +251,7 @@ export class DawnSequencer extends BaseSequencer {
       files.length > 0 &&
       files.every((specification) => specification.project.name === '@forgeax/engine-modeling')
     ) {
-      const bins = Array.from({ length: shard.count }, () => ({ files: [], seconds: 0 }));
-      const selected = partitionFiles(
-        files,
-        this.ctx.config.root,
-        bins,
-        new Map(Object.entries(coverageTimings.files)),
-      )[shard.index - 1];
-      if (!selected) throw new Error(`Modeling shard index is outside ${shard.count} partitions`);
-      return selected;
+      return modelingCoveragePartition(files, this.ctx.config.root, shard);
     }
     if (files.some((specification) => specification.project.name !== 'dawn')) {
       return super.shard(files);
@@ -196,14 +261,15 @@ export class DawnSequencer extends BaseSequencer {
       throw new Error(`Dawn requires ${DAWN_GATE_SHARDS.length} complete ordinary partitions`);
     }
     const owner = `ordinary-${shard.index}`;
-    const lane = DAWN_GATE_SHARDS.findIndex((owners) => owners.includes(owner));
+    const lane = dawnGateShards().findIndex((owners) => owners.includes(owner));
     if (lane < 0) throw new Error(`Dawn ordinary owner has no native lane: ${owner}`);
     // An OOM-affected lane can execute serially while every lane still uses
     // the same admitted partition. The remaining lanes use their project pool.
     const phase = process.env.FORGEAX_DAWN_ORDINARY_MEMORY_PHASE;
     if (
       phase !== undefined &&
-      (owner !== 'ordinary-4' || (phase !== 'exclusive' && phase !== 'bounded'))
+      (!DAWN_GATE_GROUPS.find((group) => group.id === owner)?.serialOrdinary ||
+        (phase !== 'exclusive' && phase !== 'bounded'))
     )
       throw new Error(`Invalid Dawn memory phase ${phase} for ${owner}`);
     const plannedWorkers = process.env.FORGEAX_DAWN_SERIAL_ORDINARY;

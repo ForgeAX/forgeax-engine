@@ -538,7 +538,7 @@ fn capture(sky: SkylightUniforms, normal: vec3<f32>, toCamera: vec3<f32>, roughn
 ${capture}
   return vec4<f32>(captureSky, reflectionWeight);
 }
-fn standardCapture(sky: SkylightUniforms, normal: vec3<f32>, direction: vec3<f32>, roughness: f32, worldPosition: vec3<f32>, prefilterMap: texture_2d<f32>, prefilterSampler: sampler) -> vec3<f32> {
+fn standardCapture(sky: SkylightUniforms, reflectionNormal: vec3<f32>, direction: vec3<f32>, roughness: f32, worldPosition: vec3<f32>, prefilterMap: texture_2d<f32>, prefilterSampler: sampler) -> vec3<f32> {
 ${standardLookup}
   return specular;
 }

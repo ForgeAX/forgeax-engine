@@ -86,6 +86,9 @@ pub struct Writer<W> {
     namer: proc::Namer,
     named_expressions: crate::NamedExpressions,
     required_polyfills: crate::FastIndexSet<InversePolyfill>,
+    /// Names of struct types and global variables the host declares; they
+    /// are used here and declared nowhere in the output.
+    external: crate::FastHashSet<String>,
 }
 
 impl<W: Write> Writer<W> {
@@ -97,7 +100,15 @@ impl<W: Write> Writer<W> {
             namer: proc::Namer::default(),
             named_expressions: crate::NamedExpressions::default(),
             required_polyfills: crate::FastIndexSet::default(),
+            external: crate::FastHashSet::default(),
         }
+    }
+
+    /// Leave the declaration of a struct type or global variable of this name
+    /// to the host that composes the output into a larger module. The name
+    /// must be one the writer keeps as written.
+    pub fn declare_external(&mut self, name: &str) {
+        self.external.insert(name.into());
     }
 
     fn reset(&mut self, module: &Module) {
@@ -113,6 +124,32 @@ impl<W: Write> Writer<W> {
         );
         self.named_expressions.clear();
         self.required_polyfills.clear();
+        // The host knows an external by its own name, so it keeps that name
+        // whatever else in the module is called the same.
+        if !self.external.is_empty() {
+            let globals = module
+                .global_variables
+                .iter()
+                .filter_map(|(handle, global)| {
+                    Some((NameKey::GlobalVariable(handle), global.name.clone()?))
+                });
+            let types = module
+                .types
+                .iter()
+                .filter_map(|(handle, ty)| Some((NameKey::Type(handle), ty.name.clone()?)));
+            for (key, name) in globals.chain(types).collect::<Vec<_>>() {
+                if !self.external.contains(&name) || self.names.get(&key) == Some(&name) {
+                    continue;
+                }
+                let fresh = self.namer.call(&name);
+                for held in self.names.values_mut() {
+                    if *held == name {
+                        *held = fresh.clone();
+                    }
+                }
+                self.names.insert(key, name);
+            }
+        }
     }
 
     /// Determine if `ty` is the Naga IR presentation of a WGSL builtin type.
@@ -145,12 +182,17 @@ impl<W: Write> Writer<W> {
 
         // Write all `enable` declarations
         self.write_enable_declarations(module)?;
+        self.write_diagnostic_directives(module)?;
 
         // Write all structs
         for (handle, ty) in module.types.iter() {
             if let TypeInner::Struct { ref members, .. } = ty.inner {
                 {
-                    if !self.is_builtin_wgsl_struct(module, handle) {
+                    let external = ty
+                        .name
+                        .as_ref()
+                        .is_some_and(|name| self.external.contains(name));
+                    if !external && !self.is_builtin_wgsl_struct(module, handle) {
                         self.write_struct(module, handle, members)?;
                         writeln!(self.out)?;
                     }
@@ -184,7 +226,13 @@ impl<W: Write> Writer<W> {
 
         // Write all globals
         for (ty, global) in module.global_variables.iter() {
-            self.write_global(module, global, ty)?;
+            let external = global
+                .name
+                .as_ref()
+                .is_some_and(|name| self.external.contains(name));
+            if !external {
+                self.write_global(module, global, ty)?;
+            }
         }
 
         if !module.global_variables.is_empty() {
@@ -281,6 +329,35 @@ impl<W: Write> Writer<W> {
             writeln!(self.out)?;
         }
 
+        Ok(())
+    }
+
+    /// Writes the module's global diagnostic filters as `diagnostic` directives,
+    /// outermost first, so the written module filters what its source did.
+    fn write_diagnostic_directives(&mut self, module: &Module) -> BackendResult {
+        let mut chain = Vec::new();
+        let mut node = module.diagnostic_filter_leaf;
+        while let Some(handle) = node {
+            let filter = &module.diagnostic_filters[handle];
+            chain.push(&filter.inner);
+            node = filter.parent;
+        }
+        for filter in chain.iter().rev() {
+            let severity = match filter.new_severity {
+                crate::diagnostic_filter::Severity::Off => "off",
+                crate::diagnostic_filter::Severity::Info => "info",
+                crate::diagnostic_filter::Severity::Warning => "warning",
+                crate::diagnostic_filter::Severity::Error => "error",
+            };
+            writeln!(
+                self.out,
+                "diagnostic({severity}, {});",
+                filter.triggering_rule.display_wgsl_ident()
+            )?;
+        }
+        if !chain.is_empty() {
+            writeln!(self.out)?;
+        }
         Ok(())
     }
 

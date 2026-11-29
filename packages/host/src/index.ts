@@ -14,43 +14,6 @@ export {
   type FrontendHostState,
   type FrontendHostStatus,
 } from './frontend.js';
-export {
-  canonicalHostJson,
-  createHostAssembly,
-  HOST_ASSEMBLY_SCHEMA_VERSION,
-  type HostActivationEntry,
-  type HostActivationReport,
-  type HostAssembly,
-  HostAssemblyError,
-  type HostAssemblyErrorCode,
-  type HostAssemblyErrorDetailByCode,
-  type HostAssemblyFailure,
-  type HostAssemblyInput,
-  type HostAssemblyResult,
-  type HostAssemblySchemaVersion,
-  type HostAssemblyValidation,
-  type HostErrorSummary,
-  type HostRootDescriptor,
-  hostRevision,
-  validateHostAssembly,
-} from './protocol.js';
+export * from './protocol.js';
 export { createHostStartup, type HostStartup, type HostStartupOptions } from './startup.js';
-export {
-  attachHostWebSocketServer,
-  connectHostWebSocket,
-  createHostTransport,
-  createHostWebSocketClient,
-  HOST_ACTIVATION_REPORT_SERVICE,
-  HOST_ASSEMBLY_CHANGED_TOPIC,
-  HOST_ASSEMBLY_SERVICE,
-  type HostCallerIdentity,
-  type HostPublishOptions,
-  type HostRequestOptions,
-  type HostServiceHandler,
-  type HostServiceRequest,
-  type HostServiceSnapshot,
-  type HostSocketLike,
-  type HostTransportClient,
-  type HostTransportConnectOptions,
-  type HostTransportServer,
-} from './transport.js';
+export * from './transport.js';

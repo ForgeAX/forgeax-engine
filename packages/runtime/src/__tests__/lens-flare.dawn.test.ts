@@ -10,12 +10,19 @@ import { shaderManifestUrl } from './shader-manifest-url.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
 const manifestUrl = shaderManifestUrl(await buildEngineShaderTemplateManifest());
-it.each([
+const profiles = [
   { renderPath: 'forward', portable: false, whiteBalance: false },
   { renderPath: 'deferred', portable: false, whiteBalance: false },
   { renderPath: 'forward', portable: true, whiteBalance: false },
   { renderPath: 'forward', portable: true, whiteBalance: true },
-] as const)('verifies the optical contribution on Dawn ($renderPath, portable=$portable, whiteBalance=$whiteBalance)', {
+] as const;
+const selected =
+  process.env.FORGEAX_CI_CORE_VALIDATION === '1'
+    ? profiles.filter((profile) => profile.renderPath === 'deferred' || profile.whiteBalance)
+    : profiles;
+it.each(
+  selected,
+)('verifies the optical contribution on Dawn ($renderPath, portable=$portable, whiteBalance=$whiteBalance)', {
   timeout: 180_000,
 }, async ({ renderPath, portable, whiteBalance }) => {
   let target: GPUTexture | undefined;

@@ -122,7 +122,10 @@ it('splits one Renderer GI budget fairly between two CameraViews in different ro
      */
     const converge = async (views: number, observations = LIMIT) => {
       h.setGi(undefined);
-      await h.draw();
+      // Present the direct baseline with the current camera roster before
+      // enabling a fresh GI generation and measuring its first ready frame.
+      const direct = await h.draw(undefined, {});
+      expect(direct.presentation).toBe('ready');
       h.setGi(gi);
       // Cold Lavapipe material preparation took 403 seconds on the unchanged scene.
       const coldOwnerBudgetMs = 480_000;

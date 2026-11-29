@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
+import { forgeaxShader } from '../index.js';
 import { publishShaderManifest } from '../manifest-publication.js';
 
 vi.mock('../shared-engine-inputs.js', async (original) => ({
@@ -59,7 +60,6 @@ it('uses current source imports with explicit shared rows instead of mixing a pa
     );
     writeFileSync(join(shared, 'shaders.json'), JSON.stringify(publishShaderManifest([], [])));
     process.env.FORGEAX_SHARED_APP_INPUTS_MANIFEST = manifest;
-    const { forgeaxShader } = await import('../index.js');
     const plugin = forgeaxShader({
       publication: 'compiled',
       engineEntries: { pointShadows: true },

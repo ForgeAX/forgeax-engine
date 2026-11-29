@@ -3,8 +3,8 @@
 // one float RGBA image, from which atlas tiles, statistics and PNG previews
 // derive. Values stay raw until `toRgba8`, so HDR and integer ids survive.
 
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugError } from './errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { debugFailure, type RhiDebugError } from './errors';
 import type { ReplayReadbackResult } from './replay/readback';
 import { rawTexelReader } from './texel-decode';
 
@@ -238,5 +238,5 @@ function depthPlaneFormat(format: string | undefined): string | undefined {
 }
 
 function failure(cause: string): Result<never, RhiDebugError> {
-  return err(createRhiDebugError('readback-failed', { stage: 'readback', cause }));
+  return debugFailure('readback-failed', { stage: 'readback', cause });
 }

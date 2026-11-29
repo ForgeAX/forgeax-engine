@@ -401,6 +401,8 @@ export interface RenderPipelineTopology {
   readonly deferredPcfLighting?: true;
   /** Internal graph fact; renderer callers do not configure transmission demand. */
   readonly transmissionDemand?: TransmissionDemand | undefined;
+  /** Full Deferred requires a second lighting-context word for per-pixel custom data. */
+  readonly extendedLightingContext?: true;
   /** Whether the extracted frame contains a single-layer medium Surface. */
   readonly singleLayerMedium?: boolean | undefined;
   readonly water?: true | undefined;

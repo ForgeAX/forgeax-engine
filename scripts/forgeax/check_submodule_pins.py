@@ -9,8 +9,8 @@ before its superrepo pin is published. Declared maintenance lines are durable
 repository contracts, not temporary feature branches.
 
 This preserves paired-repository delivery across declared maintenance lines.
-Remote access failure and missing branches fail closed; shallow clones are unshallowed before
-ancestry checks. No local/stale ref can substitute for a successful fetch.
+A shallow checkout can prove ancestry against the freshly advertised tip with
+its local commits. Otherwise fetch complete history. Remote failures fail closed.
 
 Exit codes: 0 verified, 1 invalid/unreachable/unverifiable pin, 2 CLI/IO error.
 Usage: --repo <path> selects a checkout; --self-test exercises real Git fixtures.
@@ -83,6 +83,7 @@ def _git_detail(res: subprocess.CompletedProcess) -> str:
 
 def _resolve_branch_ref(
     sub_repo: Path, authorization_repo: Path | None = None, branch: str = "main",
+    pin: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Refresh and resolve the submodule's declared remote branch.
 
@@ -118,6 +119,22 @@ def _resolve_branch_ref(
             environment["GIT_CONFIG_COUNT"] = str(index + 1)
             environment[f"GIT_CONFIG_KEY_{index}"] = f"http.{remote_url}.extraheader"
             environment[f"GIT_CONFIG_VALUE_{index}"] = authorization.stdout.strip()
+    if pin is not None and shallow.stdout.strip() == "true":
+        # A positive ancestry path is conclusive even if other history is shallow.
+        # Bind it to the advertised object ID, independent of cached tracking refs.
+        ref = f"refs/heads/{branch}"
+        advertised = _git(sub_repo, "ls-remote", "--exit-code", "--refs", "origin", ref, env=environment)
+        if advertised.returncode != 0:
+            return None, f"failed to refresh origin/{branch}: {_git_detail(advertised)}; ancestry has not been determined"
+        tip, separator, name = advertised.stdout.rstrip("\n").partition("\t")
+        if (
+            not separator or name != ref or len(tip) != len(pin)
+            or any(c not in "0123456789abcdef" for c in tip)
+        ):
+            return None, f"could not identify the advertised tip of origin/{branch}"
+        if _is_ancestor(sub_repo, pin, tip)[0]:
+            return tip, None
+
     fetched = _git(sub_repo, *fetch_args, env=environment)
     if fetched.returncode != 0:
         return None, (
@@ -188,7 +205,7 @@ def check_repo(repo: Path) -> tuple[int, list[tuple[str, str, str]]]:
                 f"`git submodule update --init {sub_path}` then re-check",
             ))
             continue
-        branch_ref, resolve_error = _resolve_branch_ref(sub_repo, repo, branch)
+        branch_ref, resolve_error = _resolve_branch_ref(sub_repo, repo, branch, pin)
         if branch_ref is None:
             findings.append((
                 sub_path,
@@ -281,7 +298,20 @@ def _self_test() -> int:
             return 2
 
         ok = True
-        branch_ref, resolve_error = _resolve_branch_ref(checkout)
+        tip, error = _resolve_branch_ref(checkout, branch="feat", pin=feat_commit)
+        still_shallow = _git(checkout, "rev-parse", "--is-shallow-repository").stdout.strip()
+        if tip != feat_commit or error is not None or still_shallow != "true":
+            print("self-test FAIL: refreshing an exact maintained tip must preserve shallow history", file=sys.stderr)
+            ok = False
+        _git(checkout, "remote", "set-url", "origin", str(Path(td) / "missing.git"))
+        stale, error = _resolve_branch_ref(checkout, branch="feat", pin=feat_commit)
+        if stale is not None or error is None:
+            print("self-test FAIL: an exact cached tip cannot replace remote access", file=sys.stderr)
+            ok = False
+        _git(checkout, "remote", "set-url", "origin", f"file://{bare}")
+        # main is older than the local shallow boundary. Check against its
+        # freshly fetched history before reporting the feature pin as unreachable.
+        branch_ref, resolve_error = _resolve_branch_ref(checkout, pin=feat_commit)
         if resolve_error is not None or branch_ref != "refs/remotes/origin/main":
             print(f"self-test FAIL: remote refresh: {resolve_error or branch_ref}", file=sys.stderr)
             ok = False

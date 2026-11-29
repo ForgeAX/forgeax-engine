@@ -183,20 +183,30 @@ for (const coreState of ['complete', 'complete-split', 'missing', 'interrupted',
           ],
           {
             root,
-            runCommand: async (command) => {
+            runCommand: async (command, options) => {
               const scriptIndex = command.findIndex((arg) => arg.startsWith('scripts/'));
               const [script, ...args] = command.slice(scriptIndex);
               if (script.endsWith('download-artifact-with-retry.mjs')) {
                 const id = args[args.indexOf('--artifact-ids') + 1];
                 assert.ok(args.includes('--idle-timeout-ms'));
                 assert.equal(args[args.indexOf('--idle-timeout-ms') + 1], '25000');
-                assert.equal(args[args.indexOf('--range-minimum-bytes') + 1], '33554432');
+                assert.ok(!args.includes('--range-minimum-bytes'));
                 transfers.push(`start-${id}`);
                 if (id === '2') return { status: 124, failure: 'shared transfer timeout' };
                 await new Promise((done) => setImmediate(done));
                 transfers.push(`finish-${id}`);
                 const stage = args[args.indexOf('--path') + 1];
                 put(stage, 'packages/fixture/dist/index.mjs');
+                put(
+                  stage,
+                  'packages/three/dist/materials.mjs',
+                  'export const materialPrograms = "KLUv/AAAA";',
+                );
+                put(
+                  stage,
+                  'packages/three/dist/physical.mjs',
+                  'export const physicalTemplates = "KLUv/BBBB";',
+                );
                 if (coreState !== 'missing') put(stage, 'packages/fbx/pkg/fbx-wasm.mjs');
                 if (coreState === 'cancelled')
                   return { status: 130, cancelled: 'SIGTERM', failure: 'core transfer cancelled' };
@@ -214,6 +224,14 @@ for (const coreState of ['complete', 'complete-split', 'missing', 'interrupted',
                   { encoding: 'utf8' },
                 );
                 return { status: result.status, failure: result.stdout + result.stderr };
+              } else if (script === 'packages/three/scripts/build-materials.mjs') {
+                put(root, script, readFileSync(resolve(script)));
+                const result = spawnSync(process.execPath, [join(root, script)], {
+                  cwd: root,
+                  env: options.env,
+                  encoding: 'utf8',
+                });
+                return { status: result.status, failure: result.stderr };
               } else if (script === 'scripts/build.mjs') {
                 recovered.push(existsSync(join(root, 'packages/fbx/pkg/fbx-wasm.mjs')));
                 assert.equal(
@@ -272,6 +290,16 @@ for (const coreState of ['complete', 'complete-split', 'missing', 'interrupted',
       } else {
         await preparation;
         assert.deepEqual(recovered, coreComplete ? [] : [false]);
+        if (coreComplete) {
+          assert.match(
+            readFileSync(join(root, 'packages/three/src/generated/materials.mjs'), 'utf8'),
+            /KLUv\/AAAA/,
+          );
+          assert.match(
+            readFileSync(join(root, 'packages/three/src/generated/physical.mjs'), 'utf8'),
+            /KLUv\/BBBB/,
+          );
+        }
         assert.equal(
           readFileSync(join(root, 'packages/fixture/dist/index.mjs'), 'utf8'),
           coreComplete ? 'current source bytes' : 'rebuilt',

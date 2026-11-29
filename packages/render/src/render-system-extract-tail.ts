@@ -78,6 +78,13 @@ import { validateChannelMask } from './components/lighting-channels';
 import { type StereoEye, stereoEyeCameras, stereoEyeViewport } from './components/stereo-camera';
 import { ProjectedDecalInvalidError } from './decals/component';
 import { extractProjectedDecals } from './decals/extract';
+import {
+  CLOTH_FEATURE,
+  Cloth,
+  deformationResource,
+  SOFT_BODY_FEATURE,
+  SoftBody,
+} from './deformation/component';
 import { meshSlotBindingDeps } from './entity-materials';
 import {
   SpriteInstancesCountMismatchError,
@@ -2852,7 +2859,21 @@ function resolveRenderableGeometry(
   const cpuMesh = read.morphWeights === undefined ? undefined : resolveEntityMesh(scope, read);
   const mesh = scope.assets == null ? resolveEntityMeshDraw(scope, read) : materials.bindings.mesh;
   const morph = cpuMesh === undefined ? undefined : morphSnapshotFor(cpuMesh, read.morphWeights);
-  const localAabb = renderableLocalAabb(read, mesh, cpuMesh, morph, submeshMaterials);
+  const surface = read.layout?.cloth
+    ? scope.world.get(read.entity, Cloth)
+    : read.layout?.softBody
+      ? scope.world.get(read.entity, SoftBody)
+      : undefined;
+  const controlPose =
+    surface?.ok &&
+    surface.value.poseRevision === runtimeAssets(scope.world.assets).revisionOf(surface.value.asset)
+      ? read.layout?.cloth
+        ? scope.worldInternal._getArrayView(read.entity, Cloth, 'positions')
+        : scope.worldInternal._getArrayView(read.entity, SoftBody, 'positions')
+      : undefined;
+  const localAabb = controlPose?.length
+    ? new Float32Array(box3.fromPositions(box3.create(), controlPose))
+    : renderableLocalAabb(read, mesh, cpuMesh, morph, submeshMaterials);
   const pointsLinesStyle = pointsLinesStyleOf(scope, read);
   const cullingLocalAabb = expandPointsLinesBounds(localAabb ?? [], pointsLinesStyle);
   const instances = resolveInstancesSnapshot(scope, read);
@@ -3045,6 +3066,14 @@ function composeRenderable(
     ? scope.world.get(read.entity, GpuMeshVertexSource)
     : undefined;
   return {
+    ...(read.layout?.cloth || read.layout?.softBody
+      ? {
+          gpuVertexSource: {
+            feature: read.layout.cloth ? CLOTH_FEATURE : SOFT_BODY_FEATURE,
+            resource: deformationResource(scope.world.identity, read.entity),
+          },
+        }
+      : {}),
     ...(gpuVertex?.ok
       ? {
           gpuVertexSource: { feature: gpuVertex.value.feature, resource: gpuVertex.value.resource },
@@ -3175,7 +3204,10 @@ function renderableAttachments(
     ...(pointsLines !== undefined ? { pointsLines } : {}),
     ...gpuDrivenRenderableFields(
       scope,
-      pointsLines !== undefined,
+      pointsLines !== undefined ||
+        read.layout?.cloth === true ||
+        read.layout?.softBody === true ||
+        read.layout?.gpuVertex === true,
       materials,
       submeshMaterials,
       geometry,
@@ -3208,14 +3240,14 @@ function pointsLinesSnapshotOf(
 
 function gpuDrivenRenderableFields(
   scope: WorldExtraction,
-  pointsLines: boolean,
+  usesDirectGeometry: boolean,
   materials: EntityMaterials,
   submeshMaterials: readonly MaterialSnapshot[],
   geometry: RenderableGeometry,
   skinBinding: SkinBindingInput | undefined,
 ): Pick<RenderableSnapshot, 'gpuDrivenDraws'> | undefined {
-  // The Points/Lines owner draws these rows; the GPU Scene holds no geometry for them.
-  if (pointsLines) return undefined;
+  // Dynamic vertex streams are bound by their direct draw owner.
+  if (usesDirectGeometry) return undefined;
   const { lods } = geometry;
   const getMaterialShaderArtifact = scope.context.getMaterialShaderArtifact;
   const gpuDrivenDraws = buildGpuDrivenDraws({

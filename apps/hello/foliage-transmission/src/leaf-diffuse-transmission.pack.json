@@ -43,7 +43,7 @@
             "default": 0.5
           },
           {
-            "name": "subsurfaceRadius",
+            "name": "profileShapeMm",
             "type": "vec3",
             "default": [
               0,
@@ -52,7 +52,7 @@
             ]
           },
           {
-            "name": "subsurfaceWeight",
+            "name": "scatterMask",
             "type": "f32",
             "default": 0
           },

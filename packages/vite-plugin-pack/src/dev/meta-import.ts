@@ -49,12 +49,11 @@ const DEV_PACK_PREFIX = '/__forgeax-ddc/';
 
 function assertImportOpen(context: Pick<MetaImportContext, 'signal'>, metaPath: string): void {
   if (!context.signal?.aborted) return;
-  throw new ImportError({
-    code: 'import-internal-error',
-    expected: `the import for ${metaPath} to finish before the dev session closes`,
-    hint: 'discard the aborted import and retry after the next generation is serving',
-    detail: { reason: 'dev session aborted' },
-  });
+  throw ImportError.internal(
+    `the import for ${metaPath} to finish before the dev session closes`,
+    { reason: 'dev session aborted' },
+    'discard the aborted import and retry after the next generation is serving',
+  );
 }
 
 /**
@@ -110,12 +109,11 @@ function publicationOutputs(
   return assets.map((asset) => {
     const product = outputByGuid.get(asset.guid.toLowerCase());
     if (product === undefined) {
-      throw new ImportError({
-        code: 'import-internal-error',
-        expected: `the importer to retain CookProduct evidence for ${asset.guid}`,
-        hint: 'preserve the complete producer output set before publishing the runtime tuple',
-        detail: { reason: `missing CookProduct: ${asset.guid}` },
-      });
+      throw ImportError.internal(
+        `the importer to retain CookProduct evidence for ${asset.guid}`,
+        { reason: `missing CookProduct: ${asset.guid}` },
+        'preserve the complete producer output set before publishing the runtime tuple',
+      );
     }
     return {
       guid: asset.guid,
@@ -231,11 +229,9 @@ async function prepareRoutedImport(
   );
   if (!finalizedProduct.ok) {
     const detail = finalizedProduct.error.detail;
-    throw new ImportError({
-      code: 'import-internal-error',
-      expected: finalizedProduct.error.expected,
-      hint: finalizedProduct.error.hint,
-      detail: {
+    throw ImportError.internal(
+      finalizedProduct.error.expected,
+      {
         reason:
           detail !== null &&
           typeof detail === 'object' &&
@@ -244,7 +240,8 @@ async function prepareRoutedImport(
             ? detail.token
             : finalizedProduct.error.code,
       },
-    });
+      finalizedProduct.error.hint,
+    );
   }
   return {
     ...route,

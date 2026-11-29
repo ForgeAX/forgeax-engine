@@ -9,23 +9,7 @@ export * from './asset-error-contracts.js';
 export * from './asset-errors.js';
 export * from './asset-pods.js';
 export type { AssetEnvelope, AssetRef, SceneEntityRef } from './asset-reference.js';
-export type {
-  AssetArtifactReader,
-  AssetDecoder,
-  AssetDecoderContribution,
-  AssetDecoderContributionRef,
-  AssetDecoderInput,
-  AssetDecoderLease,
-  AssetDecoderResult,
-  AssetKind,
-  AssetKindPayload,
-  AssetPreparationContext,
-  AssetRegistryAction,
-  AssetRuntimeApiGroups,
-  BuiltinAssetKind,
-  BuiltinAssetKindToken,
-  BuiltinAssetPayload,
-} from './asset-runtime.js';
+export type * from './asset-runtime.js';
 export * from './asset-union-contracts.js';
 export * from './audio-contracts.js';
 export * from './font-contracts.js';
@@ -41,6 +25,7 @@ export * from './physics-contracts.js';
 export * from './result.js';
 export * from './runtime-scope.js';
 export * from './scene-contracts.js';
+export * from './subsurface-profile.js';
 export * from './texture/index.js';
 export * from './vfx.js';
 export * from './water-contracts.js';

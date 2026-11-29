@@ -13,11 +13,16 @@ import { cookSurfaceExpression } from './surface-expression-cook.fixture';
 
 let manifestUrl: Promise<string> | undefined;
 
-it.each([
-  'standard',
-  'unlit',
-  'roughness',
-] as const)('cooks and submits %s expressions for sixty completed Dawn frames, dynamic values, textures and replay', {
+// Chromium runs every material against Three r187. Core Dawn keeps the Standard
+// shadow, tracked draw, live texture, source rebind and both replay phases.
+const materials =
+  process.env.FORGEAX_CI_CORE_VALIDATION === '1'
+    ? (['standard'] as const)
+    : (['standard', 'unlit', 'roughness'] as const);
+
+it.each(
+  materials,
+)('cooks and submits %s expressions for sixty completed Dawn frames, dynamic values, textures and replay', {
   timeout: 120000,
 }, async (kind) => {
   const publication = await cookSurfaceExpression(kind);

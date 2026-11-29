@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { composeShader } from '../../../naga/src/index';
+import { brdfShaderImports } from './shader-library.fixture';
 
 const source = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
 const files = [
@@ -46,7 +47,7 @@ function receiverClause(file: (typeof files)[number]): string {
       ? '  let directionalBase'
       : file === 'default-standard-pbr.wgsl'
         ? '  return directionalShadow;'
-        : '  var directRadiance';
+        : '  let directLighting';
   const end = text.indexOf(endMarker, start);
   if (start < 0 || end < 0) throw new Error(`Missing directional receiver in ${file}`);
   // Observe the real call site without changing the sampled shadow function.
@@ -181,7 +182,7 @@ ${fullscreen}
       {
         'forgeax_view::common': common,
         'forgeax_pbr::lighting_directional': source('lighting-directional.wgsl'),
-        'forgeax_pbr::brdf': source('brdf.wgsl'),
+        ...brdfShaderImports,
         'forgeax_pbr::shadow_pcf': source('shadow-pcf.wgsl'),
       },
       { STORAGE_BUFFER_AVAILABLE: true, ...defines },

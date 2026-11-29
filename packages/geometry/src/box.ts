@@ -15,13 +15,7 @@
 //          plan-tasks.json w8 acceptanceCheck;
 //          research Finding 4 (Three.js r184 BufferGeometry mental migration).
 
-import {
-  ASSET_ERROR_HINTS,
-  AssetError,
-  err,
-  type MeshAsset,
-  type Result,
-} from '@forgeax/engine-types';
+import { AssetError, err, type MeshAsset, type Result } from '@forgeax/engine-types';
 import { createPrimitiveAttributes, finishPrimitiveMesh } from './primitive-attributes';
 
 /**
@@ -42,13 +36,14 @@ export const FACTORY_FLOATS_PER_VERTEX = 8;
  */
 export const PROCEDURAL_FLOATS_PER_VERTEX = 12;
 
-function interleavedInputError(field: string, value: number, reason: string): AssetError {
-  return new AssetError({
-    code: 'asset-parse-failed',
-    expected: `valid interleaved triangle topology: ${reason}`,
-    hint: ASSET_ERROR_HINTS['asset-parse-failed'],
-    detail: { field, value, reason },
-  });
+function interleavedInputError(field: string, value: number, reason: string) {
+  return err<AssetError>(
+    new AssetError({
+      code: 'asset-parse-failed',
+      expected: `valid interleaved triangle topology: ${reason}`,
+      detail: { field, value, reason },
+    }),
+  );
 }
 
 /**
@@ -64,33 +59,27 @@ export function meshFromInterleaved(
   indices: Uint16Array | Uint32Array,
 ): Result<MeshAsset, AssetError> {
   if (vertices.length % FACTORY_FLOATS_PER_VERTEX !== 0) {
-    return err(
-      interleavedInputError(
-        'vertices',
-        vertices.length,
-        `vertices.length must be divisible by the interleaved stride of ${FACTORY_FLOATS_PER_VERTEX}`,
-      ),
+    return interleavedInputError(
+      'vertices',
+      vertices.length,
+      `vertices.length must be divisible by the interleaved stride of ${FACTORY_FLOATS_PER_VERTEX}`,
     );
   }
   const vertexCount = vertices.length / FACTORY_FLOATS_PER_VERTEX;
   if (indices.length % 3 !== 0) {
-    return err(
-      interleavedInputError(
-        'indices',
-        indices.length,
-        'indices.length must be divisible by the triangle size of 3',
-      ),
+    return interleavedInputError(
+      'indices',
+      indices.length,
+      'indices.length must be divisible by the triangle size of 3',
     );
   }
   for (let indexPosition = 0; indexPosition < indices.length; indexPosition++) {
     const index = indices[indexPosition];
     if (index === undefined || !Number.isInteger(index) || index < 0 || index >= vertexCount) {
-      return err(
-        interleavedInputError(
-          'indices',
-          index ?? -1,
-          `indices[${indexPosition}] must be an integer in [0, ${vertexCount})`,
-        ),
+      return interleavedInputError(
+        'indices',
+        index ?? -1,
+        `indices[${indexPosition}] must be an integer in [0, ${vertexCount})`,
       );
     }
   }
@@ -119,7 +108,6 @@ export function degenerate(detail: string): AssetError {
   return new AssetError({
     code: 'asset-parse-failed',
     expected: `all dimensions > 0; segments >= 1 (${detail})`,
-    hint: ASSET_ERROR_HINTS['asset-parse-failed'],
   });
 }
 

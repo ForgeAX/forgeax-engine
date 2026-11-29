@@ -1,4 +1,5 @@
 import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex } from '@noble/hashes/utils.js';
 
 type Completion<T = unknown> = {
   readonly success: (value: T) => void;
@@ -35,7 +36,7 @@ export function nativeFile<T>(operation: (completion: Completion<T>) => void): P
 }
 
 export function cacheHash(bytes: Uint8Array): string {
-  return Array.from(sha256(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return bytesToHex(sha256(bytes));
 }
 
 /** One disposable byte projection. Catalog and loaded resources retain their own lifetimes. */
@@ -61,13 +62,28 @@ export function createWechatDownloadCache(
     await nativeFile((done) => files.unlink({ filePath: path(name), ...done }));
     entries.delete(name);
   };
-  const total = () => [...entries.values()].reduce((sum, entry) => sum + entry.size, 0);
   const trim = async (reserved: number, signal: AbortSignal) => {
-    for (const [name] of [...entries].sort(
+    signal.throwIfAborted();
+    const budget = options.maxBytes - reserved;
+    let bytes = 0;
+    for (const entry of entries.values()) {
+      bytes += entry.size;
+      if (bytes > budget) break;
+    }
+    if (bytes <= budget) return;
+    const oldestFirst = [...entries].sort(
       (a, b) => a[1].touched - b[1].touched || a[0].localeCompare(b[0]),
-    )) {
+    );
+    // Keep the newest suffix that fits, then unlink the oldest files in LRU order.
+    let remaining = budget;
+    while (oldestFirst.length) {
+      const newest = oldestFirst[oldestFirst.length - 1];
+      if (newest === undefined || newest[1].size > remaining) break;
+      remaining -= newest[1].size;
+      oldestFirst.pop();
+    }
+    for (const [name] of oldestFirst) {
       signal.throwIfAborted();
-      if (total() + reserved <= options.maxBytes) break;
       await remove(name);
     }
   };

@@ -25,7 +25,7 @@ import {
   PARTICLE_MESH_DEFAULTS,
   PARTICLE_MESH_GEOMETRY,
 } from '../../../render/src/features/particle-mesh-layout';
-import { internVfxRenderState } from './shared-graphics-programs.js';
+import { deepFreeze, internVfxRenderState } from './shared-graphics-programs.js';
 
 type ParticleRendererKind = ParticleRendererSourceV3['kind'];
 type ParticleTopologyKind = ParticleTopologyRendererSourceV3['kind'];
@@ -446,12 +446,6 @@ export function particleRendererRenderState(
   const mode = kind === 'billboard' ? (blend ?? 'alpha') : 'alpha';
   if (mode === 'opaque-cutout') return PARTICLE_CUTOUT_STATE;
   return mode === 'additive' ? PARTICLE_ADDITIVE_STATE : PARTICLE_ALPHA_STATE;
-}
-
-function deepFreeze<T extends object>(value: T): T {
-  for (const property of Object.values(value))
-    if (property !== null && typeof property === 'object') deepFreeze(property);
-  return Object.freeze(value);
 }
 
 // Stock defaults are immutable shared values, so a graphics program descriptor

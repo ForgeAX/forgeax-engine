@@ -8634,67 +8634,6 @@ importers:
         specifier: 8.3.5
         version: 8.3.5(@types/node@20.19.43)(esbuild@0.28.2)(jiti@1.21.7)(tsx@4.20.6)(yaml@2.9.1)
 
-  apps/hello/transform-gizmo:
-    dependencies:
-      '@forgeax/engine-app':
-        specifier: workspace:*
-        version: link:../../../packages/app
-      '@forgeax/engine-assets-runtime':
-        specifier: workspace:*
-        version: link:../../../packages/assets-runtime
-      '@forgeax/engine-ecs':
-        specifier: workspace:*
-        version: link:../../../packages/ecs
-      '@forgeax/engine-geometry':
-        specifier: workspace:*
-        version: link:../../../packages/geometry
-      '@forgeax/engine-interaction':
-        specifier: workspace:*
-        version: link:../../../packages/interaction
-      '@forgeax/engine-math':
-        specifier: workspace:*
-        version: link:../../../packages/math
-      '@forgeax/engine-picking':
-        specifier: workspace:*
-        version: link:../../../packages/picking
-      '@forgeax/engine-render':
-        specifier: workspace:*
-        version: link:../../../packages/render
-      '@forgeax/engine-runtime':
-        specifier: workspace:*
-        version: link:../../../packages/runtime
-      '@forgeax/engine-scene':
-        specifier: workspace:*
-        version: link:../../../packages/scene
-      '@forgeax/engine-types':
-        specifier: workspace:*
-        version: link:../../../packages/types
-    devDependencies:
-      '@forgeax/engine-dawn-node':
-        specifier: workspace:*
-        version: link:../../../packages/dawn-node
-      '@forgeax/engine-image':
-        specifier: workspace:*
-        version: link:../../../packages/image
-      '@forgeax/engine-rhi-debug':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-debug
-      '@forgeax/engine-vite-plugin-rhi-debug':
-        specifier: workspace:*
-        version: link:../../../packages/vite-plugin-rhi-debug
-      '@forgeax/engine-vite-plugin-shader':
-        specifier: workspace:*
-        version: link:../../../packages/vite-plugin-shader
-      '@webgpu/types':
-        specifier: ^0.1.74
-        version: 0.1.74
-      pngjs:
-        specifier: ^7.0.0
-        version: 7.0.0
-      vite:
-        specifier: 8.3.5
-        version: 8.3.5(@types/node@20.19.43)(esbuild@0.28.2)(jiti@1.21.7)(tsx@4.20.6)(yaml@2.9.1)
-
   apps/hello/transform-hierarchy:
     dependencies:
       '@forgeax/engine-assets-runtime':
@@ -13359,9 +13298,6 @@ importers:
       '@forgeax/engine-input':
         specifier: workspace:*
         version: link:../input
-      '@forgeax/engine-interaction':
-        specifier: workspace:*
-        version: link:../interaction
       '@forgeax/engine-math':
         specifier: workspace:*
         version: link:../math
@@ -13809,33 +13745,6 @@ importers:
         specifier: workspace:*
         version: link:../plugin
 
-  packages/interaction:
-    dependencies:
-      '@forgeax/engine-assets-runtime':
-        specifier: workspace:*
-        version: link:../assets-runtime
-      '@forgeax/engine-ecs':
-        specifier: workspace:*
-        version: link:../ecs
-      '@forgeax/engine-geometry':
-        specifier: workspace:*
-        version: link:../geometry
-      '@forgeax/engine-math':
-        specifier: workspace:*
-        version: link:../math
-      '@forgeax/engine-picking':
-        specifier: workspace:*
-        version: link:../picking
-      '@forgeax/engine-render':
-        specifier: workspace:*
-        version: link:../render
-      '@forgeax/engine-scene':
-        specifier: workspace:*
-        version: link:../scene
-      '@forgeax/engine-types':
-        specifier: workspace:*
-        version: link:../types
-
   packages/math:
     dependencies:
       '@forgeax/engine-types':
@@ -13945,25 +13854,6 @@ importers:
       '@forgeax/modeling-kernel-wasm':
         specifier: workspace:*
         version: link:../modeling-kernel-wasm
-    devDependencies:
-      tsup:
-        specifier: ^9.0.0
-        version: 9.0.0(jiti@1.21.7)(postcss@8.5.32)(tsx@4.20.6)(typescript@6.0.3)(yaml@2.9.1)
-      typescript:
-        specifier: ^6.0.0
-        version: 6.0.3
-      vitest:
-        specifier: ^4.1.12
-        version: 4.1.12(patch_hash=496c76f1a8b4ec26f15bbb22059308e3036d6a15d89e123b0ced97dd45534cf2)(@types/node@20.19.43)(@vitest/browser-playwright@4.1.12)(@vitest/coverage-v8@4.1.12)(jsdom@26.1.0(supports-color@7.2.0))(vite@8.3.5(@types/node@20.19.43)(esbuild@0.28.2)(jiti@1.21.7)(tsx@4.20.6)(yaml@2.9.1))
-
-  packages/modeling-kernel-three:
-    dependencies:
-      '@forgeax/modeling-kernel':
-        specifier: workspace:*
-        version: link:../modeling-kernel
-      three:
-        specifier: '>=0.160.0'
-        version: 0.187.0
     devDependencies:
       tsup:
         specifier: ^9.0.0
@@ -14956,6 +14846,9 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../render
+      '@forgeax/engine-render-kernel':
+        specifier: workspace:*
+        version: link:../render-kernel
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../rhi-debug

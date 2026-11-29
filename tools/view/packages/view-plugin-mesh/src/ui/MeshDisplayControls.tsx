@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Box, Eye, Grid2X2, RotateCcw, ScanLine } from 'lucide-react';
-import { IconButton, MenuDropdown, PreviewStatsOverlay, Toolbar, Tooltip, usePanelVisible } from '@forgeax/view-components';
+import { IconButton, MenuDropdown, PreviewStatsOverlay, Toolbar, Tooltip, usePanelVisible, ViewportOutputMenu } from '@forgeax/view-components';
 import type { ViewWorkspaceClient } from '@forgeax/view-workspace-core/client';
-import type { WorkspacePreview, WorkspacePreviewDisplay, WorkspacePreviewDisplayOptions } from '@forgeax/view-workspace-core/contract';
+import type { ViewportOutputInspection, ViewportOutputMode, WorkspacePreview, WorkspacePreviewDisplay, WorkspacePreviewDisplayOptions } from '@forgeax/view-workspace-core/contract';
 import { meshPreviewFactRows, previewFactValue } from '@forgeax/view-workspace-core/preview-facts';
 import { selectWorkspaceResourcePreview, selectWorkspaceResourceSubject } from '@forgeax/view-workspace-core/resource-open';
 import { createWorkspaceObservation, type WorkspaceStateReader } from '@forgeax/view-workspace-core/workspace-state';
@@ -17,6 +17,8 @@ export function MeshDisplayControls({ client, preview, reader, resetDisabled, on
   const { t } = useTranslation();
   const visible = usePanelVisible();
   const [display, setDisplay] = useState<WorkspacePreviewDisplay>();
+  const [outputInspection, setOutputInspection] = useState<ViewportOutputInspection | null>(null);
+  const [outputPending, setOutputPending] = useState(false);
   const [stats, setStats] = useState(true);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
@@ -50,6 +52,15 @@ export function MeshDisplayControls({ client, preview, reader, resetDisabled, on
     })
       .then(value => { if (!observation.signal.aborted) { setDisplay(value); setError(''); } })
       .catch(reason => { if (!observation.signal.aborted) { setDisplay(undefined); setError(String(reason instanceof Error ? reason.message : reason)); } });
+    if (typeof client.getViewportOutput === 'function') {
+      void client.capabilities()
+        .then(capabilities => {
+          if (!capabilities || typeof capabilities !== 'object' || !('operations' in capabilities) || !Array.isArray(capabilities.operations) || !capabilities.operations.includes('viewport.output.get')) return null;
+          return client.getViewportOutput({ targetId: target.targetId, targetGeneration: target.generation, signal: observation.signal, reportError: false });
+        })
+        .then(value => { if (!observation.signal.aborted) setOutputInspection(value); })
+        .catch(() => { if (!observation.signal.aborted) setOutputInspection(null); });
+    }
     return () => { observation.dispose(); observationRef.current = undefined; };
   }, [client, reader, target.targetId, target.generation, guid, visible, bindingKey]);
   useEffect(() => {
@@ -85,6 +96,15 @@ export function MeshDisplayControls({ client, preview, reader, resetDisabled, on
       .catch(reason => { if (!signal.aborted) setError(String(reason instanceof Error ? reason.message : reason)); })
       .finally(() => { if (!signal.aborted) setPending(false); });
   };
+  const changeOutput = (mode: ViewportOutputMode) => {
+    const signal = observationRef.current?.signal;
+    if (!signal || signal.aborted || outputPending) return;
+    setOutputPending(true);
+    void client.call<ViewportOutputInspection>('viewport.output.set', { targetId: target.targetId, targetGeneration: target.generation, mode }, { signal, reportError: false })
+      .then(value => { if (!signal.aborted) { setOutputInspection(value); setError(''); } })
+      .catch(reason => { if (!signal.aborted) setError(String(reason instanceof Error ? reason.message : reason)); })
+      .finally(() => { if (!signal.aborted) setOutputPending(false); });
+  };
   const unavailable = t('mesh.valueUnavailable');
   return <>
     <div className="fx-mesh-preview-hud">
@@ -100,6 +120,36 @@ export function MeshDisplayControls({ client, preview, reader, resetDisabled, on
           { id: 'wireframe', label: t('mesh.wireframe'), selection: 'radio', checked: display?.mode === 'wireframe', disabled: !display?.capabilities.wireframe || pending, onSelect: () => change({ mode: 'wireframe' }) },
         ]} />
       </Tooltip>
+      <ViewportOutputMenu
+        value={outputInspection?.requestedMode ?? 'lit'}
+        busy={outputPending}
+        disabled={outputInspection !== null && !outputInspection.enabled}
+        unavailable={outputInspection?.activePath === 'unavailable'}
+        caveats={outputInspection?.caveats ?? []}
+        testId="mesh-viewport-output"
+        onSelect={changeOutput}
+        labels={{
+          title: t('mesh.outputMode'),
+          description: t('mesh.outputModeDescription'),
+          groupLighting: t('mesh.outputGroupLighting'),
+          groupBuffers: t('mesh.outputGroupBuffers'),
+          unavailable: t('mesh.outputUnavailable'),
+          modes: {
+            lit: t('mesh.outputLit'),
+            'lighting-only': t('mesh.outputLightingOnly'),
+            overview: t('mesh.outputOverview'),
+            'base-color': t('mesh.outputBaseColor'),
+            'world-normal': t('mesh.outputWorldNormal'),
+            'geometric-normal': t('mesh.outputGeometricNormal'),
+            metallic: t('mesh.outputMetallic'),
+            roughness: t('mesh.outputRoughness'),
+            'material-ao': t('mesh.outputMaterialAo'),
+            'screen-ao': t('mesh.outputScreenAo'),
+            emissive: t('mesh.outputEmissive'),
+            depth: t('mesh.outputDepth'),
+          },
+        }}
+      />
       <Tooltip title={t('mesh.uv')} description={!display?.uv ? t('mesh.valueUnavailable') : !display.uv.channels.length ? t('mesh.noUv') : t('mesh.uvDescription')} placement="bottom" portaled>
         <MenuDropdown label={t('mesh.uv')} trigger={<IconButton label={t('mesh.uv')} title="" icon={<Grid2X2 className="fx-icon" />} variant="secondary" size="compact" data-testid="mesh-uv-menu" disabled={!display?.uv?.channels.length} aria-busy={uvPending} />} items={[
           { id: 'uv-none', label: t('mesh.none'), selection: 'radio', checked: uvChannel === null, onSelect: () => setUvSelection(null) },

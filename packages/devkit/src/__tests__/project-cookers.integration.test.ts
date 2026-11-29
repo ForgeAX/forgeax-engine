@@ -6,6 +6,7 @@ import { DEFAULT_STANDARD_PROFILE } from '@forgeax/engine-render';
 import { afterEach, describe, expect, it } from 'vitest';
 import { loadProjectCookers, type ProjectCookers } from '../build/cookers.js';
 import { discoverPluginAssets } from '../build/plugin-assets.js';
+import { projectAppOptions } from '../build/project-app-options.js';
 import type { ProjectFacts } from '../types.js';
 
 const namespace = '019fb7ce-4200-7000-8000-000000000000';
@@ -165,74 +166,110 @@ describe('native build root process', () => {
     expect(absent.appOptions).toEqual({});
   }, 30_000);
 
-  it.each([
-    'null',
-    '[]',
-    '{ unknown: 1 }',
-    '{ dynamicGeometryMeshBudgetBytes: 0 }',
-    '{ dynamicGeometryMeshBudgetBytes: 536870913 }',
-    '{ dynamicGeometryMeshBudgetBytes: 1.5 }',
-    '{ dynamicGeometryMeshBudgetBytes: NaN }',
-    '{ dynamicGeometryMeshBudgetBytes: "256" }',
-    '{ canvasPixelRatio: 0 }',
-    '{ canvasPixelRatio: -1 }',
-    '{ canvasPixelRatio: NaN }',
-    '{ canvasPixelRatio: Infinity }',
-    '{ canvasPixelRatio: "2" }',
-    '{ canvasPixelRatio: {} }',
-    '{ canvasPixelRatio: {mode: "device", max: 0} }',
-    '{ canvasPixelRatio: {mode: "device", max: Infinity} }',
-    '{ canvasPixelRatio: {mode: "device", max: 2, extra: true} }',
-    '{ canvasPixelRatio: {mode: "fixed", max: 2} }',
-    '{ get dynamicGeometryMeshBudgetBytes() { return 256; } }',
-    '{ textureMipSkip: -1 }',
-    '{ textureMipSkip: 0.5 }',
-    '{ textureMipSkip: NaN }',
-    '{ textureMipSkip: "2" }',
-    '{ textureMipSkip: 64 }',
-    '{ get textureMipSkip() { return 2; } }',
-    '{ [Symbol("extra")]: 1 }',
-    '{ standardProfile: null }',
-    '{ time: null }',
-    '{ execution: null }',
-    '{ execution: [] }',
-    '{ execution: { bootstrap: "private.js" } }',
-    '{ execution: { workers: { engine: "false" } } }',
-    '{ loadingLabels: { unknown: "text" } }',
-    '{ loadingLabels: { lang: 3 } }',
-    '{ loadingLabels: { host: null } }',
-    '{ loadingLabels: { host: [] } }',
-    '{ loadingLabels: { host: { unknown: "text" } } }',
-    '{ loadingLabels: { host: { game: 3 } } }',
-    '{ wechat: null }',
-    '{ startupUi: { loading: false } }',
-    '{ startupUi: { failure: { html: 1 } } }',
-    '{ wechat: [] }',
-    '{ wechat: { unknown: 720 } }',
-    '{ wechat: { maxRenderShortSide: -1 } }',
-    '{ wechat: { maxRenderShortSide: 0.5 } }',
-    '{ wechat: { maxRenderShortSide: NaN } }',
-    '{ wechat: { maxRenderShortSide: "720" } }',
-    '{ time: [] }',
-    '{ time: { unknown: 1 } }',
-    '{ time: { fixedDeltaSeconds: 0 } }',
-    '{ time: { fixedDeltaSeconds: NaN } }',
-    '{ time: { maxStepsPerUpdate: 1.5 } }',
-    '{ time: { maxStepsPerUpdate: 0 } }',
-    '{ backgroundPipelineLibraryConcurrency: 0 }',
-    '{ backgroundPipelineLibraryConcurrency: 5 }',
-    '{ backgroundPipelineLibraryConcurrency: 1.5 }',
-    '{ backgroundPipelineLibraryConcurrency: "2" }',
-    '{ time: { maxDeltaSeconds: -1 } }',
-    '{ time: { maxDeltaSeconds: "0.1" } }',
-    '{ get standardProfile() { throw new Error("accessor must not run"); } }',
-    `{ standardProfile: { ...${JSON.stringify(DEFAULT_STANDARD_PROFILE)},
-      volumetricFog: { quality: 'low', depth: 48, tileSize: 8 } } }`,
-    `{ standardProfile: { ...${JSON.stringify(DEFAULT_STANDARD_PROFILE)},
-      volumetricFog: { quality: 'low', depth: 48, get tileSize() { throw new Error('accessor must not run'); } } } }`,
-  ])('rejects non-POD or invalid authored App options before cooking: %s', async (value) => {
+  for (const [index, value] of [
+    null,
+    [],
+    { unknown: 1 },
+    { dynamicGeometryMeshBudgetBytes: 0 },
+    { dynamicGeometryMeshBudgetBytes: 536870913 },
+    { dynamicGeometryMeshBudgetBytes: 1.5 },
+    { dynamicGeometryMeshBudgetBytes: NaN },
+    { dynamicGeometryMeshBudgetBytes: '256' },
+    { canvasPixelRatio: 0 },
+    { canvasPixelRatio: -1 },
+    { canvasPixelRatio: NaN },
+    { canvasPixelRatio: Infinity },
+    { canvasPixelRatio: '2' },
+    { canvasPixelRatio: {} },
+    { canvasPixelRatio: { mode: 'device', max: 0 } },
+    { canvasPixelRatio: { mode: 'device', max: Infinity } },
+    { canvasPixelRatio: { mode: 'device', max: 2, extra: true } },
+    { canvasPixelRatio: { mode: 'fixed', max: 2 } },
+    {
+      get dynamicGeometryMeshBudgetBytes() {
+        return 256;
+      },
+    },
+    { textureMipSkip: -1 },
+    { textureMipSkip: 0.5 },
+    { textureMipSkip: NaN },
+    { textureMipSkip: '2' },
+    { textureMipSkip: 64 },
+    {
+      get textureMipSkip() {
+        return 2;
+      },
+    },
+    { [Symbol('extra')]: 1 },
+    { standardProfile: null },
+    { time: null },
+    { execution: null },
+    { execution: [] },
+    { execution: { bootstrap: 'private.js' } },
+    { execution: { workers: { engine: 'false' } } },
+    { loadingLabels: { unknown: 'text' } },
+    { loadingLabels: { lang: 3 } },
+    { loadingLabels: { host: null } },
+    { loadingLabels: { host: [] } },
+    { loadingLabels: { host: { unknown: 'text' } } },
+    { loadingLabels: { host: { game: 3 } } },
+    { wechat: null },
+    { startupUi: { loading: false } },
+    { startupUi: { failure: { html: 1 } } },
+    { wechat: [] },
+    { wechat: { unknown: 720 } },
+    { wechat: { maxRenderShortSide: -1 } },
+    { wechat: { maxRenderShortSide: 0.5 } },
+    { wechat: { maxRenderShortSide: NaN } },
+    { wechat: { maxRenderShortSide: '720' } },
+    { time: [] },
+    { time: { unknown: 1 } },
+    { time: { fixedDeltaSeconds: 0 } },
+    { time: { fixedDeltaSeconds: NaN } },
+    { time: { maxStepsPerUpdate: 1.5 } },
+    { time: { maxStepsPerUpdate: 0 } },
+    { backgroundPipelineLibraryConcurrency: 0 },
+    { backgroundPipelineLibraryConcurrency: 5 },
+    { backgroundPipelineLibraryConcurrency: 1.5 },
+    { backgroundPipelineLibraryConcurrency: '2' },
+    { time: { maxDeltaSeconds: -1 } },
+    { time: { maxDeltaSeconds: '0.1' } },
+    {
+      get standardProfile() {
+        throw new Error('accessor must not run');
+      },
+    },
+    {
+      standardProfile: {
+        ...DEFAULT_STANDARD_PROFILE,
+        volumetricFog: { quality: 'low', depth: 48, tileSize: 8 },
+      },
+    },
+    {
+      standardProfile: {
+        ...DEFAULT_STANDARD_PROFILE,
+        volumetricFog: {
+          quality: 'low',
+          depth: 48,
+          get tileSize() {
+            throw new Error('accessor must not run');
+          },
+        },
+      },
+    },
+  ].entries()) {
+    it(`rejects malformed authored options at the build process validation boundary (case ${index + 1})`, () => {
+      expect(() => projectAppOptions(value)).toThrowError(
+        expect.objectContaining({
+          name: expect.stringMatching(/^(TypeError|RangeError)$/),
+        }),
+      );
+    });
+  }
+
+  it('propagates an invalid option from the build child and removes its artifacts', async () => {
     const facts = await fixture(`export default { provide: ['devkitAppOptions'], apply(ctx) {
-      ctx.provide('devkitAppOptions', ${value});
+      ctx.provide('devkitAppOptions', { get textureMipSkip() { throw new Error('accessor must not run'); } });
     } };`);
     await expect(loadProjectCookers(facts, [])).rejects.toMatchObject({
       name: expect.stringMatching(/^(TypeError|RangeError)$/),

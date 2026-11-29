@@ -53,12 +53,11 @@ export class SharedCollisionGeometry {
   }
 
   private failure(reason: string): never {
-    throw new PhysicsError({
-      code: 'invalid-body-config',
-      expected: 'a finite collision geometry supported by the native collider owner',
-      hint: 'Repair the asset geometry and retry the next fixed step.',
-      detail: { code: 'invalid-body-config', field: 'Collider.geometry', value: reason },
-    });
+    throw PhysicsError.fromDetail(
+      'a finite collision geometry supported by the native collider owner',
+      { code: 'invalid-body-config', field: 'Collider.geometry', value: reason },
+      'Repair the asset geometry and retry the next fixed step.',
+    );
   }
 
   private collision(handle: number): MeshCollision {

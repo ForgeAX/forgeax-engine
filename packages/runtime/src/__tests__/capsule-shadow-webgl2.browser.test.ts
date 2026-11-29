@@ -176,6 +176,12 @@ it('replaces Forward skinned cascades with posed capsule visibility on WebGL2', 
         errors,
       }),
     );
+  } catch (cause) {
+    console.error('[capsule-shadow-webgl2]', {
+      cause: cause instanceof Error && 'detail' in cause ? cause.detail : cause,
+      errors,
+    });
+    throw cause;
   } finally {
     unsubscribe();
     renderer.dispose();

@@ -23,13 +23,17 @@ export function predepthFragmentEntry(artifact: DepthProgram): string {
   return materialDepthFragmentEntry(artifact.program);
 }
 
-/** Same stock position/Surface coverage, with no duplicated depth/mask/storage effects. */
+/**
+ * Same stock position/Surface coverage, with no duplicated depth/mask/storage
+ * effects. A Surface that deforms its vertices qualifies: its depth entry runs
+ * the same vertex function as its color entry.
+ */
 export function predepthCoversMaterial(
   artifact: DepthProgram | undefined,
   state: MaterialRenderState | undefined,
 ): boolean {
   if (
-    artifact?.receipt?.positionBounds !== 'standard-input' ||
+    artifact?.receipt?.positionBounds === undefined ||
     artifact.receipt.sceneDepth !== undefined ||
     state?.depthWriteEnabled === false ||
     ((state?.depthCompare ?? 'less') !== 'less' && state?.depthCompare !== 'less-equal') ||

@@ -3055,11 +3055,15 @@ export class AssetRegistry implements AssetReferenceOwner {
     record: SourceMaterialPayload['cooked'],
     readParent: (guid: string) => Asset | undefined,
   ) {
-    const table: Record<string, MaterialAsset> = Object.create(null);
+    const table: Record<string, MaterialTable[string]> = Object.create(null);
     let guid = record.guid;
     let authored = record.authored;
     while (authored !== undefined && !Object.hasOwn(table, guid)) {
       table[guid] = authored;
+      if (authored.subsurfaceProfile) {
+        const profile = readParent(authored.subsurfaceProfile.toLowerCase());
+        if (profile?.kind === 'subsurface-profile') table[authored.subsurfaceProfile] = profile;
+      }
       if (authored.parent === undefined) break;
       guid = materialGuidText(authored.parent);
       const parent = readParent(guid.toLowerCase());

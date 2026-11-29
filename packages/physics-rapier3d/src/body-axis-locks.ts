@@ -2,12 +2,11 @@ import { PhysicsError } from '@forgeax/engine-physics';
 
 export function validateBodyAxes(value: number, field: 'translationAxes' | 'rotationAxes'): number {
   if (!Number.isInteger(value) || value < 0 || value > 7)
-    throw new PhysicsError({
-      code: 'invalid-body-config',
-      expected: `${field} is an integer bitmask in [0,7] (x=1, y=2, z=4)`,
-      hint: 'repair the authored RigidBody before synchronization',
-      detail: { code: 'invalid-body-config', field, value },
-    });
+    throw PhysicsError.fromDetail(
+      `${field} is an integer bitmask in [0,7] (x=1, y=2, z=4)`,
+      { code: 'invalid-body-config', field, value },
+      'repair the authored RigidBody before synchronization',
+    );
   return value;
 }
 

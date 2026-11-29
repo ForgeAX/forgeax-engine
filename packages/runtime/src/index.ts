@@ -309,11 +309,7 @@ export { quat } from '@forgeax/engine-math';
 // collectSceneAsset removed — replaced by rootsToSceneAsset (forest entry,
 // schema-derived field dispatch, engine-self-contained GUID resolution).
 // serializeSceneAssetToPack now uses schema-derived refs[] index (D-1/D-2).
-export {
-  rootsToSceneAsset,
-  type SceneAssetGuidLookup,
-  serializeSceneAssetToPack,
-} from './collect-scene-asset';
+export * from './collect-scene-asset';
 // feat-20260626 M6 / m6-4: debug-draw auto-attach glue is re-exported from the
 // main barrel (was a separate tsup entry). The separate entry produced a SECOND
 // module copy of the mutable `registeredDebugDraw` registry: createApp set it on

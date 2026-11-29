@@ -213,6 +213,9 @@ pub struct NativeThreadStats {
     pub surface_format: Option<String>,
     pub adapter_name: String,
     pub backend_name: String,
+    pub texture_compression_bc: bool,
+    pub texture_compression_etc2: bool,
+    pub texture_compression_astc: bool,
 }
 
 pub fn decode_format_code(code: u8) -> wgpu::TextureFormat {
@@ -234,6 +237,23 @@ pub fn decode_format_code(code: u8) -> wgpu::TextureFormat {
         15 => wgpu::TextureFormat::Depth24PlusStencil8,
         16 => wgpu::TextureFormat::Rgb10a2Unorm,
         17 => wgpu::TextureFormat::Rg32Float,
+        18 => wgpu::TextureFormat::Bc7RgbaUnorm,
+        19 => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
+        20 => wgpu::TextureFormat::Bc5RgUnorm,
+        21 => wgpu::TextureFormat::Bc4RUnorm,
+        22 => wgpu::TextureFormat::Bc6hRgbUfloat,
+        23 => wgpu::TextureFormat::Etc2Rgba8Unorm,
+        24 => wgpu::TextureFormat::Etc2Rgba8UnormSrgb,
+        25 => wgpu::TextureFormat::EacR11Unorm,
+        26 => wgpu::TextureFormat::EacRg11Unorm,
+        27 => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B4x4,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        28 => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B4x4,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
         _ => wgpu::TextureFormat::Rgba8Unorm,
     }
 }
@@ -257,6 +277,23 @@ pub fn parse_texture_format(name: &str) -> wgpu::TextureFormat {
         "rg16float" => wgpu::TextureFormat::Rg16Float,
         "r32float" => wgpu::TextureFormat::R32Float,
         "rg32float" => wgpu::TextureFormat::Rg32Float,
+        "bc7-rgba-unorm" => wgpu::TextureFormat::Bc7RgbaUnorm,
+        "bc7-rgba-unorm-srgb" => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
+        "bc5-rg-unorm" => wgpu::TextureFormat::Bc5RgUnorm,
+        "bc4-r-unorm" => wgpu::TextureFormat::Bc4RUnorm,
+        "bc6h-rgb-ufloat" => wgpu::TextureFormat::Bc6hRgbUfloat,
+        "etc2-rgba8unorm" => wgpu::TextureFormat::Etc2Rgba8Unorm,
+        "etc2-rgba8unorm-srgb" => wgpu::TextureFormat::Etc2Rgba8UnormSrgb,
+        "eac-r11unorm" => wgpu::TextureFormat::EacR11Unorm,
+        "eac-rg11unorm" => wgpu::TextureFormat::EacRg11Unorm,
+        "astc-4x4-unorm" => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B4x4,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        "astc-4x4-unorm-srgb" => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B4x4,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
         _ => wgpu::TextureFormat::Rgba8Unorm,
     }
 }

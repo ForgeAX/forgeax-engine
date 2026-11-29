@@ -135,13 +135,14 @@ function selectedRay(
   return undefined;
 }
 
-function validateWorld(h: Harness, sample: Sample) {
-  const submitted = receiverRecords(h, sample, 'canonical'),
+function validateWorld(h: Harness, sample: Sample, name: string) {
+  const submitted = receiverRecords(h, sample, name),
     diag = sample.diagnostic;
   assert(diag);
   expect(diag.metadata.sourceSHA256).toBe(sha(screenProbeWorldWgsl('global-sdf')));
   expect(diag.metadata.extraDispatches).toBe(1);
   expect(diag.metadata.extraBindings).toBe(0);
+  expect(submitted.frame[9]).toBe(32);
   const ids = instanceIds(sample, submitted),
     before = new Uint32Array(sample.before),
     rays = new Uint32Array(sample.rays);
@@ -160,10 +161,10 @@ function validateWorld(h: Harness, sample: Sample) {
       litReceiverPixels++;
     for (let r = 0; r < 64; r++) {
       const ray = record.p * 64 + r;
-      if (status(before, ray) !== 1) continue;
       const direction = Array.from(directions.subarray(ray * 8, ray * 8 + 3)),
         kind = selectedRay(record, direction);
       if (kind === undefined) continue;
+      expect(status(before, ray)).toBe(1);
       const reference = exactCanonicalWorld(
         h.authored,
         record.exact,
@@ -239,8 +240,8 @@ function checkWrongRevision(wrong: Sample) {
   ).toBe(true);
 }
 
-function checkOldShortcut(h: Harness, sample: Sample) {
-  const submitted = receiverRecords(h, sample, 'wrong-shortcut'),
+function oldShortcutBypasses(h: Harness, sample: Sample, name: string) {
+  const submitted = receiverRecords(h, sample, name),
     before = new Uint32Array(sample.before);
   expect(submitted.frame[9]).toBe(32);
   expect((submitted.frame[10] ?? 0) & 1).toBe(1);
@@ -254,46 +255,76 @@ function checkOldShortcut(h: Harness, sample: Sample) {
     for (let r = 0; r < 64; r++) {
       const ray = record.p * 64 + r;
       if (
+        status(before, ray) === 0 &&
         exactNearBlocker(record.exact, Array.from(directions.subarray(ray * 8, ray * 8 + 3))) !==
-          undefined &&
-        status(before, ray) === 0
+          undefined
       )
         bypassed++;
     }
   }
-  h.save('wrong-shortcut-proof.json', { validHistory: true, effectiveSteps: 32, bypassed });
+  return bypassed;
+}
+
+async function checkOldShortcut(h: Harness) {
+  // Screen rays cover eight directional phases. A single phase can have no
+  // rays through the original thin blocker, even with valid history.
+  const phases = new Map<number, number>();
+  for (let i = 0; i < 8; i++) {
+    const name = i === 0 ? 'wrong-shortcut' : `wrong-shortcut-${i}`;
+    // Keep the control tape and read the actual rays from every phase.
+    const sample = await h.receiverImage(name, i === 0 ? 'replay' : 'readback');
+    if (i === 0)
+      h.save(
+        'wrong-shortcut.png',
+        rasterPng(sample.image.rgb, sample.image.width, sample.image.height),
+      );
+    const phase = new Uint32Array(sample.frame)[7];
+    assert(phase !== undefined);
+    phases.set(phase % 8, oldShortcutBypasses(h, sample, name));
+  }
+  expect(phases.size).toBe(8);
+  const bypassed = [...phases.values()].reduce((sum, count) => sum + count, 0);
+  h.save('wrong-shortcut-proof.json', {
+    validHistory: true,
+    effectiveSteps: 32,
+    bypassed,
+    phases: Object.fromEntries(phases),
+  });
   expect(
     bypassed,
     'The real old shortcut must be observed bypassing World, not a synthetic history mock',
   ).toBeGreaterThan(0);
 }
-
 it('constructs default software Screen receivers from their actual GBuffer primitives and keeps thin blockers', {
   timeout: 150_000,
 }, async () => {
   const h = await screenCanonicalScene(manifest, 'screen-canonical-receiver');
   try {
-    await h.settle(0);
-    const sample = await h.receiverImage('canonical', true),
+    await h.settle(1);
+    const sample = await h.receiverImage('canonical', 'world-hit'),
       gi = h.renderer.inspect().diffuseGi;
     h.save('canonical.png', rasterPng(sample.image.rgb, sample.image.width, sample.image.height));
     expect(h.renderer.inspect().profile.visibleSurface).toBe(true);
     assert(gi && 'gather' in gi && gi.gather === 'screen-probe' && gi.state === 'ready');
     expect(gi.field?.traversal).toBe('global-sdf');
     expect(gi.field?.traversalFallback).toBe('hardware-ray-query-disabled');
-    expect(new Uint32Array(sample.frame)[9]).toBe(0);
-    const proof = validateWorld(h, sample);
-    h.save('canonical-proof.json', proof);
+    let name = 'canonical';
+    let proof = validateWorld(h, sample, name);
+    // A thin blocker can lie between this phase's sampled rays. Validate every
+    // observed hit and require both real blockers and lit pixels on one frame.
+    for (let phase = 1; phase < 8; phase++) {
+      if (proof.nearBlocked > 0 && proof.otherPrimitiveBlocked > 0 && proof.litReceiverPixels > 0)
+        break;
+      h.save(`${name}-phase-proof.json`, proof);
+      name = `canonical-${phase}`;
+      proof = validateWorld(h, await h.receiverImage(name, 'world-hit'), name);
+    }
+    h.save('canonical-proof.json', { ...proof, sample: name });
     expect(proof.nearBlocked).toBeGreaterThan(0);
     expect(proof.otherPrimitiveBlocked).toBeGreaterThan(0);
     expect(proof.litReceiverPixels).toBeGreaterThan(0);
     h.setWrongScreenShortcut(true);
-    const shortcut = await h.receiverImage('wrong-shortcut');
-    h.save(
-      'wrong-shortcut.png',
-      rasterPng(shortcut.image.rgb, shortcut.image.width, shortcut.image.height),
-    );
-    checkOldShortcut(h, shortcut);
+    await checkOldShortcut(h);
     h.setWrongScreenShortcut(false);
     h.setWrongReceiverRevision(true);
     const wrong = await h.receiverImage('wrong-revision');

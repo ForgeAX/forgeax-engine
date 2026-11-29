@@ -12,34 +12,31 @@ export interface PhysicsOptions {
 
 export function validateAsyncResultsInterpolation(value = true): boolean {
   if (typeof value !== 'boolean')
-    throw new PhysicsError({
-      code: 'invalid-body-config',
-      expected: 'asyncResultsInterpolation is a boolean',
-      hint: 'set the physics results interpolation policy to true or false',
-      detail: { code: 'invalid-body-config', field: 'asyncResultsInterpolation', value },
-    });
+    throw PhysicsError.fromDetail(
+      'asyncResultsInterpolation is a boolean',
+      { code: 'invalid-body-config', field: 'asyncResultsInterpolation', value },
+      'set the physics results interpolation policy to true or false',
+    );
   return value;
 }
 
 export function validateProfileNativeStepTimings(value = false): boolean {
   if (typeof value !== 'boolean')
-    throw new PhysicsError({
-      code: 'invalid-body-config',
-      expected: 'profileNativeStepTimings is a boolean',
-      hint: 'set profileNativeStepTimings to true or false',
-      detail: { code: 'invalid-body-config', field: 'profileNativeStepTimings', value },
-    });
+    throw PhysicsError.fromDetail(
+      'profileNativeStepTimings is a boolean',
+      { code: 'invalid-body-config', field: 'profileNativeStepTimings', value },
+      'set profileNativeStepTimings to true or false',
+    );
   return value;
 }
 
 /** Validate before allocating a native World; never silently clamp authored precision. */
 export function validateSolverIterations(value = 4): number {
   if (!Number.isInteger(value) || value < 1 || value > 32)
-    throw new PhysicsError({
-      code: 'invalid-body-config',
-      expected: 'solverIterations is an integer in [1,32]',
-      hint: 'set physics plugin solverIterations to an integer in [1,32], or omit it for 4',
-      detail: { code: 'invalid-body-config', field: 'solverIterations', value },
-    });
+    throw PhysicsError.fromDetail(
+      'solverIterations is an integer in [1,32]',
+      { code: 'invalid-body-config', field: 'solverIterations', value },
+      'set physics plugin solverIterations to an integer in [1,32], or omit it for 4',
+    );
   return value;
 }

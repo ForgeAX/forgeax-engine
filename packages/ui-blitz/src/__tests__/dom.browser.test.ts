@@ -1866,14 +1866,8 @@ it.each([
 });
 
 it('keeps the original startup noscript fallback absent after the host script runs', async () => {
-  const source = (await import(
-    new URL('../../../devkit/src/host/startup-source.ts', import.meta.url).href
-  )) as {
-    hostStartupDocument(title: string): string;
-    hostStartupScript(enabled: boolean, host: string): string;
-  };
+  const { html, script } = await commands.originalStartupDocument('Original host startup');
   const evidence = uiEvidenceDirectory(required(expect.getState().testPath), 'ui-noscript');
-  const html = source.hostStartupDocument('Original host startup');
   await commands.writeFile(`${evidence}/startup.html`, html);
   const font = new Uint8Array(
     await (
@@ -1888,17 +1882,15 @@ it('keeps the original startup noscript fallback absent after the host script ru
   const { native, ui, errors, iframe } = await pair(html, 500, 140, font);
   const snapshots = [];
   for (const document of [native, ui.document]) {
-    const startup = new Function('host', `return ${source.hostStartupScript(true, 'host').trim()}`)(
-      {
-        document,
-        events: document,
-        surface: () => document.querySelector('#app'),
-        now: () => 0,
-        visible: () => true,
-        reducedMotion: true,
-        reload: () => {},
-      },
-    ) as {
+    const startup = new Function('host', `return ${script.trim()}`)({
+      document,
+      events: document,
+      surface: () => document.querySelector('#app'),
+      now: () => 0,
+      visible: () => true,
+      reducedMotion: true,
+      reload: () => {},
+    }) as {
       prepare(): void;
       progress(view: { percent: number; activity: string; detail: string }): void;
       inspect(): { progress: { detail: string } };

@@ -21,7 +21,7 @@ export {
   type Result,
 } from '@forgeax/engine-types';
 
-import type { VertexAttributePackDetail } from '@forgeax/engine-types';
+import { err, type VertexAttributePackDetail } from '@forgeax/engine-types';
 
 // === Meshopt vocabulary owner ===
 
@@ -467,4 +467,13 @@ export function gltfErr<C extends GltfErrorCode>(
     hint: gltfErrorPolicy[code].hint,
     detail,
   } as Extract<GltfError, { readonly code: C }>;
+}
+
+/** Report a parser failure with the same code-specific policy as standalone errors. */
+export function gltfFailure<C extends GltfErrorCode>(code: C, detail: DetailFor[C]) {
+  return err(gltfErr(code, detail));
+}
+
+export function malformedHeader(filePath: string, byteOffset: number) {
+  return gltfFailure('gltf-malformed-header', { filePath, byteOffset });
 }

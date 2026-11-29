@@ -9,6 +9,7 @@
 
 use forgeax_render_kernel_core::pso::VIEW_UNIFORM_SLOT_STRIDE;
 use forgeax_render_kernel_core::scene::{LightRecord, RetainedRenderScene};
+use std::collections::HashMap;
 
 pub const SCENE_OBJECT_STRIDE_BYTES: usize = 96; // mat4x4<f32> (64B) + params0 vec4 (16B) + params1 vec4 (16B)
 pub const SCENE_LIGHT_STRIDE_BYTES: usize = 64; // 4 x vec4<f32>
@@ -99,7 +100,12 @@ pub struct Scene4BglState {
     _default_shadow_tex: wgpu::Texture,
     pub default_shadow_view: wgpu::TextureView,
     pub shadow_sampler: wgpu::Sampler,
+    _default_env_cube_tex: wgpu::Texture,
+    pub default_env_cube_view: wgpu::TextureView,
+    pub env_cube_sampler: wgpu::Sampler,
     pub mesh_scene_bind_group: wgpu::BindGroup,
+    shadow_mesh_scene_bgs: Vec<wgpu::BindGroup>,
+    shadow_bg_by_handle: HashMap<(u32, u32), usize>,
 
     instance_rows_buf: wgpu::Buffer,
     instance_rows_cap: usize,
@@ -107,7 +113,7 @@ pub struct Scene4BglState {
 
     last_synced_epoch: u32,
     last_synced_object_count: usize,
-    last_synced_lights_rev: u32,
+    lights_buf_initialized: bool,
     staging_objects: Vec<SceneObjectGpu>,
     staging_lights: Vec<SceneLightGpu>,
     dirty_scratch: Vec<u32>,
@@ -248,6 +254,22 @@ impl Scene4BglState {
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
@@ -416,6 +438,56 @@ impl Scene4BglState {
             ..Default::default()
         });
 
+        let default_env_cube_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kernel.4bgl.default-env-cube"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 6,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &default_env_cube_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[0u8; 24],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 6,
+            },
+        );
+        let default_env_cube_view = default_env_cube_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::Cube),
+            base_array_layer: 0,
+            array_layer_count: Some(6),
+            ..Default::default()
+        });
+        let env_cube_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("kernel.4bgl.env-cube-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+
         let mesh_scene_bind_group = Self::make_mesh_scene_bg(
             device,
             &bgl_mesh_scene,
@@ -424,6 +496,8 @@ impl Scene4BglState {
             &default_shadow_view,
             &shadow_sampler,
             &skin_joints_buf,
+            &default_env_cube_view,
+            &env_cube_sampler,
         );
 
         let instance_rows_cap = 1024usize;
@@ -459,13 +533,18 @@ impl Scene4BglState {
             _default_shadow_tex: default_shadow_tex,
             default_shadow_view,
             shadow_sampler,
+            _default_env_cube_tex: default_env_cube_tex,
+            default_env_cube_view,
+            env_cube_sampler,
             mesh_scene_bind_group,
+            shadow_mesh_scene_bgs: Vec::new(),
+            shadow_bg_by_handle: HashMap::new(),
             instance_rows_buf,
             instance_rows_cap,
             instances_bind_group,
             last_synced_epoch: u32::MAX,
             last_synced_object_count: usize::MAX,
-            last_synced_lights_rev: u32::MAX,
+            lights_buf_initialized: false,
             staging_objects: Vec::with_capacity(256),
             staging_lights: Vec::with_capacity(16),
             dirty_scratch: Vec::with_capacity(256),
@@ -500,6 +579,8 @@ impl Scene4BglState {
         shadow_view: &wgpu::TextureView,
         shadow_sampler: &wgpu::Sampler,
         skin_joints_buf: &wgpu::Buffer,
+        env_cube_view: &wgpu::TextureView,
+        env_cube_sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("kernel.4bgl.mesh-scene-bg"),
@@ -525,6 +606,14 @@ impl Scene4BglState {
                     binding: 4,
                     resource: skin_joints_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(env_cube_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Sampler(env_cube_sampler),
+                },
             ],
         })
     }
@@ -533,6 +622,7 @@ impl Scene4BglState {
         &self,
         device: &wgpu::Device,
         shadow_view: &wgpu::TextureView,
+        env_cube_view: Option<&wgpu::TextureView>,
     ) -> wgpu::BindGroup {
         Self::make_mesh_scene_bg(
             device,
@@ -542,7 +632,49 @@ impl Scene4BglState {
             shadow_view,
             &self.shadow_sampler,
             &self.skin_joints_buf,
+            env_cube_view.unwrap_or(&self.default_env_cube_view),
+            &self.env_cube_sampler,
         )
+    }
+
+    /// Returns the cached Group-2 BindGroup slot for `(shadow_handle, env_handle)`, creating it only on miss.
+    pub fn get_or_create_shadow_bg_index(
+        &mut self,
+        device: &wgpu::Device,
+        shadow_handle: u32,
+        shadow_view: &wgpu::TextureView,
+    ) -> usize {
+        self.get_or_create_scene_bg_index(device, shadow_handle, Some(shadow_view), 0, None)
+    }
+
+    pub fn get_or_create_scene_bg_index(
+        &mut self,
+        device: &wgpu::Device,
+        shadow_handle: u32,
+        shadow_view: Option<&wgpu::TextureView>,
+        env_handle: u32,
+        env_view: Option<&wgpu::TextureView>,
+    ) -> usize {
+        let key = (shadow_handle, env_handle);
+        if let Some(&idx) = self.shadow_bg_by_handle.get(&key) {
+            return idx;
+        }
+        let sh_view = shadow_view.unwrap_or(&self.default_shadow_view);
+        let bg = self.create_mesh_scene_bind_group_with_shadow(device, sh_view, env_view);
+        let idx = self.shadow_mesh_scene_bgs.len();
+        self.shadow_mesh_scene_bgs.push(bg);
+        self.shadow_bg_by_handle.insert(key, idx);
+        idx
+    }
+
+    #[inline]
+    pub fn shadow_bg(&self, idx: usize) -> &wgpu::BindGroup {
+        &self.shadow_mesh_scene_bgs[idx]
+    }
+
+    pub fn invalidate_shadow_bgs(&mut self) {
+        self.shadow_mesh_scene_bgs.clear();
+        self.shadow_bg_by_handle.clear();
     }
 
     fn make_instances_bg(
@@ -671,6 +803,7 @@ impl Scene4BglState {
         let obj_count = scene.object_count();
         let mut mesh_scene_bg_dirty = false;
 
+        let mut objects_reallocated = false;
         if obj_count > self.scene_objects_cap_rows {
             let mut cap = self.scene_objects_cap_rows.max(256);
             while cap < obj_count {
@@ -684,13 +817,16 @@ impl Scene4BglState {
             });
             self.scene_objects_cap_rows = cap;
             mesh_scene_bg_dirty = true;
-            // Force full upload after reallocation.
-            self.last_synced_object_count = usize::MAX;
+            objects_reallocated = true;
         }
 
+        // Full upload only on initial sync, epoch reset, or buffer growth.
+        // Appends, in-place edits, and swap-remove relocations are all tracked row-by-row
+        // in `scene.transform_dirty_rows` by `RetainedRenderScene`.
         let need_full_objects = obj_count > 0
-            && (self.last_synced_epoch != scene.epoch
-                || self.last_synced_object_count != obj_count);
+            && (objects_reallocated
+                || self.last_synced_epoch != scene.epoch
+                || self.last_synced_object_count == usize::MAX);
 
         if need_full_objects {
             self.staging_objects.clear();
@@ -735,13 +871,16 @@ impl Scene4BglState {
                     stats.dirty_range_writes += 1;
                 }
             }
+            self.last_synced_epoch = scene.epoch;
+            self.last_synced_object_count = obj_count;
         } else {
             self.last_synced_epoch = scene.epoch;
             self.last_synced_object_count = obj_count;
         }
 
-        // Sync lights buffer when revision changed and lights are present.
+        // Sync lights buffer only when lights actually changed or buffer reallocated.
         let light_count = scene.lights.len();
+        let mut lights_reallocated = false;
         if light_count > self.scene_lights_cap {
             let mut cap = self.scene_lights_cap.max(16);
             while cap < light_count {
@@ -755,15 +894,18 @@ impl Scene4BglState {
             });
             self.scene_lights_cap = cap;
             mesh_scene_bg_dirty = true;
-            self.last_synced_lights_rev = u32::MAX;
+            lights_reallocated = true;
         }
-        if self.last_synced_lights_rev != scene.revision && light_count > 0 {
+        if (scene.lights_dirty || lights_reallocated || !self.lights_buf_initialized) && light_count > 0 {
             self.staging_lights.clear();
             for l in &scene.lights {
                 self.staging_lights.push(pack_light(l));
             }
             queue.write_buffer(&self.scene_lights_buf, 0, as_byte_slice(&self.staging_lights));
-            self.last_synced_lights_rev = scene.revision;
+            scene.lights_dirty = false;
+            self.lights_buf_initialized = true;
+        } else if light_count == 0 {
+            scene.lights_dirty = false;
         }
 
         // Sync GPU skinning joint palette storage buffer (`@group(2) @binding(4)`).
@@ -809,7 +951,10 @@ impl Scene4BglState {
                 &self.default_shadow_view,
                 &self.shadow_sampler,
                 &self.skin_joints_buf,
+                &self.default_env_cube_view,
+                &self.env_cube_sampler,
             );
+            self.invalidate_shadow_bgs();
         }
 
         // Sync sorted/instanced row indirection buffer for Group 3.

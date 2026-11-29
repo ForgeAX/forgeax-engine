@@ -168,6 +168,10 @@ function compactReceiverTarget(topology: RenderPipelineTopology) {
   return receiver === undefined ? undefined : COMPACT_RECEIVER_TARGETS[receiver];
 }
 
+function fullCustomData(topology: RenderPipelineTopology): boolean {
+  return topology.extendedLightingContext === true || topology.subsurface !== undefined;
+}
+
 function deferredLaneCapabilityError(
   topology: RenderPipelineTopology,
   visibleSurfaceEnabled: boolean,
@@ -177,7 +181,7 @@ function deferredLaneCapabilityError(
   const receiverBytes = compactReceiverTarget(topology)?.bytes ?? 0;
   const attachmentBytes = compact
     ? COMPACT_DEFERRED_ATTACHMENT_BYTES
-    : topology.subsurface === undefined
+    : !fullCustomData(topology)
       ? DEFERRED_ATTACHMENT_BYTES
       : SUBSURFACE_ATTACHMENT_BYTES;
   const attachmentCount =
@@ -269,7 +273,7 @@ function declareDeferredSceneTargets(
   const formats =
     compactGbuffer !== undefined
       ? COMPACT_DEFERRED_COLOR_FORMATS
-      : topology.subsurface === undefined
+      : !fullCustomData(topology)
         ? DEFERRED_COLOR_FORMATS
         : SUBSURFACE_DEFERRED_COLOR_FORMATS;
   const depth = target(graph, 'hdrp-depth', { format: 'depth32float-stencil8', size });
@@ -417,8 +421,9 @@ function admitDeferredTemporal(
   }
   const temporal = createStandardSceneDataTarget(context.graph, topology.extent);
   if (!temporal.ok) return temporal;
-  const attachmentBytes =
-    topology.subsurface === undefined ? DEFERRED_ATTACHMENT_BYTES : SUBSURFACE_ATTACHMENT_BYTES;
+  const attachmentBytes = fullCustomData(topology)
+    ? SUBSURFACE_ATTACHMENT_BYTES
+    : DEFERRED_ATTACHMENT_BYTES;
   const attachmentCount = DEFERRED_COLOR_FORMATS.length;
   const inGBuffer =
     lane.maxColorAttachments >= attachmentCount + 1 + Number(visibleSurfaceEnabled) &&
@@ -756,6 +761,8 @@ function addDeferredSubsurfaceStage(
   topology: RenderPipelineTopology,
   targets: DeferredSceneTargets,
   normal: RenderPipelineTarget,
+  material: RenderPipelineTarget,
+  albedo: RenderPipelineTarget,
   diffuse: RenderPipelineTarget | undefined,
   size: CopySize,
 ) {
@@ -766,12 +773,10 @@ function addDeferredSubsurfaceStage(
     diffuse,
     profiles: targets.lightingContext.view,
     normal: normal.view,
+    material: material.view,
     depth: targets.depthSample,
     size,
-    scale: [
-      size.width / (topology.extent?.outputWidth ?? topology.surface.width),
-      size.height / (topology.extent?.outputHeight ?? topology.surface.height),
-    ],
+    albedo: albedo.view,
     quality,
     ...(targets.compactGbuffer === undefined ? {} : { compact: true }),
   });
@@ -1982,6 +1987,8 @@ function addDeferredDisplayLighting(
     topology,
     targets,
     surfaces.normal,
+    surfaces.f0,
+    surfaces.albedo,
     lighting.value,
     extent,
   );
@@ -2665,6 +2672,8 @@ export function buildStandardDeferredLane(
         topology,
         targets.value,
         surfaces.value.normal,
+        surfaces.value.f0,
+        surfaces.value.albedo,
         litValue,
         internalCopySize,
       );

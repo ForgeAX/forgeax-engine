@@ -21,7 +21,7 @@
 // is re-exported here so call sites can grab both binary and JSON gates from
 // a single entry without walking module paths.
 
-import { err, type GltfError, gltfErr, ok, type Result } from './errors.js';
+import { type GltfError, gltfFailure, malformedHeader, ok, type Result } from './errors.js';
 import { parseGltfHeader } from './parse-gltf-header.js';
 
 export type { GltfHeaderJson } from './parse-gltf-header.js';
@@ -58,70 +58,41 @@ export function parseGlbChunks(
   filePath: string,
 ): Result<GlbChunks, GltfError> {
   if (buffer.byteLength < GLB_HEADER_SIZE) {
-    return err(
-      gltfErr('gltf-malformed-header', {
-        filePath,
-        byteOffset: 0,
-      }),
-    );
+    return malformedHeader(filePath, 0);
   }
   const view = new DataView(buffer);
   const magic = view.getUint32(0, true);
   if (magic !== GLB_MAGIC) {
-    return err(
-      gltfErr('gltf-malformed-header', {
-        filePath,
-        byteOffset: 0,
-        magic,
-      }),
-    );
+    return gltfFailure('gltf-malformed-header', {
+      filePath,
+      byteOffset: 0,
+      magic,
+    });
   }
   const version = view.getUint32(4, true);
   if (version !== 2) {
-    return err(
-      gltfErr('gltf-version-unsupported', {
-        filePath,
-        actualVersion: String(version),
-      }),
-    );
+    return gltfFailure('gltf-version-unsupported', {
+      filePath,
+      actualVersion: String(version),
+    });
   }
   const declaredLength = view.getUint32(8, true);
   if (declaredLength !== buffer.byteLength) {
-    return err(
-      gltfErr('gltf-malformed-header', {
-        filePath,
-        byteOffset: 8,
-      }),
-    );
+    return malformedHeader(filePath, 8);
   }
 
   // First chunk MUST be JSON.
   let offset = GLB_HEADER_SIZE;
   if (offset + CHUNK_HEADER_SIZE > buffer.byteLength) {
-    return err(
-      gltfErr('gltf-malformed-header', {
-        filePath,
-        byteOffset: offset,
-      }),
-    );
+    return malformedHeader(filePath, offset);
   }
   const jsonChunkLength = view.getUint32(offset, true);
   const jsonChunkType = view.getUint32(offset + 4, true);
   if (jsonChunkType !== CHUNK_TYPE_JSON) {
-    return err(
-      gltfErr('gltf-malformed-header', {
-        filePath,
-        byteOffset: offset + 4,
-      }),
-    );
+    return malformedHeader(filePath, offset + 4);
   }
   if (offset + CHUNK_HEADER_SIZE + jsonChunkLength > buffer.byteLength) {
-    return err(
-      gltfErr('gltf-malformed-header', {
-        filePath,
-        byteOffset: offset,
-      }),
-    );
+    return malformedHeader(filePath, offset);
   }
   const jsonChunk = new Uint8Array(buffer, offset + CHUNK_HEADER_SIZE, jsonChunkLength);
   offset += CHUNK_HEADER_SIZE + jsonChunkLength;
@@ -130,30 +101,15 @@ export function parseGlbChunks(
   let binChunk: Uint8Array | undefined;
   if (offset < buffer.byteLength) {
     if (offset + CHUNK_HEADER_SIZE > buffer.byteLength) {
-      return err(
-        gltfErr('gltf-malformed-header', {
-          filePath,
-          byteOffset: offset,
-        }),
-      );
+      return malformedHeader(filePath, offset);
     }
     const binChunkLength = view.getUint32(offset, true);
     const binChunkType = view.getUint32(offset + 4, true);
     if (binChunkType !== CHUNK_TYPE_BIN) {
-      return err(
-        gltfErr('gltf-malformed-header', {
-          filePath,
-          byteOffset: offset + 4,
-        }),
-      );
+      return malformedHeader(filePath, offset + 4);
     }
     if (offset + CHUNK_HEADER_SIZE + binChunkLength > buffer.byteLength) {
-      return err(
-        gltfErr('gltf-malformed-header', {
-          filePath,
-          byteOffset: offset,
-        }),
-      );
+      return malformedHeader(filePath, offset);
     }
     binChunk = new Uint8Array(buffer, offset + CHUNK_HEADER_SIZE, binChunkLength);
   }

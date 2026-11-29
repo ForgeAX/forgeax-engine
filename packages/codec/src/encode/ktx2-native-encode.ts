@@ -1,6 +1,6 @@
 import { compressZstd } from '../encode-impl.js';
 import { type CodecResult, codecError } from '../errors.js';
-import { KTX2_IDENTIFIER, type Ktx2NativeFormat } from '../ktx2.js';
+import { KTX2_IDENTIFIER, type Ktx2NativeFormat, nativeLevelBytes } from '../ktx2.js';
 
 export interface Ktx2NativeEncodeOptions {
   readonly format: Ktx2NativeFormat;
@@ -15,12 +15,6 @@ const LAYOUT = {
   rg8unorm: { vkFormat: 16, model: 1, block: [0, 0], bytes: 2, bits: 8, upper: 255 },
   'bc5-rg-unorm': { vkFormat: 141, model: 132, block: [3, 3], bytes: 16, bits: 64, upper: -1 },
 } as const;
-
-function levelBytes(format: Ktx2NativeFormat, width: number, height: number): number {
-  return format === 'rg8unorm'
-    ? width * height * 2
-    : Math.ceil(width / 4) * Math.ceil(height / 4) * 16;
-}
 
 /**
  * Write a linear 2D RG8 / BC5 KTX2 (no Basis) that `inspectKtx2Native`
@@ -39,7 +33,7 @@ export async function encodeKtx2Native(
   for (const [level, data] of levels.entries())
     if (
       data.byteLength !==
-      levelBytes(format, Math.max(1, width >> level), Math.max(1, height >> level))
+      nativeLevelBytes(format, Math.max(1, width >> level), Math.max(1, height >> level))
     )
       return fail('level size mismatch');
   const zstd = options.supercompression === 'zstd';

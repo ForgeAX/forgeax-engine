@@ -114,10 +114,11 @@ export function geometryToMesh(geometry: BufferGeometry): Result<MeshAsset, Asse
       : geometry.groups;
   if (groups.some((group) => group.count % 3 !== 0))
     return formatFailure('groups', 'only complete triangle-list groups are supported');
-  const slots = Array.from(
-    { length: Math.max(...groups.map((group) => group.materialIndex ?? 0)) + 1 },
-    (_, i) => ({ slotName: `Material_${i}` }),
+  const maxMaterial = groups.reduce(
+    (max, group) => Math.max(max, group.materialIndex ?? 0),
+    -Infinity,
   );
+  const slots = Array.from({ length: maxMaterial + 1 }, (_, i) => ({ slotName: `Material_${i}` }));
   return createMeshBuilder({
     attributes,
     indices,

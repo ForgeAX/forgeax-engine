@@ -67,13 +67,13 @@ import {
   validateRayQueryBindGroupLayout,
   validateRayQueryBufferUsage,
 } from '@forgeax/engine-rhi';
-import { doubleDestroy, makeRhiBuffer, type RawBufferLike, unwrapBuffer } from './buffer';
-import { makeRhiCommandEncoder, type RawCommandEncoderLike } from './command-encoder';
-import { descriptorInvalid, featureNotEnabled, webgpuRuntimeError } from './errors';
 import {
   UNVERIFIED_FLOAT_TEXTURE_CAPABILITIES,
   type VerifiedFloatTextureCapabilities,
-} from './internal/float-texture-capabilities';
+} from '@forgeax/engine-rhi/float-texture-capabilities';
+import { doubleDestroy, makeRhiBuffer, type RawBufferLike, unwrapBuffer } from './buffer';
+import { makeRhiCommandEncoder, type RawCommandEncoderLike } from './command-encoder';
+import { descriptorInvalid, featureNotEnabled, webgpuRuntimeError } from './errors';
 import { probeR32FloatCapability } from './internal/r32float-capability';
 import { makeRhiQueue, normalizeExtent, type RawQueueLike } from './queue';
 import { makeRhiRenderBundleEncoder, type RawRenderBundleLike } from './render-pass-encoder';
@@ -168,86 +168,26 @@ function projectTextureDescriptorForWasm(desc: TextureDescriptor): Record<string
 // fallback (m1-1-b scope-amend). See rhi-webgpu/device.ts for the design
 // rationale; the wgpu-wasm shim mirrors the same shape.
 
-function probeRgba16floatRenderable(raw: RawDeviceLike): boolean {
-  let tex: unknown | undefined;
+function probeTextureUsage(
+  raw: RawDeviceLike,
+  format: string,
+  usage: number,
+  label: string,
+): boolean {
+  let texture: { destroy?: () => void } | undefined;
   try {
     if (raw.createTexture === undefined) return false;
-    tex = raw.createTexture({
-      label: 'forgeax-caps-probe-rgba16float-renderable',
-      format: 'rgba16float',
-      usage: 20, // GPUTextureUsage.TEXTURE_BINDING | RENDER_ATTACHMENT
-      // wgpu-wasm deserializes TextureDescriptor.size as Extent3dJs;
-      // preserve its named POD shape instead of relying on array coercion.
-      size: { width: 1, height: 1, depthOrArrayLayers: 1 },
-    });
-    return true;
-  } catch {
-    return false;
-  } finally {
-    if (tex !== undefined && typeof (tex as { destroy?: () => void }).destroy === 'function') {
-      (tex as { destroy: () => void }).destroy();
-    }
-  }
-}
-
-function probeRgba32floatRenderable(raw: RawDeviceLike): boolean {
-  // WebGPU permits rgba32float render attachments; float32-blendable only gates blending.
-  let tex: unknown | undefined;
-  try {
-    if (raw.createTexture === undefined) return false;
-    tex = raw.createTexture({
-      label: 'forgeax-caps-probe-rgba32float-renderable',
-      format: 'rgba32float',
-      usage: 20,
-      size: { width: 1, height: 1, depthOrArrayLayers: 1 },
-    });
-    return true;
-  } catch {
-    return false;
-  } finally {
-    if (tex !== undefined && typeof (tex as { destroy?: () => void }).destroy === 'function')
-      (tex as { destroy: () => void }).destroy();
-  }
-}
-
-function probeFloatStorage(raw: RawDeviceLike, format: 'rgba16float' | 'rgba32float'): boolean {
-  // The tested sampled + storage usage uses write-only storage access, available without tier2.
-  let tex: unknown | undefined;
-  try {
-    if (raw.createTexture === undefined) return false;
-    tex = raw.createTexture({
-      label: `forgeax-caps-probe-${format}-storage`,
+    texture = raw.createTexture({
+      label,
       format,
-      usage: 12,
+      usage,
       size: { width: 1, height: 1, depthOrArrayLayers: 1 },
-    });
+    }) as typeof texture;
     return true;
   } catch {
     return false;
   } finally {
-    if (tex !== undefined && typeof (tex as { destroy?: () => void }).destroy === 'function')
-      (tex as { destroy: () => void }).destroy();
-  }
-}
-
-function probeRg11b10ufloatRenderable(raw: RawDeviceLike, features: ReadonlySet<string>): boolean {
-  if (!features.has('rg11b10ufloat-renderable')) return false;
-  let tex: unknown | undefined;
-  try {
-    if (raw.createTexture === undefined) return false;
-    tex = raw.createTexture({
-      label: 'forgeax-caps-probe-rg11b10ufloat-renderable',
-      format: 'rg11b10ufloat',
-      usage: 16, // GPUTextureUsage.RENDER_ATTACHMENT
-      size: { width: 1, height: 1, depthOrArrayLayers: 1 },
-    });
-    return true;
-  } catch {
-    return false;
-  } finally {
-    if (tex !== undefined && typeof (tex as { destroy?: () => void }).destroy === 'function') {
-      (tex as { destroy: () => void }).destroy();
-    }
+    if (texture !== undefined && typeof texture.destroy === 'function') texture.destroy();
   }
 }
 
@@ -333,14 +273,36 @@ class RhiWgpuDeviceImpl implements RhiDevice {
         ? UNVERIFIED_FLOAT_TEXTURE_CAPABILITIES
         : {
             ...UNVERIFIED_FLOAT_TEXTURE_CAPABILITIES,
-            rgba16floatRenderable: probeRgba16floatRenderable(raw),
-            rgba32floatRenderable: probeRgba32floatRenderable(raw),
-            rgba16floatStorage: probeFloatStorage(raw, 'rgba16float'),
-            rgba32floatStorage: probeFloatStorage(raw, 'rgba32float'),
+            rgba16floatRenderable: probeTextureUsage(
+              raw,
+              'rgba16float',
+              20,
+              'forgeax-caps-probe-rgba16float-renderable',
+            ),
+            rgba32floatRenderable: probeTextureUsage(
+              raw,
+              'rgba32float',
+              20,
+              'forgeax-caps-probe-rgba32float-renderable',
+            ),
+            rgba16floatStorage: probeTextureUsage(
+              raw,
+              'rgba16float',
+              12,
+              'forgeax-caps-probe-rgba16float-storage',
+            ),
+            rgba32floatStorage: probeTextureUsage(
+              raw,
+              'rgba32float',
+              12,
+              'forgeax-caps-probe-rgba32float-storage',
+            ),
           });
     const hdrCaps = {
       ...verifiedFloatCaps,
-      rg11b10ufloatRenderable: probeRg11b10ufloatRenderable(raw, rawFeatures),
+      rg11b10ufloatRenderable:
+        rawFeatures.has('rg11b10ufloat-renderable') &&
+        probeTextureUsage(raw, 'rg11b10ufloat', 16, 'forgeax-caps-probe-rg11b10ufloat-renderable'),
       float32Filterable: probeFloat32Filterable(raw, rawFeatures),
     };
     this.caps = {
@@ -729,11 +691,10 @@ class RhiWgpuDeviceImpl implements RhiDevice {
   createQuerySet(desc: QuerySetDescriptor): Result<QuerySet, RhiError> {
     if (desc.type === 'timestamp' && this.caps.timestampQuery !== true) {
       return err(
-        new RhiErrorClass({
-          code: 'feature-not-enabled',
-          expected: 'caps.timestampQuery === true (timestamp-query feature)',
-          hint: 'check device.caps.timestampQuery before creating timestamp QuerySets on the wgpu WebGL2 backend',
-        }),
+        RhiErrorClass.featureNotEnabled(
+          'caps.timestampQuery === true (timestamp-query feature)',
+          'check device.caps.timestampQuery before creating timestamp QuerySets on the wgpu WebGL2 backend',
+        ),
       );
     }
     const result = this.wrap<QuerySet>(this.raw.createQuerySet, desc);

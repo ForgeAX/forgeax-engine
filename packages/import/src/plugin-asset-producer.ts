@@ -64,12 +64,11 @@ export const pluginAssetOutputProducer: AssetOutputProducer = {
       });
     } catch (cause) {
       return err(
-        new ImportError({
-          code: 'import-internal-error',
-          expected: 'a portable plugin module location within the declared source closure',
-          hint: 'repair the module reference or project root and rebuild',
-          detail: { reason: cause instanceof Error ? cause.message : String(cause) },
-        }),
+        ImportError.internal(
+          'a portable plugin module location within the declared source closure',
+          { reason: cause instanceof Error ? cause.message : String(cause) },
+          'repair the module reference or project root and rebuild',
+        ),
       );
     }
   },

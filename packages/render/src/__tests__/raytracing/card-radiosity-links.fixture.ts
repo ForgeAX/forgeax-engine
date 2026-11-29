@@ -1,6 +1,7 @@
 import { executable } from '../../../../shader/src/__tests__/sdf-surface-root.fixture';
 import {
   CARD_RADIOSITY_LINK_LAYOUT_WGSL,
+  CARD_RADIOSITY_LINK_MODEL,
   CARD_RADIOSITY_LINK_TRACE_WGSL,
 } from '../../raytracing/card-radiosity-links';
 import { GlobalSdfQueryStatus } from '../../raytracing/global-sdf-query';
@@ -122,7 +123,7 @@ export function cardLinkConsumer(
   links[256] = row(input.forward, 0, 0, 0);
   links[257] = row(0, input.reverse, 0, 0);
   links[0] = row(input.texel, 0, 0, 0);
-  links[272] = row(input.epoch ?? 3, 9, input.model ?? 3, 0);
+  links[272] = row(input.epoch ?? 3, 9, input.model ?? CARD_RADIOSITY_LINK_MODEL, 0);
   const probeBase = executable<number>(CARD_RADIOSITY_LINK_LAYOUT_WGSL, 'cardLinkProbeBase', '', {
     radiosity,
     cardProbeCount: () => 16,

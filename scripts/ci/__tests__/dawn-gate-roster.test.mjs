@@ -165,10 +165,21 @@ test('the opt-in ordinary pool is bounded and retains separate native forks', ()
       env.MALLOC_TRIM_THRESHOLD_,
       group.softwareGpuHeapRasterThreads !== undefined ? '131072' : undefined,
     );
-    assert.equal(env.FORGEAX_SHADER_COMPILE_WORKERS, bounded ? '1' : undefined);
+    const compilerWorkers = group.id === 'canonical-query' ? '4' : bounded ? '1' : undefined;
+    assert.equal(env.FORGEAX_SHADER_COMPILE_WORKERS, compilerWorkers);
+    if (group.id === 'canonical-query') {
+      assert.equal(env.LP_NUM_THREADS, '8');
+      assert.equal(env.LP_NATIVE_VECTOR_WIDTH, undefined);
+    }
     assert.equal(
       env.GALLIVM_PERF,
-      ['default-gbuffer-gi', 'screen-probe-support', 'world-card-bounds'].includes(group.id)
+      [
+        'canonical-query',
+        'default-gbuffer-gi',
+        'gi-5',
+        'screen-probe-support',
+        'world-card-bounds',
+      ].includes(group.id)
         ? 'nopt'
         : undefined,
     );
@@ -277,10 +288,18 @@ function listDawnFiles(extraEnv = {}, config = DAWN_VITEST_CONFIG) {
     .sort();
 }
 
+const dedicatedOrdinary = listDawnFiles();
+
 test('actual Vitest discovery conserves every Dawn file across execution groups', () => {
   const owners = validateDawnGateRoster();
-  const ordinary = listDawnFiles();
-  assert.deepEqual(ordinary, listDawnFiles({}, null), 'Dawn entry retains root ordinary discovery');
+  const ordinary = dedicatedOrdinary;
+  assert.deepEqual(
+    ordinary,
+    nativeSpecifications
+      .map(({ moduleId }) => relative(root, moduleId).replaceAll('\\', '/'))
+      .sort(),
+    'Dawn entry retains root ordinary discovery',
+  );
   assert.ok(ordinary.length > 0, 'the ordinary gate must execute tests');
   const all = listDawnFiles({
     FORGEAX_DAWN_ISOLATED: '1',
@@ -397,18 +416,20 @@ test('specular AA keeps a complete owner outside ordinary discovery', () => {
   const group = selectDawnGroups('specular-aa')[0];
   assert.deepEqual(group.files, ['packages/runtime/src/__tests__/specular-aa.dawn.test.ts']);
   assert.ok(DAWN_GATE_SHARDS.flat().includes(group.id));
-  assert.ok(!listDawnFiles().includes(group.files[0]));
+  assert.ok(!dedicatedOrdinary.includes(group.files[0]));
 });
 
 test('complete Modeling journeys have fresh native owners without test filters', () => {
-  for (const [id, file] of [
-    ['modeling-s6', 'packages/modeling/examples/mech-gt/__tests__/s6.case.dawn.test.ts'],
-    ['modeling-show', 'apps/modeling-show/__tests__/show.dawn.test.ts'],
+  for (const [id, files] of [
+    ['modeling-s6', ['packages/modeling/examples/mech-gt/__tests__/s6.case.dawn.test.ts']],
+    ['modeling-show', ['apps/modeling-show/__tests__/show.dawn.test.ts']],
+    ['modeling-bake', ['packages/modeling/src/__tests__/bake-atoms.dawn.test.ts']],
   ]) {
     const [group] = selectDawnGroups(id);
-    assert.deepEqual(group.files, [file]);
-    assert.ok(!listDawnFiles().includes(file));
+    assert.deepEqual(group.files, files);
+    for (const file of files) assert.ok(!dedicatedOrdinary.includes(file));
     const args = dawnVitestArgs(group);
+    assert.ok(args.includes('--maxWorkers=1'));
     assert.ok(args.includes('--isolate'));
     assert.ok(!args.some((arg) => /testNamePattern|testTimeout|hookTimeout|--shard/.test(arg)));
     assert.equal(DAWN_GATE_SHARDS.flat().filter((owner) => owner === group.id).length, 1);
@@ -435,7 +456,7 @@ test('four ordinary partitions conserve actual Vitest discovery', async () => {
   for (const group of DAWN_GATE_GROUPS.filter((candidate) => candidate.vitestShard === undefined)) {
     assert.ok(!dawnVitestArgs(group).some((arg) => arg.startsWith('--shard')));
   }
-  const ordinary = listDawnFiles();
+  const ordinary = dedicatedOrdinary;
   assert.equal(
     configuredSequencer.name,
     'DawnSequencer',
@@ -575,7 +596,7 @@ test('completed ordinary children retain their expensive measured file shares', 
 
 test('ordinary backfill honors native-owner placement reserves without losing files', () => {
   const timings = readDawnTimings();
-  const fallback = Math.max(...Object.values(timings.files));
+  const fallback = Math.max(...Object.values(timings.planningFiles));
   const fileCost = (file) =>
     familyChildren.has(file) ? 0 : (timings.planningFiles[file] ?? fallback);
   const nativeLoads = [];
@@ -1163,6 +1184,17 @@ test('core forecasts derive only from complete children in the matching executio
   assert.deepEqual(timings.coreProfile.owners, expected.owners);
   const core = { FORGEAX_CI_CORE_VALIDATION: '1', FORGEAX_DAWN_LIGHTWEIGHT: '1' };
   const full = { FORGEAX_CI_CORE_VALIDATION: '0' };
+  const nightly = { FORGEAX_CI_CORE_VALIDATION: '0', FORGEAX_DAWN_LIGHTWEIGHT: '0' };
+  assert.equal(dawnPlanningOwnerCosts(nightly).get('canonical-query'), 241.624);
+  assert.equal(dawnPlanningOwnerCosts(core).has('canonical-query'), false);
+  assert.equal(dawnPlanningOwnerCosts(nightly).get('gi-2'), 809.928);
+  assert.equal(dawnPlanningOwnerCosts(nightly).get('screen-probe'), 826.114);
+  assert.equal(
+    dawnPlanningFileCosts(nightly).get(
+      'packages/runtime/src/__tests__/renderer-radiance-cache.dawn.test.ts',
+    ),
+    402.284,
+  );
   const coreOwners = dawnPlanningOwnerCosts(core);
   const fullOwners = dawnPlanningOwnerCosts(full);
   assert.equal(coreOwners.get('vfx-depth'), expected.owners['vfx-depth']);
@@ -1267,6 +1299,7 @@ test('run 44113035424 conserves complete workers and excludes interrupted VFX ti
 test('actual core discovery uses matching costs and conserves every ordinary file', () => {
   // Provisional file forecasts include startup allowance.
   const unmeasured = [
+    'packages/modeling/src/__tests__/bake-atoms.dawn.test.ts',
     'packages/render/src/__tests__/raytracing/world-bounds-index.dawn.test.ts',
     'packages/render/src/__tests__/raytracing/world-card-bounds.dawn.test.ts',
     'packages/render/src/__tests__/target-environment.dawn.test.ts',
@@ -1291,7 +1324,7 @@ test('actual core discovery uses matching costs and conserves every ordinary fil
       import { DAWN_GATE_SHARDS, DAWN_GATE_GROUPS, DAWN_ORDINARY_EXCLUSIVE_FILES, dawnNativeLaneReserve } from './scripts/ci/dawn-gate-roster.mjs';
       import { coreValidationFiles } from './scripts/ci/core-validation.mjs';
       import { dawnFileOwnerCosts, dawnPlanningFileCosts, dawnPlanningOwnerCosts } from './config/dawn-timings.ts';
-      const v = await createVitest('test', { project: ['dawn'], watch: false });
+      const v = await createVitest('test', { config: 'config/vitest.dawn.config.ts', project: ['dawn'], watch: false });
       try {
         const files = await v.globTestSpecifications();
         const paths = files.map(({ moduleId }) => relative(process.cwd(), moduleId).replaceAll('\\\\', '/'));
@@ -1329,6 +1362,10 @@ test('actual core discovery uses matching costs and conserves every ordinary fil
         assert.ok(quick && lighting);
         const context = { config: { ...v.config, shard: { index: 2, count: 4 } }, cache: v.cache };
         assert.deepEqual(await new DawnSequencer(context).sort([quick, lighting]), [lighting, quick]);
+        const uv = files.find(({ moduleId }) => moduleId.endsWith('/uv-workflows.case.dawn.test.ts'));
+        assert.ok(uv);
+        assert.deepEqual(await new DawnSequencer(context).sort([quick, uv]), [uv, quick]);
+
         const lanes = planDawnShards(files, process.cwd(), 2);
         assert.equal(lanes.length, 4);
         const serialFiles = files.map(({ moduleId, project }) => ({
@@ -1379,7 +1416,7 @@ test('actual core discovery uses matching costs and conserves every ordinary fil
         const loads = lanes.map((lane, index) =>
           lane.reduce((sum, { moduleId }) => {
             const path = relative(process.cwd(), moduleId).replaceAll('\\\\', '/');
-            return sum + (children.has(path) ? 0 : (costs.get(path) ?? fallback) / 2);
+            return sum + (children.has(path) ? 0 : (costs.get(path) ?? fallback) / (DAWN_ORDINARY_EXCLUSIVE_FILES.has(path) ? 1 : 2));
           }, 0) + dawnNativeLaneReserve(DAWN_GATE_GROUPS.filter(group => DAWN_GATE_SHARDS[index].includes(group.id)),
             nativeReserves, 2));
         assert.ok(Math.max(...loads) - Math.min(...loads) <= Math.max(...costs.values()) / 2 + 1e-6, 'complete core loads: ' + loads + ', allowed spread: ' + (Math.max(...costs.values()) / 2));
@@ -1429,6 +1466,71 @@ test('actual core discovery uses matching costs and conserves every ordinary fil
   assert.deepEqual(result.unmeasured, unmeasured);
   assert.equal(result.measuredFiles, 372);
   assert.equal(result.files, result.declaredFiles + result.added.length);
+});
+
+test('production Dawn profiles conserve ordinary files and reserve the observed native work', () => {
+  for (const core of ['0', '1']) {
+    execFileSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `
+      import assert from 'node:assert/strict';
+      import { relative } from 'node:path';
+      import { createVitest } from 'vitest/node';
+      import { planDawnShards } from './config/vitest-dawn-sequencer.ts';
+      import { dawnSplitSmokeOwnerCosts } from './config/dawn-timings.ts';
+      import { DAWN_GATE_GROUPS, DAWN_ORDINARY_EXCLUSIVE_FILES } from './scripts/ci/dawn-gate-roster.mjs';
+      import ledger from './scripts/ci/dawn-file-seconds.json' with { type: 'json' };
+      const vitest = await createVitest('test', { config: 'config/vitest.dawn.config.ts', project: ['dawn'], watch: false });
+      try {
+        const specs = await vitest.globTestSpecifications();
+        const path = ({ moduleId }) => relative(process.cwd(), moduleId);
+        const lanes = planDawnShards(specs, process.cwd(), 2).map(lane => lane.map(path));
+        assert.deepEqual(lanes.flat().sort(), specs.map(path).sort());
+        for (const [index, files] of lanes.entries()) {
+          const owner = DAWN_GATE_GROUPS.find(group => group.vitestShard === (index + 1) + '/4');
+          if (files.some(file => DAWN_ORDINARY_EXCLUSIVE_FILES.has(file))) {
+            assert.equal(owner?.serialOrdinary, true);
+            assert.equal(owner?.fullMemoryPhases, true);
+          }
+        }
+        assert.equal(dawnSplitSmokeOwnerCosts({ ...process.env, FORGEAX_DAWN_SPLIT_SMOKE: '0' }).size, 0);
+        assert.equal(dawnSplitSmokeOwnerCosts({ ...process.env, FORGEAX_DAWN_OMIT_AUTHORING_CAPTURES: '0' }).size, 0);
+        if (process.env.FORGEAX_CI_CORE_VALIDATION === '1') {
+          assert.equal(dawnSplitSmokeOwnerCosts().size, 0);
+          for (const file of [
+            'packages/render/src/__tests__/advanced-shallow-history.dawn.test.ts',
+            'packages/render/src/__tests__/level-initial-view.dawn.test.ts',
+            'packages/render/src/__tests__/raytracing/screen-probe-reconstruction.dawn.test.ts',
+          ]) {
+            assert.ok(lanes.flat().includes(file) && DAWN_ORDINARY_EXCLUSIVE_FILES.has(file), file);
+          }
+        } else {
+          assert.deepEqual(Object.fromEntries(dawnSplitSmokeOwnerCosts()), ledger.fullProfile.splitSmoke.owners);
+          assert.equal(dawnSplitSmokeOwnerCosts().has('gi-2'), false);
+          const bake = 'packages/three/src/__tests__/webgl-pipeline.dawn.test.ts';
+          assert.ok(lanes.flat().includes(bake) && DAWN_ORDINARY_EXCLUSIVE_FILES.has(bake));
+          const sizes = lanes.map(lane => lane.length);
+          assert.ok(Math.max(...sizes) < Math.min(...sizes) * 1.5, sizes.join(', '));
+        }
+      } finally { await vitest.close(); }
+    `,
+      ],
+      {
+        cwd: root,
+        env: {
+          ...process.env,
+          FORGEAX_CI_CORE_VALIDATION: core,
+          FORGEAX_DAWN_LIGHTWEIGHT: core,
+          FORGEAX_DAWN_SPLIT_SMOKE: core === '1' ? '0' : '1',
+          FORGEAX_DAWN_OMIT_AUTHORING_CAPTURES: '1',
+          FORGEAX_DAWN_TRANSMISSION_IN_SMOKE: '1',
+        },
+      },
+    );
+  }
 });
 
 test('planar capture and low-limit transmission share serial Surface admission', () => {
@@ -1542,15 +1644,17 @@ test('completed cohorts distribute complete native tails before ordinary backfil
   assert.deepEqual(DAWN_GATE_SHARDS, [
     [
       'ordinary-1',
+      'modeling-bake',
       'compact-1',
       'direct-light',
       'shadow-quality',
       'nested-discard',
-      'heavy-3',
+      'rect-source',
       'modeling-s6',
       'path-tracer',
-      'surface-pipelines',
+      'heavy-4',
       'heavy-2',
+      'canonical-query',
       'screen-probe-support',
     ],
     [
@@ -1560,11 +1664,12 @@ test('completed cohorts distribute complete native tails before ordinary backfil
       'alpha-hash',
       'feature-depth',
       'renderer',
-      'rect-source',
+      'heavy-3',
       'three-surface-expression',
       'shadow-fields',
       'world-card-bounds',
       'gi-6',
+      'specular-aa',
     ],
     [
       'ordinary-3',
@@ -1579,12 +1684,11 @@ test('completed cohorts distribute complete native tails before ordinary backfil
     [
       'ordinary-4',
       'gi-5',
-      'heavy-4',
+      'surface-pipelines',
       'gi-1',
       'transmission',
       'vfx-depth',
       'default-gbuffer-gi',
-      'specular-aa',
     ],
   ]);
 });

@@ -8,7 +8,28 @@ description: >-
 
 # forgeax-engine-debug
 
+When an upload loses final confirmation, compare the submitted archive digest and size with the current run inventory before replacing its canonical artifact. Native release hits use local verification. Inspect the nested recovery action on a cache or source build.
+
 [Simplified Chinese](SKILL.zh-CN.md)
+
+For slow Focus preparation, check whether the selected Node test consumes any build output. For package owners, inspect Rapier release hydration before investigating Rust compilation.
+
+Engine Coverage keeps B-rep tessellation, serialization and the public quad remesher. Modeling CI runs the complete B-rep and quad unit directories. Engine core retains reference examples, authored integration journeys and representative baking, bevel, blending, boolean, highlight, joint, recipe and UV operators. Asset-construction unit tests and extended parameter sweeps for those operator families remain available in full Coverage. Mesh jobs, topology export, remeshing and golden bakes retain their independent Engine checks. The C4 turret shaded and UV galleries and S6a vehicle turnaround can run locally. The automated Dawn profiles keep real surface-view, texture and Modeling Show coverage. Browser core runs both WebGL2 temporal quality scales. Full Browser also records the 512px timing tapes for offline replay. The required Smoke fleet runs all six Standard transmission partitions and the canonical 60-frame receipt once. Direct Dawn diagnosis still runs the complete transmission owner. Browser owns the core Three.js reference-input, node family, material instance, scene-format add-on and point-color comparisons against r187. Native-only cases remain in Dawn. Check edited workflows with `actionlint -shellcheck= -pyflakes= .github/workflows/ci.yml` before updating the PR.
+
+For uneven Modeling Coverage partitions, compare the regular files in all four successful shards with the core file timings. Use module queue and completion from the same reporter PID. Keep the expanded profile separate and compare end-to-end time after any placement change.
+
+For slow pnpm setup or cleanup on Linux, distinguish local tool-cache admission
+from remote lockfile-verdict transport. For a long View shard one, replay the
+complete four-lane roster including its Project Play tail. See
+[CI operations](../../scripts/ci/README.md) for both routes.
+
+For a long Modeling Coverage child, inspect the individual case times. The housing
+query keeps its analytic cases on coverage-perf and the contact sheet in the full suite.
+Full V8 coverage runs the motion-bound scan and NURBS analytic marcher in the serial geometry child under their original 60-second case limits.
+For Modeling intersection (including the NURBS analytic hook), cable and subdivision stress, Profiler D-6
+and ECS iteration failures, inspect coverage-perf. Primary owns script, app
+and Modeling test typechecks after its declaration build. On a coverage SIGKILL,
+compare the cgroup OOM counters and working set at the next child admission.
 
 For Native GI jobs canceled after shared shader preparation consumes their
 execution window, use the existing Main core/point producer admission before
@@ -126,6 +147,12 @@ coverage routes. Daily primary executes all three native Browser journeys once
 without instrumentation, on its existing prepared worker; core coverage excludes
 them. Keep exact roster checks, every oracle and all original timeouts when
 moving an acceptance owner. Do not drop native acceptance with its coverage copy.
+Reproduce the generated Worker game in headed Chrome under Xvfb for Primary
+and full-profile V8. Record the ready count at the 240-second deadline and
+check the following 1280x720 resize through 60 more completed frames.
+For a full V8 shard timeout, replay completed children from the four jobs
+against the last complete full roster. Keep missing times as forecasts and
+check the placement against both runs before dispatching the complete profile.
 For large native fixture manifests, use the shared owned sealed-byte publication
 instead of decoding and percent-encoding the same complete document per Renderer.
 Keep independent devices and every workload/falsifier; retire the URL after all
@@ -134,7 +161,9 @@ owners. A transport optimization does not qualify a previously stalled GPU frame
 For CPU performance-case timeouts, distinguish the ratio assertion from total
 sampling time. Use performance Focus selectors `ecs-ratios` and `render-ratios`
 to reproduce CI's complete single-worker, uninstrumented projects and shared CPU
-diagnostics. The daily visibility gate defers its unrelated unasserted flat
+diagnostics. The performance config shares the workspace's project definitions and
+excludes unrelated app initialization. Both relationship arms use the built ECS package.
+The daily visibility gate defers its unrelated unasserted flat
 diagnostic, retaining both 101-sample 10k-entity streams, the ten-percent bound and
 sixty-second limit. Full-profile execution retains the flat baseline. Preserve
 failed samples and qualify the entire performance owner before publishing.
@@ -221,6 +250,8 @@ and qualifying every original omitted execution. Unclassified inputs run the
 full matrix. View layout changes require fresh original placement receipts for
 affected lanes. Read [CI operations](../../scripts/ci/README.md#native-and-view-consolidation)
 before changing a return path or interpreting inherited timings.
+
+For ray Surface qualification, use a compute-only invalid WGSL call to exercise fatal Pack errors through the normal compiler worker budget.
 
 ## Daily CI workload and disk pressure
 
@@ -323,6 +354,20 @@ identify a leaking owner; fresh native execution still qualifies the repair.
 GI-4 and Screen Probe retain exclusive admission and bounded software GPU
 workers in CI and Focus. Check the cgroup OOM delta in addition to the isolated
 process result. See [bounded native Dawn pairs](../../scripts/ci/README.md#bounded-native-dawn-pairs).
+For template collision startup, inspect the initial physical completion (30 seconds)
+and the completed authored scene in renderer startup (120 seconds) before the
+60/96/24-tick input journey. For a browser process timeout after WaterMesh
+finishes, compare its full file duration with the remaining group time.
+
+When core Dawn lanes move, verify that Level, shallow-water history and
+screen-probe reconstruction still run in a serial phase. For a full nightly environment
+bake failure before its first presented frame, check all 13 Three WebGL
+pipeline cases on a lane with a serial phase. Keep the pre-start synchronous
+cube captures, both PMREM bounces, presentation attempts and pixel assertions.
+For a rotated field room timeout, compare the timestamps of the closed and open
+field samples and all four exact-reference windows. Reproduce with eight
+Lavapipe threads and normal LLVM optimization on the locked driver.
+For a split full nightly, use completed native receipts from the same smoke assignment when reserving work.
 When all native owners pass and ordinary backfill runs out of time, compare
 complete owner durations across runner classes. Spread serial Surface, Three
 Surface and GI-4 across lanes, then requalify all four retained lanes.
@@ -330,15 +375,35 @@ For run `45026514954`, exchange the complete Path Tracer and Compact-1 owners.
 Keep Path Tracer exclusive with its 360-second placement reserve. Replay the
 retained timing cohorts before requalifying the four affected Dawn lanes.
 
+For Render Coverage import time, compare cold and warm isolated files in the
+same child. Native utility shaders compile from the checkout into the child's
+temporary directory. A fresh child must repeat the cook. Compare executed
+assertions, production coverage and peak memory on the same machine.
+For a suppression upload timeout, vary the GPU address extent with the same
+live population and inspect the first and last changed words, upload bytes and
+repeat-patch visits under V8 coverage.
+
+When Preview collision has a completed preparation frame, check the separate
+scene presentation deadline. Require a completed ready presentation before
+movement and retain the fixed-tick approach and settling checks. Preview smoke
+scripts participate in the WebGPU compatibility surface. Run the Core surface
+check locally and record the reviewed digest with the browser evidence.
+
 When the Three Surface expression file crosses its native case budgets beside
 ordinary work, use its existing two-slot Dawn owner. Keep the complete cook,
 60-frame, texture, rebind and replay evidence at the original 120-second limits.
+Core Dawn exercises Standard, including the tracked draw and shadow receiver.
+Full Dawn and core Chromium exercise Standard, Unlit and Roughness.
 Requalify all four Dawn lanes after moving the owner.
 
 Each Chromium Three Surface expression case owns an exclusive process. Keep
 all three cases and special lights in the Browser roster with the captures,
 original deadlines and sixty completed frames. Requalify all four Browser
 lanes after changing placement or exclusive admission.
+
+For a WebGL2 capsule-shadow completion failure, inspect the structured device
+error, last completed variant and RHI tapes in the Browser failure artifact.
+Reproduce the complete batch in fresh Chromium with the original parallel scheduling.
 
 If the complete Three Node inputs file passes but a paired material instance
 file reaches the 300-second Browser process deadline, preserve both complete
@@ -377,6 +442,8 @@ phases. The split batches retain every instrumented file and its original
 deadline. Run Coverage Focus for each child and requalify all four shards.
 Keep the two serial compiler batches on separate jobs when later timings
 change the layout. A canceled tail supplies a forecast, not a timing sample.
+
+For a private Chromium Worker import failure, inspect the network events for the transitive module. HTTP 200 for the entry can precede an incomplete cached dependency after HTTP 304. Check for `ERR_CACHE_WRITE_FAILURE` and verify the full module response on first start and reload.
 
 When the five Modeling View steps pass but backend stop stalls, inspect the
 backend-dispose phase and active Modeling work. Check that superseded frontend
@@ -470,11 +537,24 @@ lifecycle plugin on two short-lived servers. Preserve delayed admission,
 replacement and stale-owner close. Keep complete shader and Pack preparation
 in the browser journeys.
 
+Lighting Channels keeps the complete Forward/Deferred live masks and uses the
+physical material's directional and rectangular lights for core replay. Use
+fresh-device falsification for both families and verify the emitted native
+evidence before qualifying the CI change.
+
+For ordinary Dawn timeouts, run the failed cases against the PR profile with
+their case deadlines. Wet-hull keeps all 300 simulation steps and five phase
+readbacks on the smaller moving window. Level/View retirement still observes
+three full unload/attachment-resize cycles and 42 rendered retirement frames
+per cycle. Direct full runs retain the wider hull window and eight cycles.
+
 For stalled CI artifact restores, check body progress and the enclosing transfer
 deadline. Keep the accelerated restore's 25-second idle retry inside its existing
-120-second wall bound, plus exact product SHA and digest checks. Ordinary artifact
-downloads retain their own body-idle policy. Use Node Focus for the downloader
-and input-preparation owners.
+120-second wall bound, plus exact product SHA and digest checks. Core and SDK
+use the common 128 MiB range threshold. For larger archives, a transient range
+failure closes all writers before requesting a fresh single stream. Preserve
+integrity failures and ordinary downloads' independent body-idle policy. Use
+Node Focus for the downloader and input-preparation owners.
 
 For render-worker recovery, retain separate Worker termination and explicit GPU
 loss after confirmed dynamic-mesh admission, including replacement frames.
@@ -651,6 +731,8 @@ while retaining mandatory successful-run roster evidence.
 For a slow runtime metrics job, separate setup from actual producer time. A disabled,
 unbudgeted software-compositor FPS probe must not install a second browser. Preserve
 the real sandboxed Browser path, original LOD/GPU assertions and sixty-frame smokes.
+For delayed shard admission, compare the Core completion timestamp with the first consumer step. Core owns both artifact IDs and the shared input fingerprint. The SDK verifies both uploads against the identified producer execution.
+
 For Core-transfer recovery, check the existing shared artifact's independently
 verified BASE companion before compiling that profile again; do not substitute
 POINT, relax fingerprints or add another transfer/job.
@@ -913,6 +995,8 @@ fresh within this workflow; it is not a reason to remove the declaration.
 | Observe | Verify the new run targets the final PR head. Inspect `[ci-repair-reused]` steps and qualification summaries; record original run/job/source SHA for inherited successes and fresh results separately. A green check alone does not prove reuse. |
 | Reuse falls back | Inspect the emitted qualification reason. Correct declaration or baseline errors before the next repair push; report missing history or artifacts. Keep eligible unrelated successes and let unqualified checks execute under the contract. |
 | Qualify | Require complete final-head CI qualification through fresh execution or qualified reuse, plus protected review and normal merge. Advance the baseline to this completed CI run before the next update. |
+
+Allow independent matrix siblings to finish on the initial run so the first repair can qualify their results.
 
 For Core Coverage reuse, inspect the original group and artifact IDs in
 `shard.json`. Verify the main-base input comparison, affected package closure
@@ -1487,15 +1571,40 @@ works and inspect shadow-reception specialization. Follow the
 [shadow-free first-frame route](../../scripts/ci/README.md#webgl2-shadow-free-first-frame);
 retain the completion bounds and real receiving-shadow controls.
 
+For a Nightly `startup_failure` with zero jobs, compare the reusable CI
+permissions with the caller. For Metal World parity failures, check fixture
+preparation on the Metal host before the native tests. Both contracts are
+covered by `scripts/ci/__tests__/nightly-linux-owner.test.mjs`.
+
 For Nightly coverage cancellation at the job deadline after successful Dawn,
 follow [Nightly Linux ownership](../../scripts/ci/README.md#nightly-linux-ownership).
 Linux calls the same-commit full CI graph, including four coverage shards and
 the global threshold aggregate; do not restore a serial unsharded fallback.
+For a full Dawn timeout, price completed native owners and files from the full
+run. Pair only the native owners whose complete inputs received the daily
+memory qualification. Run the canonical query group against the locked driver
+for a failed geometry, clearance or Screen receiver GPU readback. Reproduce a cold Screen receiver with the group's eight raster threads, driver-selected vector width and four compiler workers. When a native worker exits, check the complete five-file group as well as the individual receiver. Inspect the saved directional phases for actual blocker hits before changing a visibility threshold. In full nightly,
+use the existing smoke matrix roster for multiview, room, cavity, curved, directional,
+moving-divider, colored-panel and Card/silhouette cases. Check the JSON report
+against the declared files and every expected test status.
+For a native lane-two timeout, compare the time of ordinary admission with the
+complete GI-2 file durations. Reproduce Radiance Cache with one raster thread
+and the original allocator limits on native lane two. Screen Probe runs on native lane one,
+and the moving-screen occluder runs on smoke zero. GI-6 and Three
+surface-expression run together with GI-4 on native lane four.
+A screen/axis room timeout needs the actual closed/open divider case on locked
+Mesa 25.2.8. Use the roster's eight raster threads and `GALLIVM_PERF=nopt`.
+Verify the complete file report and partition match under the original 900 s.
+Preserve the original frame and case limits when comparing compiler settings. For a screen cavity fence, time the actual cold pass. Compare uniform ray words with the published general generator across inactive slots and temporal phases before qualifying a specialization.
 Check its explicit `nightly_full_profile` input as well as the reused Dawn
 step: Nightly retains full frames and browser-owned unit workloads, while
 PR/main keep their bounded profile. Consistency gates follow that call edge.
 Preserve hosted probes, Metal and every acceptance bound. Timeout cancellation
 must remain visible in tracking issues; only a complete Nightly run qualifies it.
+
+For an E1 corpus timeout, compare the Modeling file start and end records with concurrent examples. Full V8 coverage runs all 24 corpus cases in the serial geometry child with their original deadlines.
+
+For a Modeling bake or NURBS intersection timeout, inspect the process placement in the job log. For the bake, verify the `[dawn-graphics]` record selects the locked Mesa 25.2.8 ICD. `pnpm ci:focus --kind dawn --select modeling-bake` exercises both bake cases. The serial subdivision coverage group owns the complete NURBS crossing file and, in full coverage, the analytic-hook file. For a late ordinary Dawn file, compare its start time with its completed full-profile cost. Preserve the 1024-square maps, geometric bounds and case deadlines.
 
 For a capture-timing integration failure comparing hot and cold wall times,
 inspect the phase report contract and actual rebuild parameter trace. A warm
@@ -2036,6 +2145,11 @@ archive-step default does not change that configuration. The measured source
 journey now has a 40-minute job budget, with both cold profiles and all original
 browser/case bounds unchanged. This calibration is not a speedup; the 30-minute
 target remains unmet and the complete job still needs fresh Linux qualification.
+
+For a generated Worker project that times out while reporting ready frames,
+check the Vulkan loader environment of that step and the CPU masks of the
+browser GPU threads. Keep the Hello M4 Lavapipe selection scoped to its smoke.
+Measure the DevKit journey through both the touch viewport and the final resize.
 
 For concurrent CI slowdowns, compare the affinity receipts' kernel fingerprints,
 CPU masks and execution intervals. Equal masks alone do not prove a shared host.
@@ -2583,6 +2697,14 @@ activation on the real browser path without expanding the game ACK budget.
 
 ## Cold compiler and graphics admission
 
+For a killed ordinary Dawn child, pair the last started files with the runner's
+cgroup OOM counter. GI rooms and curved GI share lane three's exclusive phase.
+Verify the exclusive and bounded phases cover its original file roster. For a
+DevKit physics closure timeout, run all four production entries and check the
+instrumented file's serial coverage admission in the CI guide. For GI multiview,
+verify the loaded adapter, cold driver cache and first completed GPU frame with
+the locked group's LLVM and raster-worker settings.
+
 For clearcoat publication timeouts in `declared-standard-material.integration.test.ts`,
 use the existing exclusive coverage file owner in
 [CI operations](../../scripts/ci/README.md). Keep all material/compiler assertions
@@ -3005,8 +3127,7 @@ For a slow DevKit Browser journey, measure Vite server creation and the first
 presented frame separately. Inspect authored-Pack timing for the active fixture.
 The lightweight Worker, live-look, MCP Game 3D and Runtime Vase fixtures use their own assets.
 They share the opt-in reduction for the optional Engine content mount. On the
-View matrix, keep the JS live/cold chain together on shard 2 to reserve shard 0
-for the complete Runtime Pack browser owner. Library
+View matrix, keep the JS live/cold chain together on shard 0 and the cache-sharing game-3d and project Play checks on shard 1. Library
 admission has a dedicated owner and the full profile keeps the template mount. The
 lightweight Worker interaction fixture also omits its optional local reflection
 probe. Keep the authored probe in the IBL diagnostic and in the full profile.

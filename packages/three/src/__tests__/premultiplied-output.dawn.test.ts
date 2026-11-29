@@ -67,7 +67,7 @@ it('encodes unassociated color before premultiplication, including tone mapping 
       pixel.destroy();
     }
   };
-  const matches = (actual: number[], expected: number[]) => {
+  const matches = (actual: readonly (number | undefined)[], expected: readonly number[]) => {
     for (const [index, value] of expected.entries())
       expect(Math.abs((actual[index] ?? 0) - value)).toBeLessThanOrEqual(1);
   };
@@ -113,6 +113,25 @@ it('encodes unassociated color before premultiplication, including tone mapping 
     ]);
     await verifyReplay(toned, 'r187-premultiplied-tone');
     renderer.toneMapping = THREE.NoToneMapping;
+    THREE.setThreeOutputEffects(renderer, camera, { fxaa: true });
+    await readyFrames(renderer, scene, camera, 1);
+    const filtered = await renderer.captureFrame(scene, camera);
+    expect(renderer.inspect().renderer.perFramePassNames).toContain('standard-final');
+    matches(center(filtered), [160, 0, 117, 191]);
+    const defaultPixel = center(filtered);
+    THREE.setThreeOutputEffects(renderer, camera, {
+      temperature: 8000,
+      lens: { vignetteIntensity: 0.4, grainIntensity: 0.02 },
+    });
+    await readyFrames(renderer, scene, camera, 1);
+    const graded = await renderer.captureFrame(scene, camera);
+    expect(renderer.inspect().renderer.perFramePassNames).toContain('standard-grade');
+    expect(renderer.inspect().renderer.perFramePassNames).not.toContain('standard-final');
+    const gradedPixel = center(graded);
+    expect(gradedPixel[3]).toBe(191);
+    expect(gradedPixel).not.toEqual(defaultPixel);
+    matches(Array.from(displayPixels(graded).subarray(0, 4)), [0, 0, 0, 0]);
+    THREE.setThreeOutputEffects(renderer, camera, null);
     for (const alpha of [0, 0.5, 1]) {
       renderer.setClearColor(0x336699, alpha);
       const empty = new THREE.Scene();

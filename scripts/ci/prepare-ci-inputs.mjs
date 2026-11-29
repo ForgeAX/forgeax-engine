@@ -149,7 +149,7 @@ export async function main(
   let coreRetained = false;
   let sharedRestored = false;
   let sharedRetained = false;
-  const publishOutputs = (families) => {
+  const publishOutputs = async (families) => {
     // Only generated output roots cross the staging boundary; never overlay source.
     const copyOutputs = (directory) => {
       for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -168,6 +168,13 @@ export async function main(
     };
     for (const family of families)
       if (existsSync(join(stage, family))) copyOutputs(join(stage, family));
+    // Source-mode tests import generated Three programs; the verified Core
+    // ships the identical publications as ESM entries in the package dist.
+    if (existsSync(join(stage, 'packages/three/dist'))) {
+      await invoke(['packages/three/scripts/build-materials.mjs'], {
+        env: { ...process.env, FORGEAX_THREE_PROGRAM_INPUT: join(root, 'packages/three/dist') },
+      });
+    }
   };
   const readSharedInput = async (inputRoot, restored) => {
     const manifest = JSON.parse(readFileSync(join(inputRoot, shared, 'manifest.json')));
@@ -243,8 +250,6 @@ export async function main(
                 // Leave time for a fresh route inside the shared wall deadline.
                 '--idle-timeout-ms',
                 '25000',
-                '--range-minimum-bytes',
-                String(32 * 1024 * 1024),
               ],
               { timeoutMs, env },
             );
@@ -278,7 +283,7 @@ export async function main(
         ]);
       },
       publish: async () => {
-        publishOutputs(['packages', ...(needsApps ? ['apps'] : [])]);
+        await publishOutputs(['packages', ...(needsApps ? ['apps'] : [])]);
         if (needsShared) await publishSharedInput();
       },
       recover: async () => {
@@ -306,7 +311,7 @@ export async function main(
           // Preserve the exact-source Core transfer when only shared inputs fail.
           try {
             await verifyCore(stage);
-            publishOutputs(['packages']);
+            await publishOutputs(['packages']);
             coreRetained = !needsApps;
           } catch (error) {
             if (error.cancelled) throw error;

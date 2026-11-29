@@ -21,7 +21,15 @@ function mirrorPair(fromDir, toDir) {
   copyFileSync(resolve(srcRoot, 'provenance.json'), resolve(dstRoot, 'provenance.json'));
 }
 
-if (isCurrent('pkg')) {
+const args = process.argv.slice(2);
+if (args.length > 0) {
+  if (args.length !== 2 || args[0] !== '--from-core-dist' || !args[1])
+    throw new Error('usage: ensure-dist-wasm.mjs [--from-core-dist DIRECTORY]');
+  const source = resolve(args[1]);
+  verifyCurrent(source);
+  mirrorPair(source, 'pkg');
+  mirrorPair(source, 'dist');
+} else if (isCurrent('pkg')) {
   if (!isCurrent('dist')) mirrorPair('pkg', 'dist');
 } else if (isCurrent('dist')) {
   mirrorPair('dist', 'pkg');

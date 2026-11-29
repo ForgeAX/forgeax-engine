@@ -72,7 +72,7 @@ export function createWebSocketClientEndpoint(
       return;
     }
 
-    const terminalEvents: EndpointEvent[] = [];
+    let terminalEvent: EndpointEvent | undefined;
     let state: ClientState = 'connecting';
     const closed = (): boolean => state !== 'connecting' && state !== 'open';
     let messageTail = Promise.resolve();
@@ -121,7 +121,7 @@ export function createWebSocketClientEndpoint(
       if (closed()) return;
       state = terminal;
       queue.close(reason);
-      terminalEvents.push({ kind: 'peer-disconnected', peerId: clientPeerId });
+      terminalEvent = { kind: 'peer-disconnected', peerId: clientPeerId };
       releaseSocket();
     };
 
@@ -133,7 +133,14 @@ export function createWebSocketClientEndpoint(
     }
 
     const endpoint: NetEndpoint = {
-      poll: () => [...queue.drain(), ...terminalEvents.splice(0)],
+      poll: () => {
+        const events = queue.drain();
+        if (terminalEvent !== undefined) {
+          events.push(terminalEvent);
+          terminalEvent = undefined;
+        }
+        return events;
+      },
       send: (peerId, data) => {
         if (closed())
           return state === 'locally-closed' ? alreadyClosed() : connectionClosed(peerId);

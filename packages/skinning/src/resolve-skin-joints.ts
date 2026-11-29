@@ -8,14 +8,20 @@ export function resolveSkinJoints(
 ): { ok: true; value: Uint32Array } | { ok: false; error: SkinError } {
   const joints: number[] = [];
   for (const path of jointPaths) {
-    const segments = path.split('/').filter(Boolean);
-    if (segments.length === 0) continue;
-    const failedAtIndex = segments.length - 1;
-    const entity = names.get(segments[failedAtIndex] ?? '');
+    let end = path.length;
+    while (end && path.charCodeAt(end - 1) === 47) end--;
+    if (!end) continue;
+    const leaf = path.slice(path.lastIndexOf('/', end - 1) + 1, end);
+    const entity = names.get(leaf);
     if (entity === undefined) {
+      const segments = path.split('/').filter(Boolean);
       return {
         ok: false,
-        error: new SkinJointPathUnresolvedError(skinEntity as number, segments, failedAtIndex),
+        error: new SkinJointPathUnresolvedError(
+          skinEntity as number,
+          segments,
+          segments.length - 1,
+        ),
       };
     }
     joints.push(entity as number);

@@ -19,6 +19,7 @@
 import type { CodecResult } from './errors.js';
 import { codecError } from './errors.js';
 import { type Ktx2Parsed, ktx2ChannelLanes } from './ktx2.js';
+import { getNativeBasisTranscoder } from './native-transcoder.js';
 import { transcodeTargetSpecs } from './transcode.js';
 import type {
   BasisFile,
@@ -336,6 +337,89 @@ export function packTranscodedTexture(texture: TranscodedTexture): PackedTransco
   };
 }
 
+function compactNativeChannelLanes(
+  res: {
+    readonly width: number;
+    readonly height: number;
+    readonly levels: readonly PackedTextureLevel[];
+    readonly data: Uint8Array;
+  },
+  channels: 1 | 2,
+  lanes: readonly number[],
+  targetFormat: GPUTextureFormat,
+): PackedTranscodedTexture {
+  let totalBytes = 0;
+  const outLevels: PackedTextureLevel[] = [];
+  for (const lvl of res.levels) {
+    const byteLength = (lvl.byteLength / 4) * channels;
+    outLevels.push({ width: lvl.width, height: lvl.height, byteLength });
+    totalBytes += byteLength;
+  }
+  const compacted = new Uint8Array(totalBytes);
+  let srcOff = 0;
+  let dstOff = 0;
+  for (let i = 0; i < res.levels.length; i++) {
+    const srcLvl = res.levels[i];
+    const dstLvl = outLevels[i];
+    if (srcLvl === undefined || dstLvl === undefined) break;
+    projectChannelsInto(
+      res.data.subarray(srcOff, srcOff + srcLvl.byteLength),
+      channels,
+      lanes,
+      compacted.subarray(dstOff, dstOff + dstLvl.byteLength),
+    );
+    srcOff += srcLvl.byteLength;
+    dstOff += dstLvl.byteLength;
+  }
+  return {
+    format: targetFormat,
+    width: res.width,
+    height: res.height,
+    levels: outLevels,
+    data: compacted,
+  };
+}
+
+async function transcodeKtx2PackedNative(
+  nativeBackend: NonNullable<ReturnType<typeof getNativeBasisTranscoder>>,
+  parsed: Ktx2Parsed,
+  targetFormat: GPUTextureFormat,
+  channels: 1 | 2 | undefined,
+  checkpoint?: TranscodeCheckpoint,
+): Promise<CodecResult<PackedTranscodedTexture>> {
+  if (checkpoint?.aborted) throw transcodeAborted();
+  const { lanes } = ktx2ChannelLanes(parsed);
+  const needsCustomSwizzle =
+    channels !== undefined && (lanes[0] !== 0 || (channels === 2 && lanes[1] !== 1));
+  const nativeTarget: GPUTextureFormat = needsCustomSwizzle ? 'rgba8unorm' : targetFormat;
+  try {
+    const res = await nativeBackend.transcodeKtx2Async(parsed.rawBytes, nativeTarget);
+    if (checkpoint?.aborted) throw transcodeAborted();
+    if (!needsCustomSwizzle || channels === undefined) {
+      return {
+        ok: true,
+        value: {
+          format: targetFormat,
+          width: res.width,
+          height: res.height,
+          levels: res.levels,
+          data: res.data,
+        },
+      };
+    }
+    return {
+      ok: true,
+      value: compactNativeChannelLanes(res, channels, lanes, targetFormat),
+    };
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError') throw error;
+    return codecError('transcode-failed', {
+      sourceFormat: `native-ktx2-${parsed.dfd?.colorModel ?? 'unknown'}`,
+      targetFormat,
+    });
+  }
+}
+
 /**
  * `transcodeKtx2` writing every level straight into one buffer. Between levels
  * it passes `checkpoint`, and stops with an `AbortError` once that is aborted.
@@ -347,19 +431,31 @@ export async function transcodeKtx2Packed(
   checkpoint?: TranscodeCheckpoint,
 ): Promise<CodecResult<PackedTranscodedTexture>> {
   traceBasisPhase('ktx2.transcode.start', { targetFormat });
-  let mod: BasisTranscoderModule;
-  try {
-    mod = await initBasisTranscoder();
-  } catch {
-    return codecError('codec-init-failed', { stage: 'dynamic-import-basis-transcoder' });
-  }
-
   const target = transcodeTargetSpecs[targetFormat];
   if (target === undefined) {
     return codecError('transcode-failed', {
       sourceFormat: `dfd-model-${parsed.dfd?.colorModel ?? 'unknown'}`,
       targetFormat,
     });
+  }
+
+  // Zero-WASM multi-threaded native path when registered by a Native V8 host.
+  const nativeBackend = getNativeBasisTranscoder();
+  if (nativeBackend !== undefined) {
+    return transcodeKtx2PackedNative(
+      nativeBackend,
+      parsed,
+      targetFormat,
+      target.channels,
+      checkpoint,
+    );
+  }
+
+  let mod: BasisTranscoderModule;
+  try {
+    mod = await initBasisTranscoder();
+  } catch {
+    return codecError('codec-init-failed', { stage: 'dynamic-import-basis-transcoder' });
   }
 
   const targetEnum = mod.transcoder_texture_format[target.basis].value;
@@ -445,6 +541,32 @@ export async function transcodeKtx2(
   parsed: Ktx2Parsed,
   targetFormat: GPUTextureFormat,
 ): Promise<CodecResult<TranscodedTexture>> {
+  if (getNativeBasisTranscoder() !== undefined) {
+    const packed = await transcodeKtx2Packed(parsed, targetFormat);
+    if (!packed.ok) return packed;
+    const mips: TranscodedMip[] = [];
+    let offset = 0;
+    for (let level = 0; level < packed.value.levels.length; level++) {
+      const lvl = packed.value.levels[level];
+      if (lvl === undefined) break;
+      mips.push({
+        level,
+        width: lvl.width,
+        height: lvl.height,
+        data: packed.value.data.subarray(offset, offset + lvl.byteLength),
+      });
+      offset += lvl.byteLength;
+    }
+    return {
+      ok: true,
+      value: {
+        format: packed.value.format,
+        width: packed.value.width,
+        height: packed.value.height,
+        mips,
+      },
+    };
+  }
   traceBasisPhase('ktx2.transcode.start', { targetFormat });
   let mod: BasisTranscoderModule;
   try {

@@ -68,7 +68,11 @@ describe('Standard Surface pass evaluation', () => {
         } else expect(body).toContain('alphaTestSurface(surface)');
         if (entry === 'fs_main') expect(body).toContain('surface.opacity');
         expect(body).toContain('surface.baseColor');
-        expect(body).toContain('surface.normalWS');
+        if (entry === 'fs_main' && name === 'default-standard-pbr.wgsl') {
+          const raw = entryBody(shader, 'standardForwardRawLitSurface(');
+          expect(raw).toContain('standardForwardShadingNormal(prepared.surface.normalWS)');
+          expect(raw).toContain('standardForwardLitSurface(in, frontFacing, prepared, normal,');
+        } else expect(body).toContain('surface.normalWS');
         expect(body).toContain('surface.metallic');
         expect(body).toContain('surface.roughness');
         expect(body).toContain('surface.emissive');

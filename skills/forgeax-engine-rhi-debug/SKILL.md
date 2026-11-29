@@ -396,6 +396,8 @@ occur before motion captures are emitted.
 | `handoff-raw-<side>-<mode>.bin` | Unmodified Screen/World ray and receiver readback for a completed control |
 | `motion-captures.json` and `*.rhitape` | Renderer motion and inspection captures when produced |
 
+For a directional-support assertion, inspect `[screen-probe-support]` in the job log
+for resolve, filter, pixel, history and validation evidence.
 Read the timing and result fields in `handoff-result.json`.
 `jq '.controls | keys' handoff-result.json` lists completed controls. Inspect
 the matching raw file against the test's

@@ -34,6 +34,7 @@ import type {
   ShaderProgramId,
   SurfaceId,
   TextureId,
+  TextureOrTempId,
 } from './handles.js';
 import type { SceneDeltaWriter } from './scene-delta.js';
 
@@ -90,11 +91,18 @@ export interface KernelSamplerDesc {
   readonly label?: string;
 }
 
-export type KernelBlendMode = 'none' | 'alpha' | 'premultiplied' | 'additive';
+export type KernelBlendMode =
+  | 'none'
+  | 'alpha'
+  | 'premultiplied'
+  | 'additive'
+  | 'multiply'
+  | 'subtractive';
 
 export interface KernelColorTargetDesc {
   readonly format: GPUTextureFormat;
   readonly blendMode?: KernelBlendMode;
+  readonly blendState?: GPUBlendState;
   readonly writeMask?: number;
 }
 
@@ -122,6 +130,7 @@ export interface KernelShaderProgramDesc {
   readonly depthStencil?: KernelDepthStencilDesc;
   readonly sampleCount?: 1 | 4;
   readonly blendMode?: KernelBlendMode;
+  readonly blendState?: GPUBlendState;
   readonly cullMode?: GPUCullMode;
   readonly frontFace?: GPUFrontFace;
   readonly primitiveTopology?:
@@ -210,6 +219,7 @@ export interface KernelAssetApi {
     vertexBytes: Uint8Array,
     indexBytes?: Uint8Array,
   ): Result<MeshId, KernelError>;
+  updateMeshVertices?(id: MeshId, vertexBytes: Uint8Array): Result<void, KernelError>;
   destroyMesh(id: MeshId): Result<void, KernelError>;
 
   createTexture(desc: KernelTextureDesc, initialBytes?: Uint8Array): Result<TextureId, KernelError>;
@@ -255,7 +265,54 @@ export interface KernelAssetApi {
     width: number,
     height: number,
   ): SurfaceId;
+  /** Replaces the backing texture/view of an existing external surface handle in-place (zero growth). */
+  updateExternalSurface?(
+    id: SurfaceId,
+    texture: Texture,
+    view: TextureView,
+    width: number,
+    height: number,
+  ): void;
   registerExternalPipeline(pipeline: import('@forgeax/engine-rhi').RenderPipeline): PipelineId;
+}
+
+export interface KernelDirectCustomDrawTexture {
+  readonly slot: number;
+  readonly textureId: TextureOrTempId;
+  readonly depthAspect?: boolean | undefined;
+  readonly samplerSlot?: number | undefined;
+  readonly samplerId?: SamplerId | undefined;
+}
+
+export interface KernelDirectCustomDrawDesc {
+  readonly colorTargets: readonly TextureOrTempId[];
+  readonly depthTarget?: TextureId | undefined;
+  readonly clearColorOp: 'clear' | 'load';
+  readonly clearDepthOp?: 'clear' | 'load' | undefined;
+  readonly clearColor: readonly [number, number, number, number];
+  readonly viewport?: readonly [number, number, number, number] | undefined;
+  readonly scissor?: readonly [number, number, number, number] | undefined;
+  readonly shaderId: ShaderProgramId;
+  readonly meshId: MeshId;
+  readonly indexCount: number;
+  readonly vertexCount: number;
+  readonly isUint32Index: boolean;
+  readonly firstIndex: number;
+  readonly baseVertex: number;
+  readonly firstVertex: number;
+  readonly uniformSlot?: number | undefined;
+  readonly uniformBytes?: Uint8Array | undefined;
+  readonly textures: readonly KernelDirectCustomDrawTexture[];
+  readonly flush?: boolean | undefined;
+}
+
+export interface KernelDirectClearDesc {
+  readonly colorTargets: readonly TextureOrTempId[];
+  readonly depthTarget?: TextureId | undefined;
+  readonly clearColor: boolean;
+  readonly clearDepth: boolean;
+  readonly clearValue: readonly [number, number, number, number];
+  readonly flush?: boolean | undefined;
 }
 
 /**
@@ -279,6 +336,12 @@ export interface RenderKernelExecutionTarget {
   cull(params: KernelCullParams): Result<KernelCullSummary, KernelError>;
   submitFrame(recorder: FrameRecorder): Result<FrameSubmitReceipt, KernelError>;
   readbackTicket?(ticketId: number): Promise<Result<KernelReadbackResult, KernelError>>;
+  /** Fast batched single-draw custom GLSL pass bypassing FrameRecorder & RenderGraph. */
+  executeDirectCustomDraw?(desc: KernelDirectCustomDrawDesc): Result<void, KernelError>;
+  /** Fast batched render-target clear pass bypassing FrameRecorder & RenderGraph. */
+  executeDirectClear?(desc: KernelDirectClearDesc): Result<void, KernelError>;
+  /** Flushes any deferred batched direct commands to the GPU queue. */
+  flushDeferredCommands?(): Result<void, KernelError>;
 }
 
 export interface RenderKernel extends RenderKernelExecutionTarget {

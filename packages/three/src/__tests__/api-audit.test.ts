@@ -35,15 +35,12 @@ it('agrees with actual caller diagnostics, including optional and defaulted argu
       ? ts.createSourceFile(file, source, options.target ?? ts.ScriptTarget.ESNext, true)
       : getSourceFile(name, language, onError, shouldCreateNewSourceFile);
   const program = ts.createProgram([file], options, host);
+  const consumer = program.getSourceFile(file);
+  if (!consumer) throw new Error('Missing audit consumer');
   const rejectedLines = new Set(
-    ts
-      .getPreEmitDiagnostics(program)
-      .filter(
-        (diagnostic) => diagnostic.file !== undefined && resolve(diagnostic.file.fileName) === file,
-      )
-      .map(
-        (diagnostic) => diagnostic.file?.getLineAndCharacterOfPosition(diagnostic.start ?? 0).line,
-      ),
+    [...program.getSyntacticDiagnostics(consumer), ...program.getSemanticDiagnostics(consumer)].map(
+      (diagnostic) => consumer.getLineAndCharacterOfPosition(diagnostic.start ?? 0).line,
+    ),
   );
   expect(rejectedLines.has(calls.length + 3)).toBe(false);
   expect(rejectedLines.has(calls.length + 4)).toBe(false);

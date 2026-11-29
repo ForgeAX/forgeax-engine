@@ -180,6 +180,15 @@ vi.mock('@forgeax/engine-wgpu-wasm', () => ({
       ],
     };
 
+    it('rejects malformed native binding projections at the reflection boundary', async () => {
+      const { parseReflectionWithBindings } = await import('../index.js');
+      for (const bindings of [[null], [{}], [{ entries: [null] }], [{ entries: [{}] }]]) {
+        expect(() =>
+          parseReflectionWithBindings(JSON.stringify({ ...generic, bindings })),
+        ).toThrow();
+      }
+    });
+
     it('keeps complete coordinates, member span, visibility, kind, and diagnostic name', async () => {
       const { parseReflectionWire } = await import('../index.js');
       expect(parseReflectionWire(JSON.stringify(generic))).toEqual(generic);

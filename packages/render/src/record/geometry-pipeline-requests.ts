@@ -235,9 +235,8 @@ export function isHdrGeometryTarget(
   tonemapActive: boolean,
   colorFormatOverride: GPUTextureFormat | undefined,
 ): boolean {
-  return colorFormatOverride === undefined
-    ? tonemapActive
-    : colorFormatOverride === 'rgba16float' || colorFormatOverride === 'rgba32float';
+  // Every float target stores linear radiance, whatever its channel count.
+  return colorFormatOverride === undefined ? tonemapActive : colorFormatOverride.endsWith('float');
 }
 
 // One diagnostic per material and renderer: an exceeded material stays
@@ -495,6 +494,7 @@ export interface GeometryPipelineRequestContext {
   readonly translucentFog: boolean;
   readonly viewFog?: boolean | undefined;
   readonly vertexHeightFog?: boolean | undefined;
+  readonly captureInlineFog?: boolean | undefined;
   readonly viewShadows?: boolean | undefined;
   readonly splitLdrSprite: boolean;
   readonly transparentColorFormat: GPUTextureFormat | undefined;
@@ -519,6 +519,7 @@ export function geometryPipelineRequestContext(
     | 'translucentFog'
     | 'viewFog'
     | 'vertexHeightFog'
+    | 'captureInlineFog'
     | 'viewShadows'
     | 'splitLdrSprite'
     | 'transparentColorFormat'
@@ -540,6 +541,7 @@ export function geometryPipelineRequestContext(
     translucentFog: c.translucentFog === true,
     viewFog: c.viewFog,
     vertexHeightFog: c.vertexHeightFog,
+    captureInlineFog: c.captureInlineFog,
     viewShadows: c.viewShadows,
     splitLdrSprite: c.splitLdrSprite,
     transparentColorFormat: c.transparentColorFormat,
@@ -649,7 +651,7 @@ export function createGeometryPipelineRequests(
       surfacePass === 'nearest-layer';
     return materialFogViewOffset(
       viewBindGroupDynamicOffset,
-      c.vertexHeightFog === true,
+      c.vertexHeightFog === true || c.captureInlineFog === true,
       dataOnly ? false : fog,
       composition,
     );

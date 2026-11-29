@@ -8,7 +8,7 @@ const event = body => ({ pull_request: { number: 247, head: { sha: candidate }, 
 const run = { id: 10, repository: { full_name: repository }, event: 'pull_request', path: '.github/workflows/ci.yml', status: 'completed', head_sha: source, pull_requests: [{ number: 247 }] };
 const jobs = { total_count: 1, jobs: [{ id: 20, name: 'architecture', conclusion: 'success', steps: [] }] };
 const request = overrides => async path => {
-  const data = { '/actions/runs/10': run, [`/compare/${source}...${candidate}`]: { status: 'ahead' }, '/actions/runs/10/jobs?per_page=100': jobs, '/actions/runs/10/artifacts?per_page=100': { total_count: 1, artifacts: [{ name: 'paired-shader-inputs', expired: false, size_in_bytes: 100, workflow_run: { id: 10, head_sha: source } }] }, ...overrides };
+  const data = { '/actions/runs/10': run, [`/compare/${source}...${candidate}`]: { status: 'ahead' }, '/actions/runs/10/jobs?per_page=100': jobs, '/actions/runs/10/artifacts?per_page=100': { total_count: 1, artifacts: [{ name: 'paired-browser-inputs-v2', expired: false, size_in_bytes: 100, workflow_run: { id: 10, head_sha: source } }] }, ...overrides };
   assert.ok(Object.hasOwn(data, path), `Unexpected API ${path}`);
   return data[path];
 };
@@ -118,10 +118,11 @@ test('an explicitly fresh or failed build retains independent successful browser
 });
 
 test('fresh consumers require the original build artifact while successful siblings retain provenance', async () => {
-  const artifact = { name: 'paired-shader-inputs', expired: false, size_in_bytes: 100,
+  const artifact = { name: 'paired-browser-inputs-v2', expired: false, size_in_bytes: 100,
     workflow_run: { id: 10, head_sha: source } };
   for (const artifacts of [
     [], [{ ...artifact, expired: true }], [{ ...artifact, size_in_bytes: 0 }],
+    [{ ...artifact, name: 'paired-shader-inputs' }],
     [{ ...artifact, workflow_run: { id: 11, head_sha: source } }],
     [{ ...artifact, workflow_run: { id: 10, head_sha: candidate } }], [artifact, artifact],
     [artifact],
@@ -152,7 +153,7 @@ test('a partial repair retrieves the original artifact behind an inherited build
     '/actions/runs/5': { ...run, id: 5 },
     '/actions/jobs/6': { id: 6, run_id: 5, name: 'build', conclusion: 'success' },
     '/actions/runs/5/artifacts?per_page=100': { total_count: 1, artifacts: [{
-      name: 'paired-shader-inputs', expired: false, size_in_bytes: 100,
+      name: 'paired-browser-inputs-v2', expired: false, size_in_bytes: 100,
       workflow_run: { id: 5, head_sha: source },
     }] },
   };

@@ -197,10 +197,8 @@ function producerFixture() {
 test('one source publication and catalog share a capacity-qualified heavy execution owner', () => {
   const workflow = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
   const core = workflow.jobs['core-build'];
-  const projection = workflow.jobs['shared-app-inputs'];
   assert.match(core['runs-on'], /heavy/);
-  assert.match(projection['runs-on'], /standard/);
-  assert.equal(projection.needs, 'core-build');
+  assert.equal(workflow.jobs['shared-app-inputs'], undefined);
   assert.ok(
     core.steps.some((step) => step.run?.includes('verify-runner-pool-capacity.mjs --pool heavy')),
   );
@@ -210,14 +208,42 @@ test('one source publication and catalog share a capacity-qualified heavy execut
       /--no-point-shadows|prepare-shader-release-inputs/.test(step.run ?? ''),
     ),
   );
-  assert.ok(
-    !projection.steps.some((step) => step.uses || /node|pnpm|checkout/.test(step.run ?? '')),
-  );
-  assert.equal(
-    projection.outputs.shared_artifact_id,
-    `\${{ needs.core-build.outputs.shared_artifact_id }}`,
-  );
+  for (const job of Object.values(workflow.jobs)) {
+    if (!job.steps?.some((step) => step.with?.['shared-artifact-id'])) continue;
+    assert.ok(job.needs.includes('core-build'));
+    for (const step of job.steps.filter((s) => s.with?.['shared-artifact-id'])) {
+      assert.equal(
+        step.with['shared-artifact-id'],
+        `\${{ needs.core-build.outputs.shared_artifact_id }}`,
+      );
+      assert.equal(
+        step.with['input-fingerprint'],
+        `\${{ needs.core-build.outputs.shared_input_fingerprint }}`,
+      );
+    }
+  }
   assert.equal(core.steps.find((step) => step.id === 'upload-shared-inputs').with.required, 'true');
+});
+
+test('SDK admits direct Core publications only with a successful upload and provenance', async () => {
+  for (const [upload, published, valid] of [
+    ['success', 'success', true],
+    ['failure', 'success', false],
+    ['success', 'failure', false],
+  ]) {
+    const f = producerFixture();
+    f.jobs.splice(1);
+    f.jobs[0].steps = [
+      { name: 'Upload app-shard shared input projection', conclusion: upload },
+      { name: 'Verify and publish shared input provenance', conclusion: published },
+    ];
+    const selection = sdkShaderArtifacts(f.input, f.api, { waitMs: 0 });
+    if (valid) {
+      const result = await selection;
+      assert.equal(result.point.sourceJobId, result.core.sourceJobId);
+      assert.equal(result.point.artifactId, 34);
+    } else await assert.rejects(selection);
+  }
 });
 
 test('SDK attributes projected point bytes to the real combined Core execution', async () => {

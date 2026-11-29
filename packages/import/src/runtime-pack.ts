@@ -712,23 +712,21 @@ function runtimeOutputProducers(
     produce(input) {
       if (!('module' in input.asset))
         return err(
-          new ImportError({
-            code: 'import-internal-error',
-            expected: 'PluginAssetSource with its original module reference',
-            hint: 'provide the source definition before lowering',
-            detail: { reason: 'missing module source' },
-          }),
+          ImportError.internal(
+            'PluginAssetSource with its original module reference',
+            { reason: 'missing module source' },
+            'provide the source definition before lowering',
+          ),
         );
       const source = input.asset;
       const program = pluginProgram(programs, source.module);
       if (!program)
         return err(
-          new ImportError({
-            code: 'import-internal-error',
-            expected: 'the referenced plugin module in this Pack program closure',
-            hint: 'prepare the selected JS/TS module before admitting the Pack',
-            detail: { reason: 'missing program artifact' },
-          }),
+          ImportError.internal(
+            'the referenced plugin module in this Pack program closure',
+            { reason: 'missing program artifact' },
+            'prepare the selected JS/TS module before admitting the Pack',
+          ),
         );
       return producePluginAsset(input, () => ({ program }));
     },

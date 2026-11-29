@@ -440,6 +440,7 @@ export {
   type TextureReference,
   type TextureSink,
   type TireOptions,
+  type WovenClothOptions,
 } from './materials';
 export {
   CORNER_CHANNEL_DIMENSIONS,
@@ -503,6 +504,7 @@ export {
   type FinishOptions,
   InvariantError,
   type JournalEntry,
+  type MaterialFinishOptions,
   Model,
   type ModelDiagnostics,
   type ModelInspection,

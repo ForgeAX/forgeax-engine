@@ -5,18 +5,12 @@ export async function importRuntimeContent(page, panel, files) {
   await (await chooser).setFiles(files);
 }
 
-/** Follow the enabled save action before observing its native download. */
+/** Register the native download listener before the single actionable click. */
 export async function saveRuntimeContent(page, panel, options = {}) {
   const button = panel.getByRole('button', { name: 'Save content', exact: true });
-  await button.click({ trial: true });
-  await button.evaluate(element => globalThis.__runtimeContentDownloadEvidence?.push({
-    at: Date.now(), stage: 'save-ready', disabled: element.disabled,
-  }));
   const [download] = await Promise.all([
     page.waitForEvent('download', options),
-    button.click().then(() => button.evaluate(() => globalThis.__runtimeContentDownloadEvidence?.push({
-      at: Date.now(), stage: 'save-click-complete',
-    }))),
+    button.click(),
   ]);
   return download;
 }

@@ -10,6 +10,7 @@
 export { inspectPhysicsCapabilities, type PhysicsCapabilities } from './capabilities.js';
 export type { CollisionEventPayload } from './collision-event.js';
 export { CollisionEvent } from './collision-event.js';
+export * from './collision-pairs.js';
 export type {
   CharacterControllerData,
   ColliderData,
@@ -30,13 +31,7 @@ export {
   snapshotCollider,
   validateAdditionalSolverIterations,
 } from './components.js';
-export type {
-  PhysicsContactManifold,
-  PhysicsContactNeighborsSnapshot,
-  PhysicsContactNormalFilter,
-  PhysicsContactPointVelocities,
-  PhysicsContactSnapshot,
-} from './contact-query.js';
+export type * from './contact-query.js';
 export type {
   ConvexCompoundShapeInput,
   DerivedBodyTypeCandidateInput,
@@ -139,12 +134,7 @@ export {
   PhysicsSimulationControl,
   physicsSimulationRunning,
 } from './simulation-control.js';
-export {
-  type PhysicsOptions,
-  validateAsyncResultsInterpolation,
-  validateProfileNativeStepTimings,
-  validateSolverIterations,
-} from './solver-options.js';
+export * from './solver-options.js';
 export type {
   PhysicsSolverClock,
   PhysicsSolverOutput,

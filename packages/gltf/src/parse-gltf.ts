@@ -14,7 +14,6 @@ import { reconcileMeshLodMeta } from '@forgeax/engine-import';
 import { mat4, quat, vec3 } from '@forgeax/engine-math';
 import {
   createMeshMaterialSlotTable,
-  IMPORT_ERROR_HINTS,
   ImportError,
   MESH_MATERIAL_SLOT_SOURCE_OVERRIDE_PAYLOAD_SCHEMA,
   type MeshMaterialSlotTopologyEntry,
@@ -34,6 +33,8 @@ import {
   type GltfError,
   type GltfMorphInvalidDetail,
   gltfErr,
+  gltfFailure,
+  malformedHeader,
   ok,
   type Result,
 } from './errors.js';
@@ -64,7 +65,7 @@ import {
 import { type GltfAnimationClipRecord, parseAnimation } from './parse-animation.js';
 import { parseGlbChunks } from './parse-glb-chunks.js';
 import { parseGltfHeader } from './parse-gltf-header.js';
-import { parseSkin } from './parse-skin.js';
+import { parseSkin, type SkinJson } from './parse-skin.js';
 import { type GltfDocItem, type GltfMetaJson, reimportReuseMeta } from './reimport-reuse-meta.js';
 import type { GltfSourceKeyError } from './source-key.js';
 import {
@@ -152,7 +153,7 @@ function decodeNodeInstancing(
   let tValues: Float32Array | undefined;
   if (tIdx !== undefined) {
     const acc = accessors[tIdx];
-    if (acc === undefined) return err(unknownAccessor(tIdx));
+    if (acc === undefined) return unknownAccessor(tIdx);
     const e = setOrCheck('TRANSLATION', acc.count);
     if (e !== null) return err(e);
     const decoded = decodeAttributeAccessor(tIdx, acc, bufferViews, buffers);
@@ -162,7 +163,7 @@ function decodeNodeInstancing(
   let rValues: Float32Array | undefined;
   if (rIdx !== undefined) {
     const acc = accessors[rIdx];
-    if (acc === undefined) return err(unknownAccessor(rIdx));
+    if (acc === undefined) return unknownAccessor(rIdx);
     const e = setOrCheck('ROTATION', acc.count);
     if (e !== null) return err(e);
     const decoded = decodeAttributeAccessor(rIdx, acc, bufferViews, buffers);
@@ -172,7 +173,7 @@ function decodeNodeInstancing(
   let sValues: Float32Array | undefined;
   if (sIdx !== undefined) {
     const acc = accessors[sIdx];
-    if (acc === undefined) return err(unknownAccessor(sIdx));
+    if (acc === undefined) return unknownAccessor(sIdx);
     const e = setOrCheck('SCALE', acc.count);
     if (e !== null) return err(e);
     const decoded = decodeAttributeAccessor(sIdx, acc, bufferViews, buffers);
@@ -226,11 +227,13 @@ function decodeNodeInstancing(
   return ok({ count: n, transforms });
 }
 
-function unknownAccessor(accessorIndex: number): GltfError {
-  return gltfErr('gltf-accessor-type-mismatch', {
-    accessorIndex,
-    reason: 'unknownComponentType',
-  });
+function unknownAccessor(accessorIndex: number) {
+  return err<GltfError>(
+    gltfErr('gltf-accessor-type-mismatch', {
+      accessorIndex,
+      reason: 'unknownComponentType',
+    }),
+  );
 }
 
 function decodeAttributeAccessor(
@@ -247,7 +250,7 @@ function decodeAttributeAccessor(
     role: 'attribute',
   });
   if (!decoded.ok) return err(decoded.error);
-  if (decoded.value.kind !== 'f32') return err(unknownAccessor(accessorIndex));
+  if (decoded.value.kind !== 'f32') return unknownAccessor(accessorIndex);
   return ok(decoded.value.data);
 }
 
@@ -416,16 +419,7 @@ interface RootGltfJson extends GltfExtensionsJson {
     };
     readonly MSFT_screencoverage?: { readonly scales?: readonly number[] };
   };
-  readonly skins?: ReadonlyArray<{
-    readonly name?: string;
-    readonly joints: readonly number[];
-    readonly inverseBindMatrices?: number;
-    readonly extras?: {
-      readonly forgeax?: {
-        readonly conservativeAnimatedBounds?: unknown;
-      };
-    };
-  }>;
+  readonly skins?: readonly SkinJson[];
   readonly meshes?: readonly MeshJson[];
   readonly cameras?: readonly GltfCameraJson[];
   readonly materials?: ReadonlyArray<GltfMaterialJson>;
@@ -505,7 +499,6 @@ function invalidBufferDataUriError(
   return new ImportError({
     code: 'source-validation-failed',
     expected: `glTF buffer ${bufferIndex} data URI to contain a valid base64 payload`,
-    hint: IMPORT_ERROR_HINTS['source-validation-failed'],
     detail: {
       diagnostics: [
         {
@@ -537,7 +530,7 @@ function parsePunctualLights(
   for (const light of source) {
     const type = light?.type;
     if (type !== 'directional' && type !== 'point' && type !== 'spot') {
-      return err(gltfErr('gltf-malformed-header', { filePath, byteOffset: 0 }));
+      return malformedHeader(filePath, 0);
     }
     const color = light.color ?? [1, 1, 1];
     if (
@@ -548,18 +541,18 @@ function parsePunctualLights(
           (value) => typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1,
         )
     ) {
-      return err(gltfErr('gltf-malformed-header', { filePath, byteOffset: 0 }));
+      return malformedHeader(filePath, 0);
     }
     const intensity = light.intensity ?? 1;
     if (typeof intensity !== 'number' || !Number.isFinite(intensity) || intensity < 0) {
-      return err(gltfErr('gltf-malformed-header', { filePath, byteOffset: 0 }));
+      return malformedHeader(filePath, 0);
     }
     const range = light.range;
     if (
       range !== undefined &&
       (typeof range !== 'number' || !Number.isFinite(range) || range < 0)
     ) {
-      return err(gltfErr('gltf-malformed-header', { filePath, byteOffset: 0 }));
+      return malformedHeader(filePath, 0);
     }
     let spot: GltfPunctualLightIr['spot'];
     if (type === 'spot') {
@@ -572,7 +565,7 @@ function parsePunctualLights(
         innerConeAngle >= outerConeAngle ||
         outerConeAngle > Math.PI / 2
       ) {
-        return err(gltfErr('gltf-malformed-header', { filePath, byteOffset: 0 }));
+        return malformedHeader(filePath, 0);
       }
       spot = { innerConeAngle, outerConeAngle };
     }
@@ -622,12 +615,7 @@ async function resolveBuffers(
       if (e instanceof Base64DecodeError) {
         return err(invalidBufferDataUriError(ctx.filePath, i, e));
       }
-      return err(
-        gltfErr('gltf-malformed-header', {
-          filePath: ctx.filePath,
-          byteOffset: 0,
-        }),
-      );
+      return malformedHeader(ctx.filePath, 0);
     }
   }
   return ok(buffers);
@@ -663,15 +651,13 @@ function decodePositions(
 ): Result<{ readonly positions: Float32Array; readonly vertexCount: number }, GltfError> {
   const positionAccessorIndex = prim.attributes?.POSITION;
   if (positionAccessorIndex === undefined) {
-    return err(
-      gltfErr('gltf-accessor-type-mismatch', {
-        accessorIndex: -1,
-        reason: 'unknownComponentType',
-      }),
-    );
+    return gltfFailure('gltf-accessor-type-mismatch', {
+      accessorIndex: -1,
+      reason: 'unknownComponentType',
+    });
   }
   const positionAccessor = tables.accessors[positionAccessorIndex];
-  if (positionAccessor === undefined) return err(unknownAccessor(positionAccessorIndex));
+  if (positionAccessor === undefined) return unknownAccessor(positionAccessorIndex);
   const positionDecoded = decodeAccessor({
     accessorIndex: positionAccessorIndex,
     accessor: positionAccessor,
@@ -681,7 +667,7 @@ function decodePositions(
   });
   if (!positionDecoded.ok) return err(positionDecoded.error);
   if (positionDecoded.value.kind !== 'f32') {
-    return err(unknownAccessor(positionAccessorIndex));
+    return unknownAccessor(positionAccessorIndex);
   }
   return ok({ positions: positionDecoded.value.data, vertexCount: positionAccessor.count });
 }
@@ -695,13 +681,11 @@ function decodeColors0(
   if (colorIdx === undefined) return ok(undefined);
   const colorAccessor = tables.accessors[colorIdx];
   if (colorAccessor === undefined)
-    return err(
-      gltfErr('gltf-color-accessor-malformed', {
-        semantic: 'COLOR_0',
-        accessorIndex: colorIdx,
-        reason: 'reference',
-      }),
-    );
+    return gltfFailure('gltf-color-accessor-malformed', {
+      semantic: 'COLOR_0',
+      accessorIndex: colorIdx,
+      reason: 'reference',
+    });
   const decoded = decodeColorAccessor({
     accessorIndex: colorIdx,
     accessor: colorAccessor,
@@ -711,13 +695,11 @@ function decodeColors0(
   });
   if (!decoded.ok) return err(decoded.error);
   if (decoded.value.length !== (positions.length / 3) * 4) {
-    return err(
-      gltfErr('gltf-color-accessor-malformed', {
-        semantic: 'COLOR_0',
-        accessorIndex: colorIdx,
-        reason: 'count',
-      }),
-    );
+    return gltfFailure('gltf-color-accessor-malformed', {
+      semantic: 'COLOR_0',
+      accessorIndex: colorIdx,
+      reason: 'count',
+    });
   }
   return ok(decoded.value);
 }
@@ -733,9 +715,9 @@ function decodeVertexAttribute(
   const index = attrs[semantic];
   if (index === undefined) return ok(undefined);
   const accessor = tables.accessors[index];
-  if (accessor === undefined) return err(unknownAccessor(index));
+  if (accessor === undefined) return unknownAccessor(index);
   if (accessor.type !== type || accessor.count !== vertexCount)
-    return err(gltfErr('gltf-accessor-type-mismatch', { accessorIndex: index, reason: 'layout' }));
+    return gltfFailure('gltf-accessor-type-mismatch', { accessorIndex: index, reason: 'layout' });
   return decodeAttributeAccessor(index, accessor, tables.bufferViews, tables.buffers);
 }
 
@@ -837,13 +819,11 @@ function decodeMorphTargets(
   for (const target of rawTargets) {
     const colorTarget = target.COLOR_0;
     if (colorTarget !== undefined) {
-      return err(
-        gltfErr('gltf-color-accessor-unsupported', {
-          semantic: 'COLOR_0',
-          accessorIndex: colorTarget,
-          reason: 'morph',
-        }),
-      );
+      return gltfFailure('gltf-color-accessor-unsupported', {
+        semantic: 'COLOR_0',
+        accessorIndex: colorTarget,
+        reason: 'morph',
+      });
     }
   }
   const attributeCount = rawTargets.reduce(
@@ -862,16 +842,14 @@ function decodeMorphTargets(
     tables,
   );
   if (decoded.ok) return decoded;
-  return err(
-    gltfErr('gltf-morph-invalid', {
-      meshIndex,
-      primitiveIndex: meshJson.primitives.indexOf(prim),
-      reason: decoded.error,
-      targetCount: rawTargets.length,
-      attributeCount,
-      vertexCount: positions.length / 3,
-    }),
-  );
+  return gltfFailure('gltf-morph-invalid', {
+    meshIndex,
+    primitiveIndex: meshJson.primitives.indexOf(prim),
+    reason: decoded.error,
+    targetCount: rawTargets.length,
+    attributeCount,
+    vertexCount: positions.length / 3,
+  });
 }
 
 // JOINTS_0 / WEIGHTS_0 (feat-20260611 M1 w1): paired skinning attributes.
@@ -893,20 +871,18 @@ function decodeSkinAttributes(
   const hasJoints = jointsIdx !== undefined;
   const hasWeights = weightsIdx !== undefined;
   if (hasJoints !== hasWeights) {
-    return err(
-      gltfErr('gltf-skin-attr-asymmetric', {
-        meshIndex,
-        primitiveIndex: meshJson.primitives.indexOf(prim),
-        hasJoints,
-        hasWeights,
-      }),
-    );
+    return gltfFailure('gltf-skin-attr-asymmetric', {
+      meshIndex,
+      primitiveIndex: meshJson.primitives.indexOf(prim),
+      hasJoints,
+      hasWeights,
+    });
   }
   if (jointsIdx === undefined || weightsIdx === undefined) return ok({});
   const joints0 = decodeJoints(jointsIdx, tables);
   if (!joints0.ok) return joints0;
   const weightsAccessor = tables.accessors[weightsIdx];
-  if (weightsAccessor === undefined) return err(unknownAccessor(weightsIdx));
+  if (weightsAccessor === undefined) return unknownAccessor(weightsIdx);
   const weights0 = decodeAccessor({
     accessorIndex: weightsIdx,
     accessor: weightsAccessor,
@@ -915,13 +891,13 @@ function decodeSkinAttributes(
     role: 'weights',
   });
   if (!weights0.ok) return weights0;
-  if (weights0.value.kind === 'u32') return err(unknownAccessor(weightsIdx));
+  if (weights0.value.kind === 'u32') return unknownAccessor(weightsIdx);
   return ok({ joints0: joints0.value, weights0: weights0.value.data });
 }
 
 function decodeJoints(jointsIdx: number, tables: AccessorTables): Result<Uint16Array, GltfError> {
   const jointsAccessor = tables.accessors[jointsIdx];
-  if (jointsAccessor === undefined) return err(unknownAccessor(jointsIdx));
+  if (jointsAccessor === undefined) return unknownAccessor(jointsIdx);
   const jointsDecoded = decodeAccessor({
     accessorIndex: jointsIdx,
     accessor: jointsAccessor,
@@ -930,7 +906,7 @@ function decodeJoints(jointsIdx: number, tables: AccessorTables): Result<Uint16A
     buffers: tables.buffers,
   });
   if (!jointsDecoded.ok) return err(jointsDecoded.error);
-  if (jointsDecoded.value.kind !== 'u16') return err(unknownAccessor(jointsIdx));
+  if (jointsDecoded.value.kind !== 'u16') return unknownAccessor(jointsIdx);
   return ok(jointsDecoded.value.data);
 }
 
@@ -944,7 +920,7 @@ function decodeIndices(
 ): Result<Uint16Array | Uint32Array | undefined, GltfError> {
   if (prim.indices === undefined) return ok(undefined);
   const indexAccessor = tables.accessors[prim.indices];
-  if (indexAccessor === undefined) return err(unknownAccessor(prim.indices));
+  if (indexAccessor === undefined) return unknownAccessor(prim.indices);
   const indexDecoded = decodeAccessor({
     accessorIndex: prim.indices,
     accessor: indexAccessor,
@@ -954,7 +930,7 @@ function decodeIndices(
   });
   if (!indexDecoded.ok) return err(indexDecoded.error);
   if (indexDecoded.value.kind !== 'u16' && indexDecoded.value.kind !== 'u32')
-    return err(unknownAccessor(prim.indices));
+    return unknownAccessor(prim.indices);
   return ok(indexDecoded.value.data);
 }
 
@@ -1092,7 +1068,7 @@ function parseNodeCamera(
 ): Result<GltfCameraIr | null, GltfError> {
   if (cameraIndex === undefined) return ok(null);
   if (!Number.isSafeInteger(cameraIndex) || cameraIndex < 0)
-    return err(gltfErr('gltf-camera-invalid', { cameraIndex }));
+    return gltfFailure('gltf-camera-invalid', { cameraIndex });
   return parseCamera(cameras?.[cameraIndex], cameraIndex);
 }
 
@@ -1238,12 +1214,7 @@ export async function parseGltf(
   options: GltfParseOptions = {},
 ): Promise<Result<GltfDoc, GltfParseError>> {
   if (json === null || typeof json !== 'object') {
-    return err(
-      gltfErr('gltf-malformed-header', {
-        filePath,
-        byteOffset: 0,
-      }),
-    );
+    return malformedHeader(filePath, 0);
   }
   return parseGltfWithBin(json as RootGltfJson, {
     externalLoader,
@@ -1269,20 +1240,10 @@ export async function parseGlb(
   try {
     json = JSON.parse(new TextDecoder().decode(chunksResult.value.jsonChunk));
   } catch (_e) {
-    return err(
-      gltfErr('gltf-malformed-header', {
-        filePath,
-        byteOffset: 12,
-      }),
-    );
+    return malformedHeader(filePath, 12);
   }
   if (json === null || typeof json !== 'object') {
-    return err(
-      gltfErr('gltf-malformed-header', {
-        filePath,
-        byteOffset: 12,
-      }),
-    );
+    return malformedHeader(filePath, 12);
   }
   const externalLoader: ExternalLoader = async (uri: string) => {
     throw new Error(`parseGlb: GLB containers must not reference external URIs (got ${uri})`);
@@ -1506,13 +1467,11 @@ export function toAssetPack(
           !seenMeshIndices.has(meshIndex as number),
       )
     ) {
-      return err(
-        gltfErr('gltf-lod-invalid', {
-          rootNode: lodGroup.rootNode,
-          ids: lodGroup.lodNodeIds,
-          reason: 'missing-node',
-        }),
-      );
+      return gltfFailure('gltf-lod-invalid', {
+        rootNode: lodGroup.rootNode,
+        ids: lodGroup.lodNodeIds,
+        reason: 'missing-node',
+      });
     }
     const rootOutput =
       rootMeshIndex === undefined || rootMeshIndex === null
@@ -1538,13 +1497,11 @@ export function toAssetPack(
         levels,
       );
       if (!projected.ok)
-        return err(
-          gltfErr('gltf-lod-invalid', {
-            rootNode: lodGroup.rootNode,
-            ids: lodGroup.lodNodeIds,
-            reason: 'coverage',
-          }),
-        );
+        return gltfFailure('gltf-lod-invalid', {
+          rootNode: lodGroup.rootNode,
+          ids: lodGroup.lodNodeIds,
+          reason: 'coverage',
+        });
       sourceOverrides[rootOutput.sourceKey] = {
         ...(sourceOverrides[rootOutput.sourceKey] ?? {}),
         lods: projected.value.lods,

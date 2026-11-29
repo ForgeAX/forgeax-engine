@@ -15,6 +15,7 @@ import type {
   AssetHandle,
   AssetRef,
   AudioClipAsset,
+  ClothAsset,
   EquirectAsset,
   FontAsset,
   IesProfileAsset,
@@ -23,6 +24,7 @@ import type {
   MaterialTextureReference,
   MaterialTextureValue,
   MeshAsset,
+  NavigationMeshAsset,
   ParticleEffectAsset,
   RenderPipelineAsset,
   Result,
@@ -30,6 +32,8 @@ import type {
   SceneAsset,
   SkeletonAsset,
   SkinAsset,
+  SoftBodyAsset,
+  SubsurfaceProfileAsset,
   TerrainAsset,
   TextureAsset,
   TilesetAsset,
@@ -56,13 +60,14 @@ import {
 } from './scriptable-pack.js';
 import { portableKtx2Product } from './scriptable-pack-basis-texture.js';
 
-function producerError(input: AssetOutputInput, reason: unknown): ImportError {
-  return new ImportError({
-    code: 'import-internal-error',
-    expected: `ScriptablePack ${input.asset.kind} output ${input.sourceKey} to satisfy its domain producer contract`,
-    hint: 'fix the generated Asset payload and rebuild the ScriptablePack',
-    detail: { reason: describeProducerFailure(reason) },
-  });
+function producerError(input: AssetOutputInput, reason: unknown) {
+  return err<ImportError>(
+    ImportError.internal(
+      `ScriptablePack ${input.asset.kind} output ${input.sourceKey} to satisfy its domain producer contract`,
+      { reason: describeProducerFailure(reason) },
+      'fix the generated Asset payload and rebuild the ScriptablePack',
+    ),
+  );
 }
 
 const MESH_BIN_FIX_HINT =
@@ -181,6 +186,8 @@ function materialProduct(input: AssetOutputInput): AssetOutputProduct {
     }
   }
 
+  if (material.subsurfaceProfile)
+    addRef(material.subsurfaceProfile, { fieldName: 'subsurfaceProfile' });
   const { parent: _parent, values: _values, ...materialShape } = material;
   return {
     payload: {
@@ -307,7 +314,7 @@ function createSafeProducer(
       try {
         return ok(product(input));
       } catch (error) {
-        return err(producerError(input, error));
+        return producerError(input, error);
       }
     },
   };
@@ -410,8 +417,43 @@ function gpuTextureProduct(input: AssetOutputInput): AssetOutputProduct {
   };
 }
 
+function audioProduct(audio: AudioClipAsset): AssetOutputProduct {
+  if (audio.stream)
+    throw new Error(
+      'stream audio is source/Meta-owned; runtime locators cannot be serialized as authored Pack bytes',
+    );
+  return {
+    payload: {
+      kind: audio.kind,
+      sourceKey: audio.sourceKey,
+      mediaType: audio.mediaType,
+    },
+    refs: [],
+    artifacts: {
+      source: {
+        mediaType: audio.mediaType,
+        assetCodec: { name: 'browser-audio', version: '1' },
+        bytes: audio.bytes.slice(),
+      },
+    },
+  };
+}
+
+function isDeformationBinding(
+  asset: AssetOutputInput['asset'],
+): asset is ClothAsset | SoftBodyAsset {
+  return asset.kind === 'cloth' || asset.kind === 'soft-body';
+}
+
+function deformationProduct(binding: ClothAsset | SoftBodyAsset): AssetOutputProduct {
+  const mesh = AssetGuid.parse(binding.meshGuid);
+  if (!mesh.ok) throw mesh.error;
+  return { payload: binding, refs: [ref(mesh.value, 'meshGuid')], artifacts: {} };
+}
+
 function ordinaryPodProduct(input: AssetOutputInput): AssetOutputProduct {
   const asset = input.asset;
+  if (isDeformationBinding(asset)) return deformationProduct(asset);
   switch (asset.kind) {
     case 'plugin':
       throw new TypeError('plugin definitions require the plugin output producer');
@@ -455,17 +497,6 @@ function ordinaryPodProduct(input: AssetOutputInput): AssetOutputProduct {
         };
       };
       return fontProduct();
-    }
-    case 'render-pipeline': {
-      const pipeline = asset as RenderPipelineAsset;
-      return {
-        payload: pipeline,
-        refs: [],
-        artifacts: { body: jsonArtifact(pipeline) },
-      };
-    }
-    case 'navigation-mesh': {
-      return { payload: asset, refs: [], artifacts: { body: jsonArtifact(asset) } };
     }
     case 'terrain': {
       const terrainProduct = () => {
@@ -603,28 +634,8 @@ function ordinaryPodProduct(input: AssetOutputInput): AssetOutputProduct {
       };
       return animationGraphProduct();
     }
-    case 'audio': {
-      const audio = asset as AudioClipAsset;
-      if (audio.stream)
-        throw new Error(
-          'stream audio is source/Meta-owned; runtime locators cannot be serialized as authored Pack bytes',
-        );
-      return {
-        payload: {
-          kind: audio.kind,
-          sourceKey: audio.sourceKey,
-          mediaType: audio.mediaType,
-        },
-        refs: [],
-        artifacts: {
-          source: {
-            mediaType: audio.mediaType,
-            assetCodec: { name: 'browser-audio', version: '1' },
-            bytes: audio.bytes.slice(),
-          },
-        },
-      };
-    }
+    case 'audio':
+      return audioProduct(asset as AudioClipAsset);
     case 'particle-effect':
       return particleEffectProduct(input);
     case 'ies-profile': {
@@ -652,6 +663,13 @@ function ordinaryPodProduct(input: AssetOutputInput): AssetOutputProduct {
     case 'mesh':
     case 'scene':
       throw new TypeError(`ordinary producer received already-owned ${asset.kind} asset`);
+    default: {
+      const pod = asset satisfies
+        | RenderPipelineAsset
+        | SubsurfaceProfileAsset
+        | NavigationMeshAsset;
+      return { payload: pod, refs: [], artifacts: { body: jsonArtifact(pod) } };
+    }
   }
 }
 
@@ -729,7 +747,7 @@ function waterAssetProducer(kind: AssetOutputProducer['kind']): AssetOutputProdu
       try {
         return ok(await waterProduct(input.asset));
       } catch (error) {
-        return err(producerError(input, error));
+        return producerError(input, error);
       }
     },
   };
@@ -801,9 +819,7 @@ export const textureAssetOutputProducer: AssetOutputProducer = {
       texture.format === 'bc5-rg-unorm'
     )
       return nativeTextureAssetOutputProducer.produce(input);
-    return portableKtx2Product(texture).then(ok, (error: unknown) =>
-      err(producerError(input, error)),
-    );
+    return portableKtx2Product(texture).then(ok, (error: unknown) => producerError(input, error));
   },
 };
 
@@ -845,7 +861,10 @@ export function createAssetOutputProducerRegistry(
     'audio',
     'ies-profile',
     'terrain',
+    'cloth',
+    'soft-body',
     'navigation-mesh',
+    'subsurface-profile',
   ] as const) {
     registry.register(
       createSafeProducer(
@@ -896,7 +915,7 @@ function particleEffectProducer(): AssetOutputProducer {
             ? ok({ ...product.value, inputFingerprint: cooked.value.inputFingerprint })
             : product;
         } catch (error) {
-          return err(producerError(input, error));
+          return producerError(input, error);
         }
       })();
     },
@@ -930,7 +949,7 @@ function meshProducer(
             artifacts: { ...product.artifacts, ...attached?.artifacts },
           });
         } catch (error) {
-          return err(producerError(input, error));
+          return producerError(input, error);
         }
       })();
     },
@@ -975,7 +994,7 @@ function textureGeneratorProducer(): AssetOutputProducer {
             })
           : product;
       } catch (cause) {
-        return err(producerError(input, cause));
+        return producerError(input, cause);
       }
     },
   };

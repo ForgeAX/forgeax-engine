@@ -1,14 +1,7 @@
 // @forgeax/engine-vfx-render - GPU particle execution and rendering.
 
 export type { ParticleRenderCamera, ParticleRenderCameraSource } from './feature/camera.js';
-export {
-  encodeEventBuffer,
-  encodeEventInputs,
-  eventCapacity,
-  eventInputCapacity,
-  VFX_EVENT_BYTES,
-  VFX_EVENT_INPUT_BYTES,
-} from './feature/event-resources.js';
+export * from './feature/event-resources.js';
 export type { VfxRenderObservation } from './feature/gpu-particle-feature.js';
 export {
   createVfxRenderInspectSnapshot,

@@ -370,6 +370,16 @@ export interface DerivedPhysicsErrorDetail {
 
 /** Closed, structured failure for the public derived-physics surface. */
 export class DerivedPhysicsError extends Error {
+  static failure(
+    code: DerivedPhysicsErrorCode,
+    expected: string,
+    hint: string,
+    detail?: Omit<DerivedPhysicsErrorDetail, 'code'>,
+    options?: ErrorOptions,
+  ) {
+    return err(new DerivedPhysicsError(code, expected, hint, detail, options));
+  }
+
   readonly code: DerivedPhysicsErrorCode;
   readonly expected: string;
   readonly hint: string;
@@ -478,22 +488,18 @@ function candidateEnvelopeError(
   input: DerivedPhysicsCandidateInput,
 ): Result<void, DerivedPhysicsError> {
   const invalid = (expected: string) =>
-    err(
-      new DerivedPhysicsError(
-        'derived-candidate-invalid',
-        expected,
-        'provide a complete bounded candidate',
-        { entity: input.entity },
-      ),
+    DerivedPhysicsError.failure(
+      'derived-candidate-invalid',
+      expected,
+      'provide a complete bounded candidate',
+      { entity: input.entity },
     );
   const budget = () =>
-    err(
-      new DerivedPhysicsError(
-        'derived-candidate-budget-exceeded',
-        'candidate geometry fits the preparation limits',
-        'reduce geometry or publish another candidate before retrying',
-        { entity: input.entity },
-      ),
+    DerivedPhysicsError.failure(
+      'derived-candidate-budget-exceeded',
+      'candidate geometry fits the preparation limits',
+      'reduce geometry or publish another candidate before retrying',
+      { entity: input.entity },
     );
   if (
     !declaredKeys(input, CANDIDATE_KEYS) ||
@@ -662,13 +668,11 @@ export function normalizeConvexCompoundShapeInput(
   input: ConvexCompoundShapeInput,
 ): Result<NormalizedDerivedShapeInput, DerivedPhysicsError> {
   const invalid = (actual: unknown) =>
-    err(
-      new DerivedPhysicsError(
-        'derived-shape-invalid',
-        'finite convex point sets, stable identity and a valid local pose',
-        'repair the geometry before candidate preparation',
-        { shapeId: input.id, actual },
-      ),
+    DerivedPhysicsError.failure(
+      'derived-shape-invalid',
+      'finite convex point sets, stable identity and a valid local pose',
+      'repair the geometry before candidate preparation',
+      { shapeId: input.id, actual },
     );
   const bounded = candidateEnvelopeError({
     entity: 0,
@@ -736,13 +740,11 @@ export function normalizePrimitiveShapeInput(
   input: PrimitiveShapeInput,
 ): Result<NormalizedDerivedShapeInput, DerivedPhysicsError> {
   const invalid = (actual: unknown) =>
-    err(
-      new DerivedPhysicsError(
-        'derived-shape-invalid',
-        'stable primitive identity, finite native dimensions and a valid local pose',
-        'repair primitive dimensions or metadata before preparation',
-        { shapeId: input.id, actual },
-      ),
+    DerivedPhysicsError.failure(
+      'derived-shape-invalid',
+      'stable primitive identity, finite native dimensions and a valid local pose',
+      'repair primitive dimensions or metadata before preparation',
+      { shapeId: input.id, actual },
     );
   const envelope = candidateEnvelopeError({
     entity: 0,
@@ -823,13 +825,11 @@ export function normalizeTriangleMeshShapeInput(
   input: TriangleMeshShapeInput,
 ): Result<NormalizedDerivedShapeInput, DerivedPhysicsError> {
   const invalid = () =>
-    err(
-      new DerivedPhysicsError(
-        'derived-shape-invalid',
-        'bounded indexed static trimesh with a valid pose',
-        'repair the mesh before candidate preparation',
-        { shapeId: input.id },
-      ),
+    DerivedPhysicsError.failure(
+      'derived-shape-invalid',
+      'bounded indexed static trimesh with a valid pose',
+      'repair the mesh before candidate preparation',
+      { shapeId: input.id },
     );
   const bounded = candidateEnvelopeError({
     entity: 0,
@@ -876,13 +876,11 @@ export function normalizeHeightfieldShapeInput(
   input: HeightfieldShapeInput,
 ): Result<NormalizedDerivedShapeInput, DerivedPhysicsError> {
   const invalid = (actual: unknown) =>
-    err(
-      new DerivedPhysicsError(
-        'derived-shape-invalid',
-        'finite hole-free column-major heightfield with positive dimensions and scale',
-        'repair dimensions, samples and pose before candidate preparation',
-        { shapeId: input.id, actual },
-      ),
+    DerivedPhysicsError.failure(
+      'derived-shape-invalid',
+      'finite hole-free column-major heightfield with positive dimensions and scale',
+      'repair dimensions, samples and pose before candidate preparation',
+      { shapeId: input.id, actual },
     );
   if (
     typeof input.id !== 'string' ||
@@ -978,13 +976,11 @@ export function normalizeVoxelShapeInput(
   input: VoxelShapeInput,
 ): Result<NormalizedDerivedShapeInput, DerivedPhysicsError> {
   const invalid = () =>
-    err(
-      new DerivedPhysicsError(
-        'derived-shape-invalid',
-        'bounded integer voxel regions with positive finite cell dimensions and a valid pose',
-        'repair voxel regions, dimensions and shape metadata',
-        { shapeId: input.id },
-      ),
+    DerivedPhysicsError.failure(
+      'derived-shape-invalid',
+      'bounded integer voxel regions with positive finite cell dimensions and a valid pose',
+      'repair voxel regions, dimensions and shape metadata',
+      { shapeId: input.id },
     );
   const bounded = candidateEnvelopeError({
     entity: 0,
@@ -1044,13 +1040,11 @@ export function validateMassProperties(
       properties?.density !== undefined &&
       (!finite(properties.density) || properties.density <= 0)
     ) {
-      return err(
-        new DerivedPhysicsError(
-          'derived-mass-invalid',
-          'automatic density is finite and positive',
-          'omit density to use backend density or provide a positive density',
-          { actual: properties.density },
-        ),
+      return DerivedPhysicsError.failure(
+        'derived-mass-invalid',
+        'automatic density is finite and positive',
+        'omit density to use backend density or provide a positive density',
+        { actual: properties.density },
       );
     }
     return ok(properties);
@@ -1062,24 +1056,20 @@ export function validateMassProperties(
     !vectorFinite(properties.principalInertia, 3) ||
     properties.principalInertia.some((value) => !finite(value) || value <= 0)
   ) {
-    return err(
-      new DerivedPhysicsError(
-        'derived-mass-invalid',
-        'explicit mass, center of mass, and principal inertia are finite and non-degenerate',
-        'provide positive mass/inertia and a finite center of mass',
-        { actual: properties },
-      ),
+    return DerivedPhysicsError.failure(
+      'derived-mass-invalid',
+      'explicit mass, center of mass, and principal inertia are finite and non-degenerate',
+      'provide positive mass/inertia and a finite center of mass',
+      { actual: properties },
     );
   }
   const frame = normalizedQuaternion(properties.principalInertiaLocalFrame ?? [0, 0, 0, 1]);
   if (frame === undefined) {
-    return err(
-      new DerivedPhysicsError(
-        'derived-mass-invalid',
-        'principal inertia local frame is a finite non-degenerate quaternion',
-        'normalize the inertia frame before submitting it',
-        { actual: properties.principalInertiaLocalFrame },
-      ),
+    return DerivedPhysicsError.failure(
+      'derived-mass-invalid',
+      'principal inertia local frame is a finite non-degenerate quaternion',
+      'normalize the inertia frame before submitting it',
+      { actual: properties.principalInertiaLocalFrame },
     );
   }
   return ok(
@@ -1116,13 +1106,11 @@ export function cloneDerivedPhysicsInput(
   const envelope = candidateEnvelopeError(input);
   if (!envelope.ok) return envelope;
   if (!Number.isSafeInteger(input.entity) || input.entity < 0) {
-    return err(
-      new DerivedPhysicsError(
-        'derived-candidate-invalid',
-        'candidate entity is a non-negative safe integer',
-        'submit a live entity from the same World',
-        { entity: input.entity },
-      ),
+    return DerivedPhysicsError.failure(
+      'derived-candidate-invalid',
+      'candidate entity is a non-negative safe integer',
+      'submit a live entity from the same World',
+      { entity: input.entity },
     );
   }
   const sourceTransform =
@@ -1132,46 +1120,38 @@ export function cloneDerivedPhysicsInput(
           sceneMatrix: Object.freeze(input.sourceTransform.sceneMatrix.map(Math.fround)),
         });
   if (sourceTransform && !validSourceSceneMatrix(sourceTransform.sceneMatrix))
-    return err(
-      new DerivedPhysicsError(
-        'derived-candidate-invalid',
-        'source-owned transform remains a finite, invertible affine matrix after f32 quantization',
-        'publish the full Scene world matrix at a scale representable by Native f32 geometry',
-        { entity: input.entity },
-      ),
+    return DerivedPhysicsError.failure(
+      'derived-candidate-invalid',
+      'source-owned transform remains a finite, invertible affine matrix after f32 quantization',
+      'publish the full Scene world matrix at a scale representable by Native f32 geometry',
+      { entity: input.entity },
     );
   const validateCandidateIdentity = (input: DerivedPhysicsCandidateInput) => {
     if (!Number.isSafeInteger(input.revision) || input.revision < 0) {
-      return err(
-        new DerivedPhysicsError(
-          'derived-candidate-invalid',
-          'candidate revision is a non-negative safe integer',
-          'advance the consumer topology revision monotonically',
-          { entity: input.entity, actual: input.revision },
-        ),
+      return DerivedPhysicsError.failure(
+        'derived-candidate-invalid',
+        'candidate revision is a non-negative safe integer',
+        'advance the consumer topology revision monotonically',
+        { entity: input.entity, actual: input.revision },
       );
     }
     if (typeof input.sourceKey !== 'string' || !ID_RE.test(input.sourceKey)) {
-      return err(
-        new DerivedPhysicsError(
-          'derived-candidate-invalid',
-          'candidate sourceKey is a non-empty stable producer identity',
-          'carry the producer sourceKey with every derived body revision',
-          { entity: input.entity, actual: input.sourceKey },
-        ),
+      return DerivedPhysicsError.failure(
+        'derived-candidate-invalid',
+        'candidate sourceKey is a non-empty stable producer identity',
+        'carry the producer sourceKey with every derived body revision',
+        { entity: input.entity, actual: input.sourceKey },
       );
     }
     if (
       input.inputDigest !== undefined &&
       (typeof input.inputDigest !== 'string' || !/^[a-f0-9]{64}$/i.test(input.inputDigest))
     ) {
-      return err(
-        new DerivedPhysicsError(
-          'derived-candidate-invalid',
-          'optional candidate inputDigest is a SHA-256 hex digest',
-          'supply the complete producer digest or omit it',
-          { entity: input.entity },
-        ),
+      return DerivedPhysicsError.failure(
+        'derived-candidate-invalid',
+        'optional candidate inputDigest is a SHA-256 hex digest',
+        'supply the complete producer digest or omit it',
+        { entity: input.entity },
       );
     }
     return undefined;
@@ -1187,13 +1167,11 @@ export function cloneDerivedPhysicsInput(
   ) => {
     for (const shape of input.shapes) {
       if (shape.kind === 'trimesh' && input.bodyType !== 'static')
-        return err(
-          new DerivedPhysicsError(
-            'derived-candidate-invalid',
-            'trimesh shapes belong to static derived bodies',
-            'publish a static candidate for indexed mesh collision',
-            { entity: input.entity, shapeId: shape.id },
-          ),
+        return DerivedPhysicsError.failure(
+          'derived-candidate-invalid',
+          'trimesh shapes belong to static derived bodies',
+          'publish a static candidate for indexed mesh collision',
+          { entity: input.entity, shapeId: shape.id },
         );
       const normalized =
         shape.kind === 'heightfield'
@@ -1207,13 +1185,11 @@ export function cloneDerivedPhysicsInput(
                 : normalizePrimitiveShapeInput(shape);
       if (!normalized.ok) return normalized;
       if (seen.has(normalized.value.id)) {
-        return err(
-          new DerivedPhysicsError(
-            'derived-shape-duplicate',
-            'one candidate has one identity per derived shape',
-            'merge or rename duplicate shape inputs before preparation',
-            { entity: input.entity, shapeId: normalized.value.id },
-          ),
+        return DerivedPhysicsError.failure(
+          'derived-shape-duplicate',
+          'one candidate has one identity per derived shape',
+          'merge or rename duplicate shape inputs before preparation',
+          { entity: input.entity, shapeId: normalized.value.id },
         );
       }
       seen.add(normalized.value.id);
@@ -1226,44 +1202,36 @@ export function cloneDerivedPhysicsInput(
   const motionRotation =
     input.motion?.rotation === undefined ? undefined : normalizedQuaternion(input.motion.rotation);
   if (input.motion?.rotation !== undefined && motionRotation === undefined)
-    return err(
-      new DerivedPhysicsError(
-        'derived-candidate-invalid',
-        'optional motion rotation is a finite non-degenerate world-space quaternion',
-        'supply a valid xyzw body orientation or omit it to preserve the native orientation',
-        { entity: input.entity, actual: input.motion.rotation },
-      ),
+    return DerivedPhysicsError.failure(
+      'derived-candidate-invalid',
+      'optional motion rotation is a finite non-degenerate world-space quaternion',
+      'supply a valid xyzw body orientation or omit it to preserve the native orientation',
+      { entity: input.entity, actual: input.motion.rotation },
     );
   const validateSourceTransformUse = () => {
     if (sourceTransform !== undefined && input.bodyType !== 'static')
-      return err(
-        new DerivedPhysicsError(
-          'derived-candidate-invalid',
-          'source-owned transform is a finite, invertible affine matrix on a static body',
-          'publish the full Scene world matrix with static geometry',
-          { entity: input.entity },
-        ),
+      return DerivedPhysicsError.failure(
+        'derived-candidate-invalid',
+        'source-owned transform is a finite, invertible affine matrix on a static body',
+        'publish the full Scene world matrix with static geometry',
+        { entity: input.entity },
       );
     if (
       input.sourceTransform !== undefined &&
       shapes.some((shape) => shape.kind !== 'convex-compound' && shape.kind !== 'trimesh')
     )
-      return err(
-        new DerivedPhysicsError(
-          'derived-candidate-invalid',
-          'source-owned affine transforms are supported for convex-compound or trimesh geometry',
-          'publish static geometry that Physics can project through the complete Scene matrix',
-          { entity: input.entity },
-        ),
+      return DerivedPhysicsError.failure(
+        'derived-candidate-invalid',
+        'source-owned affine transforms are supported for convex-compound or trimesh geometry',
+        'publish static geometry that Physics can project through the complete Scene matrix',
+        { entity: input.entity },
       );
     if (sourceTransform !== undefined && input.motion !== undefined)
-      return err(
-        new DerivedPhysicsError(
-          'derived-candidate-invalid',
-          'a source-owned static body has one pose authority and no independent motion snapshot',
-          'restore the accepted sourceTransform and omit motion for this static body',
-          { entity: input.entity },
-        ),
+      return DerivedPhysicsError.failure(
+        'derived-candidate-invalid',
+        'a source-owned static body has one pose authority and no independent motion snapshot',
+        'restore the accepted sourceTransform and omit motion for this static body',
+        { entity: input.entity },
       );
     return undefined;
   };
@@ -1277,37 +1245,31 @@ export function cloneDerivedPhysicsInput(
       !vectorFinite(input.motion.linearVelocity, 3) ||
       !vectorFinite(input.motion.angularVelocity, 3))
   ) {
-    return err(
-      new DerivedPhysicsError(
-        'derived-candidate-invalid',
-        'optional movement state contains finite world-space COM and velocity vectors',
-        'capture or provide three finite components for centerOfMass, linearVelocity, and angularVelocity',
-        { entity: input.entity, actual: input.motion },
-      ),
+    return DerivedPhysicsError.failure(
+      'derived-candidate-invalid',
+      'optional movement state contains finite world-space COM and velocity vectors',
+      'capture or provide three finite components for centerOfMass, linearVelocity, and angularVelocity',
+      { entity: input.entity, actual: input.motion },
     );
   }
   const cloneCandidateConstraints = () => {
     const constraints = input.constraints ?? [];
     if (constraints.length > DERIVED_PHYSICS_LIMITS.maxConstraintsPerCandidate) {
-      return err(
-        new DerivedPhysicsError(
-          'derived-candidate-budget-exceeded',
-          `one candidate contains at most ${DERIVED_PHYSICS_LIMITS.maxConstraintsPerCandidate} constraint updates`,
-          'submit a bounded constraint set for this body',
-          { entity: input.entity, actual: constraints.length },
-        ),
+      return DerivedPhysicsError.failure(
+        'derived-candidate-budget-exceeded',
+        `one candidate contains at most ${DERIVED_PHYSICS_LIMITS.maxConstraintsPerCandidate} constraint updates`,
+        'submit a bounded constraint set for this body',
+        { entity: input.entity, actual: constraints.length },
       );
     }
     const seenConstraints = new Set<string>();
     for (const constraint of constraints) {
       if (seenConstraints.has(constraint.id)) {
-        return err(
-          new DerivedPhysicsError(
-            'derived-constraint-invalid',
-            'one candidate contains one update per constraint identity',
-            'merge duplicate constraint updates before preparation',
-            { entity: input.entity, constraintId: constraint.id },
-          ),
+        return DerivedPhysicsError.failure(
+          'derived-constraint-invalid',
+          'one candidate contains one update per constraint identity',
+          'merge duplicate constraint updates before preparation',
+          { entity: input.entity, constraintId: constraint.id },
         );
       }
       seenConstraints.add(constraint.id);
@@ -1318,13 +1280,11 @@ export function cloneDerivedPhysicsInput(
           !Number.isInteger(dependency.revision) ||
           dependency.revision < 0
         ) {
-          return err(
-            new DerivedPhysicsError(
-              'derived-constraint-invalid',
-              'constraint endpoint sourceKey and revision are stable and non-negative',
-              'refresh both endpoint dependencies before preparing the constraint',
-              { entity: input.entity, constraintId: constraint.id },
-            ),
+          return DerivedPhysicsError.failure(
+            'derived-constraint-invalid',
+            'constraint endpoint sourceKey and revision are stable and non-negative',
+            'refresh both endpoint dependencies before preparing the constraint',
+            { entity: input.entity, constraintId: constraint.id },
           );
         }
       }

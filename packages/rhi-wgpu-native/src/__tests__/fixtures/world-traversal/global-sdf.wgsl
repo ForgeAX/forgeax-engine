@@ -15,18 +15,27 @@ fn sdfInstanceFloatUsable(word:u32) -> bool {
  let magnitude=word&0x7fffffffu;
  return magnitude==0u || (magnitude>=0x00800000u && magnitude<=0x7f7fffffu);
 }
+fn sdfInstanceQuad(row:u32,quad:u32)->vec4u {
+ let word=quad*4u;
+ return vec4u(sdfInstanceWord(row,word),sdfInstanceWord(row,word+1u),
+  sdfInstanceWord(row,word+2u),sdfInstanceWord(row,word+3u));
+}
+fn sdfInstanceWordsUsable(words:vec4u)->bool {
+ let m=words&vec4u(0x7fffffffu);
+ return all((m==vec4u(0u))|((m>=vec4u(0x00800000u))&(m<=vec4u(0x7f7fffffu))));
+}
 fn sdfInstanceValid(row:u32) -> bool {
- if(row>=sdfInstanceRowCount() || sdfInstanceRowCount()>1024u){return false;}
- if(sdfInstanceMask(row)>255u){return false;}
- for(var word=0u;word<36u;word++){
-  if(word>=16u && word<24u){continue;}
-  if(!sdfInstanceFloatUsable(sdfInstanceWord(row,word))){return false;}
- }
- if((sdfInstanceWord(row,3u)&0x7fffffffu)!=0u ||
-    (sdfInstanceWord(row,7u)&0x7fffffffu)!=0u ||
-    (sdfInstanceWord(row,11u)&0x7fffffffu)!=0u || sdfInstanceWord(row,15u)!=0x3f800000u){return false;}
- let mode=sdfInstanceWord(row,35u);
- return mode==0u || mode==0x3f800000u || mode==0x40000000u;
+ if(row>=sdfInstanceRowCount() || sdfInstanceRowCount()>1024u || sdfInstanceMask(row)>255u){return false;}
+ let a=sdfInstanceQuad(row,0u);let b=sdfInstanceQuad(row,1u);
+ let c=sdfInstanceQuad(row,2u);let d=sdfInstanceQuad(row,3u);
+ let last=sdfInstanceQuad(row,8u);
+ // The inverse occupies four quads. Quads four and five carry integer metadata.
+ if(((a.w|b.w|c.w)&0x7fffffffu)!=0u || d.w!=0x3f800000u){return false;}
+ if(last.w!=0u && last.w!=0x3f800000u && last.w!=0x40000000u){return false;}
+ return sdfInstanceWordsUsable(a) && sdfInstanceWordsUsable(b) &&
+  sdfInstanceWordsUsable(c) && sdfInstanceWordsUsable(d) &&
+  sdfInstanceWordsUsable(sdfInstanceQuad(row,6u)) && sdfInstanceWordsUsable(sdfInstanceQuad(row,7u)) &&
+  sdfInstanceWordsUsable(last);
 }
 
 fn sdfInstanceAt(row:u32) -> Instance {
@@ -229,8 +238,13 @@ fn sdfIntervalAdd(a:SdfRealInterval,b:SdfRealInterval) -> SdfRealInterval {
  if(a.valid==0u || b.valid==0u){return sdfIntervalInvalid();}
  if(a.lo==0 && a.hi==0){return b;}
  if(b.lo==0 && b.hi==0){return a;}
- let lo=sdfIntervalSumEndpoint(a.lo,b.lo);let hi=sdfIntervalSumEndpoint(a.hi,b.hi);
- return SdfRealInterval(lo.lo,hi.hi,lo.valid&hi.valid);
+ let count=select(2u,1u,bitcast<u32>(a.lo)==bitcast<u32>(a.hi) && bitcast<u32>(b.lo)==bitcast<u32>(b.hi));
+ var result:SdfRealInterval;
+ for(var i=0u;i<count;i++){
+  let value=sdfIntervalSumEndpoint(select(a.lo,a.hi,i!=0u),select(b.lo,b.hi,i!=0u));
+  if(i==0u){result=value;}else{result.hi=value.hi;result.valid&=value.valid;}
+ }
+ return result;
 }
 fn sdfIntervalSubtract(a:SdfRealInterval,b:SdfRealInterval) -> SdfRealInterval {
  if(a.valid==0u || b.valid==0u){return sdfIntervalInvalid();}
@@ -266,25 +280,31 @@ fn sdfIntervalQuotientEndpoint(a:f32,b:f32) -> SdfRealInterval {
  // Eight adjacent values cover 2.5 ULP even across a binade boundary.
  return sdfIntervalOutward(a/b,8u);
 }
-fn sdfIntervalEnvelope(a:SdfRealInterval,b:SdfRealInterval,c:SdfRealInterval,d:SdfRealInterval) -> SdfRealInterval {
- var result=a;
- // Preserve the original endpoint fold order without a by-value array.
- result.lo=min(result.lo,b.lo);result.hi=max(result.hi,b.hi);result.valid&=b.valid;
- result.lo=min(result.lo,c.lo);result.hi=max(result.hi,c.hi);result.valid&=c.valid;
- result.lo=min(result.lo,d.lo);result.hi=max(result.hi,d.hi);result.valid&=d.valid;
- return result;
-}
 fn sdfIntervalMultiply(a:SdfRealInterval,b:SdfRealInterval) -> SdfRealInterval {
  if(a.valid==0u || b.valid==0u){return sdfIntervalInvalid();}
- return sdfIntervalEnvelope(
-  sdfIntervalProductEndpoint(a.lo,b.lo),sdfIntervalProductEndpoint(a.lo,b.hi),
-  sdfIntervalProductEndpoint(a.hi,b.lo),sdfIntervalProductEndpoint(a.hi,b.hi));
+ let aCount=select(2u,1u,bitcast<u32>(a.lo)==bitcast<u32>(a.hi));
+ let bCount=select(2u,1u,bitcast<u32>(b.lo)==bitcast<u32>(b.hi));
+ var result:SdfRealInterval;
+ for(var i=0u;i<aCount;i++){for(var j=0u;j<bCount;j++){
+  let value=sdfIntervalProductEndpoint(select(a.lo,a.hi,i!=0u),select(b.lo,b.hi,j!=0u));
+  if((i|j)==0u){result=value;}else{
+   result.lo=min(result.lo,value.lo);result.hi=max(result.hi,value.hi);result.valid&=value.valid;
+  }
+ }}
+ return result;
 }
 fn sdfIntervalDivide(a:SdfRealInterval,b:SdfRealInterval) -> SdfRealInterval {
  if(a.valid==0u || b.valid==0u || (b.lo<=0 && b.hi>=0)){return sdfIntervalInvalid();}
- return sdfIntervalEnvelope(
-  sdfIntervalQuotientEndpoint(a.lo,b.lo),sdfIntervalQuotientEndpoint(a.lo,b.hi),
-  sdfIntervalQuotientEndpoint(a.hi,b.lo),sdfIntervalQuotientEndpoint(a.hi,b.hi));
+ let aCount=select(2u,1u,bitcast<u32>(a.lo)==bitcast<u32>(a.hi));
+ let bCount=select(2u,1u,bitcast<u32>(b.lo)==bitcast<u32>(b.hi));
+ var result:SdfRealInterval;
+ for(var i=0u;i<aCount;i++){for(var j=0u;j<bCount;j++){
+  let value=sdfIntervalQuotientEndpoint(select(a.lo,a.hi,i!=0u),select(b.lo,b.hi,j!=0u));
+  if((i|j)==0u){result=value;}else{
+   result.lo=min(result.lo,value.lo);result.hi=max(result.hi,value.hi);result.valid&=value.valid;
+  }
+ }}
+ return result;
 }
 fn sdfIntervalVector(lo:vec3u,hi:vec3u) -> SdfIntervalVector {
  var v:SdfIntervalVector;
@@ -308,14 +328,38 @@ fn sdfIntervalCross(a:SdfIntervalVector,b:SdfIntervalVector) -> SdfIntervalVecto
  return v;
 }
 fn sdfIntervalDot(a:SdfIntervalVector,b:SdfIntervalVector) -> SdfRealInterval {
- return sdfIntervalAdd(sdfIntervalAdd(sdfIntervalMultiply(a.axis[0],b.axis[0]),
-  sdfIntervalMultiply(a.axis[1],b.axis[1])),sdfIntervalMultiply(a.axis[2],b.axis[2]));
+ var sum:SdfRealInterval;
+ for(var axis=0u;axis<3u;axis++){
+  let product=sdfIntervalMultiply(a.axis[axis],b.axis[axis]);
+  if(axis==0u){sum=product;}else{sum=sdfIntervalAdd(sum,product);}
+ }
+ return sum;
 }
 fn sdfSurfaceTriangleTighten(a:SdfRealInterval,b:SdfRealInterval) -> SdfRealInterval {
  if(a.valid==0u || b.valid==0u){return sdfIntervalInvalid();}
  let lo=max(a.lo,b.lo);let hi=min(a.hi,b.hi);
  if(lo>hi){return sdfIntervalInvalid();}
  return SdfRealInterval(lo,hi,1u);
+}
+// Test exact coordinate symmetries in primitive space. If both edge vertices,
+ // the ray origin and its direction satisfy x=y (or x=-y), the ray intersects
+ // the triangle on that edge's line. The nonzero determinant excludes coplanarity.
+fn sdfSurfaceSignedEqual(x:u32,y:u32,sign:u32)->bool {
+ return (x^y)==sign || ((x|y)&0x7fffffffu)==0u;
+}
+fn sdfSurfaceProjectedEdge(ray:SdfSurfaceRay,a:vec3u,b:vec3u)->bool {
+ for(var i=0u;i<3u;i++){
+  let j=(i+1u)%3u;
+  if(!sdfSurfaceSignedEqual(ray.originLo[i],ray.originHi[i],0u) || !sdfSurfaceSignedEqual(ray.originLo[j],ray.originHi[j],0u) ||
+     !sdfSurfaceSignedEqual(ray.directionLo[i],ray.directionHi[i],0u) || !sdfSurfaceSignedEqual(ray.directionLo[j],ray.directionHi[j],0u)){continue;}
+  for(var sign=0u;sign<2u;sign++){
+   let flip=sign<<31u;
+   if(sdfSurfaceSignedEqual(a[i],a[j],flip) && sdfSurfaceSignedEqual(b[i],b[j],flip) &&
+      sdfSurfaceSignedEqual(ray.originLo[i],ray.originLo[j],flip) &&
+      sdfSurfaceSignedEqual(ray.directionLo[i],ray.directionLo[j],flip)){return true;}
+  }
+ }
+ return false;
 }
 fn sdfSurfaceTriangle(ray:SdfSurfaceRay,aBits:vec3u,bBits:vec3u,cBits:vec3u) -> SdfSurfaceIntersection {
  let unknown=SdfSurfaceIntersection(2u,0,0,0u);
@@ -329,7 +373,14 @@ fn sdfSurfaceTriangle(ray:SdfSurfaceRay,aBits:vec3u,bBits:vec3u,cBits:vec3u) -> 
  let p=sdfIntervalCross(d,e2);var det=sdfIntervalDot(e1,p);
  if(det.valid==0u || (det.lo<=0 && det.hi>=0)){return unknown;}
  let s=sdfIntervalVectorSubtract(o,a);let q=sdfIntervalCross(s,e1);
- var u=sdfIntervalDot(s,p);var v=sdfIntervalDot(d,q);var t=sdfIntervalDot(e2,q);
+ // Evaluate the three barycentric/time numerators with one interval dot kernel.
+ var numerators:array<SdfRealInterval,3>;
+ for(var i=0u;i<3u;i++){
+  var lhs=s;var rhs=p;
+  if(i!=0u){rhs=q;if(i==1u){lhs=d;}else{lhs=e2;}}
+  numerators[i]=sdfIntervalDot(lhs,rhs);
+ }
+ var u=numerators[0];var v=numerators[1];var t=numerators[2];
  let frontFace=select(0u,1u,det.lo>0);
  if(det.hi<0){det=sdfIntervalNegate(det);u=sdfIntervalNegate(u);v=sdfIntervalNegate(v);t=sdfIntervalNegate(t);}
  let sum=sdfIntervalAdd(u,v);
@@ -345,13 +396,29 @@ fn sdfSurfaceTriangle(ray:SdfSurfaceRay,aBits:vec3u,bBits:vec3u,cBits:vec3u) -> 
  // Only refine the unresolved path. The cyclic W numerator retains the shared
  // origin dependence lost by adding independently bounded U and V.
  let b=sdfIntervalVector(bBits,bBits);let c=sdfIntervalVector(cBits,cBits);
- var affineV=sdfIntervalDot(s,sdfIntervalCross(e1,d));
- var affineT=sdfIntervalDot(s,sdfIntervalCross(e1,e2));
- var affineW=sdfIntervalDot(sdfIntervalVectorSubtract(b,o),sdfIntervalCross(d,sdfIntervalVectorSubtract(c,b)));
- if(frontFace==0u){affineV=sdfIntervalNegate(affineV);affineT=sdfIntervalNegate(affineT);affineW=sdfIntervalNegate(affineW);}
- let refinedV=sdfSurfaceTriangleTighten(v,affineV);
+ // Each refinement is a scalar triple product in the same operand order as
+ // its independent interval certificate. Share the native cross/dot body.
+ var affine:array<SdfRealInterval,3>;
+ for(var i=0u;i<3u;i++){
+  var lhs=s;var first=e1;var second=d;
+  if(i==1u){second=e2;}
+  if(i==2u){lhs=sdfIntervalVectorSubtract(b,o);first=d;second=sdfIntervalVectorSubtract(c,b);}
+  let value=sdfIntervalDot(lhs,sdfIntervalCross(first,second));
+  if(frontFace==0u){affine[i]=sdfIntervalNegate(value);}else{affine[i]=value;}
+ }
+ let affineV=affine[0];let affineT=affine[1];let affineW=affine[2];
+ var refinedV=sdfSurfaceTriangleTighten(v,affineV);
  let refinedT=sdfSurfaceTriangleTighten(t,affineT);
- let refinedW=sdfSurfaceTriangleTighten(sdfIntervalSubtract(det,sum),affineW);
+ var refinedW=sdfSurfaceTriangleTighten(sdfIntervalSubtract(det,sum),affineW);
+ var bounds=array<SdfRealInterval,3>(u,refinedV,refinedW);
+ let starts=array<vec3u,3>(aBits,aBits,bBits);let ends=array<vec3u,3>(cBits,bBits,cBits);
+ for(var edge=0u;edge<3u;edge++){
+  let bound=bounds[edge];
+  if(bound.valid==1u && bound.lo<0.0 && bound.hi>=0.0 && sdfSurfaceProjectedEdge(ray,starts[edge],ends[edge])){
+   bounds[edge]=sdfIntervalZero();
+  }
+ }
+ u=bounds[0];refinedV=bounds[1];refinedW=bounds[2];
  let refinedTime=sdfIntervalDivide(refinedT,det);
  if(refinedV.valid==1u && refinedW.valid==1u && refinedTime.valid==1u){
   if(refinedV.hi<0 || refinedW.hi<0 || refinedTime.hi<range.lo || refinedTime.lo>range.hi){
@@ -380,10 +447,22 @@ fn sdfSurfaceSlab(ray:SdfSurfaceRay,loBits:vec3u,hiBits:vec3u) -> SdfSurfaceBoun
    continue;
   }
   if(d.lo<=0 && d.hi>=0){return unknown;}
-  let first=sdfIntervalDivide(sdfIntervalSubtract(SdfRealInterval(box.lo,box.lo,1u),o),d);
-  let last=sdfIntervalDivide(sdfIntervalSubtract(SdfRealInterval(box.hi,box.hi,1u),o),d);
-  if(first.valid==0u || last.valid==0u){return unknown;}
-  near=max(near,min(first.lo,last.lo));far=min(far,max(first.hi,last.hi));
+  // On a sign-stable direction interval, the two outer slab times are
+  // monotone in the plane and origin. The numerator sign selects the divisor.
+  if(max(abs(d.lo),abs(d.hi))>bitcast<f32>(0x7e800000u)){return unknown;}
+  for(var side=0u;side<2u;side++){
+   let upper=side!=0u;let highPlane=upper==(d.lo>0.0);
+   let edge=select(box.lo,box.hi,highPlane);
+   let coordinate=select(o.hi,o.lo,highPlane);
+   var delta=sdfIntervalZero();
+   if(edge!=coordinate){delta=sdfIntervalSumEndpoint(edge,-coordinate);}
+   if(delta.valid==0u){return unknown;}
+   let numerator=select(delta.lo,delta.hi,highPlane);
+   let divisor=select(d.lo,d.hi,upper==(numerator<0.0));
+   let time=sdfIntervalQuotientEndpoint(numerator,divisor);
+   if(time.valid==0u){return unknown;}
+   if(upper){far=min(far,time.hi);}else{near=max(near,time.lo);}
+  }
   if(near>far){return SdfSurfaceBounds(0u,1u,near,far);}
  }
  return SdfSurfaceBounds(1u,1u,near,far);
@@ -437,16 +516,21 @@ fn sdfSurfaceAffineEnvelope(value:SdfIntervalVector,certificate:vec2u,position:b
 fn sdfSurfaceLocalRay(world:SdfSurfaceRay,inverse:array<vec4u,4>,certificate:vec2u) -> SdfSurfaceRay {
  let empty=sdfSurfaceInvalidRay(world.tRange);
  if(world.valid!=1u || !sdfSurfaceAffineInputValid(inverse,certificate) || sdfIntervalRaw(world.tRange.x,world.tRange.y).valid==0u){return empty;}
- let origin=sdfIntervalVector(world.originLo,world.originHi);
- let direction=sdfIntervalVector(world.directionLo,world.directionHi);
- if(!sdfIntervalVectorValid(origin) || !sdfIntervalVectorValid(direction)){return empty;}
- let localOrigin=sdfSurfaceAffineEnvelope(sdfSurfaceAffineValue(inverse,origin,true),certificate,true);
- let localDirection=sdfSurfaceAffineEnvelope(sdfSurfaceAffineValue(inverse,direction,false),certificate,false);
- if(!sdfIntervalVectorValid(localOrigin) || !sdfIntervalVectorValid(localDirection)){return empty;}
+ // Keep one copy of certified affine arithmetic in the native program.
+ // Translation and its rounding certificate apply only to the origin.
  var result=empty;
- for(var axis=0u;axis<3u;axis++){
-  result.originLo[axis]=bitcast<u32>(localOrigin.axis[axis].lo);result.originHi[axis]=bitcast<u32>(localOrigin.axis[axis].hi);
-  result.directionLo[axis]=bitcast<u32>(localDirection.axis[axis].lo);result.directionHi[axis]=bitcast<u32>(localDirection.axis[axis].hi);
+ for(var part=0u;part<2u;part++){
+  let position=part==0u;
+  let input=sdfIntervalVector(select(world.directionLo,world.originLo,position),
+   select(world.directionHi,world.originHi,position));
+  if(!sdfIntervalVectorValid(input)){return empty;}
+  let local=sdfSurfaceAffineEnvelope(sdfSurfaceAffineValue(inverse,input,position),certificate,position);
+  if(!sdfIntervalVectorValid(local)){return empty;}
+  for(var axis=0u;axis<3u;axis++){
+   let lo=bitcast<u32>(local.axis[axis].lo);let hi=bitcast<u32>(local.axis[axis].hi);
+   if(position){result.originLo[axis]=lo;result.originHi[axis]=hi;}
+   else{result.directionLo[axis]=lo;result.directionHi[axis]=hi;}
+  }
  }
  result.valid=1u;return result;
 }
@@ -1302,9 +1386,26 @@ fn worldCandidateOnRay(id: u32, ray: Ray) -> bool {
 }
 
 fn worldSurfaceOrigin(position: vec3f, normal: vec3f, fieldBias: f32) -> vec3f {
- // Positive coarse interpolation does not certify an exact receiver start.
- // Retain software field clearance instead of borrowing a hardware precision
- // offset that can skip unresolved near-surface geometry.
+ let shortBias=min(fieldBias,max(1e-4,max(max(abs(position.x),abs(position.y)),abs(position.z))*1e-5));
+ let count=grid.dimensionsCount.w;
+ if(fieldBias<=shortBias || !worldBoundsValid(count)){return position+normal*fieldBias;}
+ // A field-sized offset may leave the receiver and cross a second thin object.
+ // Keep the ordinary field clearance inside a single enclosing receiver.
+ let radius=grid.originSpacing.w*1.5;
+ var cursor=vec4u(0u,0u,count,0u);
+ if(length(normal)*fieldBias<=radius){cursor=worldBoundsCursor(position,count,radius);}
+ let rows=worldBoundsCursorCount(cursor);
+ var enclosed=false;
+ for(var k=0u;k<rows;k++){
+  let row=worldBoundsCursorRow(&cursor);
+  if(sdfInstanceMask(row)==0u || !sdfInstanceValid(row)){continue;}
+  let m=sdfInstanceAt(row);let b=worldBoundsAt(row);
+  let p=(m.inverse*vec4f(position,1)).xyz;let n=(m.inverse*vec4f(normal,0)).xyz;
+  let span=worldLocalBoundsInterval(p,n,b.lo.xyz,b.hi.xyz,shortBias,fieldBias);
+  if(span.x>span.y){continue;}
+  if(enclosed || !all(p>b.lo.xyz) || !all(p<b.hi.xyz)){return position+normal*shortBias;}
+  enclosed=true;
+ }
  return position + normal * fieldBias;
 }
 

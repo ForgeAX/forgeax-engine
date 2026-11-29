@@ -21,7 +21,7 @@ describe('Shared planar reflection sampling', () => {
     expect(sample).toContain('position + reflect(-toEye, normal) * planar.capture.y');
     expect(sample).toContain('let probe = planar.viewProjection *');
     expect(standard).toMatch(
-      /samplePlanarReflection\(standardPlanarReflection, standardPlanarReflectionTexture,\s*viewLinearSampler, standardPositionWS, physicalNormal, v, iblRoughness\)/,
+      /samplePlanarReflection\(standardPlanarReflection, standardPlanarReflectionTexture,\s*viewLinearSampler, standardPositionWS, n, v, iblRoughness\)/,
     );
     expect(medium).toMatch(
       /samplePlanarReflection\(planarReflection, planarReflectionTexture,\s*surfaceBackdropSampler, input\.positionWS, orientedNormal, viewDirection, roughness\)/,

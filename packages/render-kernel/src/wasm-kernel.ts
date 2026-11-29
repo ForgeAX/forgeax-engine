@@ -111,8 +111,13 @@ export interface RawWasmKernel {
   object_count(): number;
   instance_rows_ptr?(): number;
   instance_rows_len?(): number;
+  scene_objects_total_bytes?(): number;
   pack_scene_objects_gpu?(): number;
   scene_objects_gpu_ptr?(): number;
+  pack_dirty_scene_objects_gpu?(): number;
+  scene_objects_gpu_dirty_ptr?(): number;
+  dirty_ranges_ptr?(): number;
+  lights_dirty?(): boolean;
   pack_scene_lights_gpu?(): number;
   scene_lights_gpu_ptr?(): number;
 }
@@ -278,6 +283,7 @@ export class WasmRenderKernel implements RenderKernel {
   private readonly recorder = new FrameRecorder(8192, 64 * 1024);
   private activeFrameId: number | undefined;
   private lastRevision = 0;
+  private sceneObjectsGpuInitialized = false;
   private disposed = false;
 
   constructor(
@@ -339,6 +345,12 @@ export class WasmRenderKernel implements RenderKernel {
           return r;
         }
         return ok(idRes.value as MeshId);
+      },
+      updateMeshVertices: (id: MeshId, vertexBytes: Uint8Array) => {
+        if (this.disposed) {
+          return kernelErr('kernel-disposed', 'WasmRenderKernel', 'live kernel', 'kernel disposed');
+        }
+        return this.executor.updateMeshVertices(id, vertexBytes);
       },
       destroyMesh: (id: MeshId) => {
         const res = wrapWasmCall(
@@ -518,6 +530,15 @@ export class WasmRenderKernel implements RenderKernel {
         width: number,
         height: number,
       ) => this.executor.registerExternalSurface(texture, view, width, height) as SurfaceId,
+      updateExternalSurface: (
+        id: SurfaceId,
+        texture: Texture,
+        view: TextureView,
+        width: number,
+        height: number,
+      ) => {
+        this.executor.updateExternalSurface(id, texture, view, width, height);
+      },
       registerExternalPipeline: (pipeline) =>
         this.executor.registerExternalPipeline(pipeline) as PipelineId,
     };
@@ -548,32 +569,86 @@ export class WasmRenderKernel implements RenderKernel {
     );
     if (res.ok) {
       this.lastRevision = res.value;
-      if (
-        this.executor.supportsScene4Bgl &&
-        typeof this.raw.pack_scene_objects_gpu === 'function' &&
-        typeof this.raw.scene_objects_gpu_ptr === 'function'
-      ) {
-        const objBytes = this.raw.pack_scene_objects_gpu();
-        if (objBytes > 0) {
-          this.executor.uploadSceneObjects(
-            new Uint8Array(this.mem(), this.raw.scene_objects_gpu_ptr(), objBytes),
-          );
-        }
-      }
-      if (
-        this.executor.supportsScene4Bgl &&
-        typeof this.raw.pack_scene_lights_gpu === 'function' &&
-        typeof this.raw.scene_lights_gpu_ptr === 'function'
-      ) {
-        const lgtBytes = this.raw.pack_scene_lights_gpu();
-        if (lgtBytes > 0) {
-          this.executor.uploadSceneLights(
-            new Uint8Array(this.mem(), this.raw.scene_lights_gpu_ptr(), lgtBytes),
-          );
-        }
+      if (this.executor.supportsScene4Bgl) {
+        this.syncSceneObjectsGpuToExecutor();
+        this.syncSceneLightsGpuToExecutor();
       }
     }
     return res;
+  }
+
+  private syncSceneObjectsGpuToExecutor(): void {
+    const raw = this.raw;
+    if (
+      typeof raw.pack_scene_objects_gpu !== 'function' ||
+      typeof raw.scene_objects_gpu_ptr !== 'function'
+    ) {
+      return;
+    }
+    if (
+      typeof raw.scene_objects_total_bytes === 'function' &&
+      typeof raw.pack_dirty_scene_objects_gpu === 'function' &&
+      typeof raw.scene_objects_gpu_dirty_ptr === 'function' &&
+      typeof raw.dirty_ranges_ptr === 'function'
+    ) {
+      const totalBytes = raw.scene_objects_total_bytes();
+      if (totalBytes === 0) {
+        this.sceneObjectsGpuInitialized = false;
+        return;
+      }
+      const reallocated = this.executor.ensureSceneObjectsCapacity(totalBytes);
+      if (!this.sceneObjectsGpuInitialized || reallocated) {
+        const objBytes = raw.pack_scene_objects_gpu();
+        if (objBytes > 0) {
+          this.executor.uploadSceneObjects(
+            new Uint8Array(this.mem(), raw.scene_objects_gpu_ptr(), objBytes),
+          );
+        }
+        this.sceneObjectsGpuInitialized = true;
+        return;
+      }
+      const rangeCount = raw.pack_dirty_scene_objects_gpu();
+      if (rangeCount <= 0) return;
+      const mem = this.mem();
+      const ranges = new Uint32Array(mem, raw.dirty_ranges_ptr(), rangeCount * 3);
+      const dirtyPtr = raw.scene_objects_gpu_dirty_ptr();
+      for (let i = 0; i < rangeCount; i++) {
+        const b = i * 3;
+        const dstOff = ranges[b] as number;
+        const byteLen = ranges[b + 1] as number;
+        const srcOff = ranges[b + 2] as number;
+        this.executor.uploadSceneObjectsRange(
+          dstOff,
+          new Uint8Array(mem, dirtyPtr + srcOff, byteLen),
+        );
+      }
+      return;
+    }
+    const objBytes = raw.pack_scene_objects_gpu();
+    if (objBytes > 0) {
+      this.executor.uploadSceneObjects(
+        new Uint8Array(this.mem(), raw.scene_objects_gpu_ptr(), objBytes),
+      );
+    }
+  }
+
+  private syncSceneLightsGpuToExecutor(): void {
+    const raw = this.raw;
+    if (
+      typeof raw.pack_scene_lights_gpu !== 'function' ||
+      typeof raw.scene_lights_gpu_ptr !== 'function'
+    ) {
+      return;
+    }
+    if (typeof raw.lights_dirty === 'function' && !raw.lights_dirty()) {
+      return;
+    }
+    const lgtBytes = raw.pack_scene_lights_gpu();
+    if (lgtBytes > 0) {
+      this.executor.uploadSceneLights(
+        new Uint8Array(this.mem(), raw.scene_lights_gpu_ptr(), lgtBytes),
+      );
+    }
   }
 
   beginFrame(
@@ -731,6 +806,22 @@ export class WasmRenderKernel implements RenderKernel {
     ticketId: number,
   ): Promise<Result<import('./contract.js').KernelReadbackResult, KernelError>> {
     return this.executor.readbackTicket(ticketId);
+  }
+
+  executeDirectCustomDraw(
+    desc: import('./contract.js').KernelDirectCustomDrawDesc,
+  ): Result<void, KernelError> {
+    return this.executor.executeDirectCustomDraw(desc);
+  }
+
+  executeDirectClear(
+    desc: import('./contract.js').KernelDirectClearDesc,
+  ): Result<void, KernelError> {
+    return this.executor.executeDirectClear(desc);
+  }
+
+  flushDeferredCommands(): Result<void, KernelError> {
+    return this.executor.flushDeferredCommands();
   }
 
   dispose(): void {

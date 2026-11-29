@@ -25,7 +25,28 @@ import {
   validateSurfaceBinding,
   validateThreeSurfaceGeometry,
 } from '../node-surface';
-import { add, Fn, float, mix, pass, reference, texture, uniform, uv, vec3 } from '../tsl';
+import {
+  add,
+  attribute,
+  Fn,
+  float,
+  mix,
+  mx_noise_float,
+  normalLocal,
+  normalMap,
+  normalWorldGeometry,
+  pass,
+  positionLocal,
+  positionWorld,
+  reference,
+  texture,
+  time,
+  uniform,
+  uv,
+  vec2,
+  vec3,
+  vertexColor,
+} from '../tsl';
 
 function roughness() {
   const material = new MeshStandardNodeMaterial();
@@ -48,6 +69,43 @@ describe('r187 surface expression admission and live bindings', () => {
       '28decced2e8eb2129576dc018a20d2e712b577caaf9ce6722e530131e53f4573',
     );
   });
+  it('lowers sampled AO, RGB tangent normals and built-in raster inputs in one Standard program', () => {
+    const color = new DataTexture();
+    const normal = new DataTexture();
+    const material = new MeshStandardNodeMaterial({ aoMap: color, normalMap: normal });
+    const uvInput = uv().mul(2);
+    const sample = texture(color, uvInput);
+    const noise = mx_noise_float(positionWorld.add(vec3(0, time, 0)));
+    material.aoNode = sample.r;
+    material.colorNode = sample.rgb.mul(vertexColor().rgb).mul(noise.add(1));
+    material.roughnessNode = mx_noise_float(uvInput).mul(normalWorldGeometry.y);
+    material.normalNode = normalMap(texture(normal, uvInput), vec2(1, 2));
+    const graph = normalizeThreeSurface(material).unwrap();
+    expect(graph.explicitVertexColor).toBe(false);
+    expect(graph.ordinaryMaps).toEqual([]);
+    expect(graph.inputs).toEqual([]);
+    expect(graph.uvSets).toEqual([0]);
+    const code = lowerThreeSurface(graph, 'test::inputs');
+    expect(code).toContain('surface.occlusion =');
+    expect(code).toContain('surface.normalWS =');
+    expect(code).toContain('applyTBN(');
+    expect(code).toMatch(/let n\d+: f32 = threeSurfacePerlin[23]\(/);
+    expect(code).toContain('input.positionWS');
+    expect(code).toContain('input.vertexNormalWS');
+    expect(code).toContain('input.frameTime');
+    expect(code).toContain('stockInput.vertexColor = vec4<f32>(1.0);');
+    expect(code).not.toMatch(/surface\.baseColor = .* \* input\.vertexColor/);
+    const selected = recipe(material);
+    bindThreeSurface(material, selected).unwrap();
+    expect(materialTextures(validateMaterial(material).unwrap()).map(([name]) => name)).toEqual([
+      'threeTexture0',
+      'threeTexture1',
+    ]);
+    material.vertexColors = true;
+    expect(validateSurfaceBinding(material).ok).toBe(false);
+    expect(normalizeThreeSurface(material).unwrap().graphKey).not.toBe(selected.graphKey);
+  });
+
   it('normalizes arithmetic/mix once, keeps uniform values out of structural identity', () => {
     const { material, value } = roughness();
     const first = normalizeThreeSurface(material).unwrap();
@@ -111,7 +169,7 @@ describe('r187 surface expression admission and live bindings', () => {
         ? new ConstNode(0.5, 'float' as const)
         : add(expand(depth - 1), expand(depth - 1));
     const material = new MeshStandardNodeMaterial();
-    material.roughnessNode = expand(8);
+    material.roughnessNode = expand(9);
     const result = normalizeThreeSurface(material);
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error.detail.reason).toBe('budget');
@@ -313,5 +371,62 @@ describe('r187 surface expression admission and live bindings', () => {
       ColorManagement.workingColorSpace = original;
     }
     expect(validateSurfaceBinding(material).ok).toBe(true);
+  });
+});
+
+describe('positionNode as the Surface vertex function', () => {
+  it('lowers the local position and normal into deform_vertex beside the fragment roots', () => {
+    const material = new MeshStandardNodeMaterial();
+    const swell = uniform(0.25);
+    material.positionNode = positionLocal.add(normalLocal.mul(swell));
+    material.roughnessNode = swell.mul(0.5);
+    const graph = normalizeThreeSurface(material).unwrap();
+    expect(graph.roots.positionNode).toBeDefined();
+    const wgsl = lowerThreeSurface(graph, 'test::swell');
+    expect(wgsl).toContain('fn deform_vertex(input: SurfaceVertexInput) -> SurfaceVertex');
+    expect(wgsl).toMatch(/vertex\.positionOS = n\d+;/);
+    const [vertex = '', fragment = ''] = wgsl.split('fn evaluate_surface');
+    expect(vertex).toContain('input.positionOS');
+    expect(vertex).toContain('input.normalOS');
+    // Each function evaluates only what its own roots read.
+    expect(fragment).not.toContain('input.positionOS');
+    expect(fragment).toContain('surface.roughness =');
+    // The live uniform is one parameter, read by both stages.
+    expect(graph.inputs).toHaveLength(1);
+  });
+  it('is a root of its own and leaves other graphs as they were', () => {
+    const { material } = roughness();
+    const before = normalizeThreeSurface(material).unwrap();
+    const plain = lowerThreeSurface(before, 'test::plain');
+    expect(plain).not.toContain('deform_vertex');
+    material.positionNode = attribute('position', 'vec3').mul(2);
+    const after = normalizeThreeSurface(material).unwrap();
+    expect(after.graphKey).not.toBe(before.graphKey);
+    const moved = new MeshBasicNodeMaterial();
+    moved.positionNode = positionLocal.mul(vec3(1, 2, 1));
+    expect(lowerThreeSurface(normalizeThreeSurface(moved).unwrap(), 'test::moved')).toContain(
+      'fn deform_vertex(',
+    );
+  });
+  it('samples a vertex texture at level 0 and rejects local vertex facts in fragment roots', () => {
+    const material = new MeshStandardNodeMaterial();
+    const image = new DataTexture(new Uint8Array(4), 1, 1);
+    material.positionNode = positionLocal.add(texture(image).xyz);
+    const wgsl = lowerThreeSurface(normalizeThreeSurface(material).unwrap(), 'test::height');
+    const vertex = wgsl.split('fn deform_vertex')[1]?.split('fn evaluate_surface')[0] ?? '';
+    expect(vertex).toMatch(
+      /textureSampleLevel\(threeTexture0, threeTexture0_sampler, \(vertexSurfaceUv\(input,/,
+    );
+    expect(vertex).not.toContain('sampleSurfaceTexture');
+    material.positionNode = null;
+    material.colorNode = positionLocal;
+    const fragment = normalizeThreeSurface(material);
+    expect(fragment.ok).toBe(false);
+    if (!fragment.ok) expect(fragment.error.message).toContain('positionNode alone');
+    material.colorNode = null;
+    material.positionNode = uv();
+    const typed = normalizeThreeSurface(material);
+    expect(typed.ok).toBe(false);
+    if (!typed.ok) expect(typed.error.detail.reason).toBe('type');
   });
 });

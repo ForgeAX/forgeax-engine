@@ -160,6 +160,8 @@ const iesBrowserFiles = [
   'packages/runtime/src/__tests__/ies-local-lights-publication.browser.test.ts',
 ];
 const exclusiveRunnerBrowserFiles = new Set([
+  // The paired CPU benchmark measures both real WebGL2 paths without a neighboring GPU group.
+  'packages/engine/src/__tests__/wasm-wgpu-kernel.browser.test.ts',
   // Cold Surface expression compilation and replay need the runner to themselves.
   ...threeSurfaceExpressionBrowserSeconds.keys(),
   // Run 44928704684 completed only 43 of 60 frames beside another GPU group.
@@ -254,6 +256,9 @@ const browserProcessIsolatedFiles = new Set([
   'packages/runtime/src/__tests__/lighting-channels-views-publication.browser.test.ts',
   pixelParityCaptureBrowserFile,
   ...shadowQualityBrowserFiles,
+  // The other 15 files in full run 46124716764 completed while TSR feedback
+  // held its browser process to the 300 s deadline. Keep every GPU case.
+  'packages/render/src/__tests__/tsr-feedback.browser.test.ts',
   // Run 40671760654 exhausted one 300 s process with all three native owners.
   // Preserve each complete journey and its existing deadline in its own process.
   'packages/runtime/src/__tests__/point-light-decay.browser.test.ts',
@@ -438,7 +443,7 @@ const measuredBrowserSeconds = JSON.parse(
   readFileSync(path.join(scriptDir, 'browser-file-seconds.json'), 'utf8'),
 );
 const measuredBrowserFileSeconds = new Map(Object.entries(measuredBrowserSeconds.files));
-// Dispatch complete matching children without summing unrelated per-file maxima.
+// Smooth complete timings for each exact child so one slow host cannot dominate future assignments.
 // Group construction and full-profile forecasts retain the original file table.
 const measuredCoreBrowserGroups = new Map();
 for (const run of measuredBrowserSeconds.coreProfile.sourceRuns) {
@@ -447,10 +452,8 @@ for (const run of measuredBrowserSeconds.coreProfile.sourceRuns) {
   );
   for (const group of receipt.groups) {
     const key = group.files.join('\n');
-    measuredCoreBrowserGroups.set(
-      key,
-      Math.max(measuredCoreBrowserGroups.get(key) ?? 0, group.processSeconds),
-    );
+    const previous = measuredCoreBrowserGroups.get(key) ?? group.processSeconds;
+    measuredCoreBrowserGroups.set(key, (previous + group.processSeconds) / 2);
   }
 }
 
@@ -489,6 +492,8 @@ function estimatedBrowserFileSeconds(file) {
   if (shadowQualitySeconds !== undefined) return shadowQualitySeconds;
   // Full native/reference/replay journeys. These are scheduling estimates;
   // unknown-file weights grouped them into a 300 s timeout in run 39384469626.
+  // All nine WaterMesh cases completed in 223.2 s before their paired child timed out.
+  if (file === 'packages/runtime/src/__tests__/water-mesh-visibility.browser.test.ts') return 225;
   if (file === compatibilitySceneBrowserFile) return 90;
   const appSeconds = appNativeBrowserFileSeconds.get(file);
   if (appSeconds !== undefined) return appSeconds;
@@ -553,10 +558,8 @@ export function browserGroupRunOrder(
     );
 }
 
-// Reserve pressure headroom on shard zero after its timeout. Preserve the
-// balanced group placement while the fallback job runs MSAA and reconnect.
-// Shard one retains the complete CSM reservation.
-export const ciBrowserShardTailSeconds = Object.freeze([210, 180, 0, 0]);
+// Reserve the serial discovery and CSM work on their physical runners.
+export const ciBrowserShardTailSeconds = Object.freeze([90, 90, 0, 0]);
 
 export function assignBrowserGroupsToShards(
   groups,
@@ -890,6 +893,7 @@ export function canReuseBrowserProcess(group) {
       (file) =>
         !browserProcessIsolatedFiles.has(file) &&
         !file.startsWith('apps/preview/') &&
+        file !== 'packages/runtime/src/__tests__/capsule-shadow-webgl2.browser.test.ts' &&
         file !== 'packages/app/__tests__/worker-policy.browser.test.ts' &&
         file !== 'packages/app/__tests__/engine-worker-asset-loss.browser.test.ts',
     )

@@ -86,13 +86,15 @@ export function createBrowserRuntimePackRecords(projectId: string) {
           cursor.continue();
           return;
         }
-        entries.sort((left, right) => left.accessedAt - right.accessedAt);
-        let retained = entries.length + 1;
-        for (const oldest of entries) {
-          if (total <= maxProjectBytes && retained <= maxEntries) break;
-          store.delete(oldest.key);
-          total -= oldest.size;
-          retained--;
+        if (total > maxProjectBytes || entries.length >= maxEntries) {
+          entries.sort((left, right) => left.accessedAt - right.accessedAt);
+          let retained = entries.length + 1;
+          for (const oldest of entries) {
+            store.delete(oldest.key);
+            total -= oldest.size;
+            retained--;
+            if (total <= maxProjectBytes && retained <= maxEntries) break;
+          }
         }
         store.put(entry, key);
       };

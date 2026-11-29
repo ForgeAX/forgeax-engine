@@ -46,12 +46,7 @@ export function getBodyPointVelocity(
   point: PhysicsVector,
 ): Result<PhysicsVector, ManagedPhysicsFailure> {
   if (!finitePhysicsVector(point, 3))
-    return err(
-      new ManagedPhysicsError('managed-joint-invalid', {
-        index: -1,
-        reason: 'finite world-space point required',
-      }),
-    );
+    return ManagedPhysicsError.invalidMotion('finite world-space point required');
   try {
     const velocity = body.velocityAtPoint({ x: point[0], y: point[1], z: point[2] });
     return ok([velocity.x, velocity.y, velocity.z]);

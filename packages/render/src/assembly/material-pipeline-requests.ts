@@ -956,7 +956,10 @@ export function runBuildMaterialShaderPipeline(
     const colorFormat: GPUTextureFormat | null =
       colorFormatOverride === null
         ? null
-        : (renderState?.outputs?.[0]?.format ?? (isHdr ? 'rgba16float' : ldrColorFormat));
+        : // A target's own format; otherwise the view's HDR or display format.
+          (renderState?.outputs?.[0]?.format ??
+          colorFormatOverride ??
+          (isHdr ? 'rgba16float' : ldrColorFormat));
     additionalColorFormats ??= renderState?.outputs?.slice(1).map((output) => output.format);
     const resolvedVertexEntry = materialPipelineKeyVertexEntry(
       layoutKindOverride,

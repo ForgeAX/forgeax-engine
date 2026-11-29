@@ -39,6 +39,7 @@ test('CPU performance focus uses the same complete uninstrumented gates as CI', 
       process.execPath,
       'scripts/ci/run-vitest-projects.mjs',
       'run',
+      '--config=config/vitest-performance.ts',
       '--maxWorkers=1',
       `--project=${project}`,
       '--coverage.enabled=false',
@@ -132,13 +133,6 @@ test('focused and full Smoke routes carry 300 through all four shards', () => {
       .filter((entry) => entry.package === '@forgeax/hello-terrain')
       .map((entry) => [entry.gateId, entry.commandId]),
     [['hello-terrain/smoke', 'smoke']],
-  );
-  assert.deepEqual(
-    entries
-      .filter((entry) => entry.package === '@forgeax/hello-transform-gizmo')
-      .map((entry) => entry.gateId)
-      .sort(),
-    ['hello-transform-gizmo/browser', 'hello-transform-gizmo/smoke'],
   );
   assert.deepEqual(
     entries
@@ -450,13 +444,16 @@ test('allocation focus selects bounded Math/ECS owners and preserves raw evidenc
 test('Modeling coverage focus mirrors full-job worker and compiler admission', () => {
   const selector = '@forgeax/engine-modeling:shard-1-of-16';
   const resources = { cpus: 8, memoryBytes: 16_000_000_000 };
-  const plan = focusPlan('coverage', selector, { resources });
+  const plan = focusPlan('coverage', selector, { resources, environment: {} });
   assert.ok(plan.args.includes('--maxWorkers=2'));
   assert.ok(plan.args.includes('--coverage'));
   assert.ok(plan.args.includes('--shard=1/16'));
   assert.equal(plan.env.FORGEAX_SHADER_COMPILE_WORKERS, '1');
   assert.equal(plan.env.NODE_DISABLE_COMPILE_CACHE, '1');
-  const bounded = focusPlan('coverage', selector, { resources: { ...resources, cpus: 4 } });
+  const bounded = focusPlan('coverage', selector, {
+    resources: { ...resources, cpus: 4 },
+    environment: {},
+  });
   assert.ok(bounded.args.includes('--maxWorkers=1'));
 });
 
@@ -470,11 +467,13 @@ test('the complete subdivision and sweep CPU oracle needs no Engine shader prepa
 
 test('coverage focus retains the original complete instrumented bootstrap child', () => {
   const selector = 'packages/devkit/src/__tests__/execution-bootstrap-cache.integration.test.ts';
-  const plan = focusPlan('coverage', selector);
+  const plan = focusPlan('coverage', selector, { environment: {} });
   assert.equal(plan.args[0], 'scripts/ci/run-vitest-projects.mjs');
   assert.equal(plan.gpuLease, false);
   assert.equal(
-    focusPlan('coverage', 'packages/devkit/src/__tests__/scene-bootstrap.e2e.test.ts').gpuLease,
+    focusPlan('coverage', 'packages/devkit/src/__tests__/scene-bootstrap.e2e.test.ts', {
+      environment: {},
+    }).gpuLease,
     true,
   );
   assert.ok(plan.args.includes('--coverage'));
@@ -526,6 +525,10 @@ test('source-only CI planner Focus skips package preparation and keeps every ass
   for (const owner of [
     'browser-work',
     'ci-focus',
+    'check-pr-ci-repair',
+    'ci-repair-qualification',
+    'daily-job-deadlines',
+    'delete-workflow-artifacts',
     'core-validation',
     'download-artifact-with-retry',
     'prepare-ci-inputs',
@@ -556,6 +559,10 @@ test('CPU-only Focus preparation validates package receipts without cooking unus
   assert.deepEqual(focusBuildArgs(focusPlan('node', coverageDiscovery)), [
     'scripts/build.mjs',
     '--packages-only',
+  ]);
+  assert.deepEqual(focusBuildArgs(focusPlan('performance', 'ecs-ratios')), [
+    'scripts/build-packages.mjs',
+    '--target=@forgeax/engine-ecs',
   ]);
   for (const selector of ['ecs-ratios', 'render-ratios'])
     assert.equal(focusPlan('performance', selector).packagesOnly, true);

@@ -1186,6 +1186,17 @@ function canUseDeferredPcf(
   );
 }
 
+function extendedLightingContextTopology(
+  clearOnly: boolean,
+  renderPath: NonNullable<RenderPipelineTopology['standardProfile']>['renderPath'] | undefined,
+  compact: RenderPipelineTopology['compactGbuffer'],
+  coloredSubsurface: boolean | undefined,
+): Pick<RenderPipelineTopology, 'extendedLightingContext'> {
+  if (clearOnly || renderPath !== 'deferred' || compact !== undefined || !coloredSubsurface)
+    return {};
+  return { extendedLightingContext: true };
+}
+
 function topologyOf(
   internals: RenderSystemInternals,
   frameState: RenderFrameState,
@@ -1282,6 +1293,12 @@ function topologyOf(
       ...sceneDataTopologyFields(surfaceAdmission, featureGraphCandidate?.sceneDataBindings),
       ...(subsurface === undefined ? {} : { subsurface: { quality: subsurface.quality } }),
       ...compact.value,
+      ...extendedLightingContextTopology(
+        clearOnly,
+        standardProfile?.renderPath,
+        compact.value.compactGbuffer,
+        passPlan.coloredSubsurface,
+      ),
       forwardContactShadows: forwardContactDemand(clearOnly, standardLighting),
       ...capsuleTopology,
       projectedDecals,

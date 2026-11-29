@@ -86,6 +86,7 @@ import { compileAndAdoptViewGraph } from './graph-compile.fixture';
 import { observeGpuInputBytes } from './helpers/gpu-input-bytes';
 import {
   nativeOutputShaderFixture,
+  renderLifecycleManifestJson,
   renderLifecycleManifestUrl,
   standardPbrFixtureVariants,
   waterInfoShaderFixture,
@@ -3392,9 +3393,7 @@ describe('GPU-driven early GBuffer ordering diagnostic command contract', () => 
       ...variant,
       receipt: STANDARD_PBR_RECEIPT,
     }));
-    const lifecycle = JSON.parse(
-      decodeURIComponent(renderLifecycleManifestUrl().split(',')[1] ?? ''),
-    );
+    const lifecycle = JSON.parse(renderLifecycleManifestJson());
     manifest.entries.push(...lifecycle.entries);
     manifest.materialShaders.push(
       ...lifecycle.materialShaders.filter(

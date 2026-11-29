@@ -53,6 +53,7 @@ import type {
   ShaderModule,
 } from '@forgeax/engine-rhi';
 import { err, ok, RhiError as RhiErrorClass, validateRayQueryShader } from '@forgeax/engine-rhi';
+import { probeFloatTextureCapabilities } from '@forgeax/engine-rhi/float-texture-capabilities';
 import { probeDepthTextureLoad } from './depth-texture-load';
 import {
   _internal_getRawDevice,
@@ -61,7 +62,6 @@ import {
   pipelineLibraryFor,
 } from './device';
 import { adapterUnavailable, requestAdapterFailed, requestDeviceFailed } from './errors';
-import { probeFloatTextureCapabilities } from './internal/float-texture-capabilities';
 import { probeVertexOnlyRenderBundles } from './internal/vertex-only-render-bundles';
 
 /**
@@ -486,11 +486,10 @@ export function acquireCanvasContext(canvas: RhiCanvasTarget): Result<RhiCanvasC
   }
   if (rawContext === null) {
     return err(
-      new RhiErrorClass({
-        code: 'rhi-not-available',
-        expected: 'canvas.getContext("webgpu") to return a non-null GPUCanvasContext',
-        hint: 'canvas does not support WebGPU — pass a same-realm display target whose getContext("webgpu") returns a valid GPUCanvasContext',
-      }),
+      RhiErrorClass.unavailable(
+        'canvas.getContext("webgpu") to return a non-null GPUCanvasContext',
+        'canvas does not support WebGPU — pass a same-realm display target whose getContext("webgpu") returns a valid GPUCanvasContext',
+      ),
     );
   }
   return ok(makeCanvasContext(rawContext));
@@ -599,6 +598,7 @@ export type {
 export { err, ok, RhiError as RhiErrorClass, validateRayQueryShader } from '@forgeax/engine-rhi';
 export {
   RHI_COMMAND_COUNT_KEYS,
+  RHI_COMMAND_COUNTS,
   type RhiCommandCountKey,
   type RhiCommandCounts,
   readRhiCommandCounts,
@@ -635,10 +635,4 @@ export { _internal_getRawDevice, disposeDevice } from './device';
 export { translateErrorEventToRhiError } from './internal/error-translation';
 // Engine-owned per-frame diagnostics only; not a stable public API.
 export { webGpuPipelineCreationCount } from './pipeline-library';
-export {
-  captureWebGpuStubProfile,
-  DEFAULT_WEBGPU_STUB_PROFILE,
-  installedWebGpuStub,
-  installWebGpuStub,
-  type WebGpuStubProfile,
-} from './stub';
+export * from './stub';

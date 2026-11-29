@@ -95,12 +95,12 @@ describe('direct punctual lighting shader contract', () => {
     );
     expect(brdf).toContain('directMultiScatter(sqrt(max(alpha, 0.0)), nDotV, nDotL, f0,');
     expect(brdf).toContain(
-      'return (1.0 - metallic) * baseColor / 3.14159265 + standardOpaqueSpecularFromView(',
+      'return (1.0 - metallic) * baseColor / 3.14159265 + standardOpaqueSpecularEnergy(',
     );
     expect(source).toContain('evalDistanceAttenuation(dSquared, invRangeSquared, decay, 1e-4)');
     expect(source).not.toContain('let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);');
     expect(directional).toContain(
-      'standardOpaqueSpecularEnergy(directAlpha, F0, nDotV, nDotL, nDotH, vDotH, dEnergy,',
+      'standardOpaqueSpecularWithDv(directAlpha, F0, nDotV, nDotL, vDotH, dv,',
     );
     expect(directional).not.toContain('THREE_R184_DFG_LUT');
   });
@@ -144,7 +144,7 @@ describe('direct punctual lighting shader contract', () => {
     const source = await readFile(pbrShaderPath, 'utf8');
 
     expect(source).toContain(
-      'physicalNormal, v, diffuseAlbedo, transmissionAlbedo, metallic, a, f0, directionalShadow',
+      'n, v, diffuseAlbedo, transmissionAlbedo, metallic, a, f0, directionalShadow',
     );
     const shared = await readFile(new URL('../standard-lighting.wgsl', import.meta.url), 'utf8');
     expect(shared).toMatch(
@@ -174,7 +174,7 @@ describe('direct punctual lighting shader contract', () => {
     const pbr = await readFile(pbrShaderPath, 'utf8');
 
     for (const source of [punctual, directional]) {
-      expect(source).toContain('transmission * (max(-signedNDotL, 0.0) / 3.14159265)');
+      expect(source).toContain('transmission * thinSurfaceTransmission(signedNDotL, viewDotLight)');
     }
     // Back-lit receivers still need a finite shadow bias on the far hemisphere:
     // Point and Spot offset the receiver toward its lit hemisphere.

@@ -1,5 +1,5 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugError } from '../errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { debugFailure, type RhiDebugError } from '../errors';
 import {
   closedPasses,
   type MissingTimestampReason,
@@ -226,14 +226,12 @@ export function benchmarkSettings(
     depth >= 0 &&
     (target === undefined || (Number.isFinite(target) && target > 0));
   if (valid) return ok({ warmup, repeat, maxRepeat });
-  return err(
-    createRhiDebugError('replay-capability-mismatch', {
-      stage: 'replay',
-      cause:
-        `benchmark needs integer warmup >= 0, repeat >= 1, maxRepeat, pipelineDepth >= 0 ` +
-        `and a positive ciTargetNanoseconds (got ${warmup}, ${repeat}, ${maxRepeat}, ${depth}, ${target})`,
-    }),
-  );
+  return debugFailure('replay-capability-mismatch', {
+    stage: 'replay',
+    cause:
+      `benchmark needs integer warmup >= 0, repeat >= 1, maxRepeat, pipelineDepth >= 0 ` +
+      `and a positive ciTargetNanoseconds (got ${warmup}, ${repeat}, ${maxRepeat}, ${depth}, ${target})`,
+  });
 }
 
 /** @internal */

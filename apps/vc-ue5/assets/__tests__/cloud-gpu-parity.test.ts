@@ -84,7 +84,7 @@ test('hardware cloud bakes preserve all twenty cooked texture contracts and chan
   for (const role of ['pattern', 'mask', 'profile', 'body'] satisfies CloudTextureRole[]) {
     add(`generated/${role}`, referenceGpuRecipe(role, values), () => referenceBakeBaseline(role, values));
   }
-  const actual = await bakeCloudTextures(recipes);
+  const actual = await bakeCloudTextures(recipes, 'hardware');
   assert.equal(expected.size, 20);
   for (const [name, baseline] of expected) compareTexels(actual[name]!, baseline(), name);
 });

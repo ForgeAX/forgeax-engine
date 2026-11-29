@@ -28,7 +28,6 @@ import {
   finish,
   missingResource,
   passCall,
-  requireResource,
   seedInitialData,
   unsupportedEvent,
 } from './execute-support';
@@ -167,27 +166,21 @@ export async function executeEvent(
       case 'resolveQuerySet':
         return resolveQuerySet(context, event, eventIndex);
       case 'beginOcclusionQuery':
-        return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          const result = pass.beginOcclusionQuery(event.queryIndex);
-          return result.ok
-            ? ok(undefined)
-            : eventFailure(eventIndex, event, 'encode', result.error);
-        });
       case 'endOcclusionQuery':
         return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          const result = pass.endOcclusionQuery();
+          const result =
+            event.kind === 'beginOcclusionQuery'
+              ? pass.beginOcclusionQuery(event.queryIndex)
+              : pass.endOcclusionQuery();
           return result.ok
             ? ok(undefined)
             : eventFailure(eventIndex, event, 'encode', result.error);
         });
       case 'copyBufferToBuffer':
-        return copyBufferToBuffer(context, event, eventIndex);
       case 'copyBufferToTexture':
-        return copyBufferToTexture(context, event, eventIndex);
       case 'copyTextureToBuffer':
-        return copyTextureToBuffer(context, event, eventIndex);
       case 'copyTextureToTexture':
-        return copyTextureToTexture(context, event, eventIndex);
+        return replayCopy(context, event, eventIndex);
       case 'clearBuffer':
         return clearBuffer(context, event, eventIndex);
       case 'pushDebugGroup':
@@ -204,8 +197,7 @@ export async function executeEvent(
         return finish(context, event, eventIndex);
       case 'setPipeline':
         return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          const pipeline = requireResource(
-            context,
+          const pipeline = context.table.require(
             event.pipelineHandleId,
             'render-pipeline',
             eventIndex,
@@ -216,35 +208,23 @@ export async function executeEvent(
           return ok(undefined);
         });
       case 'setVertexBuffer':
-        return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          const buffer = requireResource(
-            context,
-            event.bufferHandleId,
-            'buffer',
-            eventIndex,
-            event.kind,
-          );
-          if (!buffer.ok) return buffer;
-          pass.setVertexBuffer(event.slot, buffer.value, event.offset, event.size);
-          return ok(undefined);
-        });
       case 'setIndexBuffer':
         return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          const buffer = requireResource(
-            context,
+          const buffer = context.table.require(
             event.bufferHandleId,
             'buffer',
             eventIndex,
             event.kind,
           );
           if (!buffer.ok) return buffer;
-          pass.setIndexBuffer(buffer.value, event.format, event.offset, event.size);
+          if (event.kind === 'setVertexBuffer')
+            pass.setVertexBuffer(event.slot, buffer.value, event.offset, event.size);
+          else pass.setIndexBuffer(buffer.value, event.format, event.offset, event.size);
           return ok(undefined);
         });
       case 'setBindGroup':
         return passCall(context, event, eventIndex, 'pass', (pass) => {
-          const bindGroup = requireResource(
-            context,
+          const bindGroup = context.table.require(
             event.bindGroupHandleId,
             'bind-group',
             eventIndex,
@@ -300,29 +280,17 @@ export async function executeEvent(
           return ok(undefined);
         });
       case 'drawIndirect':
-        return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          const buffer = requireResource(
-            context,
-            event.indirectBufferHandleId,
-            'buffer',
-            eventIndex,
-            event.kind,
-          );
-          if (!buffer.ok) return buffer;
-          pass.drawIndirect(buffer.value, event.indirectOffset);
-          return ok(undefined);
-        });
       case 'drawIndexedIndirect':
         return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          const buffer = requireResource(
-            context,
+          const buffer = context.table.require(
             event.indirectBufferHandleId,
             'buffer',
             eventIndex,
             event.kind,
           );
           if (!buffer.ok) return buffer;
-          pass.drawIndexedIndirect(buffer.value, event.indirectOffset);
+          if (event.kind === 'drawIndirect') pass.drawIndirect(buffer.value, event.indirectOffset);
+          else pass.drawIndexedIndirect(buffer.value, event.indirectOffset);
           return ok(undefined);
         });
       case 'passPushDebugGroup':
@@ -342,8 +310,7 @@ export async function executeEvent(
         });
       case 'setComputePipeline':
         return passCall(context, event, eventIndex, 'compute-pass', (pass) => {
-          const pipeline = requireResource(
-            context,
+          const pipeline = context.table.require(
             event.pipelineHandleId,
             'compute-pipeline',
             eventIndex,
@@ -360,8 +327,7 @@ export async function executeEvent(
         });
       case 'dispatchWorkgroupsIndirect':
         return passCall(context, event, eventIndex, 'compute-pass', (pass) => {
-          const buffer = requireResource(
-            context,
+          const buffer = context.table.require(
             event.indirectBufferHandleId,
             'buffer',
             eventIndex,
@@ -436,16 +402,14 @@ function resolveQuerySet(
   event: Extract<RhiCallEvent, { kind: 'resolveQuerySet' }>,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const encoder = requireResource(context, event.cmdHandleId, 'command', eventIndex, event.kind);
-  const querySet = requireResource(
-    context,
+  const encoder = context.table.require(event.cmdHandleId, 'command', eventIndex, event.kind);
+  const querySet = context.table.require(
     event.querySetHandleId,
     'query-set',
     eventIndex,
     event.kind,
   );
-  const destination = requireResource(
-    context,
+  const destination = context.table.require(
     event.destinationHandleId,
     'buffer',
     eventIndex,
@@ -487,7 +451,7 @@ function buildAccelerationStructures(
   event: Extract<RhiCallEvent, { kind: 'buildAccelerationStructures' }>,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const encoder = requireResource(context, event.cmdHandleId, 'command', eventIndex, event.kind);
+  const encoder = context.table.require(event.cmdHandleId, 'command', eventIndex, event.kind);
   if (!encoder.ok) return encoder;
   return encodeAccelerationStructureBuild(
     context,
@@ -512,7 +476,7 @@ export function encodeAccelerationStructureBuild(
   eventIndex: number,
 ): Result<void, RhiDebugError> {
   const lookup = <K extends ReplayResource['kind']>(id: string, kind: K) =>
-    requireResource(context, id, kind, eventIndex, event.kind);
+    context.table.require(id, kind, eventIndex, event.kind);
   const blas: BlasBuildEntry[] = [];
   for (const build of blasBuilds) {
     const target = lookup(build.blasHandleId, 'blas');
@@ -578,7 +542,7 @@ function createTextureView(
   event: Extract<RhiCallEvent, { kind: 'createTextureView' }>,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const texture = requireResource(context, event.sourceHandleId, 'texture', eventIndex, event.kind);
+  const texture = context.table.require(event.sourceHandleId, 'texture', eventIndex, event.kind);
   if (!texture.ok) return texture;
   return createResource(
     context,
@@ -616,8 +580,7 @@ function createBindGroup(
   event: Extract<RhiCallEvent, { kind: 'createBindGroup' }>,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const layout = requireResource(
-    context,
+  const layout = context.table.require(
     event.layoutHandleId,
     'bind-group-layout',
     eventIndex,
@@ -677,7 +640,7 @@ function createPipelineLayout(
 ): Result<void, RhiDebugError> {
   const layouts: import('@forgeax/engine-rhi').BindGroupLayout[] = [];
   for (const id of event.bglHandleIds) {
-    const layout = requireResource(context, id, 'bind-group-layout', eventIndex, event.kind);
+    const layout = context.table.require(id, 'bind-group-layout', eventIndex, event.kind);
     if (!layout.ok) return layout;
     layouts.push(layout.value);
   }
@@ -770,8 +733,7 @@ function replayPipelineLayout(
   eventIndex: number,
 ): Result<PipelineLayout | 'auto', RhiDebugError> {
   if (event.layoutHandleId === 'layout:auto') return ok('auto');
-  const layout = requireResource(
-    context,
+  const layout = context.table.require(
     event.layoutHandleId,
     'pipeline-layout',
     eventIndex,
@@ -796,7 +758,7 @@ function writeBuffer(
   event: Extract<RhiCallEvent, { kind: 'writeBuffer' }>,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const buffer = requireResource(context, event.handleId, 'buffer', eventIndex, event.kind);
+  const buffer = context.table.require(event.handleId, 'buffer', eventIndex, event.kind);
   if (!buffer.ok) return buffer;
   const bytes = blob(context.tape, event.dataHash, event, eventIndex);
   if (!bytes.ok) return bytes;
@@ -815,8 +777,7 @@ function writeTexture(
   event: Extract<RhiCallEvent, { kind: 'writeTexture' }>,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const texture = requireResource(
-    context,
+  const texture = context.table.require(
     event.destination.textureHandleId,
     'texture',
     eventIndex,
@@ -854,7 +815,7 @@ function submit(
 ): Result<void, RhiDebugError> {
   const commandBuffers: CommandBuffer[] = [];
   for (const id of event.cmdHandleIds) {
-    const commandBuffer = requireResource(context, id, 'command-buffer', eventIndex, event.kind);
+    const commandBuffer = context.table.require(id, 'command-buffer', eventIndex, event.kind);
     if (!commandBuffer.ok) return commandBuffer;
     commandBuffers.push(commandBuffer.value);
   }
@@ -867,7 +828,7 @@ function beginRenderPass(
   event: Extract<RhiCallEvent, { kind: 'beginRenderPass' }>,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const encoder = requireResource(context, event.cmdHandleId, 'command', eventIndex, event.kind);
+  const encoder = context.table.require(event.cmdHandleId, 'command', eventIndex, event.kind);
   if (!encoder.ok) return encoder;
   const colors = Array.from(event.desc.colorAttachments).map((attachment, index) => {
     if (attachment === null || attachment === undefined) return attachment;
@@ -926,7 +887,7 @@ function replayTimestampWrites(
   const handle = event.timestampQuerySetHandleId;
   if (handle === undefined)
     return missingResource(eventIndex, event, 'timestamp-query-set', 'query-set');
-  const query = requireResource(context, handle, 'query-set', eventIndex, event.kind);
+  const query = context.table.require(handle, 'query-set', eventIndex, event.kind);
   if (!query.ok) return query;
   return ok({
     ...event.desc.timestampWrites,
@@ -939,7 +900,7 @@ function beginComputePass(
   event: Extract<RhiCallEvent, { kind: 'beginComputePass' }>,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const encoder = requireResource(context, event.cmdHandleId, 'command', eventIndex, event.kind);
+  const encoder = context.table.require(event.cmdHandleId, 'command', eventIndex, event.kind);
   if (!encoder.ok) return encoder;
   const timestamp = replayTimestampWrites(context, event, eventIndex);
   if (!timestamp.ok) return timestamp;
@@ -954,122 +915,99 @@ function beginComputePass(
   );
 }
 
-function copyBufferToBuffer(
+function replayCopy(
   context: ReplayExecutionContext,
-  event: Extract<RhiCallEvent, { kind: 'copyBufferToBuffer' }>,
+  event: Extract<
+    RhiCallEvent,
+    {
+      kind:
+        | 'copyBufferToBuffer'
+        | 'copyBufferToTexture'
+        | 'copyTextureToBuffer'
+        | 'copyTextureToTexture';
+    }
+  >,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const encoder = requireResource(context, event.cmdHandleId, 'command', eventIndex, event.kind);
-  const source = requireResource(context, event.sourceHandleId, 'buffer', eventIndex, event.kind);
-  const destination = requireResource(
-    context,
-    event.destinationHandleId,
-    'buffer',
-    eventIndex,
-    event.kind,
-  );
+  const table = context.table;
+  const encoder = table.require(event.cmdHandleId, 'command', eventIndex, event.kind);
   if (!encoder.ok) return encoder;
-  if (!source.ok) return source;
-  if (!destination.ok) return destination;
-  encoder.value.copyBufferToBuffer(
-    source.value,
-    event.sourceOffset,
-    destination.value,
-    event.destinationOffset,
-    event.size,
-  );
-  return ok(undefined);
-}
-
-function copyBufferToTexture(
-  context: ReplayExecutionContext,
-  event: Extract<RhiCallEvent, { kind: 'copyBufferToTexture' }>,
-  eventIndex: number,
-): Result<void, RhiDebugError> {
-  const encoder = requireResource(context, event.cmdHandleId, 'command', eventIndex, event.kind);
-  const buffer = requireResource(
-    context,
-    event.source.bufferHandleId,
-    'buffer',
-    eventIndex,
-    event.kind,
-  );
-  const texture = requireResource(
-    context,
-    event.destination.textureHandleId,
-    'texture',
-    eventIndex,
-    event.kind,
-  );
-  if (!encoder.ok) return encoder;
-  if (!buffer.ok) return buffer;
-  if (!texture.ok) return texture;
-  encoder.value.copyBufferToTexture(
-    { ...event.source, buffer: buffer.value },
-    { ...event.destination, texture: texture.value },
-    event.copySize,
-  );
-  return ok(undefined);
-}
-
-function copyTextureToBuffer(
-  context: ReplayExecutionContext,
-  event: Extract<RhiCallEvent, { kind: 'copyTextureToBuffer' }>,
-  eventIndex: number,
-): Result<void, RhiDebugError> {
-  const encoder = requireResource(context, event.cmdHandleId, 'command', eventIndex, event.kind);
-  const texture = requireResource(
-    context,
-    event.source.textureHandleId,
-    'texture',
-    eventIndex,
-    event.kind,
-  );
-  const buffer = requireResource(
-    context,
-    event.destination.bufferHandleId,
-    'buffer',
-    eventIndex,
-    event.kind,
-  );
-  if (!encoder.ok) return encoder;
-  if (!texture.ok) return texture;
-  if (!buffer.ok) return buffer;
-  encoder.value.copyTextureToBuffer(
-    { ...event.source, texture: texture.value },
-    { ...event.destination, buffer: buffer.value },
-    event.copySize,
-  );
-  return ok(undefined);
-}
-
-function copyTextureToTexture(
-  context: ReplayExecutionContext,
-  event: Extract<RhiCallEvent, { kind: 'copyTextureToTexture' }>,
-  eventIndex: number,
-): Result<void, RhiDebugError> {
-  const encoder = requireResource(context, event.cmdHandleId, 'command', eventIndex, event.kind);
-  const source = requireResource(
-    context,
-    event.source.textureHandleId,
-    'texture',
-    eventIndex,
-    event.kind,
-  );
-  const destination = requireResource(
-    context,
-    event.destination.textureHandleId,
-    'texture',
-    eventIndex,
-    event.kind,
-  );
-  if (!encoder.ok) return encoder;
-  if (!source.ok) return source;
-  if (!destination.ok) return destination;
-  encoder.value.copyTextureToTexture(
-    { ...event.source, texture: source.value },
-    { ...event.destination, texture: destination.value },
-    event.copySize,
-  );
+  switch (event.kind) {
+    case 'copyBufferToBuffer': {
+      const source = table.require(event.sourceHandleId, 'buffer', eventIndex, event.kind);
+      const destination = table.require(
+        event.destinationHandleId,
+        'buffer',
+        eventIndex,
+        event.kind,
+      );
+      if (!source.ok) return source;
+      if (!destination.ok) return destination;
+      encoder.value.copyBufferToBuffer(
+        source.value,
+        event.sourceOffset,
+        destination.value,
+        event.destinationOffset,
+        event.size,
+      );
+      break;
+    }
+    case 'copyBufferToTexture': {
+      const buffer = table.require(event.source.bufferHandleId, 'buffer', eventIndex, event.kind);
+      const texture = table.require(
+        event.destination.textureHandleId,
+        'texture',
+        eventIndex,
+        event.kind,
+      );
+      if (!buffer.ok) return buffer;
+      if (!texture.ok) return texture;
+      encoder.value.copyBufferToTexture(
+        { ...event.source, buffer: buffer.value },
+        { ...event.destination, texture: texture.value },
+        event.copySize,
+      );
+      break;
+    }
+    case 'copyTextureToBuffer': {
+      const texture = table.require(
+        event.source.textureHandleId,
+        'texture',
+        eventIndex,
+        event.kind,
+      );
+      const buffer = table.require(
+        event.destination.bufferHandleId,
+        'buffer',
+        eventIndex,
+        event.kind,
+      );
+      if (!texture.ok) return texture;
+      if (!buffer.ok) return buffer;
+      encoder.value.copyTextureToBuffer(
+        { ...event.source, texture: texture.value },
+        { ...event.destination, buffer: buffer.value },
+        event.copySize,
+      );
+      break;
+    }
+    case 'copyTextureToTexture': {
+      const source = table.require(event.source.textureHandleId, 'texture', eventIndex, event.kind);
+      const destination = table.require(
+        event.destination.textureHandleId,
+        'texture',
+        eventIndex,
+        event.kind,
+      );
+      if (!source.ok) return source;
+      if (!destination.ok) return destination;
+      encoder.value.copyTextureToTexture(
+        { ...event.source, texture: source.value },
+        { ...event.destination, texture: destination.value },
+        event.copySize,
+      );
+      break;
+    }
+  }
   return ok(undefined);
 }

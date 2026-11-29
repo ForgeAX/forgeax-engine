@@ -38,6 +38,8 @@ export function sourceInputReferences(entry: SourceEntry): readonly string[] {
   const refs = new Set(entry.refs.map((guid) => guid.toLowerCase()));
   if (asset?.kind === 'material' && asset.parent !== undefined)
     refs.add(materialGuidText(asset.parent).toLowerCase());
+  if (asset?.kind === 'material' && asset.subsurfaceProfile)
+    refs.add(asset.subsurfaceProfile.toLowerCase());
   if (asset?.kind === 'mesh') {
     for (const slot of asset.materialSlots)
       if (slot.defaultMaterial !== undefined && typeof slot.defaultMaterial !== 'number')

@@ -25,12 +25,17 @@ import { verifyChannelReplay } from './lighting-channels-replay.fixture';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
+let engineManifest: Promise<string> | undefined;
+
 export async function runChannelDawnCase(
   mode: 'world' | 'publication',
   receiver: ChannelReceiver,
   path: 'forward' | 'deferred' | 'both',
 ) {
+  const corePhysical = receiver === 'physical' && process.env.FORGEAX_CI_CORE_VALIDATION === '1';
   const paths = path === 'both' ? (['forward', 'deferred'] as const) : [path];
+  engineManifest ??= buildEngineShaderTemplateManifest().then(shaderManifestUrl);
+  const shaderManifest = await engineManifest;
   const target = offscreenCanvas(CHANNEL_SIZE);
   const recorder = attachRecorder(webgpu).unwrap();
   const loss =
@@ -44,7 +49,7 @@ export async function runChannelDawnCase(
         ...(loss === undefined ? {} : { rhiInstrumentation: loss.instrumentation }),
         ...(mode === 'publication' ? { publicationSource: identity } : {}),
       },
-      { shaderManifestUrl: shaderManifestUrl(await buildEngineShaderTemplateManifest()) },
+      { shaderManifestUrl: shaderManifest },
     ),
   );
   const directory = `artifacts/lighting-channels/dawn-${mode}-${receiver}`;
@@ -78,6 +83,11 @@ export async function runChannelDawnCase(
         );
       },
       ...(receiver === 'skin' ? { captureLights: ['directional'] as const } : {}),
+      // The physical receiver runs the forward material pipeline under both
+      // profiles. Replay directional and local light carriers from one profile.
+      ...(corePhysical
+        ? { captureLights: ['directional', 'rect'] as const, capturePaths: ['forward'] as const }
+        : {}),
       ...(mode === 'publication' ? { publication: { assets: host.assets, identity } } : {}),
       recorder,
       ...(loss === undefined ? {} : { recover: () => loss.recover(host.renderer) }),

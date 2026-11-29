@@ -16,12 +16,15 @@ import { renderTargetMipCount } from './contracts';
 interface RenderTargetMaterialSourceView {
   readonly dimension: RenderTargetTextureSourceOptions['dimension'];
   readonly mipLevel: number;
+  /** The view spans the whole chain instead of `mipLevel` alone. */
+  readonly mipChain: boolean;
   readonly resolveRequired: boolean;
 }
 
 export interface RenderTargetMaterialSourceBinding {
   readonly source: RenderTargetTextureSource;
   readonly target: RenderTarget;
+  readonly aspect: RenderTargetTextureSourceOptions['aspect'];
   readonly generation: number;
   readonly shape: RenderTargetDescriptor['shape'];
   readonly format: RenderTargetDescriptor['format'];
@@ -83,7 +86,9 @@ export function renderTargetMaterialSourceIdentity(
     binding.format,
     binding.view.dimension,
     binding.view.mipLevel,
+    binding.view.mipChain ? 1 : 0,
     binding.view.resolveRequired ? 1 : 0,
+    binding.aspect,
   ].join(':');
 }
 
@@ -98,6 +103,23 @@ function invalid(
   };
 }
 
+/**
+ * A material samples depth only from level 0 of a 2D target with a depth
+ * attachment, and a multisampled one only when it declared `sampledDepth`.
+ */
+function depthAspectSampleable(
+  descriptor: RenderTargetDescriptor,
+  options: Pick<RenderTargetTextureSourceOptions, 'mipLevel' | 'mipLevels'>,
+): boolean {
+  return (
+    descriptor.shape === '2d' &&
+    descriptor.depth !== undefined &&
+    options.mipLevel === 0 &&
+    options.mipLevels === undefined &&
+    (descriptor.sampleCount === 1 || descriptor.sampledDepth === true)
+  );
+}
+
 export function createRenderTargetMaterialSource(
   target: RenderTarget,
   descriptor: RenderTargetDescriptor,
@@ -106,7 +128,14 @@ export function createRenderTargetMaterialSource(
     readonly source: RenderTargetTextureSource;
   },
 ): RenderResult<RenderTargetMaterialSourceBinding, RenderError> {
-  if (options.aspect !== 'color') return invalid('aspect', options.aspect, 'color');
+  if (options.aspect !== 'color' && options.aspect !== 'depth')
+    return invalid('aspect', options.aspect, "'color' or 'depth'");
+  if (options.aspect === 'depth' && !depthAspectSampleable(descriptor, options))
+    return invalid(
+      'aspect',
+      options.aspect,
+      'level 0 of a 2D target with a depth attachment, declared sampledDepth when multisampled',
+    );
   if (options.dimension !== descriptor.shape) {
     return invalid('dimension', options.dimension, `dimension matches ${descriptor.shape}`);
   }
@@ -114,6 +143,10 @@ export function createRenderTargetMaterialSource(
   if (!Number.isInteger(options.mipLevel) || options.mipLevel < 0 || options.mipLevel >= mipCount) {
     return invalid('mipLevel', options.mipLevel, `an admitted mip level below ${mipCount}`);
   }
+  if (options.mipLevels !== undefined && options.mipLevels !== 'chain')
+    return invalid('mipLevels', options.mipLevels, "'chain' or omitted");
+  if (options.mipLevels === 'chain' && (descriptor.shape !== '2d' || options.mipLevel !== 0))
+    return invalid('mipLevels', options.mipLevels, 'a 2D target chain from level 0');
   if (!Number.isInteger(options.generation) || options.generation < 0) {
     return invalid('generation', options.generation, 'a non-negative device generation');
   }
@@ -122,12 +155,14 @@ export function createRenderTargetMaterialSource(
     value: Object.freeze({
       source: options.source,
       target,
+      aspect: options.aspect,
       generation: options.generation,
       shape: descriptor.shape,
       format: descriptor.format,
       view: Object.freeze({
         dimension: options.dimension,
         mipLevel: options.mipLevel,
+        mipChain: options.mipLevels === 'chain',
         resolveRequired: descriptor.sampleCount === 4,
       }),
     }),

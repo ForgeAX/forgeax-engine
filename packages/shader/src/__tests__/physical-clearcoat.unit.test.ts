@@ -44,6 +44,18 @@ describe('clearcoat physical shader layer', () => {
     }
   });
 
+  it('uses the sampled coat coverage and normal for all environment outputs', () => {
+    for (const filename of ['default-standard-pbr.wgsl', 'default-standard-pbr-skin.wgsl']) {
+      const root = readFileSync(new URL(`../${filename}`, import.meta.url), 'utf8');
+      // Sampling and layer composition own the factor. A raw scalar read in
+      // the root darkens even a texel whose sampled coverage is zero.
+      expect(root).not.toMatch(/material\.clearcoat\b/);
+      expect(root).toContain('evaluateClearcoatFresnel(clearcoatNoV, clearcoatFactor)');
+      expect(root).toContain('reflectionFallback * baseAttenuation');
+      expect(root).toContain('reflectionResponse * baseAttenuation');
+    }
+  });
+
   it('keeps rigid and skinned physical lighting on the same spot/transmission contract', () => {
     const standard = readFileSync(new URL('../default-standard-pbr.wgsl', import.meta.url), 'utf8');
     const skin = readFileSync(
@@ -53,10 +65,10 @@ describe('clearcoat physical shader layer', () => {
 
     for (const root of [standard, skin]) {
       expect(root).toContain(
-        'var directRadiance = evaluateStandardDirect(standardPositionWS, standardFragmentNdc(in), standardViewZ(in), in.clip.xy,',
+        'let directLighting = evaluateStandardDirect(standardPositionWS, standardFragmentNdc(in), standardViewZ(in), in.clip.xy,',
       );
       expect(root).toContain(
-        'physicalNormal, v, diffuseAlbedo, transmissionAlbedo, metallic, a, f0, directionalShadow',
+        'n, v, diffuseAlbedo, transmissionAlbedo, metallic, a, f0, directionalShadow',
       );
       expect(root).not.toMatch(/directRadiance\s*\*=.*screenAo/);
       expect(root).toContain('color += directRadiance;');

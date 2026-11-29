@@ -17,24 +17,7 @@
 
 // === type SSOT top-level re-export ===
 export type { Rng } from './rng';
-export type {
-  Color,
-  ColorLike,
-  Euler,
-  EulerOrder,
-  Mat3,
-  Mat3Like,
-  Mat4,
-  Mat4Like,
-  Quat,
-  QuatLike,
-  Vec2,
-  Vec2Like,
-  Vec3,
-  Vec3Like,
-  Vec4,
-  Vec4Like,
-} from './types';
+export type * from './types';
 
 // === namespace re-export ===
 //

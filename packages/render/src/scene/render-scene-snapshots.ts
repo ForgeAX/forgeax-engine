@@ -307,7 +307,9 @@ export function createTemporalSnapshot(
   const sameGeneration = submitted?.generation === slot.generation;
   const current = slotContent(slot);
   const previous = submitted === undefined ? undefined : slotContent(submitted);
-  const geometryChanged = sameGeneration && previous?.assetHandle !== current.assetHandle;
+  const geometryChanged =
+    current.gpuVertexSource !== undefined ||
+    (sameGeneration && previous?.assetHandle !== current.assetHandle);
   const materialsChanged = sameGeneration && previous?.materials !== current.materials;
   // Displacement bytes can change independently of the material version.
   const seedCurrent =
@@ -334,7 +336,7 @@ export function createTemporalSnapshot(
     reactive: seedCurrent,
     reactiveReasons,
     previousTransform:
-      seedCurrent || priorTransform === undefined
+      priorTransform === undefined
         ? slotTransform(slot)
         : submitted instanceof SceneDrawSlot
           ? priorTransform

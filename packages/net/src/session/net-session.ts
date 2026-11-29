@@ -604,18 +604,20 @@ export class NetSession {
 
   /** Return lifecycle, epoch, sequence, ledger, and owned-resource evidence. */
   getRecoverySnapshot(): NetRecoverySnapshot {
+    let pendingPackets = 0;
+    let acknowledgedSequence = this.#publications.size ? Infinity : this.#acknowledgedSequence;
+    let ledgers = 0;
+    for (const peer of this.#publications.values()) {
+      pendingPackets = Math.max(pendingPackets, peer.ledger.size);
+      acknowledgedSequence = Math.min(acknowledgedSequence, peer.acknowledgedSequence);
+      if (peer.ledger.size > 0) ledgers++;
+    }
     return {
       sessionId: this.#sessionId,
       state: this.#state,
-      pendingPackets: Math.max(
-        0,
-        ...[...this.#publications.values()].map((peer) => peer.ledger.size),
-      ),
+      pendingPackets,
       maxPendingPackets: this.#policy.maxPendingPackets,
-      acknowledgedSequence:
-        this.#publications.size === 0
-          ? this.#acknowledgedSequence
-          : Math.min(...[...this.#publications.values()].map((peer) => peer.acknowledgedSequence)),
+      acknowledgedSequence,
       reconnectAttempts: this.#reconnectAttempts,
       epoch: this.#epoch,
       sequence: this.#sequence,
@@ -623,7 +625,7 @@ export class NetSession {
       ownedResources: {
         pendingConnects: this.#pendingConnect === undefined ? 0 : 1,
         timers: Number(this.#retryTimer !== undefined) + Number(this.#deadlineTimer !== undefined),
-        ledgers: [...this.#publications.values()].filter((peer) => peer.ledger.size > 0).length,
+        ledgers,
         callbacks: 0,
       },
     };

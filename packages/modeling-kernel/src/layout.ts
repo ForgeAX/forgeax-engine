@@ -1,45 +1,18 @@
 /** Engine-agnostic vertex attribute vocabulary and raw mesh POD types. */
 
-export type AttributeKey =
-  | 'position'
-  | 'normal'
-  | 'uv'
-  | 'tangent'
-  | 'skinIndex'
-  | 'skinWeight'
-  | 'uv1'
-  | 'uv2'
-  | 'uv3'
-  | 'uv4'
-  | 'uv5'
-  | 'uv6'
-  | 'uv7'
-  | 'color'
-  | 'tangentFrame';
+export type AttributeKey = (typeof CANONICAL_ATTRIBUTE_KEYS)[number];
 
-export type AttributeFormat =
-  | 'float32x2'
-  | 'float32x3'
-  | 'float32x4'
-  | 'uint16x4'
-  | 'unorm8x4'
-  | 'unorm16x4'
-  | 'uint32';
+export type AttributeFormat = (typeof ATTRIBUTE_FORMATS)[number];
 
 export type AttributeTypedArray = Float32Array | Uint8Array | Uint16Array | Uint32Array;
 
-export type PrimitiveTopology =
-  | 'point-list'
-  | 'line-list'
-  | 'line-strip'
-  | 'triangle-list'
-  | 'triangle-strip';
+export type PrimitiveTopology = (typeof PRIMITIVE_TOPOLOGIES)[number];
 
 export type OutputMode = 'separate' | 'interleaved' | 'interleaved-with-channels';
 
 export type KernelBackendPolicy = 'auto' | 'rust' | 'ts';
 
-export const CANONICAL_ATTRIBUTE_KEYS: readonly AttributeKey[] = [
+export const CANONICAL_ATTRIBUTE_KEYS = [
   'position',
   'normal',
   'uv',
@@ -55,9 +28,9 @@ export const CANONICAL_ATTRIBUTE_KEYS: readonly AttributeKey[] = [
   'uv7',
   'color',
   'tangentFrame',
-];
+] as const;
 
-export const ATTRIBUTE_FORMATS: readonly AttributeFormat[] = [
+export const ATTRIBUTE_FORMATS = [
   'float32x2',
   'float32x3',
   'float32x4',
@@ -65,39 +38,36 @@ export const ATTRIBUTE_FORMATS: readonly AttributeFormat[] = [
   'unorm8x4',
   'unorm16x4',
   'uint32',
-];
+] as const;
 
-export const PRIMITIVE_TOPOLOGIES: readonly PrimitiveTopology[] = [
+export const PRIMITIVE_TOPOLOGIES = [
   'point-list',
   'line-list',
   'line-strip',
   'triangle-list',
   'triangle-strip',
-];
+] as const;
+
+const DEFAULT_FORMATS = {
+  position: 'float32x3',
+  normal: 'float32x3',
+  uv: 'float32x2',
+  tangent: 'float32x4',
+  skinIndex: 'uint16x4',
+  skinWeight: 'float32x4',
+  uv1: 'float32x2',
+  uv2: 'float32x2',
+  uv3: 'float32x2',
+  uv4: 'float32x2',
+  uv5: 'float32x2',
+  uv6: 'float32x2',
+  uv7: 'float32x2',
+  color: 'float32x4',
+  tangentFrame: 'uint32',
+} as const satisfies Record<AttributeKey, AttributeFormat>;
 
 export function defaultFormatForKey(key: AttributeKey): AttributeFormat {
-  switch (key) {
-    case 'position':
-    case 'normal':
-      return 'float32x3';
-    case 'uv':
-    case 'uv1':
-    case 'uv2':
-    case 'uv3':
-    case 'uv4':
-    case 'uv5':
-    case 'uv6':
-    case 'uv7':
-      return 'float32x2';
-    case 'tangent':
-    case 'skinWeight':
-    case 'color':
-      return 'float32x4';
-    case 'skinIndex':
-      return 'uint16x4';
-    case 'tangentFrame':
-      return 'uint32';
-  }
+  return DEFAULT_FORMATS[key];
 }
 
 export function formatByteLength(format: AttributeFormat): number {

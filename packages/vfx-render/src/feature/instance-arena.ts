@@ -492,6 +492,7 @@ export function createVfxInstanceArena() {
           });
           return dispatches === pass.dispatches ? pass : { ...pass, dispatches };
         }
+        if (pass.kind !== 'raster' && pass.kind !== 'shadow-caster') return pass;
         const draws = remapEntries(pass.draws, (draw) => {
           if (draw.draw.kind !== 'draw-indirect' && draw.draw.kind !== 'draw-indexed-indirect')
             return draw;

@@ -10,6 +10,7 @@ import type {
   MaterialPass,
   MaterialProgramAbi,
   MaterialProgramAddress,
+  MaterialStaticSwitches,
   MaterialSurfaceProgramAbi,
   ParamSchemaEntry,
   ResolvedMaterial,
@@ -53,6 +54,7 @@ import { compareDerivedMaterialInterface, validateSceneIndexStorage } from '../r
 import {
   composeSurfaceSource,
   digestMaterialSourceClosure,
+  hasAuthoredMaterialInterface,
   type SurfaceComposition,
   type SurfaceCompositionRequest,
 } from './compose.js';
@@ -674,13 +676,6 @@ function sceneIndexEntry(source: string): string | undefined {
 
 function hasSceneIndexMaterialAccess(source: string): boolean {
   return /\bvisibleItems\s*\[[^\]]+\]/.test(source) && /\bsceneMaterials\s*\[[^\]]+\]/.test(source);
-}
-
-function hasAuthoredMaterialInterface(source: string): boolean {
-  return (
-    /\bstruct\s+Material\s*\{/.test(source) &&
-    /@group\(1\)\s*@binding\(0\)\s*var<uniform>\s+material\s*:\s*Material\s*;/.test(source)
-  );
 }
 
 function hasVisibleItemsDeclaration(source: string): boolean {
@@ -1971,20 +1966,28 @@ function passRenderEntries(
 /** Stock Standard Surface inputs that the parameter schema proves unused. */
 function stockSurfaceInputDefines(
   stockSurface: boolean,
+  switches: MaterialStaticSwitches | undefined,
   schema: readonly ParamSchemaEntry[],
 ): Readonly<Record<string, boolean>> {
   const parameterNames = new Set(schema.map((entry) => entry.name));
   const parallaxSelectable = standardParallaxSelectable((name) => parameterNames.has(name));
   return {
-    STANDARD_UV_INPUT_UNUSED: stockSurface && !schema.some((entry) => entry.type === 'texture2d'),
+    STANDARD_VIEW_DIRECTION_UNUSED: stockSurface && !switches?.eye,
+    STANDARD_UV_INPUT_UNUSED:
+      stockSurface &&
+      !switches?.hair &&
+      !switches?.eye &&
+      !schema.some((entry) => entry.type === 'texture2d'),
     STANDARD_TANGENT_INPUT_UNUSED:
       stockSurface &&
+      !switches?.hair &&
       !parameterNames.has('normalTexture') &&
       !parameterNames.has('clearcoatNormalTexture') &&
       !parameterNames.has('anisotropyStrength') &&
       !parallaxSelectable,
     STANDARD_OBJECT_BASIS_UNUSED:
       stockSurface &&
+      !switches?.eye &&
       !parameterNames.has('triplanarSpace') &&
       !parameterNames.has('normalMapSpace') &&
       !parameterNames.has('transmission') &&
@@ -2054,7 +2057,12 @@ function passCompileDefines(
     WATER_TRANSITION_LAKE: unit.asset.staticSwitches?.waterTransitionLake ?? false,
     WATER_TRANSITION_OCEAN: unit.asset.staticSwitches?.waterTransitionOcean ?? false,
   });
+  const sheet = (cook.pass.renderState?.tags as Record<string, string> | undefined)
+    ?.ThinTranslucent;
   return {
+    ...(sheet === 'filter' || sheet === 'radiance'
+      ? { THIN_TRANSLUCENT: true, ...(sheet === 'filter' ? { THIN_FILTER: true } : {}) }
+      : {}),
     ALPHA_HASH_DISABLED: !parameterNames.has('alphaHash'),
     ALPHA_CLIPPING_DISABLED: !parameterNames.has('alphaCutoff'),
     // A custom Surface owns its output threshold; it need not use the stock
@@ -2066,13 +2074,14 @@ function passCompileDefines(
         ? (switches?.alphaClipping ?? parameterNames.has('alphaCutoff')) ||
           (switches?.alphaHash ?? parameterNames.has('alphaHash'))
         : parameterNames.has('alphaCutoff') || parameterNames.has('alphaHash')),
-    ...stockSurfaceInputDefines(stockSurface, unit.schema),
+    ...stockSurfaceInputDefines(stockSurface, switches, unit.schema),
     // A custom Surface owns fragment evaluation, not the Engine vertex entry.
     // Drop the scene material copy only when that entry has no material-driven
     // displacement or authored deformation. Unknown templates remain conservative.
     STANDARD_VERTEX_MATERIAL_UNUSED:
       !parameterNames.has('displacementTexture') &&
-      provesStandardPositionBounds(cook, composed, cook.pass.program.vertexEntry ?? 'vs_main'),
+      standardPositionProof(cook, composed, cook.pass.program.vertexEntry ?? 'vs_main') ===
+        'standard-input',
     STANDARD_STOCK_SURFACE_AVAILABLE: stockSurface,
     ...waterGeometryDefines(),
     ...waterSurfaceDefines(),
@@ -2314,10 +2323,9 @@ function publishPassAbi(
       throw new Error('single-layer medium material must publish a Surface ABI');
     const skin = validateSkinVertexResources(vertexInputs.value, compiled, cook.context);
     if (!skin.ok) return skin;
+    const positionBounds = standardPositionProof(cook, composed, directEntry);
     const receipt = createMaterialProgramArtifactReceipt({
-      ...(provesStandardPositionBounds(cook, composed, directEntry)
-        ? { positionBounds: 'standard-input' as const }
-        : {}),
+      ...(positionBounds === undefined ? {} : { positionBounds }),
       schema: cook.unit.schema,
       directEntry,
       vertexInputs: vertexInputs.value,
@@ -2357,20 +2365,26 @@ function sceneAbiFailure(abiKind: MaterialAbiKind, error: unknown): Result<never
 }
 
 /** Compiler-owned proof that an Engine template entry reads the canonical position input. */
-function provesStandardPositionBounds(
+function standardPositionProof(
   cook: MaterialPassCook,
   composed: ComposedPassSource,
   directEntry: string,
-): boolean {
+): MaterialProgramAbi['positionBounds'] {
   const { sourceRecord, context } = cook;
-  return (
-    composed.engineTemplateInputs &&
-    sourceRecord.provenance === 'engine' &&
-    cook.unit.asset.surface?.deformation === undefined &&
-    sourceRecord.slots.every((slot) => slot === 'surface' || slot === 'deformation') &&
-    (context.geometry === 'mesh' || context.geometry === 'skinned') &&
-    STANDARD_POSITION_ENTRIES[sourceRecord.moduleId]?.includes(directEntry) === true
-  );
+  if (
+    !composed.engineTemplateInputs ||
+    sourceRecord.provenance !== 'engine' ||
+    cook.unit.asset.surface?.deformation !== undefined ||
+    !sourceRecord.slots.every((slot) => slot === 'surface' || slot === 'deformation') ||
+    (context.geometry !== 'mesh' && context.geometry !== 'skinned') ||
+    STANDARD_POSITION_ENTRIES[sourceRecord.moduleId]?.includes(directEntry) !== true
+  )
+    return undefined;
+  // A Surface with its own vertex hook moves vertices out of the mesh bounds;
+  // the entries of its program still share that one position.
+  return composed.source.includes('#define SURFACE_VERTEX_AVAILABLE')
+    ? 'standard-surface'
+    : 'standard-input';
 }
 
 function reflectPassVertexInputs(

@@ -32,12 +32,12 @@ import type {
   RigidBodyType,
 } from '@forgeax/engine-physics';
 import {
+  addCollisionPair,
   CharacterController,
   type CharacterControllerData,
   Collider,
   CollidingEntities,
   colliderShapeFromF32,
-  PHYSICS_ERROR_HINTS,
   PhysicsError,
   PhysicsSet,
   physicsSimulationRunning,
@@ -45,8 +45,10 @@ import {
   RigidBodyTypeValue,
   registerPhysicsComponents,
   rigidBodyTypeFromF32,
+  snapshotCollisionPairs,
   validateAdditionalSolverIterations,
   validateSolverIterations,
+  writebackCollisionPairs,
 } from '@forgeax/engine-physics';
 import { ChildOf, GlobalTransform, type Transform } from '@forgeax/engine-scene';
 import type { Rapier2DModule } from './wasm-loader';
@@ -142,6 +144,51 @@ function rapierBodyTypeToString(rapier: any, bodyType: number): RigidBodyType {
   if (bodyType === rapier.RigidBodyType.Dynamic) return 'dynamic';
   if (bodyType === rapier.RigidBodyType.Fixed) return 'static';
   return 'kinematic';
+}
+
+function colliderDescription2D(
+  RAPIER: Rapier2DModule,
+  collider: ColliderSnapshot,
+  transform: PhysicsTransform2D,
+): import('../pkg/rapier.mjs').ColliderDesc {
+  const scaleX = Math.abs(transform.scale.x);
+  const scaleY = Math.abs(transform.scale.y);
+  const cShape = colliderShapeFromF32(collider.shape);
+  let colliderDesc: import('../pkg/rapier.mjs').ColliderDesc;
+  switch (cShape) {
+    case 'cylinder':
+    case 'cone':
+    case 'convexHull':
+    case 'trimesh':
+      throw PhysicsError.fromDetail(
+        'Rapier2D Collider uses cuboid, sphere or capsule',
+        { code: 'invalid-body-config', field: 'shape', value: collider.shape },
+        'Use rapier-3d for 3D collision shapes.',
+      );
+    case 'cuboid':
+      colliderDesc = RAPIER.ColliderDesc.cuboid(
+        collider.halfExtents[0] * scaleX,
+        collider.halfExtents[1] * scaleY,
+      );
+      break;
+    case 'sphere':
+      colliderDesc = RAPIER.ColliderDesc.ball(collider.radius * Math.max(scaleX, scaleY));
+      break;
+    case 'capsule':
+      colliderDesc = RAPIER.ColliderDesc.capsule(
+        collider.halfHeight * scaleY,
+        collider.radius * scaleX,
+      );
+      break;
+  }
+  colliderDesc
+    .setFriction(collider.friction)
+    .setRestitution(collider.restitution)
+    .setDensity(collider.density)
+    .setCollisionGroups(collider.collisionGroups)
+    .setSolverGroups(collider.solverGroups);
+  if (collider.isSensor) colliderDesc.setSensor(true);
+  return colliderDesc;
 }
 
 export class RapierPhysicsWorld2D implements PhysicsWorld2D {
@@ -274,11 +321,9 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
         ? null
         : (this.raw.bodies.get(record.bodyHandle) as RapierRigidBody2D | null);
     if (!body) {
-      throw new PhysicsError({
+      throw PhysicsError.fromDetail('a registered Rapier body for this entity', {
         code: 'body-not-found',
-        expected: 'a registered Rapier body for this entity',
-        hint: PHYSICS_ERROR_HINTS['body-not-found'],
-        detail: { code: 'body-not-found', entity },
+        entity,
       });
     }
     if (
@@ -286,15 +331,10 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
       !Array.from(position).every(Number.isFinite) ||
       !Number.isFinite(rotation)
     ) {
-      throw new PhysicsError({
+      throw PhysicsError.fromDetail('a finite 2D teleport position and rotation', {
         code: 'invalid-body-config',
-        expected: 'a finite 2D teleport position and rotation',
-        hint: PHYSICS_ERROR_HINTS['invalid-body-config'],
-        detail: {
-          code: 'invalid-body-config',
-          field: 'teleport',
-          value: { position: Array.from(position), rotation },
-        },
+        field: 'teleport',
+        value: { position: Array.from(position), rotation },
       });
     }
     const target = { x: position[0] ?? 0, y: position[1] ?? 0 };
@@ -360,7 +400,7 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
       const entityB = this.colliderHandleToEntity(handle2);
       if (entityA === undefined || entityB === undefined) return;
       const changed = started
-        ? this.addCollisionPair(entityA, entityB)
+        ? addCollisionPair(this.collisionPairs, entityA, entityB)
         : this.removeCollisionPair(entityA, entityB);
       if (!changed) return;
       this.pushCollisionEvent({
@@ -378,23 +418,6 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
     } | null;
     const body = collider?.parent();
     return body?.userData;
-  }
-
-  private addCollisionPair(entityA: number, entityB: number): boolean {
-    let first = this.collisionPairs.get(entityA);
-    if (!first) {
-      first = new Set<number>();
-      this.collisionPairs.set(entityA, first);
-    }
-    if (first.has(entityB)) return false;
-    first.add(entityB);
-    let second = this.collisionPairs.get(entityB);
-    if (!second) {
-      second = new Set<number>();
-      this.collisionPairs.set(entityB, second);
-    }
-    second.add(entityA);
-    return true;
   }
 
   private removeCollisionPair(entityA: number, entityB: number): boolean {
@@ -417,7 +440,7 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
   }
 
   getCollisionPairs(): Map<number, Set<number>> {
-    return new Map([...this.collisionPairs].map(([entity, others]) => [entity, new Set(others)]));
+    return snapshotCollisionPairs(this.collisionPairs);
   }
 
   getCollisionEventHistory(): readonly Rapier2DCollisionEvent[] {
@@ -438,11 +461,7 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
   }
 
   writebackCollidingEntities(world: World, component: Component = CollidingEntities): void {
-    for (const [entity, others] of this.collisionPairs) {
-      const handle = entity as EntityHandle;
-      if (!world.hasComponent(handle, component)) continue;
-      world.set(handle, component, { entities: [...others] });
-    }
+    writebackCollisionPairs(this.collisionPairs, world, component);
   }
 
   getBodyCount(): number {
@@ -478,43 +497,32 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
     // ── Fail-Fast entry checks (charter P3) ──
     const record = this.entityMap.get(entity);
     if (!record) {
-      throw new PhysicsError({
+      throw PhysicsError.fromDetail('a registered Rapier body for this entity', {
         code: 'body-not-found',
-        expected: 'a registered Rapier body for this entity',
-        hint: PHYSICS_ERROR_HINTS['body-not-found'],
-        detail: { code: 'body-not-found', entity },
+        entity,
       });
     }
     // biome-ignore lint/suspicious/noExplicitAny: Rapier bodies API needs any-cast
     const body = (this.raw as any).bodies.get(record.bodyHandle) as RapierRigidBody2D | null;
     if (!body) {
-      throw new PhysicsError({
+      throw PhysicsError.fromDetail('a registered Rapier body for this entity', {
         code: 'body-not-found',
-        expected: 'a registered Rapier body for this entity',
-        hint: PHYSICS_ERROR_HINTS['body-not-found'],
-        detail: { code: 'body-not-found', entity },
+        entity,
       });
     }
     if (body.numColliders() === 0) {
       // D-2: body exists but carries no collider — more precise than body-not-found.
-      throw new PhysicsError({
+      throw PhysicsError.fromDetail('a Collider attached to this entity body', {
         code: 'collider-not-found',
-        expected: 'a Collider attached to this entity body',
-        hint: PHYSICS_ERROR_HINTS['collider-not-found'],
-        detail: { code: 'collider-not-found', entity },
+        entity,
       });
     }
     const RAPIER = this.rapierModule;
     if (body.bodyType() !== RAPIER.RigidBodyType.KinematicPositionBased) {
-      throw new PhysicsError({
+      throw PhysicsError.fromDetail("RigidBody.type === 'kinematic'", {
         code: 'controller-requires-kinematic',
-        expected: "RigidBody.type === 'kinematic'",
-        hint: PHYSICS_ERROR_HINTS['controller-requires-kinematic'],
-        detail: {
-          code: 'controller-requires-kinematic',
-          entity,
-          bodyType: rapierBodyTypeToString(RAPIER, body.bodyType()),
-        },
+        entity,
+        bodyType: rapierBodyTypeToString(RAPIER, body.bodyType()),
       });
     }
 
@@ -653,139 +661,51 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
       return;
     }
     if (collider.shape > 2)
-      throw new PhysicsError({
-        code: 'invalid-body-config',
-        expected: 'a 2D collider shape',
-        hint: 'Use rapier-3d for 3D collision shapes.',
-        detail: { code: 'invalid-body-config', field: 'shape', value: collider.shape },
-      });
+      throw PhysicsError.fromDetail(
+        'a 2D collider shape',
+        { code: 'invalid-body-config', field: 'shape', value: collider.shape },
+        'Use rapier-3d for 3D collision shapes.',
+      );
 
     const RAPIER = this.rapierModule;
 
     // ── Create RigidBodyDesc (2D) ──
     const rbType = rigidBodyTypeFromF32(rigidBody.type);
-    const createNativeBody = () => {
-      let body: RapierRigidBody2D;
-      switch (rbType) {
-        case 'dynamic': {
-          // biome-ignore lint/suspicious/noExplicitAny: Rapier RigidBodyDesc
-          const desc = (RAPIER as any).RigidBodyDesc.dynamic()
-            .setTranslation(transform.position.x, transform.position.y)
-            .setRotation(transform.rotation)
-            .setLinearDamping(rigidBody.linearDamping)
-            .setAngularDamping(rigidBody.angularDamping)
-            .setGravityScale(rigidBody.gravityScale)
-            .setCanSleep(rigidBody.canSleep ?? true);
-          if (rigidBody.mass > 0) {
-            desc.setAdditionalMass(rigidBody.mass);
-          }
-          if (rigidBody.ccdEnabled) {
-            desc.setCcdEnabled(true);
-          }
-          // biome-ignore lint/suspicious/noExplicitAny: Rapier World.createRigidBody
-          body = (this.raw as any).createRigidBody(desc);
-          break;
-        }
-        case 'static': {
-          // biome-ignore lint/suspicious/noExplicitAny: Rapier RigidBodyDesc
-          const desc = (RAPIER as any).RigidBodyDesc.fixed()
-            .setTranslation(transform.position.x, transform.position.y)
-            .setRotation(transform.rotation)
-            .setCanSleep(rigidBody.canSleep ?? true);
-          // biome-ignore lint/suspicious/noExplicitAny: Rapier World.createRigidBody
-          body = (this.raw as any).createRigidBody(desc);
-          break;
-        }
-        case 'kinematic': {
-          // biome-ignore lint/suspicious/noExplicitAny: Rapier RigidBodyDesc
-          const desc = (RAPIER as any).RigidBodyDesc.kinematicPositionBased()
-            .setTranslation(transform.position.x, transform.position.y)
-            .setRotation(transform.rotation)
-            .setCanSleep(rigidBody.canSleep ?? true);
-          // CCD sweeps the collider along its per-step kinematic translation so a
-          // fast mover reliably contacts dynamics instead of tunneling through
-          // them on discrete steps.
-          if (rigidBody.ccdEnabled) {
-            desc.setCcdEnabled(true);
-          }
-          // biome-ignore lint/suspicious/noExplicitAny: Rapier World.createRigidBody
-          body = (this.raw as any).createRigidBody(desc);
-          break;
-        }
-      }
-
-      return body;
-    };
-    const body = createNativeBody();
+    let bodyDesc: import('../pkg/rapier.mjs').RigidBodyDesc;
+    switch (rbType) {
+      case 'static':
+        bodyDesc = RAPIER.RigidBodyDesc.fixed();
+        break;
+      case 'dynamic':
+        bodyDesc = RAPIER.RigidBodyDesc.dynamic();
+        break;
+      case 'kinematic':
+        bodyDesc = RAPIER.RigidBodyDesc.kinematicPositionBased();
+        break;
+    }
+    bodyDesc
+      .setTranslation(transform.position.x, transform.position.y)
+      .setRotation(transform.rotation);
+    if (rbType === 'dynamic') {
+      bodyDesc
+        .setLinearDamping(rigidBody.linearDamping)
+        .setAngularDamping(rigidBody.angularDamping)
+        .setGravityScale(rigidBody.gravityScale);
+    }
+    bodyDesc.setCanSleep(rigidBody.canSleep ?? true);
+    if (rbType === 'dynamic' && rigidBody.mass > 0) bodyDesc.setAdditionalMass(rigidBody.mass);
+    if (rbType !== 'static' && rigidBody.ccdEnabled) bodyDesc.setCcdEnabled(true);
+    const body = this.raw.createRigidBody(bodyDesc);
     body.setAdditionalSolverIterations(solverIterations);
     body.userData = entity;
     this.registerBody(entity, body.handle);
-    const createdRecord = this.entityMap.get(entity);
-    if (createdRecord !== undefined) createdRecord.canSleep = rigidBody.canSleep ?? true;
     const record = this.entityMap.get(entity);
-    if (record !== undefined) this.syncRotationLock(record, body, Boolean(rigidBody.lockRotation));
-
-    // ── Create ColliderDesc (2D) ──
-    const scaleX = Math.abs(transform.scale.x);
-    const scaleY = Math.abs(transform.scale.y);
-    const cShape = colliderShapeFromF32(collider.shape);
-    switch (cShape) {
-      case 'cylinder':
-      case 'cone':
-      case 'convexHull':
-      case 'trimesh':
-        throw new PhysicsError({
-          code: 'invalid-body-config',
-          expected: 'Rapier2D Collider uses cuboid, sphere or capsule',
-          hint: 'Use rapier-3d for 3D collision shapes.',
-          detail: { code: 'invalid-body-config', field: 'shape', value: collider.shape },
-        });
-      case 'cuboid': {
-        // biome-ignore lint/suspicious/noExplicitAny: Rapier ColliderDesc
-        const desc = (RAPIER as any).ColliderDesc.cuboid(
-          collider.halfExtents[0] * scaleX,
-          collider.halfExtents[1] * scaleY,
-        )
-          .setFriction(collider.friction)
-          .setRestitution(collider.restitution)
-          .setDensity(collider.density)
-          .setCollisionGroups(collider.collisionGroups)
-          .setSolverGroups(collider.solverGroups);
-        if (collider.isSensor) desc.setSensor(true);
-        // biome-ignore lint/suspicious/noExplicitAny: Rapier World.createCollider
-        (this.raw as any).createCollider(desc, body);
-        break;
-      }
-      case 'sphere': {
-        // biome-ignore lint/suspicious/noExplicitAny: Rapier ColliderDesc
-        const desc = (RAPIER as any).ColliderDesc.ball(collider.radius * Math.max(scaleX, scaleY))
-          .setFriction(collider.friction)
-          .setRestitution(collider.restitution)
-          .setDensity(collider.density)
-          .setCollisionGroups(collider.collisionGroups)
-          .setSolverGroups(collider.solverGroups);
-        if (collider.isSensor) desc.setSensor(true);
-        // biome-ignore lint/suspicious/noExplicitAny: Rapier World.createCollider
-        (this.raw as any).createCollider(desc, body);
-        break;
-      }
-      case 'capsule': {
-        // biome-ignore lint/suspicious/noExplicitAny: Rapier ColliderDesc
-        const desc = (RAPIER as any).ColliderDesc.capsule(
-          collider.halfHeight * scaleY,
-          collider.radius * scaleX,
-        )
-          .setFriction(collider.friction)
-          .setRestitution(collider.restitution)
-          .setDensity(collider.density)
-          .setCollisionGroups(collider.collisionGroups)
-          .setSolverGroups(collider.solverGroups);
-        if (collider.isSensor) desc.setSensor(true);
-        // biome-ignore lint/suspicious/noExplicitAny: Rapier World.createCollider
-        (this.raw as any).createCollider(desc, body);
-        break;
-      }
+    if (record !== undefined) {
+      record.canSleep = rigidBody.canSleep ?? true;
+      this.syncRotationLock(record, body, Boolean(rigidBody.lockRotation));
     }
+
+    this.raw.createCollider(colliderDescription2D(RAPIER, collider, transform), body);
   }
 
   /** Synchronize a static or kinematic Rapier body from its resolved 2D Transform pose. */
@@ -818,12 +738,11 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
       case 'cone':
       case 'convexHull':
       case 'trimesh':
-        throw new PhysicsError({
-          code: 'invalid-body-config',
-          expected: 'Rapier2D Collider uses cuboid, sphere or capsule',
-          hint: 'Use rapier-3d for 3D collision shapes.',
-          detail: { code: 'invalid-body-config', field: 'shape', value: collider.shape },
-        });
+        throw PhysicsError.fromDetail(
+          'Rapier2D Collider uses cuboid, sphere or capsule',
+          { code: 'invalid-body-config', field: 'shape', value: collider.shape },
+          'Use rapier-3d for 3D collision shapes.',
+        );
       case 'cuboid':
         rapierCollider.setHalfExtents({
           x: collider.halfExtents[0] * scaleX,
@@ -1125,17 +1044,7 @@ export const PhysicsSyncBackend2D: System<readonly []> = defineSystem({
         // ensureBody arm reads only `type`, so mass/damping/gravity/ccd defaults
         // are inert; this matches Rapier's "collider without a parent body is
         // fixed" semantics and the Collider component docstring.
-        const rigidBody: {
-          type: number;
-          mass: number;
-          linearDamping: number;
-          angularDamping: number;
-          gravityScale: number;
-          ccdEnabled: number;
-          canSleep?: boolean;
-          lockRotation?: boolean;
-          additionalSolverIterations?: number;
-        } =
+        const rigidBody =
           rbType !== undefined
             ? {
                 type: rbType?.[row] as number,

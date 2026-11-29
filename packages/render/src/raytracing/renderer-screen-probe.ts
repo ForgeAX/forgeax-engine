@@ -128,6 +128,27 @@ export interface ScreenProbeExtent {
   };
   readonly rootRequests?: { readonly buffer: Buffer; readonly size: number };
   readonly previousScreenDepth?: { readonly buffer: Buffer; readonly size: number };
+  readonly roughOutput?: { readonly buffer: Buffer; readonly size: number };
+  readonly roughHistoryTexA?: {
+    readonly texture: Texture;
+    readonly view: TextureView;
+    readonly descriptor: {
+      readonly label: string;
+      readonly size: { readonly width: number; readonly height: number };
+      readonly format: 'rgba16float';
+      readonly usage: number;
+    };
+  };
+  readonly roughHistoryTexB?: {
+    readonly texture: Texture;
+    readonly view: TextureView;
+    readonly descriptor: {
+      readonly label: string;
+      readonly size: { readonly width: number; readonly height: number };
+      readonly format: 'rgba16float';
+      readonly usage: number;
+    };
+  };
   readonly layout: ScreenProbeLayout;
   readonly buffers: Readonly<
     Record<BufferSlot, { readonly buffer: Buffer; readonly size: number }>
@@ -181,6 +202,7 @@ interface PipelinePreparation {
   readonly compile: RenderSystemInternals['createShaderModule'];
   /** Only prepare the irradiance PSOs when the profile selects that route. */
   readonly preintegrate: boolean;
+  readonly importance: StandardScreenProbeGi['probes']['importance'];
   readonly screenSpace: boolean;
   readonly shortRangeAoMode: StandardScreenProbeGi['probes']['shortRangeAoMode'];
   readonly tracePath: ScreenProbeTracePath;
@@ -265,7 +287,6 @@ export class RendererScreenProbe {
     const traversal = field?.traversal ?? input.plannedTraversal;
     const preintegrate = profile.probes.irradiance !== undefined;
     const screenSpace = profile.probes.integration === 'screen-space';
-    const shortRangeAoMode = profile.probes.shortRangeAoMode;
     let tracePath: ScreenProbeTracePath | undefined = 'dense';
     if (screenSpace && traversal === 'ray-query') {
       const farRadiance =
@@ -281,9 +302,6 @@ export class RendererScreenProbe {
     if (
       this.#preparation !== undefined &&
       (!this.#currentPreparation(this.#preparation) ||
-        this.#preparation.preintegrate !== preintegrate ||
-        this.#preparation.screenSpace !== screenSpace ||
-        this.#preparation.shortRangeAoMode !== shortRangeAoMode ||
         (tracePath !== undefined && this.#preparation.tracePath !== tracePath))
     ) {
       this.#preparation = undefined;
@@ -367,11 +385,16 @@ export class RendererScreenProbe {
   }
 
   #currentPreparation(preparation: PipelinePreparation): boolean {
-    const runtime = this.#input?.runtime;
+    const input = this.#input;
+    if (input === undefined) return false;
+    const { runtime, profile } = input;
     return (
       !this.#disposed &&
       this.#preparation === preparation &&
-      runtime !== undefined &&
+      preparation.importance === profile.probes.importance &&
+      preparation.preintegrate === (profile.probes.irradiance !== undefined) &&
+      preparation.screenSpace === (profile.probes.integration === 'screen-space') &&
+      preparation.shortRangeAoMode === profile.probes.shortRangeAoMode &&
       runtime.device === preparation.device &&
       recordContext(runtime).deviceScope === preparation.scope &&
       preparation.scope.generation === preparation.generation &&
@@ -409,6 +432,7 @@ export class RendererScreenProbe {
       shaders: runtime.shaderRegistry,
       compile: runtime.createShaderModule,
       preintegrate: input.profile.probes.irradiance !== undefined,
+      importance: input.profile.probes.importance,
       screenSpace: input.profile.probes.integration === 'screen-space',
       shortRangeAoMode: input.profile.probes.shortRangeAoMode,
       tracePath,
@@ -444,6 +468,9 @@ export class RendererScreenProbe {
           atlasModule?.unwrap(),
           preparation.shortRangeAoMode,
           preparation.tracePath,
+          preparation.importance === 'uniform' && generate.includes('fn generateUniformProbeRays(')
+            ? 'generateUniformProbeRays'
+            : 'generateCachedProbeRays',
         )
       ).unwrap();
     })().then(
@@ -677,6 +704,7 @@ export class RendererScreenProbe {
         pipelines.roots !== undefined,
         source,
         field.traversal === 'ray-query',
+        pipelines.kernels.packProbeDirectionalRadiance !== undefined,
       );
       extent?.lifetime.retire();
       extent = replacement;

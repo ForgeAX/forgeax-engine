@@ -38,8 +38,14 @@ export const browserFallbackTailSteps = Object.freeze([
 // A successful name from before an owner moved cannot qualify its new work.
 const repairRequiredExecutionSteps = {
   'ci.yml': {
+    'coverage-perf': [
+      'Modeling intersection, NURBS and motion stress gates (uninstrumented)',
+      'Profiler D-6 overhead and allocation gate',
+      'Engine ECS iteration allocation gate',
+    ],
     'primary-pnpm': [
       'Package declaration typecheck',
+      'Script and app source typecheck',
       'Reproduce clean state declaration graph (issue #758)',
       'Reproduce clean import geometry declaration graph',
     ],
@@ -98,7 +104,7 @@ export const coverageMembers = [0, 1, 2, 3].map((shard) => `coverage-pnpm-shard-
 
 export function assertCoverageInputsUnchanged(coveredFiles, changedFiles) {
   const configuration =
-    /(^|\/)(?:package\.json|pnpm-lock\.yaml|bun\.lock|tsconfig[^/]*\.json)$|^(?:config\/vitest|vitest\.config\.|scripts\/ci\/run-split-vitest-coverage\.mjs)/;
+    /(^|\/)(?:package\.json|pnpm-lock\.yaml|bun\.lock|tsconfig[^/]*\.json)$|^(?:config\/vitest|vitest\.config\.|scripts\/ci\/(?:run-split-vitest-coverage\.mjs|run-vitest-projects\.mjs|vitest-project-context\.mjs|core-validation\.mjs|core-coverage-modeling-deferred\.json|modeling-(?:core-)?coverage-file-seconds\.json))/;
   const changed = changedFiles.filter(
     (name) =>
       configuration.test(name) ||

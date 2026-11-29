@@ -73,6 +73,23 @@ pub fn write_string(
     Ok(output)
 }
 
+/// As [`write_string`], leaving the declarations of the struct types and
+/// global variables named in `external` to the host; see
+/// [`Writer::declare_external`].
+pub fn write_string_with_external(
+    module: &crate::Module,
+    info: &crate::valid::ModuleInfo,
+    flags: WriterFlags,
+    external: &[&str],
+) -> Result<String, Error> {
+    let mut w = Writer::new(String::new(), flags);
+    for name in external {
+        w.declare_external(name);
+    }
+    w.write(module, info)?;
+    Ok(w.finish())
+}
+
 impl crate::AtomicFunction {
     const fn to_wgsl(self) -> &'static str {
         match self {

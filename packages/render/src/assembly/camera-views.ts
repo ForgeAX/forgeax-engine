@@ -316,6 +316,10 @@ export function createCameraViews(
     primary: primaryOwner,
     recorders,
   });
+  const collectFieldPreparation = (owner: ViewSettlementOwner, pending: Promise<unknown>[]) => {
+    const completion = owner.frameState.irradianceField?.pendingCompletion();
+    if (completion !== undefined) pending.push(completion);
+  };
   /** Composed display views replace the primary display recording. */
   const active = (): boolean => views.displayCount > 0;
   /** The owners whose recordings produce this frame: composed views, else the primary and captures. */
@@ -475,6 +479,15 @@ export function createCameraViews(
       row: LodObservationViewCapture,
     ): boolean {
       return isLodObservationViewCurrent(capture, row);
+    },
+    collectFieldPreparations(pending: Promise<unknown>[]) {
+      const composed = active();
+      if (!composed) collectFieldPreparation(primaryOwner, pending);
+      for (const entity of views.ordered) {
+        const view = recorderOf(entity);
+        if (view !== undefined && (composed || view.capture !== undefined))
+          collectFieldPreparation(view.owner, pending);
+      }
     },
     get perFramePassNames(): readonly string[] {
       return internals.submittedPassNames ?? [];

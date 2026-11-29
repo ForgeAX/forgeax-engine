@@ -74,7 +74,11 @@ import type {
   TransmissionInspection,
 } from './inspection-types.js';
 import type { InstanceCollectionInspection } from './instances.js';
-import type { OutputColorSpace, OutputColorSpaceReport } from './output-color-space.js';
+import type {
+  OutputColorSpace,
+  OutputColorSpaceReport,
+  SurfaceAlphaMode,
+} from './output-color-space.js';
 import type { RenderExtent } from './pipeline/render-extent.js';
 import type {
   PreparedPublishedMeshResidency,
@@ -1055,6 +1059,8 @@ export type RenderFrameInput = (
   readonly sampleTimeSeconds?: number;
   /** Write linear HDR to this target instead of acquiring the canvas. */
   readonly targetWrite?: RenderTargetWrite;
+  /** Compose the frame's views over the display; see {@link DisplayComposition}. */
+  readonly displayComposition?: DisplayComposition;
   /**
    * Mark the next submitted frame as a fresh temporal baseline. App sets this
    * on resume so a short wall-clock pause cannot be mistaken for a valid
@@ -1519,6 +1525,17 @@ export interface RenderTargetWrite {
   readonly clearStencil: boolean;
   /** Clear attachments without recording scene draws. */
   readonly clearOnly?: boolean;
+  /**
+   * Draw the scene into this rectangle of the written level: pixels from its
+   * top-left corner. A clear still clears the whole level; `scissor` clips draws.
+   */
+  readonly viewport?: readonly [number, number, number, number];
+  readonly scissor?: readonly [number, number, number, number];
+  /**
+   * After a level-0 write of a 2D target, fill its remaining mip chain from
+   * the written level in the same submission, before any receiver samples it.
+   */
+  readonly generateMipmaps?: boolean;
 }
 
 export interface RenderTargetEnvironmentCapture {
@@ -1536,9 +1553,22 @@ export type RenderTargetEnvironmentFace = Omit<
 > &
   Pick<RenderTargetWrite, 'clearColor' | 'clearDepth' | 'clearStencil'>;
 
+/**
+ * How a frame's composed views meet the display. Without it, composition
+ * replaces the whole display. With it, the display keeps its pixels outside
+ * the views, as WebGL keeps a framebuffer between draws within a frame.
+ */
+export interface DisplayComposition {
+  /** Fill the whole display first, display-referred and unencoded, as a WebGL clear does. */
+  readonly clearColor?: readonly [number, number, number, number];
+  /** Clip every view to this rectangle: pixels, from the top-left corner. */
+  readonly scissor?: readonly [number, number, number, number];
+}
+
 /** Frame options shared by all views of the Renderer's current source. */
 export type DrawOptions = {
   readonly targetWrite?: RenderTargetWrite;
+  readonly displayComposition?: DisplayComposition;
   /** Optional FrameCamera entity selection; absent preserves ActiveCamera semantics. */
   readonly cameraEntityKey?: number;
   /** Monotonic host render-sample time in seconds, before the ECS delta clamp. */
@@ -1853,6 +1883,12 @@ export interface RendererOptions {
    * back to sRGB with a structured `inspect().output.colorSpace` report.
    */
   readonly outputColorSpace?: OutputColorSpace | undefined;
+  /**
+   * Canvas composition (default `'premultiplied'`). `'opaque'` makes the page
+   * ignore the alpha the frame wrote, so nothing behind the canvas shows
+   * through. A surface that cannot present the requested mode fails configure.
+   */
+  readonly surfaceAlphaMode?: SurfaceAlphaMode | undefined;
   /**
    * Serializable backend preference for hosts that cannot pass an `rhi` object
    * across realms. `'auto'` (default) assembles native WebGPU and makes one

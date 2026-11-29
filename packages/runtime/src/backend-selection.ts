@@ -64,11 +64,10 @@ export async function loadBackendPack(
     return {
       ok: false,
       kind: 'wgpu-webgl2',
-      error: new RhiError({
-        code: 'rhi-not-available',
-        expected: 'a usable wgpu/WebGL2 backend is available',
-        hint: `failed to load wgpu backend: ${String(cause)}`,
-      }),
+      error: RhiError.unavailable(
+        'a usable wgpu/WebGL2 backend is available',
+        `failed to load wgpu backend: ${String(cause)}`,
+      ),
     };
   }
 }

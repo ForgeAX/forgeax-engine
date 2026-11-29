@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { mat4 } from '@forgeax/engine-math';
 import { expect, it } from 'vitest';
+import { brdfShaderImports } from '../../../shader/src/__tests__/shader-library.fixture';
 import { buildCubeCameraFaceViews } from '../capture/cube-views';
 import {
   GPU_TEXTURE_USAGE_COPY_DST,
@@ -40,7 +41,7 @@ async function shader(file: string, suffix = '') {
   const compiled = await compiler.compileShader(source(file) + suffix, {
     id: `forgeax::reflection-orientation-${file}`,
     imports: {
-      'forgeax_pbr::brdf': source('brdf.wgsl'),
+      ...brdfShaderImports,
       'forgeax_pbr::ibl_shared': source('ibl-shared.wgsl'),
       'forgeax_pbr::pmrem': source('ibl-pmrem.wgsl'),
     },

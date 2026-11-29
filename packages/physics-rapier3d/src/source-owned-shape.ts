@@ -20,56 +20,58 @@ export function projectSourceOwnedShape(
   const pose = sourceNativePose(transform);
   const origin = shape.origin ?? [0, 0, 0];
   const rotation = shape.rotation ?? [0, 0, 0, 1];
-  const projectPoint = (x: number, y: number, z: number): [number, number, number] => {
-    const shapePoint = rotateSourceVector(rotation, [x, y, z]);
-    const bodyPoint: PhysicsVector = [
-      origin[0] + shapePoint[0],
-      origin[1] + shapePoint[1],
-      origin[2] + shapePoint[2],
-    ];
-    const matrix = transform.sceneMatrix;
-    const worldPoint: [number, number, number] = [
-      sourceGeometryNumber(matrix[0]) * bodyPoint[0] +
-        sourceGeometryNumber(matrix[4]) * bodyPoint[1] +
-        sourceGeometryNumber(matrix[8]) * bodyPoint[2] +
-        sourceGeometryNumber(matrix[12]),
-      sourceGeometryNumber(matrix[1]) * bodyPoint[0] +
-        sourceGeometryNumber(matrix[5]) * bodyPoint[1] +
-        sourceGeometryNumber(matrix[9]) * bodyPoint[2] +
-        sourceGeometryNumber(matrix[13]),
-      sourceGeometryNumber(matrix[2]) * bodyPoint[0] +
-        sourceGeometryNumber(matrix[6]) * bodyPoint[1] +
-        sourceGeometryNumber(matrix[10]) * bodyPoint[2] +
-        sourceGeometryNumber(matrix[14]),
-    ];
-    const relativeWorldPoint: [number, number, number] = [
-      worldPoint[0] - pose.position[0],
-      worldPoint[1] - pose.position[1],
-      worldPoint[2] - pose.position[2],
-    ];
-    return rotateSourceVector(
-      [-pose.rotation[0], -pose.rotation[1], -pose.rotation[2], pose.rotation[3]],
-      relativeWorldPoint,
-    );
+  const inverseRotation: PhysicsQuaternion = [
+    -pose.rotation[0],
+    -pose.rotation[1],
+    -pose.rotation[2],
+    pose.rotation[3],
+  ];
+  const matrix = transform.sceneMatrix;
+  const point: [number, number, number] = [0, 0, 0];
+  const projectVertices = (vertices: Float32Array): Float32Array => {
+    const output = new Float32Array(vertices.length - (vertices.length % 3));
+    for (let offset = 0; offset < output.length; offset += 3) {
+      rotateSourceVector(
+        point,
+        rotation,
+        sourceGeometryNumber(vertices[offset]),
+        sourceGeometryNumber(vertices[offset + 1]),
+        sourceGeometryNumber(vertices[offset + 2]),
+      );
+      const x = origin[0] + point[0];
+      const y = origin[1] + point[1];
+      const z = origin[2] + point[2];
+      rotateSourceVector(
+        point,
+        inverseRotation,
+        sourceGeometryNumber(matrix[0]) * x +
+          sourceGeometryNumber(matrix[4]) * y +
+          sourceGeometryNumber(matrix[8]) * z +
+          sourceGeometryNumber(matrix[12]) -
+          pose.position[0],
+        sourceGeometryNumber(matrix[1]) * x +
+          sourceGeometryNumber(matrix[5]) * y +
+          sourceGeometryNumber(matrix[9]) * z +
+          sourceGeometryNumber(matrix[13]) -
+          pose.position[1],
+        sourceGeometryNumber(matrix[2]) * x +
+          sourceGeometryNumber(matrix[6]) * y +
+          sourceGeometryNumber(matrix[10]) * z +
+          sourceGeometryNumber(matrix[14]) -
+          pose.position[2],
+      );
+      output[offset] = point[0];
+      output[offset + 1] = point[1];
+      output[offset + 2] = point[2];
+    }
+    return output;
   };
   if (shape.kind === 'convex-compound')
     return {
       ...shape,
       origin: [0, 0, 0],
       rotation: [0, 0, 0, 1],
-      pieces: shape.pieces.map(
-        (piece) =>
-          new Float32Array(
-            Array.from({ length: piece.length / 3 }, (_, index) => {
-              const point = projectPoint(
-                sourceGeometryNumber(piece[index * 3]),
-                sourceGeometryNumber(piece[index * 3 + 1]),
-                sourceGeometryNumber(piece[index * 3 + 2]),
-              );
-              return point;
-            }).flat(),
-          ),
-      ),
+      pieces: shape.pieces.map(projectVertices),
     };
   if (shape.kind === 'trimesh') {
     const indices = new Uint32Array(shape.indices);
@@ -83,15 +85,7 @@ export function projectSourceOwnedShape(
       ...shape,
       origin: [0, 0, 0],
       rotation: [0, 0, 0, 1],
-      vertices: new Float32Array(
-        Array.from({ length: shape.vertices.length / 3 }, (_, index) =>
-          projectPoint(
-            sourceGeometryNumber(shape.vertices[index * 3]),
-            sourceGeometryNumber(shape.vertices[index * 3 + 1]),
-            sourceGeometryNumber(shape.vertices[index * 3 + 2]),
-          ),
-        ).flat(),
-      ),
+      vertices: projectVertices(shape.vertices),
       indices,
     };
   }
@@ -99,22 +93,22 @@ export function projectSourceOwnedShape(
 }
 
 function rotateSourceVector(
+  out: [number, number, number],
   rotation: PhysicsQuaternion,
-  point: PhysicsVector,
-): [number, number, number] {
+  x: number,
+  y: number,
+  z: number,
+): void {
   const qx = rotation[0],
     qy = rotation[1],
     qz = rotation[2],
     qw = rotation[3];
-  const [x, y, z] = point;
   const tx = 2 * (qy * z - qz * y);
   const ty = 2 * (qz * x - qx * z);
   const tz = 2 * (qx * y - qy * x);
-  return [
-    x + qw * tx + qy * tz - qz * ty,
-    y + qw * ty + qz * tx - qx * tz,
-    z + qw * tz + qx * ty - qy * tx,
-  ];
+  out[0] = x + qw * tx + qy * tz - qz * ty;
+  out[1] = y + qw * ty + qz * tx - qx * tz;
+  out[2] = z + qw * tz + qx * ty - qy * tx;
 }
 
 function sourceMatrixDeterminant(matrix: readonly number[]): number {

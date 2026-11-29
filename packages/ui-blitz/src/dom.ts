@@ -4,6 +4,12 @@ import {
   UI_AUTHORING_PROFILE,
 } from '@forgeax/engine-ui/authoring';
 import type { UiDocument } from '../pkg/ui-native.mjs';
+import {
+  NATIVE_CANVAS_HANDLE,
+  type NativeCanvas2DConstructor,
+  type NativeCanvas2DHandle,
+  NativeCanvasRenderingContext2D,
+} from './canvas2d.js';
 
 type UiDiagnostics = ReturnType<typeof parseHtmlAuthoring>['diagnostics'];
 
@@ -144,7 +150,12 @@ function dispatchState(input: Event | UiEvent): UiEvent {
 export class BlitzDocument {
   readonly nodes = new Map<bigint, WeakRef<UiNode>>();
   readonly listenerNodes = new Set<UiNode>();
+  readonly canvases = new Set<UiElement>();
+  /** Connected `<canvas>` elements promoted to independent GPU compositor layers (never dirty Blitz DOM). */
+  readonly promotedCanvases = new Set<UiElement>();
   readonly root: UiDocumentNode;
+  readonly portableCheck: boolean;
+  readonly nativeCanvas: NativeCanvas2DConstructor | undefined;
   private disposed = false;
   get isDisposed(): boolean {
     return this.disposed;
@@ -156,8 +167,35 @@ export class BlitzDocument {
   constructor(
     readonly core: UiDocument,
     readonly reportError: (error: unknown) => void,
+    portableCheck = true,
+    nativeCanvas?: NativeCanvas2DConstructor,
   ) {
+    this.portableCheck = portableCheck;
+    this.nativeCanvas = nativeCanvas;
     this.root = this.wrap(core.root()) as UiDocumentNode;
+  }
+  /** Zero-copy Rust sync for all connected `<canvas>` elements with a native 2D backing store. */
+  syncCanvases(): boolean {
+    if (this.canvases.size === 0 || this.disposed) return false;
+    const syncFn = (
+      this.core as unknown as {
+        sync_canvas_node?: (id: bigint, canvas: NativeCanvas2DHandle) => boolean;
+      }
+    ).sync_canvas_node;
+    if (typeof syncFn !== 'function') return false;
+    let anyChanged = false;
+    for (const el of this.canvases) {
+      if (this.promotedCanvases.has(el)) continue;
+      const handle = el.nativeCanvasHandle;
+      if (!handle) continue;
+      try {
+        if (!el.isConnected) continue;
+        if (syncFn.call(this.core, el.coreId, handle)) anyChanged = true;
+      } catch {
+        this.canvases.delete(el);
+      }
+    }
+    return anyChanged;
   }
   read<T>(operation: string, action: (core: UiDocument) => T): T {
     if (this.disposed) throw new UiDomError(operation, 'UI document disposed');
@@ -251,6 +289,14 @@ export class BlitzDocument {
   }
   /** Called at the App frame boundary, after all script mutations have returned. */
   collect(): number {
+    const coreAny = this.core as unknown as { has_detached_candidates?: () => boolean };
+    const hasDetached = coreAny.has_detached_candidates;
+    if (
+      typeof hasDetached === 'function' &&
+      !this.read('collect', () => hasDetached.call(this.core))
+    ) {
+      return 0;
+    }
     const retained: bigint[] = [];
     for (const [id, reference] of this.nodes) {
       if (reference.deref()) retained.push(id);
@@ -355,15 +401,17 @@ export class UiNode {
     return this.read('textContent', (core) => core.text_content(this.coreId));
   }
   set textContent(value: string | null) {
-    if (this instanceof UiElement && this.localName === 'style')
-      checkCss(value ?? '', 'textContent');
-    else if (this.parentElement?.localName === 'style') {
-      checkCss(
-        this.parentElement.childNodes
-          .map((node) => (node === this ? (value ?? '') : node.textContent))
-          .join(''),
-        'textContent',
-      );
+    if (this.realm.portableCheck) {
+      if (this instanceof UiElement && this.localName === 'style')
+        checkCss(value ?? '', 'textContent');
+      else if (this.parentElement?.localName === 'style') {
+        checkCss(
+          this.parentElement.childNodes
+            .map((node) => (node === this ? (value ?? '') : node.textContent))
+            .join(''),
+          'textContent',
+        );
+      }
     }
     this.read('textContent', (core) => core.set_text_content(this.coreId, value ?? ''));
     this.realm.reconcileFocus();
@@ -646,6 +694,7 @@ class UiDocumentNode extends UiNode {
   createElement(tag: string): UiElement {
     const name = String(tag).toLowerCase();
     if (
+      this.realm.portableCheck &&
       !UI_AUTHORING_PROFILE.html.nativeElements.includes(name) &&
       !UI_AUTHORING_PROFILE.html.documentElements.includes(name)
     ) {
@@ -665,6 +714,9 @@ class UiDocumentNode extends UiNode {
     return this.realm.wrap(
       this.read('createElement', (core) => core.create_element(String(tag))),
     ) as UiElement;
+  }
+  createElementNS(_namespace: string | null, tag: string): UiElement {
+    return this.createElement(tag);
   }
   createTextNode(text: string): UiNode {
     return this.realm.wrap(this.read('createTextNode', (core) => core.create_text(String(text))));
@@ -689,7 +741,7 @@ class UiFragment extends UiNode {
     return this.read('innerHTML', (core) => core.inner_html(this.coreId));
   }
   set innerHTML(html: string) {
-    checkHtml(String(html), 'innerHTML');
+    if (this.realm.portableCheck) checkHtml(String(html), 'innerHTML');
     this.read('innerHTML', (core) => core.set_inner_html(this.coreId, String(html)));
     this.realm.reconcileFocus();
   }
@@ -734,6 +786,10 @@ export function isInert(node: UiNode | null): boolean {
 
 export class UiElement extends UiNode {
   private resetting = false;
+  private canvasBacking: NativeCanvas2DHandle | undefined;
+  private canvasCtx2d: NativeCanvasRenderingContext2D | undefined;
+  private canvasWidth = 300;
+  private canvasHeight = 150;
   readonly dataset: DOMStringMap;
   readonly style: CSSStyleDeclaration;
   readonly classList: DOMTokenList;
@@ -768,7 +824,7 @@ export class UiElement extends UiNode {
         return '';
       },
       setProperty: (name: string, value: string | null, priority = '') => {
-        if (value)
+        if (this.realm.portableCheck && value)
           checkCss(
             `${name}:${value}${priority ? ` !${priority}` : ''}`,
             'style.setProperty',
@@ -874,17 +930,28 @@ export class UiElement extends UiNode {
   }
   setAttribute(name: string, value: string): void {
     const attribute = name.toLowerCase();
-    if (attribute === 'style') checkCss(String(value), 'setAttribute:style', 'declarationList');
-    else {
-      const tag = ['input', 'select', 'option'].includes(this.localName) ? this.localName : 'div';
-      checkHtml(
-        `<${tag} ${name}="${escapeAttribute(String(value))}">${tag === 'input' ? '' : `</${tag}>`}`,
-        'setAttribute',
-      );
+    if (this.realm.portableCheck) {
+      if (attribute === 'style') checkCss(String(value), 'setAttribute:style', 'declarationList');
+      else {
+        const tag = ['input', 'select', 'option'].includes(this.localName) ? this.localName : 'div';
+        checkHtml(
+          `<${tag} ${name}="${escapeAttribute(String(value))}">${tag === 'input' ? '' : `</${tag}>`}`,
+          'setAttribute',
+        );
+      }
     }
     this.read('setAttribute', (core) =>
       core.set_attribute(this.coreId, name.toLowerCase(), String(value)),
     );
+    if (attribute === 'width' && this.canvasBacking) {
+      const n = Math.max(1, Math.floor(Number(value) || 300));
+      this.canvasWidth = n;
+      this.canvasBacking.resize(this.canvasWidth, this.canvasHeight);
+    } else if (attribute === 'height' && this.canvasBacking) {
+      const n = Math.max(1, Math.floor(Number(value) || 150));
+      this.canvasHeight = n;
+      this.canvasBacking.resize(this.canvasWidth, this.canvasHeight);
+    }
     if (
       name.toLowerCase() === 'disabled' ||
       name.toLowerCase() === 'hidden' ||
@@ -919,10 +986,72 @@ export class UiElement extends UiNode {
     return this.read('innerHTML', (core) => core.inner_html(this.coreId));
   }
   set innerHTML(html: string) {
-    if (this.localName === 'style') checkCss(String(html), 'innerHTML');
-    else checkHtml(String(html), 'innerHTML', this.localName);
+    if (this.realm.portableCheck) {
+      if (this.localName === 'style') checkCss(String(html), 'innerHTML');
+      else checkHtml(String(html), 'innerHTML', this.localName);
+    }
     this.read('innerHTML', (core) => core.set_inner_html(this.coreId, String(html)));
     this.realm.reconcileFocus();
+  }
+  insertAdjacentHTML(position: InsertPosition, html: string): void {
+    const tmp = this.realm.root.createElement('div');
+    tmp.innerHTML = String(html);
+    const nodes = [...tmp.childNodes];
+    if (position === 'beforeend') {
+      for (const n of nodes) this.appendChild(n);
+    } else if (position === 'afterbegin') {
+      const first = this.firstChild;
+      for (const n of nodes) this.insertBefore(n, first);
+    } else if (position === 'beforebegin') {
+      const parent = this.parentNode;
+      if (parent) for (const n of nodes) parent.insertBefore(n, this);
+    } else if (position === 'afterend') {
+      const parent = this.parentNode;
+      const next = this.nextSibling;
+      if (parent) for (const n of nodes) parent.insertBefore(n, next);
+    }
+  }
+  get nativeCanvasHandle(): NativeCanvas2DHandle | undefined {
+    return this.canvasBacking;
+  }
+  get [NATIVE_CANVAS_HANDLE](): NativeCanvas2DHandle | undefined {
+    return this.canvasBacking;
+  }
+  get width(): number {
+    if (this.canvasBacking) return this.canvasWidth;
+    const attr = this.getAttribute('width');
+    return attr !== null ? Number.parseInt(attr, 10) || 300 : this.canvasWidth;
+  }
+  set width(value: number) {
+    const next = Math.max(1, Math.floor(Number(value) || 300));
+    this.canvasWidth = next;
+    this.setAttribute('width', String(next));
+    if (this.canvasBacking) this.canvasBacking.resize(this.canvasWidth, this.canvasHeight);
+  }
+  get height(): number {
+    if (this.canvasBacking) return this.canvasHeight;
+    const attr = this.getAttribute('height');
+    return attr !== null ? Number.parseInt(attr, 10) || 150 : this.canvasHeight;
+  }
+  set height(value: number) {
+    const next = Math.max(1, Math.floor(Number(value) || 150));
+    this.canvasHeight = next;
+    this.setAttribute('height', String(next));
+    if (this.canvasBacking) this.canvasBacking.resize(this.canvasWidth, this.canvasHeight);
+  }
+  getContext(kind: string): NativeCanvasRenderingContext2D | null {
+    if (kind !== '2d' || this.localName !== 'canvas') return null;
+    if (this.canvasCtx2d) return this.canvasCtx2d;
+    const Ctor = this.realm.nativeCanvas;
+    if (!Ctor) return null;
+    const attrW = this.getAttribute('width');
+    const attrH = this.getAttribute('height');
+    if (attrW !== null) this.canvasWidth = Math.max(1, Number.parseInt(attrW, 10) || 300);
+    if (attrH !== null) this.canvasHeight = Math.max(1, Number.parseInt(attrH, 10) || 150);
+    this.canvasBacking = new Ctor(this.canvasWidth, this.canvasHeight);
+    this.canvasCtx2d = new NativeCanvasRenderingContext2D(this, this.canvasBacking);
+    this.realm.canvases.add(this);
+    return this.canvasCtx2d;
   }
   get content(): UiFragment {
     if (this.localName !== 'template') throw new UiDomError('content', 'Expected template');
@@ -952,6 +1081,15 @@ export class UiElement extends UiNode {
   set open(value: boolean) {
     this.toggleAttribute('open', Boolean(value));
   }
+  add(element: UiNode, before?: UiNode | number | null): void {
+    if (typeof before === 'number') {
+      const ref = this.options[before] ?? null;
+      this.insertBefore(element, ref);
+      return;
+    }
+    this.insertBefore(element, before ?? null);
+  }
+  select(): void {}
   get tabIndex(): number {
     const attribute = this.getAttribute('tabindex');
     return attribute === null
@@ -1134,6 +1272,9 @@ export class UiElement extends UiNode {
     this.setAttribute('step', value);
   }
   get value(): string {
+    if (this.localName === 'progress' || this.localName === 'meter') {
+      return this.getAttribute('value') ?? '0';
+    }
     return this.read('value', (core) => core.input_value(this.coreId));
   }
   get defaultValue(): string {
@@ -1144,6 +1285,10 @@ export class UiElement extends UiNode {
   }
   set value(value: string) {
     const text = String(value);
+    if (this.localName === 'progress' || this.localName === 'meter') {
+      this.setAttribute('value', text);
+      return;
+    }
     this.read('value', (core) =>
       core.set_input_value(this.coreId, this.type === 'number' && !validNumber(text) ? '' : text),
     );

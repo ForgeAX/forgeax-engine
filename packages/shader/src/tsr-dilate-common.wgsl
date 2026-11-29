@@ -71,45 +71,51 @@ fn tsrIsMoving(tuple: vec4<f32>, pixel: vec2<i32>) -> f32 {
   return select(moving, 1.0, temporal.reactive > 0.0);
 }
 
+fn tsrConsiderZ(best: ptr<function, TsrClosest>, candidate: vec4<f32>, z: f32, offset: vec2<i32>) {
+  let key = (1 + offset.x) + 4 * (1 + offset.y);
+  if (candidate.w < 2.0 && (z > (*best).z || (z == (*best).z && key > (*best).key))) {
+    (*best).packed = candidate;
+    (*best).z = z;
+    (*best).key = key;
+  }
+}
+
+fn tsrDilatePair(best: ptr<function, TsrClosest>, center: vec2<i32>, origin: vec2<i32>, offset: vec2<i32>, error: f32) {
+  let pa = center + offset;
+  let pb = center - offset;
+  let za = tsrDilateZSample(pa, origin);
+  let zb = tsrDilateZSample(pb, origin);
+  if ((za + zb) * 0.5 - (*best).z > max(abs(zb - za) * 0.25, error)) {
+    tsrConsiderZ(best, tsrDilateSample(pa, origin), za, offset);
+    tsrConsiderZ(best, tsrDilateSample(pb, origin), zb, -offset);
+  }
+}
+
 fn tsrDilate(pixel: vec2<i32>, origin: vec2<i32>) -> TsrDilateResult {
   let center = pixel;
   let own = tsrDilateSample(center, origin);
-  var best = TsrClosest(own, tsrDeviceZ(own), 5);
+  var best = TsrClosest(own, tsrDilateZSample(center, origin), 5);
   // Explicit material or motion invalidity is a hard veto, not a coverage hole.
   let vetoed = own.z >= 0.0 && own.w >= 1.0;
   if (!vetoed) {
     let error = tsrPixelDeviceZError(own);
-    // All four opposite pairs of the 3x3 neighborhood (UE TSRDepthVelocityAnalysis.ush:288),
-    // all resident in dilateTile LDS (zero extra texture loads), so diagonal silhouettes and thin
-    // lines share one consistent dilation authority between analyze and reconstruct.
-    let offsets = array<vec2<i32>, 4>(
-      vec2<i32>(1, 0),
-      vec2<i32>(0, 1),
-      vec2<i32>(1, 1),
-      vec2<i32>(1, -1),
-    );
-    for (var i = 0; i < 4; i++) {
-      let offset = offsets[i];
-      let a = tsrDilateSample(center + offset, origin);
-      let b = tsrDilateSample(center - offset, origin);
-      let za = tsrDeviceZ(a);
-      let zb = tsrDeviceZ(b);
-      // CONFIG_DEPTH_EDGE_DETECTION: dilate only where the centre sits behind the pair.
-      if ((za + zb) * 0.5 - best.z > max(abs(zb - za) * 0.25, error)) {
-        tsrConsider(&best, a, offset);
-        tsrConsider(&best, b, -offset);
-      }
-    }
+    // Unrolled 4 opposite pairs (zero local array / while(true) loop).
+    tsrDilatePair(&best, center, origin, vec2<i32>(1, 0), error);
+    tsrDilatePair(&best, center, origin, vec2<i32>(0, 1), error);
+    tsrDilatePair(&best, center, origin, vec2<i32>(1, 1), error);
+    tsrDilatePair(&best, center, origin, vec2<i32>(1, -1), error);
   }
-  var background = own.z < 0.0;
-  var farthest = own.z;
-  for (var y = -1; y <= 1; y++) {
-    for (var x = -1; x <= 1; x++) {
-      let s = tsrDilateSample(center + vec2<i32>(x, y), origin);
-      background = background || s.z < 0.0;
-      farthest = max(farthest, s.z);
-    }
-  }
+  let z00 = tsrDilateSample(center + vec2<i32>(-1, -1), origin).z;
+  let z10 = tsrDilateSample(center + vec2<i32>(0, -1), origin).z;
+  let z20 = tsrDilateSample(center + vec2<i32>(1, -1), origin).z;
+  let z01 = tsrDilateSample(center + vec2<i32>(-1, 0), origin).z;
+  let z21 = tsrDilateSample(center + vec2<i32>(1, 0), origin).z;
+  let z02 = tsrDilateSample(center + vec2<i32>(-1, 1), origin).z;
+  let z12 = tsrDilateSample(center + vec2<i32>(0, 1), origin).z;
+  let z22 = tsrDilateSample(center + vec2<i32>(1, 1), origin).z;
+  let minZ = min(min(min(z00, z10), min(z20, z01)), min(min(own.z, z21), min(z02, min(z12, z22))));
+  let farthest = max(max(max(z00, z10), max(z20, z01)), max(max(own.z, z21), max(z02, max(z12, z22))));
+  let background = minZ < 0.0;
   let depthEdge = !vetoed && best.packed.z >= 0.0 &&
     (background || farthest - best.packed.z > 0.0025 + best.packed.z * 0.01);
   let hasOffset = any(best.packed != own);

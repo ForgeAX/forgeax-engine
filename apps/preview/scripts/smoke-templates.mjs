@@ -75,17 +75,7 @@ const GAME3D_FIXED_TICK_STALL_TIMEOUT_MS = 20_000;
 const GAME3D_COLLISION_SPHERE_CENTER_Z = 2.4;
 const GAME3D_MIN_LUMA_RANGE = 8;
 const GAME3D_NON_BLACK_FLOOR = 8;
-const CHROME_ARGS = [
-  '--enable-unsafe-webgpu',
-  '--enable-pointer-lock',
-  '--enable-features=Vulkan,UseSkiaRenderer,SharedArrayBuffer',
-  '--use-vulkan=swiftshader',
-  '--use-angle=swiftshader',
-  '--ignore-gpu-blocklist',
-  '--disable-gpu-driver-bug-workarounds',
-  '--disable-dawn-features=disallow_unsafe_apis,tiered_adapter_limits',
-  '--autoplay-policy=no-user-gesture-required',
-];
+const CHROME_ARGS = [...browserLaunch.args, '--enable-pointer-lock', '--use-angle=swiftshader'];
 const SELECTED_TEMPLATE_SLUGS = (process.env.FORGEAX_TEMPLATE_SMOKE_SLUGS ?? '')
   .split(',')
   .map((slug) => slug.trim())
@@ -388,13 +378,17 @@ async function closeSmokeBrowser() {
   }
 }
 
-async function waitForSubmittedRendererFrame(label) {
+async function waitForSubmittedRendererFrame(label, { requireReadyPresentation = false } = {}) {
   await page.waitForFunction(
-    () => {
+    (requireReadyPresentation) => {
       const health = globalThis.__forgeaxPreviewInspection?.renderer.health();
-      return health?.reason === 'alive' && (health.frame?.frameId ?? -1) > 0;
+      const submitted = health?.reason === 'alive' && (health.frame?.frameId ?? -1) > 0;
+      if (!submitted || !requireReadyPresentation) return submitted;
+      const completed = document.querySelector('canvas#app')?.forgeaxFrameProgress?.completed;
+      return Number.isSafeInteger(completed?.frameId) && completed.frameId > 0
+        && completed.presentation === 'ready';
     },
-    undefined,
+    requireReadyPresentation,
     { timeout: 120_000, polling: 100 },
   );
   const rendererHealth = await page.evaluate(
@@ -1057,7 +1051,7 @@ async function waitForGame3dPointerLock(label) {
   }
 }
 
-async function waitForTemplateReady(requireCompletedFrame = true) {
+async function waitForTemplateReady({ requireCompletedFrame = true } = {}) {
   const startedAtMs = Date.now();
   try {
     // Bound startup and the first GPU completion separately: cold software GPU
@@ -1070,22 +1064,23 @@ async function waitForTemplateReady(requireCompletedFrame = true) {
           const health = inspection?.renderer.health();
           const state = health?.reason;
           const submitted = canvas?.forgeaxFrameProgress?.submitted?.frameId;
-          const completed = canvas?.forgeaxFrameProgress?.completed?.frameId;
+          const completed = canvas?.forgeaxFrameProgress?.completed;
           const hasSubmittedFrame = Number.isSafeInteger(submitted) && submitted > 0;
-          const hasCompletedFrame = Number.isSafeInteger(completed) && completed > 0;
+          const hasCompletedFrame = Number.isSafeInteger(completed?.frameId) && completed.frameId > 0;
           const canvasSized = (canvas?.width ?? 0) > 0 && (canvas?.height ?? 0) > 0;
           const elapsedMs = Math.max(0, Date.now() - startedAtMs);
           const timing = globalThis.__forgeaxTemplateReadinessTiming ?? {};
-          if (inspection !== undefined) timing.inspectionAvailableMs ??= elapsedMs;
-          if (state === 'alive') timing.rendererAliveMs ??= elapsedMs;
-          if (canvasSized) timing.canvasSizedMs ??= elapsedMs;
-          if (hasSubmittedFrame) timing.frameSubmittedMs ??= elapsedMs;
-          if (hasCompletedFrame) timing.frameCompletedMs ??= elapsedMs;
-          const ready = inspection !== undefined
-            && state === 'alive'
-            && (!requireCompletedFrame || hasCompletedFrame)
-            && canvasSized;
-          if (ready && finalStage) timing.readyMs ??= elapsedMs;
+          const mark = (key, reached) => {
+            if (reached) timing[key] ??= elapsedMs;
+          };
+          mark('inspectionAvailableMs', inspection !== undefined);
+          mark('rendererAliveMs', state === 'alive');
+          mark('canvasSizedMs', canvasSized);
+          mark('frameSubmittedMs', hasSubmittedFrame);
+          mark('frameCompletedMs', hasCompletedFrame);
+          const ready = state === 'alive' && canvasSized
+            && (!requireCompletedFrame || hasCompletedFrame);
+          mark('readyMs', ready && finalStage);
           globalThis.__forgeaxTemplateReadinessTiming = timing;
           return ready;
         },
@@ -1219,10 +1214,16 @@ async function smokeGame3dCollision(evidence) {
     waitUntil: 'domcontentloaded',
     timeout: 30_000,
   });
+  // A completed preparation frame can advance physics before the authored scene
+  // has drawn. Start collision input from the first presented scene on this device.
+  const startupStartedAt = Date.now();
   await waitForTemplateReady();
   evidence.collisionStartup = await waitForSubmittedRendererFrame(
-    'game-3d collision renderer did not submit an initial frame',
+    'game-3d collision renderer did not present the scene',
+    { requireReadyPresentation: true },
   );
+  (evidence.readinessTiming ??= {}).scenePresentedMs = Date.now() - startupStartedAt;
+  console.log(`[game-3d] collision-scene-presented-ms=${evidence.readinessTiming.scenePresentedMs}`);
   await page.waitForFunction(
     () =>
       globalThis.__forgeaxPreviewInspection?.list().reads.some(({ id }) => id === 'game-3d.player') ??
@@ -1564,7 +1565,9 @@ async function smokeTemplate(template, evidence) {
   });
   evidence.navigationToDomContentLoadedMs = Date.now() - navigationStartedAtMs;
   try {
-    await waitForTemplateReady(template.slug !== 'empty' && template.manifest.roots?.engine !== undefined);
+    await waitForTemplateReady({
+      requireCompletedFrame: template.slug !== 'empty' && template.manifest.roots?.engine !== undefined,
+    });
   } catch (error) {
     evidence.readinessFailure = await diagnoseTemplateReadyFailure(error, template.slug);
     throw error;

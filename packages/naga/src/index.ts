@@ -1,9 +1,9 @@
 import {
+  type BindGroupLayoutDescriptor,
   isShaderEntryPointReads,
   isShaderReflection,
   type ShaderReflection as ReflectionContract,
   type ShaderReflectionMember as ReflectionMember,
-  type ShaderEntryPointReads,
   type ShaderReflectionArraySize,
   type ShaderReflectionBoundGlobal,
   type ShaderReflectionTypeDescriptor,
@@ -97,12 +97,7 @@ export async function specializeComputeEntries(
 > {
   try {
     const wasm = await ensureReady();
-    const specialize = (
-      wasm as {
-        specialize_compute_entries: (source: string, entries: string) => string;
-      }
-    ).specialize_compute_entries;
-    return ok(JSON.parse(specialize(source, JSON.stringify(entryPoints))));
+    return ok(JSON.parse(wasm.specialize_compute_entries(source, JSON.stringify(entryPoints))));
   } catch (error) {
     return err(wrapShaderError(error));
   }
@@ -148,6 +143,11 @@ export interface PreparedNagaCompiler {
   >;
   emitReflection(module: ValidatedModule, options: string): Result<string, ShaderError>;
 }
+
+const NATIVE_LOAD_HINT =
+  'rerun bash packages/wgpu-wasm/build.sh and verify packages/wgpu-wasm/pkg contains a fresh .wasm';
+
+type NativeCompiler = Awaited<ReturnType<typeof ensureReady>>;
 
 function nativeResult<T>(request: () => T): Result<T, ShaderError> {
   try {
@@ -381,63 +381,30 @@ function validateBoundGlobalLayoutShape(
   }
 }
 
-function validateBoundGlobalElementStride(
+function validateBufferElement(
   value: ReflectionRecord,
   resourceKind: string,
   index: number,
+  key: 'elementStride' | 'arrayLength' | 'elementType',
 ): void {
-  if (value.elementStride === undefined) return;
+  const field = value[key];
+  if (field === undefined) return;
   if (resourceKind !== 'storage-buffer' && resourceKind !== 'buffer') {
     throw reflectionMalformed(
-      `boundGlobals entry ${index} elementStride is only valid for buffer resources`,
+      `boundGlobals entry ${index} ${key} is only valid for buffer resources`,
     );
   }
-  const elementStride = value.elementStride;
-  if (
-    typeof elementStride !== 'number' ||
-    !Number.isSafeInteger(elementStride) ||
-    elementStride <= 0
-  ) {
-    throw reflectionMalformed(
-      `boundGlobals entry ${index} elementStride must be a positive integer`,
-    );
+  if (key === 'elementType') {
+    if (typeof field !== 'string' || field.length === 0)
+      throw reflectionMalformed(
+        `boundGlobals entry ${index} elementType must be a non-empty string`,
+      );
+    return;
   }
-}
-
-function validateBoundGlobalArrayLength(
-  value: ReflectionRecord,
-  resourceKind: string,
-  index: number,
-): void {
-  if (value.arrayLength === undefined) return;
-  if (resourceKind !== 'storage-buffer' && resourceKind !== 'buffer') {
-    throw reflectionMalformed(
-      `boundGlobals entry ${index} arrayLength is only valid for buffer resources`,
-    );
-  }
-  const arrayLength = value.arrayLength;
-  if (typeof arrayLength !== 'number' || !Number.isSafeInteger(arrayLength) || arrayLength <= 0) {
-    throw reflectionMalformed(`boundGlobals entry ${index} arrayLength must be a positive integer`);
-  }
-  if (value.elementStride === undefined) {
+  if (typeof field !== 'number' || !Number.isSafeInteger(field) || field <= 0)
+    throw reflectionMalformed(`boundGlobals entry ${index} ${key} must be a positive integer`);
+  if (key === 'arrayLength' && value.elementStride === undefined)
     throw reflectionMalformed(`boundGlobals entry ${index} arrayLength requires an elementStride`);
-  }
-}
-
-function validateBoundGlobalElementType(
-  value: ReflectionRecord,
-  resourceKind: string,
-  index: number,
-): void {
-  if (value.elementType === undefined) return;
-  if (resourceKind !== 'storage-buffer' && resourceKind !== 'buffer') {
-    throw reflectionMalformed(
-      `boundGlobals entry ${index} elementType is only valid for buffer resources`,
-    );
-  }
-  if (typeof value.elementType !== 'string' || value.elementType.length === 0) {
-    throw reflectionMalformed(`boundGlobals entry ${index} elementType must be a non-empty string`);
-  }
 }
 
 function readBoundGlobalLayoutFacts(
@@ -449,9 +416,9 @@ function readBoundGlobalLayoutFacts(
   'name' | 'members' | 'span' | 'elementStride' | 'elementType' | 'arrayLength' | 'typeDescriptor'
 > {
   validateBoundGlobalLayoutShape(value, resourceKind, index);
-  validateBoundGlobalElementStride(value, resourceKind, index);
-  validateBoundGlobalArrayLength(value, resourceKind, index);
-  validateBoundGlobalElementType(value, resourceKind, index);
+  validateBufferElement(value, resourceKind, index, 'elementStride');
+  validateBufferElement(value, resourceKind, index, 'arrayLength');
+  validateBufferElement(value, resourceKind, index, 'elementType');
   if (value.name !== undefined && typeof value.name !== 'string') {
     throw reflectionMalformed(`boundGlobals entry ${index} diagnostic name must be a string`);
   }
@@ -504,13 +471,54 @@ function readBoundGlobal(value: unknown, index: number): ShaderReflectionBoundGl
 }
 
 /** Parse and validate the business-neutral shader-reflection/3 wire. */
-export function parseReflectionWire(json: string): ShaderReflection {
-  let parsed: unknown;
+function parseReflectionJson(json: string): unknown {
   try {
-    parsed = JSON.parse(json);
+    return JSON.parse(json);
   } catch (cause) {
     throw reflectionMalformed(cause instanceof Error ? cause.message : 'JSON.parse failed');
   }
+}
+
+export function parseReflectionWire(json: string): ShaderReflection {
+  return readReflection(parseReflectionJson(json));
+}
+
+/** Read both the wire and the optional native BGL projection from the same input. */
+export function parseReflectionWithBindings(json: string): {
+  wire: ShaderReflection;
+  bindings: readonly BindGroupLayoutDescriptor[];
+} {
+  const parsed = parseReflectionJson(json);
+  const wire = readReflection(parsed);
+  const bindings = isRecord(parsed) ? parsed.bindings : undefined;
+  if (bindings === undefined) return { wire, bindings: [] };
+  if (!Array.isArray(bindings)) throw reflectionMalformed('bindings must be an array');
+  for (let group = 0; group < bindings.length; group++) {
+    const layout = bindings[group];
+    if (!isRecord(layout) || !Array.isArray(layout.entries)) {
+      throw reflectionMalformed(`bindings[${group}].entries must be an array`);
+    }
+    if (layout.label !== undefined && typeof layout.label !== 'string') {
+      throw reflectionMalformed(`bindings[${group}].label must be a string`);
+    }
+    for (const entry of layout.entries) {
+      if (
+        !isRecord(entry) ||
+        !Number.isSafeInteger(entry.binding) ||
+        Number(entry.binding) < 0 ||
+        !Number.isSafeInteger(entry.visibility) ||
+        Number(entry.visibility) < 0
+      ) {
+        throw reflectionMalformed(
+          `bindings[${group}] entries require non-negative binding and visibility`,
+        );
+      }
+    }
+  }
+  return { wire, bindings };
+}
+
+function readReflection(parsed: unknown): ShaderReflection {
   if (!isRecord(parsed) || parsed.schemaVersion !== 'shader-reflection/3') {
     throw reflectionMalformed("schemaVersion must equal 'shader-reflection/3'");
   }
@@ -540,9 +548,7 @@ export function parseReflectionWire(json: string): ShaderReflection {
     schemaVersion: 'shader-reflection/3',
     boundGlobals,
     uvSetCount: parsed.uvSetCount,
-    ...(entryPoints === undefined
-      ? {}
-      : { entryPoints: entryPoints as unknown as readonly ShaderEntryPointReads[] }),
+    ...(entryPoints === undefined ? {} : { entryPoints }),
   };
   if (!isShaderReflection(reflection)) {
     throw reflectionMalformed('boundGlobals resource facts are inconsistent');
@@ -563,22 +569,127 @@ export function parseReflectionWire(json: string): ShaderReflection {
  * @forgeax/engine-rhi-wgpu); subsequent calls take the cached path.
  */
 export async function parse(source: string): Promise<Result<ParsedModule, ShaderError>> {
-  let wasm: Awaited<ReturnType<typeof ensureReady>>;
+  let wasm: NativeCompiler | undefined;
   try {
     wasm = await ensureReady();
+    const parsed = wasm.parse(source);
+    return ok(parsed as ParsedModule);
+  } catch (e) {
+    return err(wrapShaderError(e, wasm === undefined ? NATIVE_LOAD_HINT : undefined));
+  }
+}
+
+// === GLSL stage translation =========================================================
+
+/**
+ * The WebGL dialect (GLSL ES 1.00 / 3.00). The compiler resolves the loose
+ * interface a WebGL program leaves to its renderer: bare uniforms join one
+ * std140 block at `group` / `uniformBinding`, a combined sampler becomes a
+ * texture and a `<name>_sampler` at the next binding, and interface variables
+ * take their locations by name.
+ */
+export interface WebGlDialectOptions {
+  readonly group: number;
+  readonly uniformBinding: number;
+  /** First texture binding for samplers not named in `samplerBindings`. */
+  readonly nextBinding: number;
+  /** Texture binding of a sampler by name; its sampler takes the next binding. */
+  readonly samplerBindings?: Readonly<Record<string, number>>;
+  /** Locations of stage inputs by name; an input named nowhere is an error. */
+  readonly inputLocations?: Readonly<Record<string, number>>;
+  /** 2D samplers over top-left images; their normalized lookups flip vertically. */
+  readonly flippedSamplers?: readonly string[];
+  /**
+   * 2D samplers over a depth attachment stored reversed and bound without
+   * filtering: a lookup loads its texel and reads `(1 - depth, 0, 0, 1)`.
+   */
+  readonly reversedDepthSamplers?: readonly string[];
+  /**
+   * Uniforms a host computes per draw: a stage's `uniform` declaration of one
+   * reads the input or plain global its prelude declared under that name.
+   */
+  readonly hostUniforms?: readonly string[];
+  /** Makes `gl_FragCoord` rise from the bottom row, against this `float` block member. */
+  readonly renderHeightUniform?: string;
+  /** A sampler takes the binding before its texture instead of the one after. */
+  readonly samplerFirst?: boolean;
+  /**
+   * Emit the vertex stage as an ordinary function of this name, returning a
+   * struct named `<name>Output`, for a host that owns the vertex entry point.
+   */
+  readonly vertexFunction?: string;
+  /**
+   * The same for the fragment stage. An input the vertex stage does not write
+   * is the host's own and needs an entry in `inputLocations`.
+   */
+  readonly fragmentFunction?: string;
+  /**
+   * Bind the uniform block as rows for a host whose uniform buffer is a list
+   * of parameters: a `vec4<f32>` member `<prefix><row>v` per 16 bytes, or four
+   * scalars `<prefix><row>a`..`d` where the row stores an integer, then the
+   * `trailing` `vec4<f32>` members. The GLSL uniforms are loaded from them.
+   */
+  readonly uniformRows?: {
+    readonly variable: string;
+    readonly type: string;
+    readonly prefix: string;
+    readonly trailing?: readonly string[];
+  };
+}
+
+export interface GlslStageOptions {
+  readonly stage: 'vertex' | 'fragment';
+  readonly defines?: Readonly<Record<string, string>>;
+  /** Parse the WebGL dialect instead of Vulkan GLSL with explicit layouts. */
+  readonly webgl?: WebGlDialectOptions;
+  /** Name of the emitted entry point; `main` when omitted. */
+  readonly entryPoint?: string;
+}
+
+export interface TranslatedGlslStage {
+  /** Validated WGSL with one entry point. */
+  readonly wgsl: string;
+  /** Located stage inputs and outputs by their GLSL names, with WGSL types. */
+  readonly interface: readonly {
+    readonly name: string;
+    readonly type: string;
+    readonly location: number;
+    readonly input: boolean;
+  }[];
+  /** Bindings and uniform layout of the emitted module. */
+  readonly reflection: ShaderReflection;
+}
+
+/**
+ * One GLSL stage -> validated WGSL, its located interface and its reflection.
+ *
+ * A parse failure returns `shader-compile-failed` with the first diagnostic's
+ * `lineNum` / `linePos`; a validation failure carries the validator's prose.
+ */
+export async function translateGlslStage(
+  source: string,
+  options: GlslStageOptions,
+): Promise<Result<TranslatedGlslStage, ShaderError>> {
+  let wasm: NativeCompiler | undefined;
+  try {
+    wasm = await ensureReady();
+    const output = JSON.parse(wasm.translate_glsl_stage(source, JSON.stringify(options))) as {
+      readonly wgsl: string;
+      readonly interface: TranslatedGlslStage['interface'];
+      readonly reflection: unknown;
+    };
+    return ok({
+      wgsl: output.wgsl,
+      interface: output.interface,
+      reflection: readReflection(output.reflection),
+    });
   } catch (e) {
     return err(
       wrapShaderError(
         e,
-        'rerun bash packages/wgpu-wasm/build.sh and verify packages/wgpu-wasm/pkg contains a fresh .wasm',
+        wasm === undefined ? NATIVE_LOAD_HINT : 'repair the GLSL source the diagnostic points at',
       ),
     );
-  }
-  try {
-    const parsed = wasm.parse(source);
-    return ok(parsed as ParsedModule);
-  } catch (e) {
-    return err(wrapShaderError(e));
   }
 }
 
@@ -598,22 +709,13 @@ export async function parse(source: string): Promise<Result<ParsedModule, Shader
 export async function validate(
   parsed: ParsedModule,
 ): Promise<Result<ValidatedModule, ShaderError>> {
-  let wasm: Awaited<ReturnType<typeof ensureReady>>;
+  let wasm: NativeCompiler | undefined;
   try {
     wasm = await ensureReady();
-  } catch (e) {
-    return err(
-      wrapShaderError(
-        e,
-        'rerun bash packages/wgpu-wasm/build.sh and verify packages/wgpu-wasm/pkg contains a fresh .wasm',
-      ),
-    );
-  }
-  try {
     const validated = (wasm.validate as (p: unknown) => unknown)(parsed);
     return ok(validated as ValidatedModule);
   } catch (e) {
-    return err(wrapShaderError(e));
+    return err(wrapShaderError(e, wasm === undefined ? NATIVE_LOAD_HINT : undefined));
   }
 }
 
@@ -690,17 +792,7 @@ export async function composeShader(
   normalize?: (source: string) => string,
 ): Promise<string> {
   const wasm = await ensureReady();
-  const compose = (
-    wasm as {
-      compose_shader: (
-        e: string,
-        i: string,
-        d: string,
-        normalize?: (source: string) => string,
-      ) => string;
-    }
-  ).compose_shader;
-  return compose(entry, JSON.stringify(imports), JSON.stringify(defines), normalize);
+  return wasm.compose_shader(entry, JSON.stringify(imports), JSON.stringify(defines), normalize);
 }
 
 // === Phase 3: emit_reflection =======================================================
@@ -722,24 +814,88 @@ export async function emit_reflection(
   validated: ValidatedModule,
   options_json: string,
 ): Promise<Result<string, ShaderError>> {
-  let wasm: Awaited<ReturnType<typeof ensureReady>>;
+  let wasm: NativeCompiler | undefined;
   try {
     wasm = await ensureReady();
-  } catch (e) {
-    return err(
-      wrapShaderError(
-        e,
-        'rerun bash packages/wgpu-wasm/build.sh and verify packages/wgpu-wasm/pkg contains a fresh .wasm',
-      ),
-    );
-  }
-  try {
     const reflectionJson = (wasm.emit_reflection as (v: unknown, o: string) => string)(
       validated,
       options_json,
     );
     return ok(reflectionJson);
   } catch (e) {
-    return err(wrapShaderError(e));
+    return err(wrapShaderError(e, wasm === undefined ? NATIVE_LOAD_HINT : undefined));
+  }
+}
+
+export interface GlslProgramOptions {
+  readonly defines?: Readonly<Record<string, string>>;
+  readonly webgl: WebGlDialectOptions;
+  /** Name of the emitted fragment entry point; `main` when omitted. */
+  readonly fragmentEntry?: string;
+  /**
+   * Struct types and global variables the host declares itself, by name: the
+   * WGSL uses them and declares none of them.
+   */
+  readonly external?: readonly string[];
+}
+
+/** One input of a hosted stage function; a built-in has no location and is named by `name`. */
+export interface GlslStageArgument {
+  readonly name: string;
+  readonly type: string;
+  readonly location: number | null;
+}
+
+export interface TranslatedGlslProgram {
+  /** Validated WGSL holding both stages. */
+  readonly wgsl: string;
+  /**
+   * The vertex stage's located inputs and outputs. With `vertexFunction`, its
+   * inputs are that function's arguments in order.
+   */
+  readonly vertexInterface: TranslatedGlslStage['interface'];
+  readonly fragmentInterface: TranslatedGlslStage['interface'];
+  /** Every input of each stage, in the order its hosted function takes them. */
+  readonly vertexArguments: readonly GlslStageArgument[];
+  readonly fragmentArguments: readonly GlslStageArgument[];
+  /** The GLSL uniforms as the std140 block lays them out, bound as itself or as rows. */
+  readonly uniforms: readonly ShaderReflectionMember[];
+  readonly reflection: ShaderReflection;
+}
+
+/**
+ * Link a WebGL program's two stages into one WGSL module: uniforms are shared
+ * by name in one block, and the fragment stage reads the vertex stage's
+ * outputs by name.
+ */
+export async function translateGlslProgram(
+  vertex: string,
+  fragment: string,
+  options: GlslProgramOptions,
+): Promise<Result<TranslatedGlslProgram, ShaderError>> {
+  let wasm: NativeCompiler | undefined;
+  try {
+    wasm = await ensureReady();
+    const output = JSON.parse(
+      wasm.translate_glsl_program(vertex, fragment, JSON.stringify(options)),
+    ) as Omit<TranslatedGlslProgram, 'reflection'> & { readonly reflection: unknown };
+    return ok({
+      wgsl: output.wgsl,
+      vertexInterface: output.vertexInterface,
+      fragmentInterface: output.fragmentInterface,
+      vertexArguments: output.vertexArguments,
+      fragmentArguments: output.fragmentArguments,
+      uniforms: (output.uniforms as readonly unknown[]).map((member, index) =>
+        readMember(member, index),
+      ),
+      reflection: readReflection(output.reflection),
+    });
+  } catch (e) {
+    return err(
+      wrapShaderError(
+        e,
+        wasm === undefined ? NATIVE_LOAD_HINT : 'repair the GLSL source the diagnostic points at',
+      ),
+    );
   }
 }

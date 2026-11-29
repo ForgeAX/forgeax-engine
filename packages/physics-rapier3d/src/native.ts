@@ -4,15 +4,14 @@ import type { Rapier3DModule } from './wasm-browser.js';
 
 let ready: Promise<Rapier3DModule | PhysicsError> | undefined;
 const failure = (cause: unknown) =>
-  new PhysicsError({
-    code: 'wasm-load-failed',
-    expected: 'the exact native Rapier 3D module initialized by the Host',
-    hint: 'Initialize the published native physics WASM before activating the physics plugin.',
-    detail: {
+  PhysicsError.fromDetail(
+    'the exact native Rapier 3D module initialized by the Host',
+    {
       code: 'wasm-load-failed',
       reason: cause instanceof Error ? cause.message : String(cause),
     },
-  });
+    'Initialize the published native physics WASM before activating the physics plugin.',
+  );
 
 export function initializeNativeRapier3D(
   host: PhysicsWasmHost,

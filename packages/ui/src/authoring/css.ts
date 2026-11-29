@@ -244,7 +244,7 @@ export function parseCssAuthoring(
       );
   };
   const checkVarArgument = (node: CssNode) => {
-    const variable = node.children && [...node.children][0];
+    const variable = node.children?.first;
     if (variable?.type !== 'Identifier' || !variable.name?.startsWith('--'))
       report(
         'css-invalid-value',
@@ -278,7 +278,7 @@ export function parseCssAuthoring(
         'normalizable',
       );
     if (node.type === 'Function' && name === 'var') {
-      const variable = node.children && [...node.children][0];
+      const variable = node.children?.first;
       if (variable?.name && !isScopedVariable(variable.name))
         reportUnscopedVariable(variable, variable.name);
     }
@@ -306,8 +306,8 @@ export function parseCssAuthoring(
     if (
       !options.context &&
       tree.children &&
-      [...tree.children].length > 0 &&
-      [...tree.children].every((node) => node.type === 'Raw')
+      !tree.children.isEmpty &&
+      !tree.children.some((node) => node.type !== 'Raw')
     ) {
       parseErrors.length = 0;
       tree = parseCssTree(source, {
@@ -426,8 +426,7 @@ function validateValue(
         reject(node, 'Use a built-in filter; SVG URL filters are not implemented.');
       // Drop-shadow without an explicit color currently resolves currentColor to black.
       if (node.type === 'Function' && node.name?.toLowerCase() === 'drop-shadow') {
-        const children = node.children ? [...node.children] : [];
-        const explicitColor = children.some(
+        const explicitColor = node.children?.some(
           (child) =>
             child.type === 'Hash' ||
             (child.type === 'Identifier' && child.name?.toLowerCase() !== 'currentcolor') ||

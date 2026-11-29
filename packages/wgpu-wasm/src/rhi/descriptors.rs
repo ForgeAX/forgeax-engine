@@ -1,6 +1,5 @@
 //! Private JSON descriptors and wgpu conversion mirrors for the RHI facade.
 
-use super::leak_str;
 use serde::Deserialize;
 use wgpu;
 
@@ -10,7 +9,7 @@ use wgpu;
 // Each mirror struct maps JS camelCase fields to Rust snake_case via serde.
 // wgpu types with serde support (TextureFormat, AddressMode, etc.) are used
 // directly since the "serde" feature is enabled on the wgpu dependency.
-// Labels: String -> Option<&'static str> via Box::leak.
+// Descriptor slices and labels borrow their decoded JS input during creation.
 
 // ============================================================================
 // Mirror enum types — kebab-case serde bridges for wgpu enums
@@ -121,7 +120,6 @@ impl QueryTypeJs {
 #[serde(rename_all = "camelCase")]
 pub(super) struct ShaderModuleDescriptorJs {
     pub(super) code: String,
-    #[serde(default)]
     pub(super) label: Option<String>,
 }
 
@@ -149,7 +147,6 @@ impl Extent3dJs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct TextureDescriptorJs {
-    #[serde(default)]
     label: Option<String>,
     size: Extent3dJs,
     #[serde(default = "one")]
@@ -166,25 +163,19 @@ pub(super) struct TextureDescriptorJs {
     // dimension through TextureViewDescriptor, so parsing this field is
     // sufficient. Keep it in the JS mirror to reject malformed values rather
     // than silently accepting an unknown enum member.
-    #[serde(default)]
     texture_binding_view_dimension: Option<wgpu::TextureViewDimension>,
 }
 impl TextureDescriptorJs {
-    pub(super) fn into_wgpu(&self) -> wgpu::TextureDescriptor<'static> {
-        let vf: &'static [wgpu::TextureFormat] = if self.view_formats.is_empty() {
-            &[]
-        } else {
-            Box::leak(self.view_formats.clone().into_boxed_slice())
-        };
+    pub(super) fn into_wgpu(&self) -> wgpu::TextureDescriptor<'_> {
         wgpu::TextureDescriptor {
-            label: self.label.as_ref().map(|s| leak_str(s.clone())),
+            label: self.label.as_deref(),
             size: self.size.into_wgpu(),
             mip_level_count: self.mip_level_count,
             sample_count: self.sample_count,
             dimension: self.dimension.unwrap_or(wgpu::TextureDimension::D2),
             format: self.format,
             usage: wgpu::TextureUsages::from_bits_truncate(self.usage),
-            view_formats: vf,
+            view_formats: &self.view_formats,
         }
     }
 }
@@ -192,7 +183,6 @@ impl TextureDescriptorJs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SamplerDescriptorJs {
-    #[serde(default)]
     label: Option<String>,
     #[serde(default, rename = "addressModeU")]
     address_mode_u: Option<wgpu::AddressMode>,
@@ -200,21 +190,13 @@ pub(super) struct SamplerDescriptorJs {
     address_mode_v: Option<wgpu::AddressMode>,
     #[serde(default, rename = "addressModeW")]
     address_mode_w: Option<wgpu::AddressMode>,
-    #[serde(default)]
     mag_filter: Option<wgpu::FilterMode>,
-    #[serde(default)]
     min_filter: Option<wgpu::FilterMode>,
-    #[serde(default)]
     mipmap_filter: Option<wgpu::MipmapFilterMode>,
-    #[serde(default)]
     lod_min_clamp: Option<f32>,
-    #[serde(default)]
     lod_max_clamp: Option<f32>,
-    #[serde(default)]
     compare: Option<wgpu::CompareFunction>,
-    #[serde(default)]
     max_anisotropy: Option<u16>,
-    #[serde(default)]
     border_color: Option<SamplerBorderColorJs>,
 }
 impl SamplerDescriptorJs {
@@ -247,7 +229,6 @@ impl SamplerDescriptorJs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct BindGroupLayoutDescriptorJs {
-    #[serde(default)]
     pub(super) label: Option<String>,
     pub(super) entries: Vec<BindGroupLayoutEntryJs>,
 }
@@ -256,11 +237,8 @@ pub(super) struct BindGroupLayoutDescriptorJs {
 pub(super) struct BindGroupLayoutEntryJs {
     binding: u32,
     visibility: u32,
-    #[serde(default)]
     buffer: Option<BufferBindingLayoutJs>,
-    #[serde(default)]
     sampler: Option<SamplerBindingLayoutJs>,
-    #[serde(default)]
     texture: Option<TextureBindingLayoutJs>,
     #[serde(default, rename = "storageTexture")]
     storage_texture: Option<StorageTextureBindingLayoutJs>,
@@ -272,7 +250,6 @@ struct BufferBindingLayoutJs {
     ty: Option<BufferBindingTypeJs>,
     #[serde(default)]
     has_dynamic_offset: bool,
-    #[serde(default)]
     min_binding_size: Option<u64>,
 }
 #[derive(Deserialize)]
@@ -284,7 +261,6 @@ struct SamplerBindingLayoutJs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TextureBindingLayoutJs {
-    #[serde(default)]
     sample_type: Option<TextureSampleTypeJs>,
     #[serde(default, rename = "viewDimension")]
     view_dimension: Option<wgpu::TextureViewDimension>,
@@ -294,7 +270,6 @@ struct TextureBindingLayoutJs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StorageTextureBindingLayoutJs {
-    #[serde(default)]
     access: Option<wgpu::StorageTextureAccess>,
     format: wgpu::TextureFormat,
     #[serde(default, rename = "viewDimension")]
@@ -349,7 +324,6 @@ impl BindGroupLayoutEntryJs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PipelineLayoutDescriptorJs {
-    #[serde(default)]
     pub(super) label: Option<String>,
     #[serde(default = "one_u32")]
     pipeline_push_constant_size: u32,
@@ -362,8 +336,7 @@ pub(super) const fn one_u32() -> u32 {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct BufferDescriptorJs {
-    #[serde(default)]
+pub(super) struct BufferDescriptorJs {
     label: Option<String>,
     size: u64,
     usage: u32,
@@ -371,9 +344,9 @@ struct BufferDescriptorJs {
     mapped_at_creation: bool,
 }
 impl BufferDescriptorJs {
-    fn into_wgpu(&self) -> wgpu::BufferDescriptor<'static> {
+    pub(super) fn into_wgpu(&self) -> wgpu::BufferDescriptor<'_> {
         wgpu::BufferDescriptor {
-            label: self.label.as_ref().map(|s| leak_str(s.clone())),
+            label: self.label.as_deref(),
             size: self.size,
             usage: wgpu::BufferUsages::from_bits_truncate(self.usage),
             mapped_at_creation: self.mapped_at_creation,
@@ -395,9 +368,7 @@ pub(super) struct SurfaceConfigurationJs {
     pub(super) height: u32,
     #[serde(default = "surface_default_present_mode")]
     pub(super) present_mode: PresentModeJs,
-    #[serde(default)]
     pub(super) desired_maximum_frame_latency: Option<u32>,
-    #[serde(default)]
     pub(super) alpha_mode: Option<wgpu::CompositeAlphaMode>,
     #[serde(default)]
     pub(super) view_formats: Vec<wgpu::TextureFormat>,
@@ -437,19 +408,12 @@ impl CullModeJs {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PrimitiveStateJs {
-    #[serde(default)]
     topology: Option<wgpu::PrimitiveTopology>,
-    #[serde(default)]
     strip_index_format: Option<wgpu::IndexFormat>,
-    #[serde(default)]
     front_face: Option<wgpu::FrontFace>,
-    #[serde(default)]
     cull_mode: Option<CullModeJs>,
-    #[serde(default)]
     unclipped_depth: Option<bool>,
-    #[serde(default)]
     polygon_mode: Option<wgpu::PolygonMode>,
-    #[serde(default)]
     conservative: Option<bool>,
 }
 impl PrimitiveStateJs {
@@ -474,28 +438,20 @@ pub(super) struct DepthStencilStateJs {
     format: wgpu::TextureFormat,
     #[serde(default)]
     depth_write_enabled: bool,
-    #[serde(default)]
     depth_compare: Option<wgpu::CompareFunction>,
     // GPUDepthStencilState keeps the stencil face states and masks at the
     // top level. The RHI descriptor mirrors that WebGPU shape; nesting these
     // fields under `stencil` silently dropped every custom stencil state on
     // the WebGL2/WASM fallback path.
-    #[serde(default)]
     stencil_front: Option<StencilFaceStateJs>,
-    #[serde(default)]
     stencil_back: Option<StencilFaceStateJs>,
-    #[serde(default)]
     stencil_read_mask: Option<u32>,
-    #[serde(default)]
     stencil_write_mask: Option<u32>,
     // GPUDepthStencilState keeps depth bias as three top-level fields. The
     // RHI descriptor mirrors that WebGPU shape; nesting them under `bias`
     // silently drops every authored depth-bias value on the WebGL2 fallback.
-    #[serde(default)]
     depth_bias: Option<i32>,
-    #[serde(default)]
     depth_bias_slope_scale: Option<f32>,
-    #[serde(default)]
     depth_bias_clamp: Option<f32>,
 }
 impl DepthStencilStateJs {
@@ -525,13 +481,9 @@ impl DepthStencilStateJs {
 #[derive(serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct StencilFaceStateJs {
-    #[serde(default)]
     compare: Option<wgpu::CompareFunction>,
-    #[serde(default)]
     fail_op: Option<wgpu::StencilOperation>,
-    #[serde(default)]
     depth_fail_op: Option<wgpu::StencilOperation>,
-    #[serde(default)]
     pass_op: Option<wgpu::StencilOperation>,
 }
 impl StencilFaceStateJs {
@@ -550,9 +502,7 @@ impl StencilFaceStateJs {
 pub(super) struct MultisampleStateJs {
     #[serde(default = "one_u32")]
     count: u32,
-    #[serde(default)]
     mask: Option<u64>,
-    #[serde(default)]
     alpha_to_coverage_enabled: Option<bool>,
 }
 impl MultisampleStateJs {
@@ -583,11 +533,8 @@ impl BlendStateJs {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BlendComponentJs {
-    #[serde(default)]
     operation: Option<wgpu::BlendOperation>,
-    #[serde(default)]
     src_factor: Option<wgpu::BlendFactor>,
-    #[serde(default)]
     dst_factor: Option<wgpu::BlendFactor>,
 }
 impl BlendComponentJs {
@@ -607,11 +554,9 @@ impl BlendComponentJs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct RenderPassDescriptorJs {
-    #[serde(default)]
     pub(super) label: Option<String>,
     #[serde(default)]
     pub(super) color_attachments: Vec<RenderPassColorAttachmentJs>,
-    #[serde(default)]
     pub(super) depth_stencil_attachment: Option<RenderPassDepthStencilAttachmentJs>,
 }
 
@@ -647,15 +592,11 @@ pub(super) struct RenderPassColorAttachmentJs {
     /// Borrowed JS handle resolved to an owned temporary clone for pass creation.
     #[serde(skip)]
     pub(super) view: Option<wgpu::TextureView>,
-    #[serde(default)]
     pub(super) depth_slice: Option<u32>,
     #[serde(skip)]
     pub(super) resolve_target: Option<wgpu::TextureView>,
-    #[serde(default)]
     pub(super) load_op: Option<LoadOpStrJs>,
-    #[serde(default)]
     pub(super) store_op: Option<wgpu::StoreOp>,
-    #[serde(default)]
     pub(super) clear_value: Option<wgpu::Color>,
 }
 
@@ -664,17 +605,11 @@ pub(super) struct RenderPassColorAttachmentJs {
 pub(super) struct RenderPassDepthStencilAttachmentJs {
     #[serde(skip)]
     pub(super) view: Option<wgpu::TextureView>,
-    #[serde(default)]
     pub(super) depth_load_op: Option<LoadOpStrJs>,
-    #[serde(default)]
     pub(super) depth_store_op: Option<wgpu::StoreOp>,
-    #[serde(default)]
     pub(super) depth_clear_value: Option<f32>,
-    #[serde(default)]
     pub(super) stencil_load_op: Option<LoadOpStrJs>,
-    #[serde(default)]
     pub(super) stencil_store_op: Option<wgpu::StoreOp>,
-    #[serde(default)]
     pub(super) stencil_clear_value: Option<u32>,
     #[serde(default)]
     pub(super) depth_read_only: bool,

@@ -330,110 +330,68 @@ const UI_AUTHORING_CAPABILITY: UiAuthoringCapability = {
   localization: { status: 'supported', operation: 'i18next', contractVersion: '1' },
 };
 
+function unsupportedAuthoring(hint: string) {
+  return { operation: 'unavailable', reason: { code: 'unsupported-asset-kind', hint } } as const;
+}
+
+function spawnWithBinding(
+  operation: 'bindAssetRef' | 'createMaterialThenBindAssetRef',
+  component: string,
+  field: string,
+  assetType: string,
+  cardinality: 'array' | 'single',
+): AssetAuthoringCapability {
+  return {
+    placement: { operation: 'spawnEntity' },
+    binding: { operation, target: { component, field, assetType, cardinality }, requiredSlots: 1 },
+  };
+}
+
 /** Built-in defaults for legacy rows that do not carry an explicit override. */
 export function authoringCapabilityForAssetKind(kind: string): AssetAuthoringCapability {
   switch (kind) {
     case 'ui':
       return {
-        placement: {
-          operation: 'unavailable',
-          reason: {
-            code: 'unsupported-asset-kind',
-            hint: 'UI assets mount through the UI runtime and are not ECS scene placements.',
-          },
-        },
-        binding: {
-          operation: 'unavailable',
-          reason: {
-            code: 'unsupported-asset-kind',
-            hint: 'UI assets bind through their producer-owned UI runtime contract.',
-          },
-        },
+        placement: unsupportedAuthoring(
+          'UI assets mount through the UI runtime and are not ECS scene placements.',
+        ),
+        binding: unsupportedAuthoring(
+          'UI assets bind through their producer-owned UI runtime contract.',
+        ),
         ui: UI_AUTHORING_CAPABILITY,
       };
     case 'scene':
       return {
         placement: { operation: 'addSceneAssetToScene' },
-        binding: {
-          operation: 'unavailable',
-          reason: {
-            code: 'unsupported-asset-kind',
-            hint: 'Scene assets are placed as a scene mount.',
-          },
-        },
+        binding: unsupportedAuthoring('Scene assets are placed as a scene mount.'),
       };
     case 'mesh':
-      return {
-        placement: { operation: 'spawnEntity' },
-        binding: {
-          operation: 'bindAssetRef',
-          target: {
-            component: 'MeshFilter',
-            field: 'assetHandle',
-            assetType: 'MeshAsset',
-            cardinality: 'single',
-          },
-          requiredSlots: 1,
-        },
-      };
+      return spawnWithBinding('bindAssetRef', 'MeshFilter', 'assetHandle', 'MeshAsset', 'single');
     case 'material':
-      return {
-        placement: { operation: 'spawnEntity' },
-        binding: {
-          operation: 'bindAssetRef',
-          target: {
-            component: 'MeshRenderer',
-            field: 'materials',
-            assetType: 'MaterialAsset',
-            cardinality: 'array',
-          },
-          requiredSlots: 1,
-        },
-      };
     case 'texture':
-      return {
-        placement: { operation: 'spawnEntity' },
-        binding: {
-          operation: 'createMaterialThenBindAssetRef',
-          target: {
-            component: 'MeshRenderer',
-            field: 'materials',
-            assetType: 'MaterialAsset',
-            cardinality: 'array',
-          },
-          requiredSlots: 1,
-        },
-      };
+      return spawnWithBinding(
+        kind === 'material' ? 'bindAssetRef' : 'createMaterialThenBindAssetRef',
+        'MeshRenderer',
+        'materials',
+        'MaterialAsset',
+        'array',
+      );
     case 'particle-effect':
-      return {
-        placement: { operation: 'spawnEntity' },
-        binding: {
-          operation: 'bindAssetRef',
-          target: {
-            component: 'ParticleEffectPlayer',
-            field: 'effect',
-            assetType: 'ParticleEffectAsset',
-            cardinality: 'single',
-          },
-          requiredSlots: 1,
-        },
-      };
+      return spawnWithBinding(
+        'bindAssetRef',
+        'ParticleEffectPlayer',
+        'effect',
+        'ParticleEffectAsset',
+        'single',
+      );
     default:
       return {
-        placement: {
-          operation: 'unavailable',
-          reason: {
-            code: 'unsupported-asset-kind',
-            hint: `No placement capability is published for asset kind '${kind}'.`,
-          },
-        },
-        binding: {
-          operation: 'unavailable',
-          reason: {
-            code: 'unsupported-asset-kind',
-            hint: `No binding capability is published for asset kind '${kind}'.`,
-          },
-        },
+        placement: unsupportedAuthoring(
+          `No placement capability is published for asset kind '${kind}'.`,
+        ),
+        binding: unsupportedAuthoring(
+          `No binding capability is published for asset kind '${kind}'.`,
+        ),
       };
   }
 }

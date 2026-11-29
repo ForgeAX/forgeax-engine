@@ -1,13 +1,11 @@
 import { box3 } from '@forgeax/engine-math';
 import {
-  ASSET_ERROR_HINTS,
   AssetError,
   err,
   isStripTopology,
   type MeshAsset,
   type MeshMaterialSlot,
   ok,
-  type PrimitiveTopology,
   type Result,
   type Submesh,
   type VertexAttributeMap,
@@ -15,12 +13,15 @@ import {
 import {
   type AllocatedIndexView,
   type AllocatedVertexViews,
+  areaWeightedNormals,
   createKernelMeshBuilder,
   getModelingKernelWasm,
   type AttributeKey as KernelAttributeKey,
   type KernelBackendPolicy,
   type KernelError,
   type KernelMeshBuilder,
+  normalizeFrameNormal,
+  PRIMITIVE_TOPOLOGIES,
   type RawMeshData,
   type VertexLayoutDeclaration,
 } from '@forgeax/modeling-kernel';
@@ -38,14 +39,6 @@ import {
 type AttributeKey = VertexLayoutProjectionAttribute['key'];
 type AttributeSource = NonNullable<VertexAttributeMap[AttributeKey]>;
 type AttributeView = VertexAttributeArray;
-
-const TOPOLOGIES: readonly PrimitiveTopology[] = [
-  'point-list',
-  'line-list',
-  'line-strip',
-  'triangle-list',
-  'triangle-strip',
-];
 
 /** Input shape for one independently drawn submesh. */
 export type MeshBuilderSubmesh = Partial<Submesh>;
@@ -124,7 +117,6 @@ function failure(field: string, value: unknown, reason: string): Result<never, A
     new AssetError({
       code: 'asset-invalid-value',
       expected: `valid MeshBuilder ${field}: ${reason}`,
-      hint: ASSET_ERROR_HINTS['asset-invalid-value'],
       detail: { field, value, reason },
     }),
   );
@@ -279,7 +271,7 @@ function completedSubmeshes(
     const submeshVertexCount = candidate.vertexCount ?? vertexCount;
     const topology = candidate.topology ?? 'triangle-list';
     const materialSlot = candidate.materialSlot ?? index;
-    if (!TOPOLOGIES.includes(topology)) {
+    if (!PRIMITIVE_TOPOLOGIES.includes(topology)) {
       return failure(
         `submeshes[${index}].topology`,
         topology,
@@ -411,59 +403,6 @@ function surfaceTriangles(
   return corners.length === 0 ? undefined : Uint32Array.from(corners);
 }
 
-/** Area-weighted (smooth across shared indices) unit normals; [0, 0, 1] where none exists. */
-function areaWeightedNormals(
-  positions: Float32Array,
-  triangles: Uint16Array | Uint32Array,
-): Float32Array {
-  const normals = new Float32Array(positions.length);
-  for (let k = 0; k + 2 < triangles.length; k += 3) {
-    const a = (triangles[k] ?? 0) * 3;
-    const b = (triangles[k + 1] ?? 0) * 3;
-    const c = (triangles[k + 2] ?? 0) * 3;
-    const ax = positions[a] ?? 0;
-    const ay = positions[a + 1] ?? 0;
-    const az = positions[a + 2] ?? 0;
-    const e1x = (positions[b] ?? 0) - ax;
-    const e1y = (positions[b + 1] ?? 0) - ay;
-    const e1z = (positions[b + 2] ?? 0) - az;
-    const e2x = (positions[c] ?? 0) - ax;
-    const e2y = (positions[c + 1] ?? 0) - ay;
-    const e2z = (positions[c + 2] ?? 0) - az;
-    // The unnormalized cross product weights each face by twice its area.
-    const nx = e1y * e2z - e1z * e2y;
-    const ny = e1z * e2x - e1x * e2z;
-    const nz = e1x * e2y - e1y * e2x;
-    addVec3(normals, a, nx, ny, nz);
-    addVec3(normals, b, nx, ny, nz);
-    addVec3(normals, c, nx, ny, nz);
-  }
-  for (let offset = 0; offset < normals.length; offset += 3) {
-    if (!normalizeInPlace(normals, offset)) normals.set(Z_AXIS, offset);
-  }
-  return normals;
-}
-
-const Z_AXIS = [0, 0, 1] as const;
-
-function addVec3(values: Float32Array, offset: number, x: number, y: number, z: number): void {
-  values[offset] = (values[offset] ?? 0) + x;
-  values[offset + 1] = (values[offset + 1] ?? 0) + y;
-  values[offset + 2] = (values[offset + 2] ?? 0) + z;
-}
-
-function normalizeInPlace(values: Float32Array, offset: number): boolean {
-  const x = values[offset] ?? 0;
-  const y = values[offset + 1] ?? 0;
-  const z = values[offset + 2] ?? 0;
-  const length = Math.hypot(x, y, z);
-  if (!(length > 1e-12) || !Number.isFinite(length)) return false;
-  values[offset] = x / length;
-  values[offset + 1] = y / length;
-  values[offset + 2] = z / length;
-  return true;
-}
-
 /**
  * Unit per-vertex frame normals for tangent derivation. Authored normals are
  * normalized; a zero or non-finite one (unused vertex, degenerate triangle)
@@ -478,7 +417,7 @@ function frameNormals(
   const normals = authored.slice();
   let derived: Float32Array | undefined;
   for (let offset = 0; offset < normals.length; offset += 3) {
-    if (normalizeInPlace(normals, offset)) continue;
+    if (normalizeFrameNormal(normals, offset)) continue;
     derived ??= areaWeightedNormals(positions, triangles);
     normals.set(derived.subarray(offset, offset + 3), offset);
   }

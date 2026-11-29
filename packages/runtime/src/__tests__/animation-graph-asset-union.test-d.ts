@@ -52,6 +52,9 @@ describe('AnimationGraph POD in the Asset union (M2 / w12)', () => {
       if (isTextureDomain(a)) return a.kind;
       const ordinaryAssetKind = a.kind;
       switch (ordinaryAssetKind) {
+        case 'cloth':
+        case 'soft-body':
+          return ordinaryAssetKind;
         case 'mesh':
           return 'mesh';
         case 'material':
@@ -81,6 +84,8 @@ describe('AnimationGraph POD in the Asset union (M2 / w12)', () => {
                 return 'video';
               case 'particle-effect':
                 return 'particle-effect';
+              case 'subsurface-profile':
+                return 'subsurface-profile';
               case 'ies-profile':
                 return 'ies-profile';
               case 'plugin':

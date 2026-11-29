@@ -72,6 +72,18 @@ export type ManagedPhysicsFailure = {
 export class ManagedPhysicsError<
   Code extends ManagedPhysicsErrorCode = ManagedPhysicsErrorCode,
 > extends Error {
+  static nativeFailure(cause: unknown) {
+    return err(
+      new ManagedPhysicsError('managed-physics-failed', {
+        reason: String(cause),
+        recovery: 'rebuild-required',
+      }),
+    );
+  }
+  static invalidMotion(reason: string) {
+    return err(new ManagedPhysicsError('managed-joint-invalid', { index: -1, reason }));
+  }
+
   override readonly name = 'ManagedPhysicsError';
   readonly expected = 'live ordinary physics bodies and bounded finite joint or motion input';
   readonly hint = 'inspect detail; repair the rig input or rebuild the PhysicsWorld when required';

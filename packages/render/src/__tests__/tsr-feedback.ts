@@ -9,17 +9,7 @@ import {
   tsrStageWorkgroupSize,
 } from '../tsr/program';
 
-const COMPUTE_STAGES: readonly TsrStage[] = [
-  'dilate',
-  'analyze',
-  'resurrectGuide',
-  'moire',
-  'rejectFused',
-  'spatial',
-  'reconstruct',
-];
-
-const RASTER_STAGES: readonly TsrStage[] = [
+const ACTIVE_STAGES: readonly TsrStage[] = [
   'dilate',
   'analyze',
   'resurrectGuide',
@@ -104,7 +94,7 @@ export function tsrFeedback(
   execution: 'compute' | 'raster' = 'compute',
   secondaryFormat: 'rgba8unorm' | 'r32float' = 'rgba8unorm',
 ) {
-  const activeStages = execution === 'compute' ? COMPUTE_STAGES : RASTER_STAGES;
+  const activeStages = ACTIVE_STAGES;
   // Reference experiment changes formats only. Every dispatch still executes
   // the production source on a real GPU; no acceptance result is computed here.
   const programDevice =
@@ -385,69 +375,47 @@ export function tsrFeedback(
       resurrectionMetadata,
       dilateEdge,
     ];
-    const inputs: Surface[][] =
-      execution === 'compute'
-        ? [
-            [temporal],
-            analyzeReads,
-            [dilated, resurrectionGuide],
-            [opaque, reprojectedMoire, color, historyGcs, dilateEdge],
-            [inputGcs, historyGcs, moireError, decimate, resurrected],
-            [color, decision],
-            reconstructReads,
-          ]
-        : [
-            [temporal],
-            analyzeReads,
-            [dilated, resurrectionGuide],
-            [opaque, reprojectedMoire, color],
-            [moireField],
-            [moireRaw, moireField, reprojectedMoire],
-            [moireUpdate, moireField, reprojectedMoire, historyGcs, dilateEdge],
-            [inputGcs, historyGcs],
-            [inputGcs, clampedInput, clampedHistory, moireError],
-            [inputGcs, resurrected],
-            [inputGcs, resurrectedInput, resurrectedHistory],
-            [
-              inputGcs,
-              historyGcs,
-              clampEnergy,
-              clampDelta,
-              decimate,
-              resurrected,
-              resurrectedEnergy,
-              resurrectedDelta,
-            ],
-            [color, decision],
-            reconstructReads,
-          ];
-    const outputs: Surface[][] =
-      execution === 'compute'
-        ? [
-            [dilated, dilateEdge],
-            [inputGcs, historyGcs, reprojectedMoire, decimate],
-            [resurrected],
-            [next.moire, moireError],
-            [next.guide, decision],
-            [spatial],
-            [next.color, next.temporal, next.metadata],
-          ]
-        : [
-            [dilated, dilateEdge],
-            [inputGcs, historyGcs, reprojectedMoire, decimate],
-            [resurrected],
-            [moireField],
-            [moireRaw],
-            [moireUpdate],
-            [next.moire, moireError],
-            [clampedInput, clampedHistory],
-            [clampEnergy, clampDelta],
-            [resurrectedInput, resurrectedHistory],
-            [resurrectedEnergy, resurrectedDelta],
-            [next.guide, decision],
-            [spatial],
-            [next.color, next.temporal, next.metadata],
-          ];
+    const inputs: Surface[][] = [
+      [temporal],
+      analyzeReads,
+      [dilated, resurrectionGuide],
+      [opaque, reprojectedMoire, color],
+      [moireField],
+      [moireRaw, moireField, reprojectedMoire],
+      [moireUpdate, moireField, reprojectedMoire, historyGcs, dilateEdge],
+      [inputGcs, historyGcs],
+      [inputGcs, clampedInput, clampedHistory, moireError],
+      [inputGcs, resurrected, clampEnergy],
+      [inputGcs, resurrectedInput, resurrectedHistory, clampEnergy],
+      [
+        inputGcs,
+        historyGcs,
+        clampEnergy,
+        clampDelta,
+        decimate,
+        resurrected,
+        resurrectedEnergy,
+        resurrectedDelta,
+      ],
+      [color, decision],
+      reconstructReads,
+    ];
+    const outputs: Surface[][] = [
+      [dilated, dilateEdge],
+      [inputGcs, historyGcs, reprojectedMoire, decimate],
+      [resurrected],
+      [moireField],
+      [moireRaw],
+      [moireUpdate],
+      [next.moire, moireError],
+      [clampedInput, clampedHistory],
+      [clampEnergy, clampDelta],
+      [resurrectedInput, resurrectedHistory],
+      [resurrectedEnergy, resurrectedDelta],
+      [next.guide, decision],
+      [spatial],
+      [next.color, next.temporal, next.metadata],
+    ];
     const encoder = device.createCommandEncoder().unwrap();
     for (let i = 0; i < activeStages.length; i++) {
       const stageName = activeStages[i];

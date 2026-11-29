@@ -27,7 +27,7 @@
 #import forgeax_shadow::surface::{projectShadowPosition}
 #import forgeax_clipping::planes::{applyViewClipping, applyLocalClipping}
 #import forgeax_material::slot::surface::{evaluate_surface, evaluate_standard_surface, evaluate_standard_coverage}
-#import forgeax_material::surface_v1::{SurfaceInput, SurfaceData}
+#import forgeax_material::surface_v1::{SurfaceInput, SurfaceData, SurfaceVertexInput, SurfaceVertex}
 #import forgeax_material::parameters::{material}
 
 #import forgeax_view::common::{applyLodCoverage, View, Mesh, InstanceData, view, sampleMaterialTexture, transformNormal}
@@ -206,6 +206,50 @@ struct VsOut {
 #import forgeax_skin::task::{skinTaskDescriptor, skinTaskBlend, skinTaskPosition, skinTaskDirectCandidate}
 #endif
 
+fn standardSurfaceVertex(authored : VsInput) -> VsInput {
+#ifdef SURFACE_VERTEX_AVAILABLE
+  var in = authored;
+  var input : SurfaceVertexInput;
+  input.positionOS = in.position;
+  input.normalOS = in.normal;
+  input.frameTime = view.fogHeightOpacity.w;
+#ifndef OPAQUE_SHADOW_COVERAGE_AVAILABLE
+#ifndef STANDARD_UV_INPUT_UNUSED
+  input.uv0 = in.uv;
+#ifndef STANDARD_SINGLE_UV_SET
+  input.uv1 = in.uv1;
+  input.uv2 = in.uv2;
+  input.uv3 = in.uv3;
+  input.uv4 = in.uv4;
+  input.uv5 = in.uv5;
+  input.uv6 = in.uv6;
+  input.uv7 = in.uv7;
+#endif
+#endif
+#endif
+  let moved = deform_vertex(input);
+  in.position = moved.positionOS;
+  in.normal = moved.normalOS;
+#ifndef OPAQUE_SHADOW_COVERAGE_AVAILABLE
+#ifndef STANDARD_UV_INPUT_UNUSED
+  in.uv = moved.uv0;
+#ifndef STANDARD_SINGLE_UV_SET
+  in.uv1 = moved.uv1;
+  in.uv2 = moved.uv2;
+  in.uv3 = moved.uv3;
+  in.uv4 = moved.uv4;
+  in.uv5 = moved.uv5;
+  in.uv6 = moved.uv6;
+  in.uv7 = moved.uv7;
+#endif
+#endif
+#endif
+  return in;
+#else
+  return authored;
+#endif
+}
+
 fn standardVertexPosition(in : VsInput) -> vec3<f32> {
 #if TERRAIN_GEOMETRY_AVAILABLE == true
   return terrainVertex(in.position, terrainHeightTexture, material.terrainSection, material.terrainLod, material.terrainNeighbors);
@@ -254,6 +298,7 @@ fn shadowVertex(source : VsInput, idx : u32, vertex : u32) -> VsOut {
   let meshTranslation = meshes[0u].worldFromLocal[3].xyz;
 #endif
 #endif
+  in = standardSurfaceVertex(in);
   var localPosition = standardVertexPosition(in);
 #if WATER_WAVES_AVAILABLE == true
   let waterTile = waterMeshTileVertex(localPosition, idx);
@@ -415,6 +460,7 @@ fn vs_scene_index_packed(input : Frame32Input, @builtin(instance_index) idx : u3
 
 #if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true
 #if SKINNING_DISABLED == true
+#ifndef SURFACE_VERTEX_AVAILABLE
 // Position-only stream for casters whose fragment stage can never discard
 // (renderer: shadowCasterDepthOnly). UE binds PositionOnlyMain with zero
 // interpolants when the material writes every pixel and does not move
@@ -467,6 +513,7 @@ fn vs_scene_index_position_only(in : PositionOnlyVsInput, @builtin(instance_inde
 fn vs_scene_index_position_only_packed(input:PositionOnlyFrame32Input,@builtin(instance_index) idx:u32,@builtin(vertex_index) vertex:u32)->PositionOnlyVsOut {
   return shadowPositionOnly(PositionOnlyVsInput(input.position,decodeTangentFrame32(input.tangentFrame).normal),idx,vertex);
 }
+#endif
 #endif
 #endif
 

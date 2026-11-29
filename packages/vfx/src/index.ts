@@ -98,16 +98,7 @@ export {
   validateVfxForceFields,
   vfxForceFieldFailure,
 } from './force-fields.js';
-export {
-  acquireVfxGpuEventChannel,
-  createVfxGpuEventOutput,
-  VFX_GPU_EVENT_OUTPUT,
-  VFX_GPU_OUTPUT_CHANNELS,
-  VFX_GPU_OUTPUT_HEADER_BYTES,
-  type VfxGpuEventOutput,
-  type VfxGpuOutputChannel,
-  type VfxGpuOutputEvent,
-} from './gpu-event-output';
+export * from './gpu-event-output';
 export type { VfxGpuAssetError } from './gpu-loader.js';
 export {
   loadVfxGpuEffect,
@@ -144,11 +135,7 @@ export {
   VfxGpuRuntime,
   vfxGpuRuntimePlugin,
 } from './gpu-runtime.js';
-export {
-  type GpuSlotAllocatorSource,
-  type GpuSlotAllocatorSourceError,
-  parseGpuSlotAllocatorSource,
-} from './gpu-slot-allocator-source';
+export * from './gpu-slot-allocator-source';
 export type {
   VfxChannelCounters,
   VfxChannelInput,

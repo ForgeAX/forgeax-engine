@@ -33,9 +33,7 @@ describe('Standard reflection probe sampling contract', () => {
   });
 
   it('projects only the environment specular lobe for c=1 without removing diffuse light', () => {
-    expect(standardSource).toContain(
-      'var reflectionFallback = environment.specular * (vec3<f32>(1.0) - coatF) * specularAo;',
-    );
+    expect(standardSource).toContain('var reflectionFallback = environment.specular * specularAo;');
     expect(lightingSource).toContain('lowFrequency = diffuseWeight * irradiance.front');
     expect(lightingSource).toContain('let front = sampleSkylightDiffuse(sky, normal, skySh);');
     expect(lightingSource).toContain('* skylightHemisphereScale(sky, scale, normal);');

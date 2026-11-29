@@ -1,5 +1,5 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugError } from '../errors';
+import { debugFailure, type RhiDebugError } from '../errors';
 import type { DebugRhiInstance } from '../recorder';
 import type { ResourceRegistry } from './resource-registry';
 
@@ -17,12 +17,10 @@ export async function snapshotFrame(
   const estimatedBytes = registry.estimateSnapshotBytes(options.maxResourceBytes);
   const requiredBytes = Math.max(1, estimatedBytes);
   if (requiredBytes > options.byteBudget) {
-    return err(
-      createRhiDebugError('capture-snapshot-failed', {
-        stage: 'snapshot',
-        cause: `snapshot byte budget ${options.byteBudget} is smaller than the ${requiredBytes}-byte capture minimum`,
-      }),
-    );
+    return debugFailure('capture-snapshot-failed', {
+      stage: 'snapshot',
+      cause: `snapshot byte budget ${options.byteBudget} is smaller than the ${requiredBytes}-byte capture minimum`,
+    });
   }
   try {
     const result = await recorder.snapshotAllLiveResources(
@@ -32,11 +30,9 @@ export async function snapshotFrame(
     if (result.ok) return ok(undefined);
     return err(result.error);
   } catch (cause) {
-    return err(
-      createRhiDebugError('capture-snapshot-failed', {
-        stage: 'snapshot',
-        cause: String(cause),
-      }),
-    );
+    return debugFailure('capture-snapshot-failed', {
+      stage: 'snapshot',
+      cause: String(cause),
+    });
   }
 }

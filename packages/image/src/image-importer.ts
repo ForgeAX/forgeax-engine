@@ -52,7 +52,7 @@ import type {
   TextureAsset,
   TextureMipPolicy,
 } from '@forgeax/engine-types';
-import { IMPORT_ERROR_HINTS, ImportError } from '@forgeax/engine-types';
+import { ImportError } from '@forgeax/engine-types';
 import { imageError } from './errors.js';
 import type { CompressionMode, EncodedTexture, ImageBasisEncoder } from './ktx2-encode.js';
 import { basisEncodeParamsFor, encodeTextureToKtx2 } from './ktx2-encode.js';
@@ -137,25 +137,13 @@ function imageConversionFailure(
   hint: string,
 ): ImportError {
   const diagnosticSourcePath = sourcePath.length === 0 ? ctx.source : sourcePath;
-  return new ImportError({
-    code: 'source-validation-failed',
+  return ImportError.sourceDiagnostic({
+    code: `image-conversion-${stage}-${ownerCode}`,
+    sourcePath: diagnosticSourcePath,
+    rule: `image-conversion-${stage}`,
     expected,
     actual,
-    hint: IMPORT_ERROR_HINTS['source-validation-failed'],
-    detail: {
-      diagnostics: [
-        {
-          code: `image-conversion-${stage}-${ownerCode}`,
-          severity: 'error',
-          sourcePath: diagnosticSourcePath,
-          sourceRange: { start: 0, end: 0, line: 1, column: 1 },
-          rule: `image-conversion-${stage}`,
-          expected,
-          actual,
-          hint,
-        },
-      ],
-    },
+    hint,
   });
 }
 
@@ -170,25 +158,13 @@ function requireImageOutput(
 
   const expected = `exactly one subAssets[] entry with kind "${requiredKind}" and sourceIndex 0`;
   const actual = imageOutputTopologyActual(ctx);
-  return new ImportError({
-    code: 'source-validation-failed',
+  return ImportError.sourceDiagnostic({
+    code: 'image-subasset-topology',
+    sourcePath: `${ctx.source}#subAssets`,
+    rule: 'image-required-single-output',
     expected,
     actual,
-    hint: IMPORT_ERROR_HINTS['source-validation-failed'],
-    detail: {
-      diagnostics: [
-        {
-          code: 'image-subasset-topology',
-          severity: 'error',
-          sourcePath: `${ctx.source}#subAssets`,
-          sourceRange: { start: 0, end: 0, line: 1, column: 1 },
-          rule: 'image-required-single-output',
-          expected,
-          actual,
-          hint: `declare exactly one ${requiredKind} sub-asset with sourceIndex 0 and remove foreign, duplicate, or misplaced entries`,
-        },
-      ],
-    },
+    hint: `declare exactly one ${requiredKind} sub-asset with sourceIndex 0 and remove foreign, duplicate, or misplaced entries`,
   });
 }
 
@@ -687,15 +663,11 @@ async function importImage(ctx: ImportContext, encode?: ImageBasisEncoder): Prom
   if (!read.ok) {
     return {
       ok: false,
-      error: new ImportError({
-        code: 'source-read-failed',
-        expected: `readable source file at "${ctx.source}"`,
-        hint: IMPORT_ERROR_HINTS['source-read-failed'],
-        detail: {
-          source: ctx.source,
-          reason: read.error instanceof Error ? read.error.message : String(read.error),
-        },
-      }),
+      error: ImportError.readFailed(
+        `readable source file at "${ctx.source}"`,
+        ctx.source,
+        read.error instanceof Error ? read.error.message : String(read.error),
+      ),
     };
   }
   const mime = mimeFromSource(ctx.source);

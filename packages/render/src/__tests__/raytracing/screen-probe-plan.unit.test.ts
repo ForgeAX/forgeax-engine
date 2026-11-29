@@ -190,6 +190,7 @@ describe('screen probe plan', () => {
       );
     const kindOf = ({ space, type }: { space: string; type: string }) => {
       if (type.startsWith('texture_storage_2d<r32float,')) return 'storage-r32float';
+      if (type.startsWith('texture_storage_2d<rgba16float,')) return 'storage-rgba16float';
       return type.trim() === 'acceleration_structure'
         ? 'tlas'
         : space === 'uniform'
@@ -210,7 +211,7 @@ describe('screen probe plan', () => {
       if (slot === 'atlasIn' || slot === 'atlasOut') continue;
       const entry = probe.get(binding);
       expect(entry, slot).toBeDefined();
-      if (entry) expect(kindOf(entry), slot).toBe(kind);
+      if (entry) expect(kindOf(entry), slot).toBe(kind === 'filtered-float' ? 'float' : kind);
     }
     for (const [stage, spec] of Object.entries(SCREEN_PROBE_STAGES)) {
       expect(wgsl, stage).toMatch(new RegExp(`\\bfn\\s+${stage}\\b`));

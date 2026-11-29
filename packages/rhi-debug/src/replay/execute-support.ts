@@ -1,11 +1,11 @@
 // @forgeax/engine-rhi-debug/src/replay/execute-support -- replay event helpers.
 
 import type { RhiCommandEncoder } from '@forgeax/engine-rhi';
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugError } from '../errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { debugFailure, type RhiDebugError } from '../errors';
 import type { InitialDataSlice, RhiCallEvent, Tape, TapeBlob } from '../protocol/types';
 import type { ReplayExecutionContext } from './execute';
-import type { ReplayResource, ReplayResourceValues } from './resources';
+import type { ReplayResourceValues } from './resources';
 
 /** Decoded tape events are immutable replay input, so entries borrow them uncopied. */
 export function eventRecord(event: RhiCallEvent): Record<string, unknown> {
@@ -18,14 +18,12 @@ export function eventFailure(
   stage: 'lookup' | 'create' | 'write' | 'encode' | 'finish' | 'submit',
   cause: unknown,
 ): Result<never, RhiDebugError> {
-  return err(
-    createRhiDebugError('replay-event-failed', {
-      eventIndex,
-      kind: event.kind,
-      stage,
-      cause: cause instanceof Error ? cause.message : String(cause),
-    }),
-  );
+  return debugFailure('replay-event-failed', {
+    eventIndex,
+    kind: event.kind,
+    stage,
+    cause: cause instanceof Error ? cause.message : String(cause),
+  });
 }
 
 const blobIndexes = new WeakMap<Tape, ReadonlyMap<string, TapeBlob>>();
@@ -83,8 +81,8 @@ export function clearBuffer(
   event: Extract<RhiCallEvent, { kind: 'clearBuffer' }>,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const encoder = requireResource(context, event.cmdHandleId, 'command', eventIndex, event.kind);
-  const buffer = requireResource(context, event.handleId, 'buffer', eventIndex, event.kind);
+  const encoder = context.table.require(event.cmdHandleId, 'command', eventIndex, event.kind);
+  const buffer = context.table.require(event.handleId, 'buffer', eventIndex, event.kind);
   if (!encoder.ok) return encoder;
   if (!buffer.ok) return buffer;
   encoder.value.clearBuffer(buffer.value, event.offset, event.size);
@@ -97,7 +95,7 @@ export function commandEncoderCall(
   eventIndex: number,
   call: (encoder: RhiCommandEncoder) => void,
 ): Result<void, RhiDebugError> {
-  const encoder = requireResource(context, event.cmdHandleId, 'command', eventIndex, event.kind);
+  const encoder = context.table.require(event.cmdHandleId, 'command', eventIndex, event.kind);
   if (!encoder.ok) return encoder;
   call(encoder.value);
   return ok(undefined);
@@ -108,7 +106,7 @@ export function finish(
   event: Extract<RhiCallEvent, { kind: 'finish' }>,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const encoder = requireResource(context, event.cmdHandleId, 'command', eventIndex, event.kind);
+  const encoder = context.table.require(event.cmdHandleId, 'command', eventIndex, event.kind);
   if (!encoder.ok) return encoder;
   const result = encoder.value.finish();
   if (!result.ok) return eventFailure(eventIndex, event, 'finish', result.error);
@@ -125,7 +123,7 @@ export function endPass(
   eventIndex: number,
   kind: 'render-pass' | 'compute-pass',
 ): Result<void, RhiDebugError> {
-  const pass = requireResource(context, event.passHandleId, kind, eventIndex, event.kind);
+  const pass = context.table.require(event.passHandleId, kind, eventIndex, event.kind);
   if (!pass.ok) return pass;
   pass.value.end();
   context.table.delete(event.passHandleId);
@@ -150,20 +148,6 @@ export function seedInitialData(
     'lookup',
     'initialData currently requires a buffer resource',
   );
-}
-
-export function requireResource<K extends ReplayResource['kind']>(
-  context: ReplayExecutionContext,
-  resourceId: string,
-  kind: K,
-  eventIndex: number,
-  eventKind: RhiCallEvent['kind'],
-): Result<ReplayResourceValues[K], RhiDebugError> {
-  const entry = context.table.get(resourceId);
-  if (entry === undefined || entry.resource.kind !== kind) {
-    return missingResource(eventIndex, { kind: eventKind } as RhiCallEvent, resourceId, kind);
-  }
-  return ok(entry.resource.value as ReplayResourceValues[K]);
 }
 
 export function passCall<K extends 'render-pass' | 'compute-pass' | 'pass'>(

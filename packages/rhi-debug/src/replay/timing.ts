@@ -1,6 +1,6 @@
 import type { Buffer, QuerySet, RhiCommandEncoder } from '@forgeax/engine-rhi';
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugError } from '../errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { debugFailure, type RhiDebugError } from '../errors';
 import type { TapeIndex } from '../protocol/tape-index';
 import type { RhiCallEvent } from '../protocol/types';
 import { eventFailure, executeEvent, type ReplayExecutionContext } from './execute';
@@ -174,12 +174,10 @@ export function timedReplay(
 export function timestampPeriod(context: ReplayExecutionContext): Result<number, RhiDebugError> {
   const period = context.device.caps.timestampPeriodNanoseconds;
   if (!context.device.caps.timestampQuery || period === null)
-    return err(
-      createRhiDebugError('replay-capability-mismatch', {
-        stage: 'replay',
-        cause: 'per-pass timing needs a replay device with the timestamp-query feature',
-      }),
-    );
+    return debugFailure('replay-capability-mismatch', {
+      stage: 'replay',
+      cause: 'per-pass timing needs a replay device with the timestamp-query feature',
+    });
   return ok(period);
 }
 
@@ -361,5 +359,5 @@ async function resolveTicks(
 
 /** @internal */
 export function timingFailure(cause: string): Result<never, RhiDebugError> {
-  return err(createRhiDebugError('readback-failed', { stage: 'readback', cause }));
+  return debugFailure('readback-failed', { stage: 'readback', cause });
 }

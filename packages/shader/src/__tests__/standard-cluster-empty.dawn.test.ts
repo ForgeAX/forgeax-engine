@@ -8,6 +8,7 @@ import {
   validate,
 } from '../../../naga/src/index';
 import { projectShaderConditionals } from '../../../shader-compiler/src/conditionals';
+import { brdfShaderImports } from './shader-library.fixture';
 
 const source = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
 
@@ -106,7 +107,7 @@ it.each([
 #import forgeax_standard::cluster::{evaluateStandardClusterLights, clusterLookupCount}
 #import forgeax_standard::cluster_layout::{cluster_uniform}
 #import forgeax_pbr::lighting_punctual::{evalPoint}
-#import forgeax_pbr::brdf::{prepareDirectMultiScatterView}
+#import forgeax_pbr::brdf::{prepareDirectSpecularView}
 #import forgeax_view::common::{view}
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
   return vec4(f32((i << 1u) & 2u)*2.0-1.0, 1.0-f32(i & 2u)*2.0, 0.0, 1.0);
@@ -133,12 +134,12 @@ struct Output { @location(0) actual: vec4<f32>, @location(1) expected: vec4<f32>
     if (right && channels == 1u) {
       expected += evalPoint(vec3(-0.5,0.0,2.0), vec3(4.0,2.0,1.0), 0.01, 2.0,
         worldPos, normal, viewDir, baseColor, 0.3, 0.25, f0, vec3(0.0),
-        prepareDirectMultiScatterView(0.25, max(dot(normal, viewDir), 1e-5), f0, false), false);
+        prepareDirectSpecularView(0.25, max(dot(normal, viewDir), 1e-5), f0, false), false);
     }
     if (far && channels == 2u) {
       expected += evalPoint(vec3(0.5,0.0,3.0), vec3(1.0,3.0,5.0), 0.01, 2.0,
         worldPos, normal, viewDir, baseColor, 0.3, 0.25, f0, vec3(0.0),
-        prepareDirectMultiScatterView(0.25, max(dot(normal, viewDir), 1e-5), f0, false), false);
+        prepareDirectSpecularView(0.25, max(dot(normal, viewDir), 1e-5), f0, false), false);
     }
   }
   return Output(vec4(actual, f32(clusterLookupCount())), vec4(expected, 1.0));
@@ -155,7 +156,7 @@ struct Output { @location(0) actual: vec4<f32>, @location(1) expected: vec4<f32>
           'forgeax_pbr::lighting_ies_profile': source('lighting-ies-profile.wgsl'),
           'forgeax_pbr::lighting_rect_area': source('lighting-rect-area.wgsl'),
           'forgeax_pbr::lighting_attenuation': source('lighting-attenuation.wgsl'),
-          'forgeax_pbr::brdf': source('brdf.wgsl'),
+          ...brdfShaderImports,
           'forgeax_pbr::shadow_pcf': source('shadow-pcf.wgsl'),
         }).map(([id, text]) => [id, projectShaderConditionals(text, defines, 'all')]),
       ),

@@ -55,6 +55,26 @@ enum ThreadCmd {
         id: u32,
         reply: mpsc::Sender<Result<(), NativeKernelError>>,
     },
+    #[cfg(feature = "vello-gpu")]
+    InitVelloGpuPool {
+        width: u32,
+        height: u32,
+        slots: usize,
+        reply: mpsc::Sender<Result<Vec<(vello_gpu::Scene, vello_gpu::Resources)>, NativeKernelError>>,
+    },
+    /// Fire-and-forget GPU UI scene handoff: queued on the render thread and encoded into the
+    /// next frame's main `CommandEncoder` (zero JS blocking stall, single `queue.submit()`).
+    #[cfg(feature = "vello-gpu")]
+    QueueVelloGpuUi {
+        id: u32,
+        revision: u32,
+        width: u32,
+        height: u32,
+        scene: vello_gpu::Scene,
+        resources: vello_gpu::Resources,
+        ext_images: Vec<(u32, u64, u32, u32, Vec<u8>)>,
+        recycle_tx: mpsc::Sender<(vello_gpu::Scene, vello_gpu::Resources)>,
+    },
     CreateBuffer {
         desc: NativeBufferDesc,
         initial_bytes: Option<Vec<u8>>,
@@ -150,6 +170,12 @@ enum ThreadCmd {
     DetachSurface {
         reply: mpsc::Sender<Result<(), NativeKernelError>>,
     },
+    AttachSurface {
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+        reply: mpsc::Sender<Result<String, NativeKernelError>>,
+    },
     TrimPoolTextures {
         reply: mpsc::Sender<Result<u64, NativeKernelError>>,
     },
@@ -179,6 +205,9 @@ struct SharedTelemetry {
     last_async_error: Mutex<Option<String>>,
     adapter_name: String,
     backend_name: String,
+    texture_compression_bc: bool,
+    texture_compression_etc2: bool,
+    texture_compression_astc: bool,
 }
 
 /// Dedicated OS render thread owning `RenderKernelCore` and `WgpuKernelExecutor`.
@@ -231,6 +260,9 @@ impl DedicatedNativeRenderThread {
             last_async_error: Mutex::new(None),
             adapter_name: executor.adapter_name.clone(),
             backend_name: executor.backend_name.clone(),
+            texture_compression_bc: executor.compression_caps().0,
+            texture_compression_etc2: executor.compression_caps().1,
+            texture_compression_astc: executor.compression_caps().2,
         });
         let tel = Arc::clone(&telemetry);
 
@@ -349,6 +381,50 @@ impl DedicatedNativeRenderThread {
                                 .map_err(|e| NativeKernelError::CoreError(format!("{e:?}")))
                                 .map(|_| executor.destroy_dynamic_texture(id));
                             let _ = reply.send(res);
+                        }
+                        #[cfg(feature = "vello-gpu")]
+                        ThreadCmd::InitVelloGpuPool {
+                            width,
+                            height,
+                            slots,
+                            reply,
+                        } => {
+                            let pool = executor.init_vello_gpu_pool(width, height, slots);
+                            let _ = reply.send(Ok(pool));
+                        }
+                        #[cfg(feature = "vello-gpu")]
+                        ThreadCmd::QueueVelloGpuUi {
+                            id,
+                            revision,
+                            width,
+                            height,
+                            scene,
+                            resources,
+                            ext_images,
+                            recycle_tx,
+                        } => {
+                            match core.update_dynamic_texture(id, revision, width, height) {
+                                Ok(reallocated) => {
+                                    executor.queue_vello_gpu_ui(
+                                        crate::executor::PendingVelloGpuUi {
+                                            tex_id: id,
+                                            width,
+                                            height,
+                                            reallocated,
+                                            scene,
+                                            resources,
+                                            ext_images,
+                                            recycle_tx,
+                                        },
+                                    );
+                                }
+                                Err(err) => {
+                                    let _ = recycle_tx.send((scene, resources));
+                                    if let Ok(mut slot) = tel.last_async_error.lock() {
+                                        *slot = Some(format!("vello_gpu ui update failed: {err:?}"));
+                                    }
+                                }
+                            }
                         }
                         ThreadCmd::CreateBuffer {
                             desc,
@@ -712,6 +788,15 @@ impl DedicatedNativeRenderThread {
                             executor.detach_surface();
                             let _ = reply.send(Ok(()));
                         }
+                        ThreadCmd::AttachSurface {
+                            surface,
+                            width,
+                            height,
+                            reply,
+                        } => {
+                            let res = executor.attach_surface(surface, width, height);
+                            let _ = reply.send(res);
+                        }
                         ThreadCmd::TrimPoolTextures { reply } => {
                             let freed = executor.trim_pool_textures();
                             tel.gpu_memory_bytes
@@ -828,6 +913,48 @@ impl DedicatedNativeRenderThread {
 
     pub fn destroy_dynamic_texture(&self, id: u32) -> Result<(), NativeKernelError> {
         self.call(|reply| ThreadCmd::DestroyDynamicTexture { id, reply })
+    }
+
+    #[cfg(feature = "vello-gpu")]
+    pub fn init_vello_gpu_pool(
+        &self,
+        width: u32,
+        height: u32,
+        slots: usize,
+    ) -> Result<Vec<(vello_gpu::Scene, vello_gpu::Resources)>, NativeKernelError> {
+        self.call(|reply| ThreadCmd::InitVelloGpuPool {
+            width,
+            height,
+            slots,
+            reply,
+        })
+    }
+
+    #[cfg(feature = "vello-gpu")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_vello_gpu_ui(
+        &self,
+        id: u32,
+        revision: u32,
+        width: u32,
+        height: u32,
+        scene: vello_gpu::Scene,
+        resources: vello_gpu::Resources,
+        ext_images: Vec<(u32, u64, u32, u32, Vec<u8>)>,
+        recycle_tx: mpsc::Sender<(vello_gpu::Scene, vello_gpu::Resources)>,
+    ) -> Result<(), NativeKernelError> {
+        self.tx
+            .send(ThreadCmd::QueueVelloGpuUi {
+                id,
+                revision,
+                width,
+                height,
+                scene,
+                resources,
+                ext_images,
+                recycle_tx,
+            })
+            .map_err(|_| NativeKernelError::ChannelClosed)
     }
 
     pub fn create_buffer(
@@ -1004,6 +1131,22 @@ impl DedicatedNativeRenderThread {
         self.call(|reply| ThreadCmd::DetachSurface { reply })
     }
 
+    /// Hot-attaches a newly created `wgpu::Surface<'static>` on the render thread after mobile
+    /// background/foreground resume or OS surface recreation, preserving all GPU resources.
+    pub fn attach_surface(
+        &self,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Result<String, NativeKernelError> {
+        self.call(|reply| ThreadCmd::AttachSurface {
+            surface,
+            width,
+            height,
+            reply,
+        })
+    }
+
     pub fn trim_pool_textures(&self) -> Result<u64, NativeKernelError> {
         self.call(|reply| ThreadCmd::TrimPoolTextures { reply })
     }
@@ -1046,6 +1189,9 @@ impl DedicatedNativeRenderThread {
             surface_format: self.telemetry.surface_format.clone(),
             adapter_name: self.telemetry.adapter_name.clone(),
             backend_name: self.telemetry.backend_name.clone(),
+            texture_compression_bc: self.telemetry.texture_compression_bc,
+            texture_compression_etc2: self.telemetry.texture_compression_etc2,
+            texture_compression_astc: self.telemetry.texture_compression_astc,
         }
     }
 }

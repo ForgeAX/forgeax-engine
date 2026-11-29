@@ -3,7 +3,7 @@ import type { ModelingError } from '../../errors';
 import { pcurvePoint } from '../curves';
 import { faceLoops } from '../faces';
 import { surfaceDomain } from '../surfaces';
-import { inTrim, type TrimLoop } from '../trim';
+import { inTrimCover, type TrimLoop, windingCrossing } from '../trim';
 import { brepError, type Coedge, type Edge, type Face, type PCurve, type Shape } from '../types';
 import type { P2 } from '../vec';
 
@@ -117,7 +117,13 @@ export function trimIndexOf(shape: Shape, f: number): Result<TrimIndex, Modeling
     Math.min(GRID - 1, Math.max(0, Math.floor((x - lo) / d)));
   // 0 outside, 1 inside, 2 crossed by a trim segment (conservative: the segment's box marks buckets).
   const state = new Uint8Array(GRID * GRID);
-  for (const l of loops) {
+  // Keep the original segment endpoints in each intersected row. The padded
+  // rectangle query still clips candidates against the exact closed rectangle.
+  const indexedLoops = loops.map((loop) => ({
+    ...loop,
+    rows: Array.from({ length: GRID }, (): P2[] => []),
+  }));
+  for (const l of indexedLoops) {
     const n = l.points.length;
     for (let i = 0; i < n; i++) {
       const a = l.points[i] as P2;
@@ -126,15 +132,34 @@ export function trimIndexOf(shape: Shape, f: number): Result<TrimIndex, Modeling
       const i1 = cell(Math.max(a[0], b[0]), u0, du);
       const j0 = cell(Math.min(a[1], b[1]), v0, dv);
       const j1 = cell(Math.max(a[1], b[1]), v0, dv);
-      for (let x = i0; x <= i1; x++) for (let y = j0; y <= j1; y++) state[x * GRID + y] = 2;
+      for (let y = j0; y <= j1; y++) {
+        (l.rows[y] as P2[]).push(a, b);
+        for (let x = i0; x <= i1; x++) state[x * GRID + y] = 2;
+      }
     }
   }
+  const lower: P2 = [u0, v0];
+  const upper: P2 = [u1, v1];
+  const containsImage = (q: P2): boolean => {
+    const row = cell(q[1], v0, dv);
+    let outer = false;
+    for (const loop of indexedLoops) {
+      let winding = 0;
+      const segments = loop.rows[row] as P2[];
+      for (let i = 0; i < segments.length; i += 2)
+        winding += windingCrossing(segments[i] as P2, segments[i + 1] as P2, q);
+      if (winding === 0) continue;
+      if (!loop.outer) return false;
+      outer = true;
+    }
+    return outer;
+  };
+  const contains = (u: number, v: number): boolean =>
+    inTrimCover([u, v], period, lower, upper, containsImage);
   for (let x = 0; x < GRID; x++)
     for (let y = 0; y < GRID; y++)
       if (state[x * GRID + y] !== 2)
-        state[x * GRID + y] = inTrim(loops, [u0 + (x + 0.5) * du, v0 + (y + 0.5) * dv], period)
-          ? 1
-          : 0;
+        state[x * GRID + y] = contains(u0 + (x + 0.5) * du, v0 + (y + 0.5) * dv) ? 1 : 0;
   // A cell crossed by a trim segment is undecided; a rectangle inside it is settled exactly, so that
   // pieces deep inside a hole are pruned instead of refining to the depth limit.
   const shifts = (a0: number, a1: number, lo: number, hi: number, per: number): number[] => {
@@ -149,19 +174,24 @@ export function trimIndexOf(shape: Shape, f: number): Result<TrimIndex, Modeling
       for (const sv of shifts(b0, b1, v0, v1, period.v)) {
         const lo: P2 = [a0 + su - pad, b0 + sv - pad];
         const hi: P2 = [a1 + su + pad, b1 + sv + pad];
-        for (const l of loops) {
-          const n = l.points.length;
-          for (let i = 0; i < n; i++)
-            if (segmentMeetsRect(l.points[i] as P2, l.points[(i + 1) % n] as P2, lo, hi))
-              return false;
-        }
+        const last = cell(hi[1], v0, dv);
+        for (const loop of indexedLoops)
+          for (let row = cell(lo[1], v0, dv); row <= last; row++) {
+            const segments = loop.rows[row] as P2[];
+            for (let i = 0; i < segments.length; i += 2) {
+              const a = segments[i] as P2;
+              const b = segments[i + 1] as P2;
+              if (Math.max(a[0], b[0]) < lo[0] || Math.min(a[0], b[0]) > hi[0]) continue;
+              if (segmentMeetsRect(a, b, lo, hi)) return false;
+            }
+          }
       }
-    return !inTrim(loops, [(a0 + a1) / 2, (b0 + b1) / 2], period);
+    return !contains((a0 + a1) / 2, (b0 + b1) / 2);
   };
   return ok({
-    lo: [u0, v0],
-    hi: [u1, v1],
-    contains: (u, v) => inTrim(loops, [u, v], period),
+    lo: lower,
+    hi: upper,
+    contains,
     mayTouch: (lo, hi) => {
       const a0 = lo[0] as number;
       const a1 = hi[0] as number;

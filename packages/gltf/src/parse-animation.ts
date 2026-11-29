@@ -22,7 +22,7 @@ import {
   type BufferViewJson,
   decodeF32Accessor,
 } from './accessor/decode-accessor.js';
-import { err, type GltfError, gltfErr, ok, type Result } from './errors.js';
+import { err, type GltfError, gltfFailure, ok, type Result } from './errors.js';
 import { buildNodeParentMap, resolveNamedNodePath } from './node-path.js';
 
 interface ChannelJson {
@@ -93,25 +93,21 @@ export function parseAnimation(
         interpolation !== 'STEP' &&
         interpolation !== 'CUBICSPLINE'
       ) {
-        return err(
-          gltfErr('gltf-animation-sampler-invalid', {
-            animationIndex: animIdx,
-            samplerIndex: sampIdx,
-            reason: 'interpolation',
-          }),
-        );
+        return gltfFailure('gltf-animation-sampler-invalid', {
+          animationIndex: animIdx,
+          samplerIndex: sampIdx,
+          reason: 'interpolation',
+        });
       }
 
       const inputAcc = accessors[sampler.input];
       if (inputAcc === undefined) {
-        return err(
-          gltfErr('gltf-buffer-out-of-bounds', {
-            accessor: sampler.input,
-            byteOffset: 0,
-            byteLength: 0,
-            bufferIndex: 0,
-          }),
-        );
+        return gltfFailure('gltf-buffer-out-of-bounds', {
+          accessor: sampler.input,
+          byteOffset: 0,
+          byteLength: 0,
+          bufferIndex: 0,
+        });
       }
       const inputResult = decodeF32Accessor(
         sampler.input,
@@ -122,24 +118,20 @@ export function parseAnimation(
       );
       if (!inputResult.ok) return err(inputResult.error);
       if (inputResult.value.length < (interpolation === 'CUBICSPLINE' ? 2 : 1))
-        return err(
-          gltfErr('gltf-animation-sampler-invalid', {
-            animationIndex: animIdx,
-            samplerIndex: sampIdx,
-            reason: 'times',
-          }),
-        );
+        return gltfFailure('gltf-animation-sampler-invalid', {
+          animationIndex: animIdx,
+          samplerIndex: sampIdx,
+          reason: 'times',
+        });
 
       const outputAcc = accessors[sampler.output];
       if (outputAcc === undefined) {
-        return err(
-          gltfErr('gltf-buffer-out-of-bounds', {
-            accessor: sampler.output,
-            byteOffset: 0,
-            byteLength: 0,
-            bufferIndex: 0,
-          }),
-        );
+        return gltfFailure('gltf-buffer-out-of-bounds', {
+          accessor: sampler.output,
+          byteOffset: 0,
+          byteLength: 0,
+          bufferIndex: 0,
+        });
       }
       const outputResult = decodeF32Accessor(
         sampler.output,
@@ -160,13 +152,11 @@ export function parseAnimation(
             value < 0 || (index > 0 && value <= (inputResult.value[index - 1] ?? NaN)),
         )
       ) {
-        return err(
-          gltfErr('gltf-animation-sampler-invalid', {
-            animationIndex: animIdx,
-            samplerIndex: sampIdx,
-            reason: 'times',
-          }),
-        );
+        return gltfFailure('gltf-animation-sampler-invalid', {
+          animationIndex: animIdx,
+          samplerIndex: sampIdx,
+          reason: 'times',
+        });
       }
       decodedSamplers.push({
         input: inputResult.value,
@@ -183,14 +173,12 @@ export function parseAnimation(
 
       const samplerRecord = decodedSamplers[ch.sampler];
       if (samplerRecord === undefined) {
-        return err(
-          gltfErr('gltf-buffer-out-of-bounds', {
-            accessor: ch.sampler,
-            byteOffset: 0,
-            byteLength: 0,
-            bufferIndex: 0,
-          }),
-        );
+        return gltfFailure('gltf-buffer-out-of-bounds', {
+          accessor: ch.sampler,
+          byteOffset: 0,
+          byteLength: 0,
+          bufferIndex: 0,
+        });
       }
 
       const targetNodeIdx = ch.target.node;
@@ -199,14 +187,12 @@ export function parseAnimation(
           ? { ok: false as const, reason: 'name-missing' as const, nodeIndex: -1 }
           : resolveNamedNodePath(nodesJson, parentOf, targetNodeIdx);
       if (!path.ok) {
-        return err(
-          gltfErr('gltf-animation-target-invalid', {
-            reason: path.reason,
-            animationIndex: animIdx,
-            channelIndex: chIdx,
-            nodeIndex: path.nodeIndex,
-          }),
-        );
+        return gltfFailure('gltf-animation-target-invalid', {
+          reason: path.reason,
+          animationIndex: animIdx,
+          channelIndex: chIdx,
+          nodeIndex: path.nodeIndex,
+        });
       }
       if (
         ch.target.path !== 'weights' &&
@@ -214,13 +200,11 @@ export function parseAnimation(
         ch.target.path !== 'rotation' &&
         ch.target.path !== 'scale'
       ) {
-        return err(
-          gltfErr('gltf-morph-unsupported', {
-            animationIndex: animIdx,
-            channelIndex: chIdx,
-            nodeIndex: ch.target.node ?? -1,
-          }),
-        );
+        return gltfFailure('gltf-morph-unsupported', {
+          animationIndex: animIdx,
+          channelIndex: chIdx,
+          nodeIndex: ch.target.node ?? -1,
+        });
       }
       const stride =
         ch.target.path === 'rotation'
@@ -243,38 +227,32 @@ export function parseAnimation(
             stride *
             (samplerRecord.interpolation === 'CUBICSPLINE' ? 3 : 1)
       ) {
-        return err(
-          gltfErr('gltf-animation-sampler-invalid', {
-            animationIndex: animIdx,
-            samplerIndex: ch.sampler,
-            reason: 'values',
-          }),
-        );
+        return gltfFailure('gltf-animation-sampler-invalid', {
+          animationIndex: animIdx,
+          samplerIndex: ch.sampler,
+          reason: 'values',
+        });
       }
       const pathKey = JSON.stringify(path.value);
       const previousNode = nodeByPath.get(pathKey);
       if (previousNode !== undefined && previousNode !== targetNodeIdx) {
-        return err(
-          gltfErr('gltf-animation-target-invalid', {
-            reason: 'path-duplicate',
-            animationIndex: animIdx,
-            channelIndex: chIdx,
-            nodeIndex: targetNodeIdx as number,
-          }),
-        );
+        return gltfFailure('gltf-animation-target-invalid', {
+          reason: 'path-duplicate',
+          animationIndex: animIdx,
+          channelIndex: chIdx,
+          nodeIndex: targetNodeIdx as number,
+        });
       }
       nodeByPath.set(pathKey, targetNodeIdx as number);
       const targetId = deriveAnimationTargetId(path.value);
       const previousPath = pathById.get(targetId);
       if (previousPath !== undefined && previousPath !== pathKey) {
-        return err(
-          gltfErr('gltf-animation-target-invalid', {
-            reason: 'id-collision',
-            animationIndex: animIdx,
-            channelIndex: chIdx,
-            nodeIndex: targetNodeIdx as number,
-          }),
-        );
+        return gltfFailure('gltf-animation-target-invalid', {
+          reason: 'id-collision',
+          animationIndex: animIdx,
+          channelIndex: chIdx,
+          nodeIndex: targetNodeIdx as number,
+        });
       }
       pathById.set(targetId, pathKey);
 

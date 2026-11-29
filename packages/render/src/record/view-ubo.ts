@@ -88,11 +88,12 @@ export function translucentViewOffset(composition: TranslucentFogComposition): n
 /** One View-slot policy for ordinary geometry and prepared material features. */
 export function materialFogViewOffset(
   base: number,
-  vertexHeight: boolean,
+  /** The base slot fogs opaque surfaces inline, so opting out needs the identity copy. */
+  inlineFog: boolean,
   fog: boolean | undefined,
   composition: TranslucentFogComposition | undefined,
 ): number {
-  if (fog === false) return vertexHeight && base === 0 ? UNFOGGED_VIEW_UNIFORM_OFFSET : base;
+  if (fog === false) return inlineFog && base === 0 ? UNFOGGED_VIEW_UNIFORM_OFFSET : base;
   return composition === undefined ? base : translucentViewOffset(composition);
 }
 
@@ -515,7 +516,7 @@ export function writeViewUbo(
 
     // Auxiliary captures must not overwrite the display shadow view slots.
     if (byteOffset !== 0) return;
-    uploadFogViews(queue, viewUniformBuffer, viewPayload, scratch.family);
+    uploadFogViews(queue, viewUniformBuffer, viewPayload, scratch.family, sceneCapture);
     uploadPointShadowFaceViews(queue, viewUniformBuffer, viewPayload, lights, scratch.family);
     if (resolvedTemporal !== undefined)
       uploadPostProcessView(queue, viewUniformBuffer, scratch, viewport, jitter !== undefined);
@@ -844,14 +845,19 @@ function writeSpotProjectionLanes(
   }
 }
 
-/** One display View copy per translucent fog composition, tagged in lane 290. */
+/**
+ * One View copy per translucent fog composition, tagged in lane 290. A view
+ * whose base slot fogs opaque surfaces inline (Forward height fog, or a raw
+ * scene capture) also keeps the identity-medium copy for `fog: false` draws.
+ */
 function uploadFogViews(
   queue: RhiQueue,
   buffer: Buffer,
   view: Float32Array,
   family: ViewUniformFamily,
+  sceneCapture: boolean,
 ): void {
-  const disabled = view[321] === 1;
+  const disabled = sceneCapture || view[321] === 1;
   const span = disabled ? family.fogWithDisabled : family.fog;
   for (let index = 0; index < TRANSLUCENT_FOG_COMPOSITIONS.length; index++) {
     const offset = family.writeSlot(index, view);

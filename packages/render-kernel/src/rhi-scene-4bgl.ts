@@ -97,6 +97,12 @@ function createFourBindGroupLayouts(device: RhiDevice): BglBundle | undefined {
       { binding: 2, visibility: STAGE_FRAGMENT, texture: { sampleType: 'depth' } },
       { binding: 3, visibility: STAGE_FRAGMENT, sampler: { type: 'comparison' } },
       { binding: 4, visibility: STAGE_VERTEX, buffer: { type: 'read-only-storage' } },
+      {
+        binding: 5,
+        visibility: STAGE_FRAGMENT,
+        texture: { sampleType: 'float', viewDimension: 'cube' },
+      },
+      { binding: 6, visibility: STAGE_FRAGMENT, sampler: { type: 'filtering' } },
     ],
   });
   if (!bglSceneRes.ok) return undefined;
@@ -168,6 +174,34 @@ function createDefaultShadowDepth(
   return { texture: texRes.value, view: viewRes.value };
 }
 
+function createDefaultEnvCubemap(
+  device: RhiDevice,
+): { readonly texture: Texture; readonly view: TextureView } | undefined {
+  const texRes = device.createTexture({
+    label: 'kernel.4bgl.default-env-cube',
+    size: { width: 1, height: 1, depthOrArrayLayers: 6 },
+    format: 'rgba8unorm',
+    usage: TEX_BINDING | TEX_COPY_DST,
+  });
+  if (!texRes.ok) return undefined;
+  device.queue.writeTexture(
+    { texture: texRes.value },
+    new Uint8Array(24),
+    { bytesPerRow: 4, rowsPerImage: 1 },
+    { width: 1, height: 1, depthOrArrayLayers: 6 },
+  );
+  const viewRes = device.createTextureView(texRes.value, {
+    dimension: 'cube',
+    baseArrayLayer: 0,
+    arrayLayerCount: 6,
+  });
+  if (!viewRes.ok) {
+    device.destroyTexture(texRes.value);
+    return undefined;
+  }
+  return { texture: texRes.value, view: viewRes.value };
+}
+
 export class RhiScene4BglState {
   readonly bglView: BindGroupLayout;
   readonly bglMaterial: BindGroupLayout;
@@ -196,9 +230,13 @@ export class RhiScene4BglState {
   private readonly defaultShadowTex: Texture;
   readonly defaultShadowView: TextureView;
   readonly shadowSampler: Sampler;
+  private readonly defaultEnvCubeTex: Texture;
+  readonly defaultEnvCubeView: TextureView;
+  readonly envCubeSampler: Sampler;
 
   meshSceneBindGroup: BindGroup;
   instancesBindGroup: BindGroup;
+  private shadowMeshSceneBgs = new WeakMap<TextureView, WeakMap<TextureView, BindGroup>>();
 
   private constructor(
     private readonly device: RhiDevice,
@@ -224,6 +262,9 @@ export class RhiScene4BglState {
       readonly shadowTex: Texture;
       readonly shadowView: TextureView;
       readonly shadowSampler: Sampler;
+      readonly envCubeTex: Texture;
+      readonly envCubeView: TextureView;
+      readonly envCubeSampler: Sampler;
     },
     bindGroups: {
       readonly viewBg: BindGroup;
@@ -256,6 +297,9 @@ export class RhiScene4BglState {
     this.defaultShadowTex = defaults.shadowTex;
     this.defaultShadowView = defaults.shadowView;
     this.shadowSampler = defaults.shadowSampler;
+    this.defaultEnvCubeTex = defaults.envCubeTex;
+    this.defaultEnvCubeView = defaults.envCubeView;
+    this.envCubeSampler = defaults.envCubeSampler;
 
     this.viewBindGroup = bindGroups.viewBg;
     this.meshSceneBindGroup = bindGroups.meshSceneBg;
@@ -306,6 +350,7 @@ export class RhiScene4BglState {
       [128, 128, 255, 255],
     );
     const shadow = createDefaultShadowDepth(device);
+    const envCube = createDefaultEnvCubemap(device);
     const smpRes = device.createSampler({
       label: 'kernel.4bgl.default-sampler',
       magFilter: 'linear',
@@ -324,12 +369,23 @@ export class RhiScene4BglState {
       addressModeV: 'clamp-to-edge',
       addressModeW: 'clamp-to-edge',
     });
+    const envSmpRes = device.createSampler({
+      label: 'kernel.4bgl.env-cube-sampler',
+      magFilter: 'linear',
+      minFilter: 'linear',
+      mipmapFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+      addressModeW: 'clamp-to-edge',
+    });
     if (
       white === undefined ||
       normal === undefined ||
       shadow === undefined ||
+      envCube === undefined ||
       !smpRes.ok ||
-      !shSmpRes.ok
+      !shSmpRes.ok ||
+      !envSmpRes.ok
     ) {
       return undefined;
     }
@@ -356,6 +412,8 @@ export class RhiScene4BglState {
         { binding: 2, resource: { kind: 'textureView', value: shadow.view } },
         { binding: 3, resource: { kind: 'sampler', value: shSmpRes.value } },
         { binding: 4, resource: { kind: 'buffer', value: { buffer: skinRes.value } } },
+        { binding: 5, resource: { kind: 'textureView', value: envCube.view } },
+        { binding: 6, resource: { kind: 'sampler', value: envSmpRes.value } },
       ],
     });
     const instBg = device.createBindGroup({
@@ -389,6 +447,9 @@ export class RhiScene4BglState {
         shadowTex: shadow.texture,
         shadowView: shadow.view,
         shadowSampler: shSmpRes.value,
+        envCubeTex: envCube.texture,
+        envCubeView: envCube.view,
+        envCubeSampler: envSmpRes.value,
       },
       {
         viewBg: viewBg.value,
@@ -434,25 +495,32 @@ export class RhiScene4BglState {
     }
   }
 
+  /** Ensures `sceneObjectsBuf` holds at least `totalBytes`. Returns `true` iff reallocated. */
+  ensureSceneObjectsCapacity(totalBytes: number): boolean {
+    if (totalBytes <= this.sceneObjectsCapBytes) return false;
+    const nextCap = nextPow2(totalBytes, 256 * SCENE_OBJECT_STRIDE_BYTES);
+    const res = this.device.createBuffer({
+      label: 'kernel.4bgl.scene-objects',
+      size: nextCap,
+      usage: BUF_STORAGE | BUF_COPY_DST,
+    });
+    if (!res.ok) return false;
+    this.device.destroyBuffer(this.sceneObjectsBuf);
+    this.sceneObjectsBuf = res.value;
+    this.sceneObjectsCapBytes = nextCap;
+    this.rebuildDefaultMeshSceneBg();
+    return true;
+  }
+
+  uploadSceneObjectsRange(byteOffset: number, packedBytes: Uint8Array): void {
+    if (packedBytes.byteLength === 0) return;
+    this.device.queue.writeBuffer(this.sceneObjectsBuf, byteOffset, align4Bytes(packedBytes));
+  }
+
   uploadSceneObjects(packedBytes: Uint8Array): void {
     if (packedBytes.byteLength === 0) return;
-    let rebind = false;
-    if (packedBytes.byteLength > this.sceneObjectsCapBytes) {
-      const nextCap = nextPow2(packedBytes.byteLength, 256 * SCENE_OBJECT_STRIDE_BYTES);
-      const res = this.device.createBuffer({
-        label: 'kernel.4bgl.scene-objects',
-        size: nextCap,
-        usage: BUF_STORAGE | BUF_COPY_DST,
-      });
-      if (res.ok) {
-        this.device.destroyBuffer(this.sceneObjectsBuf);
-        this.sceneObjectsBuf = res.value;
-        this.sceneObjectsCapBytes = nextCap;
-        rebind = true;
-      }
-    }
+    this.ensureSceneObjectsCapacity(packedBytes.byteLength);
     this.device.queue.writeBuffer(this.sceneObjectsBuf, 0, align4Bytes(packedBytes));
-    if (rebind) this.rebuildDefaultMeshSceneBg();
   }
 
   uploadSceneLights(packedBytes: Uint8Array): void {
@@ -570,23 +638,40 @@ export class RhiScene4BglState {
     return res.ok ? res.value : undefined;
   }
 
-  createMeshSceneBindGroup(shadowView?: TextureView): BindGroup | undefined {
-    if (shadowView === undefined) return this.meshSceneBindGroup;
+  createMeshSceneBindGroup(
+    shadowView?: TextureView,
+    envCubeView?: TextureView,
+  ): BindGroup | undefined {
+    if (shadowView === undefined && envCubeView === undefined) return this.meshSceneBindGroup;
+    const sh = shadowView ?? this.defaultShadowView;
+    const env = envCubeView ?? this.defaultEnvCubeView;
+    let byEnv = this.shadowMeshSceneBgs.get(sh);
+    const cached = byEnv?.get(env);
+    if (cached !== undefined) return cached;
     const res = this.device.createBindGroup({
       label: 'kernel.4bgl.mesh-scene-shadow-bg',
       layout: this.bglMeshScene,
       entries: [
         { binding: 0, resource: { kind: 'buffer', value: { buffer: this.sceneObjectsBuf } } },
         { binding: 1, resource: { kind: 'buffer', value: { buffer: this.sceneLightsBuf } } },
-        { binding: 2, resource: { kind: 'textureView', value: shadowView } },
+        { binding: 2, resource: { kind: 'textureView', value: sh } },
         { binding: 3, resource: { kind: 'sampler', value: this.shadowSampler } },
         { binding: 4, resource: { kind: 'buffer', value: { buffer: this.skinJointsBuf } } },
+        { binding: 5, resource: { kind: 'textureView', value: env } },
+        { binding: 6, resource: { kind: 'sampler', value: this.envCubeSampler } },
       ],
     });
-    return res.ok ? res.value : undefined;
+    if (!res.ok) return undefined;
+    if (byEnv === undefined) {
+      byEnv = new WeakMap();
+      this.shadowMeshSceneBgs.set(sh, byEnv);
+    }
+    byEnv.set(env, res.value);
+    return res.value;
   }
 
   private rebuildDefaultMeshSceneBg(): void {
+    this.shadowMeshSceneBgs = new WeakMap();
     const res = this.device.createBindGroup({
       label: 'kernel.4bgl.mesh-scene-bg',
       layout: this.bglMeshScene,
@@ -596,12 +681,15 @@ export class RhiScene4BglState {
         { binding: 2, resource: { kind: 'textureView', value: this.defaultShadowView } },
         { binding: 3, resource: { kind: 'sampler', value: this.shadowSampler } },
         { binding: 4, resource: { kind: 'buffer', value: { buffer: this.skinJointsBuf } } },
+        { binding: 5, resource: { kind: 'textureView', value: this.defaultEnvCubeView } },
+        { binding: 6, resource: { kind: 'sampler', value: this.envCubeSampler } },
       ],
     });
     if (res.ok) this.meshSceneBindGroup = res.value;
   }
 
   dispose(): void {
+    this.shadowMeshSceneBgs = new WeakMap();
     this.device.destroyBuffer(this.frameUniformBuf);
     this.device.destroyBuffer(this.sceneObjectsBuf);
     this.device.destroyBuffer(this.sceneLightsBuf);
@@ -610,5 +698,57 @@ export class RhiScene4BglState {
     this.device.destroyTexture(this.defaultWhiteTex);
     this.device.destroyTexture(this.defaultNormalTex);
     this.device.destroyTexture(this.defaultShadowTex);
+    this.device.destroyTexture(this.defaultEnvCubeTex);
+  }
+}
+
+/**
+ * Identity-keyed BindGroup cache for fullscreen/post/compute passes.
+ * Eliminates per-frame `device.createBindGroup` calls (and rhi-debug bootstrap growth)
+ * while automatically invalidating whenever any referenced Buffer/TextureView/Sampler
+ * is reallocated with a new object identity.
+ */
+export class FrameBindGroupCache {
+  private readonly objIds = new WeakMap<object, number>();
+  private readonly cache = new Map<string, BindGroup>();
+  private nextObjId = 1;
+
+  private idOf(obj: object): number {
+    let id = this.objIds.get(obj);
+    if (id === undefined) {
+      id = this.nextObjId++;
+      this.objIds.set(obj, id);
+    }
+    return id;
+  }
+
+  getOrCreate(
+    device: RhiDevice,
+    pso: object,
+    groupIndex: number,
+    layout: BindGroupLayout,
+    entries: readonly import('@forgeax/engine-rhi').BindGroupEntry[],
+  ): BindGroup | undefined {
+    let key = `${this.idOf(pso)}:${groupIndex}`;
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i] as import('@forgeax/engine-rhi').BindGroupEntry;
+      const r = e.resource;
+      if (r.kind === 'buffer') {
+        key += `|${e.binding}b${this.idOf(r.value.buffer as unknown as object)}:${r.value.offset ?? 0}:${r.value.size ?? -1}`;
+      } else {
+        key += `|${e.binding}${r.kind[0]}${this.idOf(r.value as unknown as object)}`;
+      }
+    }
+    const cached = this.cache.get(key);
+    if (cached !== undefined) return cached;
+    if (this.cache.size >= 512) this.cache.clear();
+    const bgRes = device.createBindGroup({ layout, entries });
+    if (!bgRes.ok) return undefined;
+    this.cache.set(key, bgRes.value);
+    return bgRes.value;
+  }
+
+  clear(): void {
+    this.cache.clear();
   }
 }

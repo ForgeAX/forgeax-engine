@@ -10,13 +10,12 @@ import { Camera, DirectionalLight, MeshFilter, MeshRenderer } from '../component
 import { IndirectPassBindings } from '../gpu-driven/production-raster-encode';
 import { Materials } from '../materials';
 import { DEFAULT_STANDARD_PROFILE } from '../pipeline/standard-profile';
-import { renderLifecycleManifestUrl } from './shader-manifest-fixture';
+import { renderLifecycleManifestJson } from './shader-manifest-fixture';
 
 it.each([
   0, 3,
 ])('leaves camera rejection to the GPU cull and replays retained commands (antialias=%s)', async (antialias) => {
-  const source = renderLifecycleManifestUrl();
-  const manifest = JSON.parse(decodeURIComponent(source.slice(source.indexOf(',') + 1)));
+  const manifest = JSON.parse(renderLifecycleManifestJson());
   for (const entry of manifest.materialShaders) {
     if (entry.identifier !== 'forgeax::default-standard-pbr') continue;
     // RhiNull checks routing only; these markers extend the maintained
@@ -168,8 +167,7 @@ it.each([
 });
 
 it('re-encodes in proportion to edited batches, not to the batch count', async () => {
-  const source = renderLifecycleManifestUrl();
-  const manifest = JSON.parse(decodeURIComponent(source.slice(source.indexOf(',') + 1)));
+  const manifest = JSON.parse(renderLifecycleManifestJson());
   for (const entry of manifest.materialShaders) {
     if (entry.identifier !== 'forgeax::default-standard-pbr') continue;
     entry.composedWgsl += '\nfn vs_temporal() {}\nfn fs_temporal() {}\n';

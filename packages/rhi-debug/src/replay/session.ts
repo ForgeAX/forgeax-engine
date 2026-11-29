@@ -1,8 +1,8 @@
 import type { MappedBuffer, RhiDevice } from '@forgeax/engine-rhi';
 import { err, ok, type Result, textureCompressionFeature } from '@forgeax/engine-types';
 import { RECORDED_CAPABILITY_KEYS } from '../capabilities';
-import { createRhiDebugError, type RhiDebugError } from '../errors';
-import { buildFrameModel, type WorkBinding, type WorkPipeline } from '../frame-model';
+import { createRhiDebugError, debugFailure, type RhiDebugError } from '../errors';
+import { buildFrameModel, type WorkEntry, type WorkPipeline } from '../frame-model';
 import { buildTapeIndex } from '../protocol/tape-index';
 import type { BootstrapResource, RhiCallEvent, Tape } from '../protocol/types';
 import type { CreateShaderModuleFn } from '../recorder';
@@ -69,26 +69,13 @@ export interface WorkOutputRead extends Omit<WorkOutput, 'request'> {
   readonly result: Result<ReplayReadbackResult, RhiDebugError>;
 }
 
-export interface WorkInspection {
+export interface WorkInspection
+  extends Partial<Pick<WorkEntry, 'pipeline' | 'bindings' | 'vertexBuffers' | 'indexBuffer'>> {
   readonly workIndex: number;
   readonly eventIndex: number;
   readonly passIndex: number;
   readonly attachment: ReplayReadbackResult | undefined;
   readonly outputs?: readonly WorkOutputRead[];
-  readonly pipeline?: WorkPipeline;
-  readonly bindings?: readonly WorkBinding[];
-  readonly vertexBuffers?: readonly {
-    readonly slot: number;
-    readonly bufferHandleId: string;
-    readonly offset: number;
-    readonly size: number | null;
-  }[];
-  readonly indexBuffer?: {
-    readonly bufferHandleId: string;
-    readonly format: string;
-    readonly offset: number;
-    readonly size: number | null;
-  } | null;
   readonly shaders?: WorkPipeline['shaders'];
   readonly resourceIds?: readonly string[];
 }
@@ -160,12 +147,10 @@ export async function openReplay(
   backend: ReplayBackend,
 ): Promise<Result<ReplaySession, RhiDebugError>> {
   if (tape.header.formatVersion !== 7) {
-    return err(
-      createRhiDebugError('tape-version-unsupported', {
-        foundVersion: tape.header.formatVersion,
-        expectedVersion: 7,
-      }),
-    );
+    return debugFailure('tape-version-unsupported', {
+      foundVersion: tape.header.formatVersion,
+      expectedVersion: 7,
+    });
   }
   const capabilityFailure = checkCapabilities(tape, backend.device);
   if (capabilityFailure !== undefined) return err(capabilityFailure);
@@ -323,20 +308,16 @@ export async function openReplay(
     },
     async readResource(resourceId, subresource, signal) {
       if (disposed) {
-        return err(
-          createRhiDebugError('replay-position-invalid', {
-            requested: -1,
-            available: 0,
-          }),
-        );
+        return debugFailure('replay-position-invalid', {
+          requested: -1,
+          available: 0,
+        });
       }
       if (signal?.aborted) {
-        return err(
-          createRhiDebugError('readback-failed', {
-            stage: 'readback',
-            cause: 'readback was aborted',
-          }),
-        );
+        return debugFailure('readback-failed', {
+          stage: 'readback',
+          cause: 'readback was aborted',
+        });
       }
       const cleared = await reset();
       if (!cleared.ok) return cleared;
@@ -353,12 +334,10 @@ export async function openReplay(
     async readResourceAtWork(resourceId, workIndex, subresource, signal) {
       if (disposed) return positionError(workIndex, index.works.length);
       if (signal?.aborted) {
-        return err(
-          createRhiDebugError('readback-failed', {
-            stage: 'readback',
-            cause: 'readback was aborted',
-          }),
-        );
+        return debugFailure('readback-failed', {
+          stage: 'readback',
+          cause: 'readback was aborted',
+        });
       }
       const work = index.works[workIndex];
       if (work === undefined || model.works[workIndex] === undefined) {
@@ -722,12 +701,10 @@ async function seedTextureInitialData(
 }
 
 function positionError(requested: number, available: number): Result<never, RhiDebugError> {
-  return err(
-    createRhiDebugError('replay-position-invalid', {
-      requested,
-      available,
-    }),
-  );
+  return debugFailure('replay-position-invalid', {
+    requested,
+    available,
+  });
 }
 
 async function readWorkAttachment(
@@ -739,12 +716,10 @@ async function readWorkAttachment(
     outputs.find((output) => output.role === 'depth') ??
     outputs.find((output) => output.role === 'storage-texture');
   if (selected === undefined) {
-    return err(
-      createRhiDebugError('readback-unsupported', {
-        stage: 'readback',
-        reason: 'work has no color, depth or storage texture output',
-      }),
-    );
+    return debugFailure('readback-unsupported', {
+      stage: 'readback',
+      reason: 'work has no color, depth or storage texture output',
+    });
   }
   return readOutput(context, selected.request);
 }
@@ -801,15 +776,7 @@ export type {
   ReplayComparison,
   ReplayComparisonOptions,
 } from './timing-compare';
-export {
-  bootstrapMedianInterval,
-  type ConfidenceInterval,
-  type DriftStats,
-  driftStats,
-  medianInterval,
-  type PairedDeltaVerdict,
-  pairedDeltaVerdict,
-} from './timing-confidence';
+export * from './timing-confidence';
 export type { ReplaySkip } from './timing-plan';
 export type { FrameTimes, TimingStats } from './timing-stats';
 export type { SteadyRestoreSummary } from './timing-steady';

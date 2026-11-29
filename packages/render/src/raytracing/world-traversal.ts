@@ -357,6 +357,8 @@ ${hitMotion ? WORLD_RAY_QUERY_HIT_MOTION_WGSL : ''}fn traceWorldRayQuery(ray: Ra
  let opaqueFlags=select(RAY_FLAG_FORCE_OPAQUE,RAY_FLAG_FORCE_OPAQUE|RAY_FLAG_TERMINATE_ON_FIRST_HIT,opaqueOccluderIsEnough);
  rayQueryInitialize(&query,tlas,RayDesc(select(0u,opaqueFlags,forceOpaque),ray.mask.x&0xffu,first,last,ray.origin,ray.direction));
  var steps=0u;
+ var sawUnknown=false;
+ var minUnknownT=last;
  loop {
   if(steps>=maxSteps){result.state.x=${GlobalSdfQueryStatus.missingField}u;return result;}
   steps++;
@@ -373,9 +375,14 @@ ${hitMotion ? WORLD_RAY_QUERY_HIT_MOTION_WGSL : ''}fn traceWorldRayQuery(ray: Ra
    break;
   }
   let candidate=rayQueryGetCandidateIntersection(&query);
-  if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=ray.tMax && candidate.geometry_index==0u && worldRayQueryOpaque(candidate.instance_custom_data,candidate.primitive_index)){
-   rayQueryConfirmIntersection(&query);
-   if(opaqueOccluderIsEnough){rayQueryTerminate(&query);}
+  if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=ray.tMax){
+   if(candidate.geometry_index==0u && worldRayQueryOpaque(candidate.instance_custom_data,candidate.primitive_index)){
+    rayQueryConfirmIntersection(&query);
+    if(opaqueOccluderIsEnough){rayQueryTerminate(&query);}
+   }else{
+    sawUnknown=true;
+    minUnknownT=min(minUnknownT,candidate.t);
+   }
   }
  }
  let c=rayQueryGetCommittedIntersection(&query);
@@ -383,21 +390,34 @@ ${hitMotion ? WORLD_RAY_QUERY_HIT_MOTION_WGSL : ''}fn traceWorldRayQuery(ray: Ra
  // A shadow needs existence, not the closest hit. A qualified opaque hit
  // already proves zero visibility, even if a nearer MASK candidate is unknown.
  if(!allOpaque && !(opaqueOccluderIsEnough && c.kind==RAY_QUERY_INTERSECTION_TRIANGLE)){
-  // A second non-committing closed-prefix query prevents an opaque closest-hit
-  // tie from hiding an unknown candidate. Both queries share the original budget.
-  var prefix=ray.tMax;
-  if(c.kind==RAY_QUERY_INTERSECTION_TRIANGLE){prefix=min(prefix,c.t);}
-  var unresolved: ray_query;
-  rayQueryInitialize(&unresolved,tlas,RayDesc(0u,ray.mask.x&0xffu,first,bitcast<f32>(bitcast<u32>(prefix)+1u),ray.origin,ray.direction));
-  loop {
-   if(steps>=maxSteps){result.state.x=${GlobalSdfQueryStatus.missingField}u;return result;}
-   steps++;
-   if(!rayQueryProceed(&unresolved)){break;}
-   let candidate=rayQueryGetCandidateIntersection(&unresolved);
-   if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=prefix && (candidate.geometry_index!=0u || !worldRayQueryOpaque(candidate.instance_custom_data,candidate.primitive_index))){
+  // Query 1 visited every non-opaque candidate strictly nearer than any
+  // committed opaque hit (and every candidate in [tMin, tMax] on a miss).
+  // Only an exact closest-hit tie at c.t can be culled after confirming c.t.
+  if(c.kind!=RAY_QUERY_INTERSECTION_TRIANGLE){
+   if(sawUnknown){
     result.state.x=${GlobalSdfQueryStatus.missingField}u;
-    result.metrics.x=candidate.t;
+    result.metrics.x=minUnknownT;
     return result;
+   }
+  }else if(sawUnknown && minUnknownT<=c.t){
+   result.state.x=${GlobalSdfQueryStatus.missingField}u;
+   result.metrics.x=minUnknownT;
+   return result;
+  }else{
+   let tieMin=select(first,max(first,bitcast<f32>(bitcast<u32>(c.t)-1u)),c.t>0.0);
+   let tieMax=bitcast<f32>(bitcast<u32>(c.t)+1u);
+   var unresolved: ray_query;
+   rayQueryInitialize(&unresolved,tlas,RayDesc(0u,ray.mask.x&0xffu,tieMin,tieMax,ray.origin,ray.direction));
+   loop {
+    if(steps>=maxSteps){result.state.x=${GlobalSdfQueryStatus.missingField}u;return result;}
+    steps++;
+    if(!rayQueryProceed(&unresolved)){break;}
+    let candidate=rayQueryGetCandidateIntersection(&unresolved);
+    if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=c.t && (candidate.geometry_index!=0u || !worldRayQueryOpaque(candidate.instance_custom_data,candidate.primitive_index))){
+     result.state.x=${GlobalSdfQueryStatus.missingField}u;
+     result.metrics.x=candidate.t;
+     return result;
+    }
    }
   }
  }

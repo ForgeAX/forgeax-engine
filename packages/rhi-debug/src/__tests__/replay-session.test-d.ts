@@ -4,7 +4,7 @@ import { expectTypeOf } from 'vitest';
 import type { RhiDebugError } from '../errors';
 import type { JsonValue, WorkPipeline } from '../frame-model';
 import type { ReplayExecutionContext } from '../replay/execute';
-import { passCall, requireResource } from '../replay/execute-support';
+import { passCall } from '../replay/execute-support';
 import type { ResourceTable } from '../replay/resources';
 import type { ReplayBackend, ReplaySession, WorkInspection } from '../replay/session';
 
@@ -37,12 +37,12 @@ declare const context: ReplayExecutionContext;
 declare const table: ResourceTable;
 declare const texture: Texture;
 
-const buffer = requireResource(context, 'resource', 'buffer', 0, 'writeBuffer');
+const buffer = context.table.require('resource', 'buffer', 0, 'writeBuffer');
 expectTypeOf(buffer).toEqualTypeOf<Result<Buffer, RhiDebugError>>();
 // @ts-expect-error A buffer tag cannot publish a texture value.
 table.set('resource', { kind: 'buffer', value: texture });
 // @ts-expect-error Physical kinds are closed; the old role envelope has no typed value.
-requireResource(context, 'resource', 'encoder', 0, 'finish');
+context.table.require('resource', 'encoder', 0, 'finish');
 
 passCall(
   context,

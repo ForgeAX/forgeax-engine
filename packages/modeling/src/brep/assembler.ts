@@ -1,4 +1,4 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import type { ModelingError } from '../errors';
 import { curvePoint, pcurveFor, pcurvePoint, shiftPCurve } from './curves';
 import { coedgeEnds, coedgeGreen, UV_TOL } from './faces';
@@ -6,7 +6,7 @@ import { tally } from './ops';
 import { type SurfaceDomain, surfaceDomain } from './surfaces';
 import { resolveTolerance, type ToleranceOptions } from './tolerance';
 import {
-  brepError,
+  brepFail,
   type Coedge,
   type Curve,
   deepFreeze,
@@ -20,7 +20,9 @@ import {
   type Vertex,
 } from './types';
 import { validate } from './validate';
-import { dist3, type P2, type P3 } from './vec';
+import { cross3, dist3, dot3, len3, type P2, type P3, sub3, unit3 } from './vec';
+
+const CELL_OFFSETS = [0, -1, 1] as const;
 
 function near(a: P2, b: P2): boolean {
   return Math.abs(a[0] - b[0]) <= UV_TOL && Math.abs(a[1] - b[1]) <= UV_TOL;
@@ -49,6 +51,7 @@ export class ShapeAssembler {
   private readonly curves: Curve[] = [];
   private readonly surfaces: Surface[] = [];
   private readonly edges: Edge[] = [];
+  private lines?: Map<string, number>;
   private readonly coedges: Coedge[] = [];
   private readonly loops: Loop[] = [];
   private readonly faces: Face[] = [];
@@ -82,14 +85,17 @@ export class ShapeAssembler {
     const cx = Math.floor(p[0] / this.tol);
     const cy = Math.floor(p[1] / this.tol);
     const cz = Math.floor(p[2] / this.tol);
-    for (let dx = -1; dx <= 1; dx++) {
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dz = -1; dz <= 1; dz++) {
+    // The containing cell comes first. An exact match cannot have another stored vertex
+    // at the same location; the index tie-breaker below handles all other equidistant pairs.
+    for (const dx of CELL_OFFSETS) {
+      for (const dy of CELL_OFFSETS) {
+        for (const dz of CELL_OFFSETS) {
           const bucket = this.buckets.get(`${cx + dx},${cy + dy},${cz + dz}`);
           if (bucket === undefined) continue;
           for (const i of bucket) {
             tally('vertexProbes');
             const d = dist3((this.vertices[i] as Vertex).p, p);
+            if (d === 0) return i;
             if (d < bestDistance || (d === bestDistance && i > best)) {
               best = i;
               bestDistance = d;
@@ -98,16 +104,12 @@ export class ShapeAssembler {
         }
       }
     }
-    if (best >= 0) {
-      const v = this.vertices[best] as Vertex;
-      this.vertices[best] = { p: v.p, tol: Math.max(v.tol, bestDistance) };
-      return best;
-    }
+    if (best >= 0) return best;
     this.vertices.push({ p, tol: this.tol });
     const key = `${cx},${cy},${cz}`;
-    const bucket = this.buckets.get(key);
-    if (bucket === undefined) this.buckets.set(key, [this.vertices.length - 1]);
-    else bucket.push(this.vertices.length - 1);
+    const center = this.buckets.get(key);
+    if (center === undefined) this.buckets.set(key, [this.vertices.length - 1]);
+    else center.push(this.vertices.length - 1);
     return this.vertices.length - 1;
   }
 
@@ -118,6 +120,24 @@ export class ShapeAssembler {
     const v1 = this.vertex(curvePoint(c, t1));
     this.edges.push({ curve, t0, t1, v0, v1, tol: this.tol });
     return this.edges.length - 1;
+  }
+
+  /** One straight edge per welded vertex pair, shared by all its incident faces. */
+  line(a: P3, b: P3): LoopEdge {
+    const va = this.vertex(a);
+    const vb = this.vertex(b);
+    const key = va < vb ? `${va}:${vb}` : `${vb}:${va}`;
+    this.lines ??= new Map();
+    let edge = this.lines.get(key);
+    if (edge === undefined) {
+      const delta = sub3(b, a);
+      const length = len3(delta);
+      const d: P3 =
+        length === 0 ? delta : [delta[0] / length, delta[1] / length, delta[2] / length];
+      edge = this.edge(this.curve({ kind: 'line', o: a, d }), 0, length);
+      this.lines.set(key, edge);
+    }
+    return { edge };
   }
 
   /** A pole or apex: one vertex, no curve, `t` in [0, 1]. */
@@ -149,21 +169,17 @@ export class ShapeAssembler {
     }
     const first = edges[0];
     if (first === undefined || (this.edges[first.edge] as Edge).curve < 0) {
-      return err(
-        brepError('brep-bad-argument', 'a loop starting with a regular edge', { surface }),
-      );
+      return brepFail('brep-bad-argument', 'a loop starting with a regular edge', { surface });
     }
     let found = this.search(domain, natural, edges, outer);
     if (found === undefined && edges.every((e) => e.span === undefined)) {
       found = this.search(domain, natural, edges.slice().reverse(), outer);
     }
     if (found === undefined) {
-      return err(
-        brepError('brep-loop-open', 'edges that chain head to tail and close in (u, v)', {
-          surface,
-          edge: first.edge,
-        }),
-      );
+      return brepFail('brep-loop-open', 'edges that chain head to tail and close in (u, v)', {
+        surface,
+        edge: first.edge,
+      });
     }
     found = this.normalizePeriod(domain, found);
     const created: number[] = [];
@@ -294,6 +310,56 @@ export class ShapeAssembler {
     return this.faces.length - 1;
   }
 
+  /** Form a face from its ordered outer boundary and holes. */
+  boundedFace(
+    surface: number,
+    loops: readonly (readonly LoopEdge[])[],
+    reversed: boolean,
+    label: string,
+    role = '',
+  ): Result<number, ModelingError> {
+    const ids: number[] = [];
+    for (const [i, edges] of loops.entries()) {
+      const loop = this.loop(surface, edges, i === 0);
+      if (!loop.ok) return loop;
+      ids.push(loop.value);
+    }
+    return ok(this.face(surface, ids, reversed, label, role));
+  }
+
+  /** Orient a straight polygon about its requested outward normal before constructing its plane. */
+  planarFace(points: readonly P3[], normal: P3, label: string): Result<number, ModelingError> {
+    const o = points[0] as P3;
+    const x = unit3(sub3(points[1] as P3, o));
+    const z = unit3(normal);
+    const y = cross3(z, x);
+    let lastX = 0;
+    let lastY = 0;
+    let area = 0;
+    for (const p of points) {
+      const v = sub3(p, o);
+      const X = dot3(v, x),
+        Y = dot3(v, y);
+      area += lastX * Y - X * lastY;
+      lastX = X;
+      lastY = Y;
+    }
+    const surface = this.surface({ kind: 'plane', frame: { o, x, y, z } });
+    const edges: LoopEdge[] = [];
+    const n = points.length;
+    for (let i = 0; i < n; i++) {
+      const next = (i + 1) % n;
+      edges.push(
+        this.line(
+          points[area > 0 ? i : n - 1 - i] as P3,
+          points[area > 0 ? next : n - 1 - next] as P3,
+        ),
+      );
+    }
+    const loop = this.loop(surface, edges, true);
+    return loop.ok ? ok(this.face(surface, [loop.value], false, label)) : loop;
+  }
+
   shell(faces: readonly number[]): void {
     this.shells.push({ faces });
   }
@@ -314,7 +380,7 @@ export class ShapeAssembler {
     });
     const report = validate(shape);
     const first = report.issues[0];
-    if (first !== undefined) return err(brepError(first.code, first.message, first.ids));
+    if (first !== undefined) return brepFail(first.code, first.message, first.ids);
     return ok(shape);
   }
 }

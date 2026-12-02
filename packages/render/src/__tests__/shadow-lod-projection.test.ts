@@ -64,17 +64,17 @@ describe('shadow light-view LOD projection', () => {
   });
 });
 
-function chain(coverages: readonly number[], hysteresis = 0.08): readonly GpuLodRow[] {
+function chain(screenSizes: readonly number[], hysteresis = 0.08): readonly GpuLodRow[] {
   return buildGpuLodRows({
     generation: 1,
     hysteresis,
-    ranges: coverages.map((_, level) => ({
+    ranges: screenSizes.map((_, level) => ({
       firstIndex: level * 12,
       indexCount: 12,
       baseVertex: 0,
     })),
-    coverages,
-    ready: coverages.map(() => true),
+    screenSizes,
+    ready: screenSizes.map(() => true),
   });
 }
 
@@ -83,7 +83,7 @@ const level = (rows: readonly GpuLodRow[], projectedHeight: number) =>
 
 /** CPU model of view-gpu candidateLod in a view whose LodViewConstants set clamp. */
 function shadowLevel(rows: readonly GpuLodRow[], height: number): number {
-  const threshold = rows[SHADOW_LOD_COARSEST + 1]?.screenCoverage;
+  const threshold = rows[SHADOW_LOD_COARSEST + 1]?.screenSize;
   const floor = threshold === undefined ? 0 : threshold * (1 + (rows[0]?.hysteresis ?? 0));
   return level(rows, height >= 0 ? Math.max(height, floor) : height);
 }
@@ -132,8 +132,8 @@ describe('shadow view LOD cap', () => {
     for (const invalid of [Number.NaN, -1, Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY])
       expect(shadowLevel(rows, invalid)).toBe(level(rows, invalid));
     expect(shadowLevel(rows, Number.NaN)).toBe(0);
-    for (const coverages of [[1], [1, 0.5]]) {
-      const short = chain(coverages);
+    for (const screenSizes of [[1], [1, 0.5]]) {
+      const short = chain(screenSizes);
       for (const height of [0, 0.01, 0.4, 0.6, 2])
         expect(shadowLevel(short, height)).toBe(level(short, height));
     }

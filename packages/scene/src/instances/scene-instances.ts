@@ -15,29 +15,16 @@ import {
 } from '@forgeax/engine-ecs';
 import { classifyEntityField, remapEntityFieldValue } from '@forgeax/engine-ecs/externalization';
 import { componentSchema, releaseUnadoptedUniqueRef } from '@forgeax/engine-ecs/internal';
-import {
-  fillComponentDefaults,
-  readRenderArrayView,
-  StaleEntityError,
-} from '@forgeax/engine-ecs/projection';
+import { fillComponentDefaults, readRenderArrayView } from '@forgeax/engine-ecs/projection';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import type {
   AssetHandle,
   LocalEntityId,
-  PackErrorCode,
-  PackErrorDetail,
   SceneAsset,
   SceneEntityAddress,
   SceneEntityRef,
 } from '@forgeax/engine-types';
-import {
-  AssetError,
-  err,
-  ok,
-  PACK_ERROR_HINTS,
-  type Result,
-  toUnique,
-} from '@forgeax/engine-types';
+import { AssetError, err, ok, type Result, toUnique } from '@forgeax/engine-types';
 import { collectSubtree } from '../collect-subtree';
 import { ComponentNotDefinedError } from '../errors';
 import { resolveSceneEntity, sceneEntityAddressKey } from './binding.js';
@@ -48,21 +35,21 @@ import {
   compileKeyedSceneAsset,
   compileKeyedSceneAssetSteps,
 } from './keyed.js';
-import { sceneMemberSlotCountSteps } from './member-layout';
 import type { MountOverride, SceneInstanceMount } from './runtime-types.js';
 import { retainSceneSourceReferences } from './source-references.js';
 import {
+  drainSteps,
   isPrimitiveScalarFieldType,
   mountOverrideStateKey,
+  packErr,
   primitiveJsType,
+  recordSceneOverride,
   type SceneInstanceState,
   sceneWorldState,
+  staleSceneEntity,
 } from './state.js';
 
 export type { SceneInstanceOverrideRecord, SceneInstanceState } from './state.js';
-
-const entityIndex = (entity: EntityHandle): number => (entity as number) & 0x00ffffff;
-const entityGeneration = (entity: EntityHandle): number => ((entity as number) >>> 24) & 0xff;
 
 /**
  * Success value of `worldInstantiateScene`. `root` is the synthetic scene-root
@@ -205,6 +192,11 @@ type SceneMaterialization = SceneInstantiationContext & {
   readonly fixedPlans?: Map<AssetHandle<'scene'>, CompiledSceneResult>;
 };
 
+function requireSceneInstanceToken(world: World): Result<Component, EcsError> {
+  const token = world.components.resolve('SceneInstance');
+  return token === undefined ? err(new ComponentNotDefinedError('SceneInstance')) : ok(token);
+}
+
 function synchronousSceneContext(world: World): SceneInstantiationContext {
   return {
     incremental: false,
@@ -214,12 +206,6 @@ function synchronousSceneContext(world: World): SceneInstantiationContext {
     retainSource: (asset) => retainSceneSourceReferences(world, asset),
     applyOverride: (entity, override) => worldApplyMountOverride(world, entity, override),
   };
-}
-
-function finishSceneSteps<T>(steps: Generator<void, T, void>): T {
-  let next = steps.next();
-  while (!next.done) next = steps.next();
-  return next.value;
 }
 
 export type SceneAssetResolver = (
@@ -300,14 +286,11 @@ export function worldInstantiateSceneFlat(
   const resolved = worldResolveSceneAsset(world, handle);
   if (!resolved.ok) return resolved;
   stack.add(handleKey);
-  let r: Result<{ roots: EntityHandle[]; mountEntities: EntityHandle[] }, EcsError>;
   try {
-    r = worldInstantiateSceneAssetFlat(world, handle, resolved.value, stack);
+    return worldInstantiateSceneAssetFlat(world, handle, resolved.value, stack);
   } finally {
     stack.delete(handleKey);
   }
-  if (!r.ok) return r;
-  return r;
 }
 /**
  * @internal Recursive helper carrying the cycle-detection stack. Sugar /
@@ -322,7 +305,7 @@ export function worldInstantiateSceneRec(
   instanceKey?: string,
   sceneSourceKey?: string,
 ): Result<EntityHandle, EcsError> {
-  return finishSceneSteps(
+  return drainSteps(
     worldInstantiateSceneSteps(
       world,
       handle,
@@ -368,20 +351,11 @@ function* instantiateSceneSteps(
   if (context.incremental) yield;
   const handleKey = handle as number;
   if (stack.has(handleKey)) {
-    const cycleArr: string[] = [];
-    for (const k of stack) cycleArr.push(String(k));
-    cycleArr.push(String(handleKey));
-    const detail: PackErrorDetail = {
+    return packErr('pack-cyclic-reference', 'acyclic SceneAsset mount graph', {
       code: 'pack-cyclic-reference',
       kind: 'mount-asset',
-      cycle: cycleArr,
-    };
-    return err({
-      code: 'pack-cyclic-reference' as PackErrorCode,
-      expected: 'acyclic SceneAsset mount graph',
-      hint: PACK_ERROR_HINTS['pack-cyclic-reference'],
-      detail,
-    } as unknown as EcsError);
+      cycle: [...stack, handleKey].map(String),
+    });
   }
   const resolved = context.resolveAsset(handle);
   if (!resolved.ok) return resolved;
@@ -431,7 +405,7 @@ export function worldSpawnSceneMembers(
   stack: Set<number>,
   mountKeys?: ReadonlyMap<number, string>,
 ): Result<SceneMembersSpawn, EcsError> {
-  return finishSceneSteps(
+  return drainSteps(
     worldSpawnSceneMembersSteps(
       world,
       handle,
@@ -446,6 +420,65 @@ export function worldSpawnSceneMembers(
 interface SceneMemberWork extends SceneMembersSpawn {
   readonly mountEntitiesNeedingDeferredParent: Array<[EntityHandle, number]>;
   readonly mountInstances: Array<SceneMembersSpawn['mountInstances'][number]>;
+}
+
+function* sceneMemberSlotCountSteps(
+  ownEntities: readonly CompiledSceneEntity[],
+  ownMounts: readonly SceneInstanceMount[],
+  incremental: boolean,
+): Generator<void, Result<number, EcsError>, void> {
+  const countBaseline =
+    ownEntities.length + ownMounts.length + ownMounts.reduce((s, m) => s + m.memberCount, 0);
+  let maxLocalId = ownEntities.reduce((m, e) => Math.max(m, e.localId as unknown as number), -1);
+  for (const mount of ownMounts) {
+    if (incremental) yield;
+    maxLocalId = Math.max(
+      maxLocalId,
+      mount.localId as unknown as number,
+      (mount.memberFirst as unknown as number) + mount.memberCount - 1,
+    );
+  }
+  const claims = new Map<number, string>();
+  const overlapLids = new Set<number>();
+  const overlapSources: string[] = [];
+  const claim = (lid: number, src: string): void => {
+    const prior = claims.get(lid);
+    if (prior === undefined) {
+      claims.set(lid, src);
+      return;
+    }
+    if (!overlapLids.has(lid)) {
+      overlapLids.add(lid);
+      overlapSources.push(prior);
+    }
+    overlapSources.push(src);
+  };
+  for (const ent of ownEntities) {
+    if (incremental) yield;
+    claim(ent.localId as unknown as number, `entities[${ent.localId as unknown as number}]`);
+  }
+  for (const mount of ownMounts) {
+    if (incremental) yield;
+    const mLid = mount.localId as unknown as number;
+    claim(mLid, `mount[${mLid}]`);
+    const first = mount.memberFirst as unknown as number;
+    for (let k = 0; k < mount.memberCount; k += 1) {
+      if (incremental) yield;
+      claim(first + k, `mount[${mLid}].member[${k}]`);
+    }
+  }
+  if (overlapLids.size > 0) {
+    return packErr(
+      'pack-mount-localid-overlap',
+      'each LocalEntityId claimed by exactly one entity or mount slot',
+      {
+        code: 'pack-mount-localid-overlap',
+        overlapping: Array.from(overlapLids).sort((a, b) => a - b),
+        sources: overlapSources,
+      },
+    );
+  }
+  return ok(Math.max(countBaseline, maxLocalId + 1));
 }
 
 function setSceneParent(
@@ -467,10 +500,8 @@ function* worldSpawnSceneMembersSteps(
   context: SceneMaterialization,
   mountKeys?: ReadonlyMap<number, string>,
 ): Generator<void, Result<SceneMembersSpawn, EcsError>, void> {
-  const sceneInstanceToken = world.components.resolve('SceneInstance');
-  if (sceneInstanceToken === undefined) {
-    return err(new ComponentNotDefinedError('SceneInstance'));
-  }
+  const sceneInstanceToken = requireSceneInstanceToken(world);
+  if (!sceneInstanceToken.ok) return sceneInstanceToken;
   const childOfToken = world.components.resolve('ChildOf');
 
   const ownEntities = asset.entities;
@@ -559,8 +590,9 @@ function* spawnSceneMountsSteps(
   members: SceneMemberWork,
   mountKeys?: ReadonlyMap<number, string>,
 ): Generator<void, Result<void, EcsError>, void> {
-  const sceneInstanceToken = world.components.resolve('SceneInstance');
-  if (sceneInstanceToken === undefined) return err(new ComponentNotDefinedError('SceneInstance'));
+  const tokenRes = requireSceneInstanceToken(world);
+  if (!tokenRes.ok) return tokenRes;
+  const sceneInstanceToken = tokenRes.value;
   const childOfToken = world.components.resolve('ChildOf');
   const {
     mapping,
@@ -612,17 +644,16 @@ function* spawnSceneMountsSteps(
       ...(key === undefined ? {} : { key }),
     });
     if (childMapping.length !== mount.memberCount) {
-      return err({
-        code: 'pack-mount-count-mismatch' as PackErrorCode,
-        expected: 'mount.memberCount === child SceneAsset totalSlots',
-        hint: PACK_ERROR_HINTS['pack-mount-count-mismatch'],
-        detail: {
+      return packErr(
+        'pack-mount-count-mismatch',
+        'mount.memberCount === child SceneAsset totalSlots',
+        {
           code: 'pack-mount-count-mismatch',
           mountLocalId: mountLid,
           declared: mount.memberCount,
           actual: childMapping.length,
-        } as PackErrorDetail,
-      } as unknown as EcsError);
+        },
+      );
     }
 
     const window = mount.memberCount;
@@ -732,7 +763,7 @@ export function worldInstantiateSceneAsset(
   instanceKey?: string,
   sceneSourceKey?: string,
 ): Result<EntityHandle, EcsError> {
-  return finishSceneSteps(
+  return drainSteps(
     worldInstantiateSceneAssetSteps(
       world,
       handle,
@@ -756,10 +787,9 @@ function* worldInstantiateSceneAssetSteps(
   instanceKey?: string,
   sceneSourceKey?: string,
 ): Generator<void, Result<EntityHandle, EcsError>, void> {
-  const sceneInstanceToken = world.components.resolve('SceneInstance');
-  if (sceneInstanceToken === undefined) {
-    return err(new ComponentNotDefinedError('SceneInstance'));
-  }
+  const tokenRes = requireSceneInstanceToken(world);
+  if (!tokenRes.ok) return tokenRes;
+  const sceneInstanceToken = tokenRes.value;
 
   const compiled = yield* compileKeyedSceneAssetSteps(
     world,
@@ -897,13 +927,8 @@ function* applySceneMountOverridesSteps(
     for (const ov of mount.overrides ?? []) {
       if (context.incremental) yield;
       const lid = ov.localId as unknown as LocalEntityId;
-      let fieldMap = state.overrides.get(lid);
-      if (fieldMap === undefined) {
-        fieldMap = new Map();
-        state.overrides.set(lid, fieldMap);
-      }
       const { localId: _localId, ...record } = ov;
-      fieldMap.set(mountOverrideStateKey(ov), record);
+      recordSceneOverride(state.overrides, lid, mountOverrideStateKey(ov), record);
       const memberEntityRaw = mapping[lid as unknown as number];
       if (memberEntityRaw !== undefined && memberEntityRaw !== ENTITY_NULL_RAW) {
         const memberEntity = memberEntityRaw as unknown as EntityHandle;
@@ -1003,22 +1028,14 @@ export function worldInstantiateSceneAssetFlat(
           memberEntity,
           worldRemapMountOverride(world, ov, childMapping),
         );
-        if (!applyRes.ok) {
-          return applyRes as Result<
-            { roots: EntityHandle[]; mountEntities: EntityHandle[] },
-            EcsError
-          >;
-        }
-        let fieldMap = childStateRes.value.overrides.get(childLocalId as LocalEntityId);
-        if (fieldMap === undefined) {
-          fieldMap = new Map();
-          childStateRes.value.overrides.set(childLocalId as LocalEntityId, fieldMap);
-        }
-        fieldMap.set(mountOverrideStateKey(ov), {
-          comp: ov.comp,
-          ...(ov.field === undefined ? {} : { field: ov.field }),
-          value: ov.value,
-        });
+        if (!applyRes.ok) return applyRes;
+        const { localId: _localId, ...record } = ov;
+        recordSceneOverride(
+          childStateRes.value.overrides,
+          childLocalId as LocalEntityId,
+          mountOverrideStateKey(ov),
+          record,
+        );
       }
     }
 
@@ -1209,67 +1226,40 @@ export function worldValidateMountOverrides(
   const mountLid = mount.localId as unknown as number;
   for (const ov of overrides) {
     const ovLid = ov.localId as unknown as number;
-    // R2/B-3: parent-namespace check — override.localId must lie in the
-    // member window [memberFirst, memberFirst + memberCount).
     if (ovLid < memberFirst || ovLid >= memberLast) {
-      return err({
-        code: 'pack-mount-override-localid-out-of-range' as PackErrorCode,
-        expected: `override.localId in [${memberFirst}, ${memberLast})`,
-        hint: PACK_ERROR_HINTS['pack-mount-override-localid-out-of-range'],
-        detail: {
+      return packErr(
+        'pack-mount-override-localid-out-of-range',
+        `override.localId in [${memberFirst}, ${memberLast})`,
+        {
           code: 'pack-mount-override-localid-out-of-range',
           overrideLocalId: ovLid,
           mountLocalId: mountLid,
           memberCount,
-        } as PackErrorDetail,
-      } as unknown as EcsError);
+        },
+      );
     }
-    // feat-20260713 M2 / w8: double-branch schema check.
-    //   - field-patch form (field present): the component (when registered)
-    //     must declare `override.field` in its schema (R2/B-4, unchanged).
-    //   - component-add form (field absent): the component MUST be registered
-    //     (component-not-defined otherwise) AND every key in the value map
-    //     must be a schema field (pack-mount-override-unknown-field).
     const ovToken = world.components.resolve(ov.comp);
-    if (ov.field !== undefined) {
-      if (ovToken !== undefined) {
-        const schema = componentSchema(ovToken) as Record<string, unknown>;
-        if (!(ov.field in schema)) {
-          return err({
-            code: 'pack-mount-override-unknown-field' as PackErrorCode,
-            expected: `override.field defined on component '${ov.comp}'`,
-            hint: PACK_ERROR_HINTS['pack-mount-override-unknown-field'],
-            detail: {
-              code: 'pack-mount-override-unknown-field',
-              comp: ov.comp,
-              field: ov.field,
-              mountLocalId: mountLid,
-            } as PackErrorDetail,
-          } as unknown as EcsError);
-        }
-      }
-    } else {
-      // component-add form: comp must be registered so we can validate + apply
-      // the whole component (add/upsert needs the schema).
-      if (ovToken === undefined) {
-        return err(new ComponentNotDefinedError(ov.comp));
-      }
-      const schema = componentSchema(ovToken) as Record<string, unknown>;
-      const valueMap = (ov.value ?? {}) as Record<string, unknown>;
-      for (const key of Object.keys(valueMap)) {
-        if (!(key in schema)) {
-          return err({
-            code: 'pack-mount-override-unknown-field' as PackErrorCode,
-            expected: `override.value keys defined on component '${ov.comp}'`,
-            hint: PACK_ERROR_HINTS['pack-mount-override-unknown-field'],
-            detail: {
-              code: 'pack-mount-override-unknown-field',
-              comp: ov.comp,
-              field: key,
-              mountLocalId: mountLid,
-            } as PackErrorDetail,
-          } as unknown as EcsError);
-        }
+    if (ovToken === undefined) {
+      if (ov.field === undefined) return err(new ComponentNotDefinedError(ov.comp));
+      continue;
+    }
+    const schema = componentSchema(ovToken) as Record<string, unknown>;
+    const fields =
+      ov.field !== undefined
+        ? [ov.field]
+        : Object.keys((ov.value ?? {}) as Record<string, unknown>);
+    const expected =
+      ov.field !== undefined
+        ? `override.field defined on component '${ov.comp}'`
+        : `override.value keys defined on component '${ov.comp}'`;
+    for (const field of fields) {
+      if (!(field in schema)) {
+        return packErr('pack-mount-override-unknown-field', expected, {
+          code: 'pack-mount-override-unknown-field',
+          comp: ov.comp,
+          field,
+          mountLocalId: mountLid,
+        });
       }
     }
   }
@@ -1366,24 +1356,15 @@ export function worldGetSceneInstanceState(
   world: World,
   root: EntityHandle,
 ): Result<SceneInstanceState, EcsError> {
-  const sceneInstanceToken = world.components.resolve('SceneInstance');
-  if (sceneInstanceToken === undefined) {
-    return err(new ComponentNotDefinedError('SceneInstance'));
-  }
-  const r = world.get(root, sceneInstanceToken);
+  const tokenRes = requireSceneInstanceToken(world);
+  if (!tokenRes.ok) return tokenRes;
+  const r = world.get(root, tokenRes.value);
   if (!r.ok) return r;
   const stateRefRaw = (r.value as unknown as { state: number }).state;
   const stateRefHandle = toUnique<'SceneInstanceState'>(stateRefRaw);
   const payload = world.resolveUniqueRef<SceneInstanceState>(stateRefHandle);
   if (!payload.ok) {
-    return err(
-      new StaleEntityError(root as unknown as number, entityIndex(root), entityGeneration(root), {
-        operation: 'resolveSceneInstanceState',
-        component: 'SceneInstance',
-        expectedGeneration: entityGeneration(root),
-        actualGeneration: entityGeneration(root),
-      }),
-    );
+    return err(staleSceneEntity(root, 'resolveSceneInstanceState', 'SceneInstance'));
   }
   return payload;
 }
@@ -1548,19 +1529,7 @@ export function worldSetSceneOverride<S extends ComponentSchema>(
   const state = stateRes.value;
   const lid = state.entityToLocalId.get(member);
   if (lid === undefined) {
-    return err(
-      new StaleEntityError(
-        member as unknown as number,
-        entityIndex(member),
-        entityGeneration(member),
-        {
-          operation: 'setSceneOverride',
-          component: component.name,
-          expectedGeneration: entityGeneration(member),
-          actualGeneration: entityGeneration(member),
-        },
-      ),
-    );
+    return err(staleSceneEntity(member, 'setSceneOverride', component.name));
   }
   // Type guard: only check primitive scalar field types where we can
   // narrow `typeof`; ref / handle / entity / array / buffer fields skip
@@ -1588,13 +1557,7 @@ export function worldSetSceneOverride<S extends ComponentSchema>(
   }
   const setRes = world.set(member, component, { [field]: value } as Partial<InputShapeOf<S>>);
   if (!setRes.ok) return setRes;
-  // Record into state.overrides
-  let fieldMap = state.overrides.get(lid);
-  if (fieldMap === undefined) {
-    fieldMap = new Map();
-    state.overrides.set(lid, fieldMap);
-  }
-  fieldMap.set(`${component.name}:${field}`, {
+  recordSceneOverride(state.overrides, lid, `${component.name}:${field}`, {
     comp: component.name,
     field: field as string,
     value,
@@ -1634,23 +1597,29 @@ export function worldRemoveSceneOverride<S extends ComponentSchema>(
   }
   return ok(undefined);
 }
+function setSceneMemberDetached(
+  world: World,
+  root: EntityHandle,
+  member: EntityHandle,
+  detached: boolean,
+): Result<void, EcsError> {
+  const stateRes = worldGetSceneInstanceState(world, root);
+  if (!stateRes.ok) return stateRes;
+  const lid = stateRes.value.entityToLocalId.get(member);
+  if (lid !== undefined) {
+    if (detached) stateRes.value.detachedLocalIds.add(lid);
+    else stateRes.value.detachedLocalIds.delete(lid);
+  }
+  return ok(undefined);
+}
+
 /** Mark a member entity detached. Idempotent (set semantics). */
 export function worldDetachSceneMember(
   world: World,
   root: EntityHandle,
   member: EntityHandle,
 ): Result<void, EcsError> {
-  const sceneInstanceToken = world.components.resolve('SceneInstance');
-  if (sceneInstanceToken === undefined) {
-    return err(new ComponentNotDefinedError('SceneInstance'));
-  }
-  const stateRes = worldGetSceneInstanceState(world, root);
-  if (!stateRes.ok) return stateRes;
-  const state = stateRes.value;
-  const lid = state.entityToLocalId.get(member);
-  if (lid === undefined) return ok(undefined);
-  state.detachedLocalIds.add(lid);
-  return ok(undefined);
+  return setSceneMemberDetached(world, root, member, true);
 }
 /** Clear a detached mark. Idempotent (set semantics). */
 export function worldReattachSceneMember(
@@ -1658,13 +1627,7 @@ export function worldReattachSceneMember(
   root: EntityHandle,
   member: EntityHandle,
 ): Result<void, EcsError> {
-  const stateRes = worldGetSceneInstanceState(world, root);
-  if (!stateRes.ok) return stateRes;
-  const state = stateRes.value;
-  const lid = state.entityToLocalId.get(member);
-  if (lid === undefined) return ok(undefined);
-  state.detachedLocalIds.delete(lid);
-  return ok(undefined);
+  return setSceneMemberDetached(world, root, member, false);
 }
 /**
  * Get the SceneAsset handle a SceneInstance root was instantiated from.

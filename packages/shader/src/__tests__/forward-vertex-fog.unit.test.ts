@@ -6,14 +6,14 @@ const source = (file: string) => readFileSync(new URL(`../${file}`, import.meta.
 describe('Forward vertex height fog', () => {
   it.each([
     'default-standard-pbr.wgsl',
-    'default-standard-pbr-skin.wgsl',
     'unlit.wgsl',
   ])('%s carries the interpolated transmittance without another varying location', (file) => {
     const text = source(file);
     expect(text).toContain('worldNormal : vec4<f32>');
-    expect(text).toContain(
-      `vertex_height_fog(view, ${file.includes('-skin') ? 'skinnedLocal' : 'world'}.xyz)`,
-    );
+    expect(text).toContain('vertex_height_fog(view, world.xyz)');
+    if (file === 'default-standard-pbr.wgsl') {
+      expect(text).toContain('vertex_height_fog(view, skinnedLocal.xyz)');
+    }
     expect(text).toMatch(
       file === 'default-standard-pbr.wgsl'
         ? /forward_fog(?:_transmission)?\(view,[^\n]+standardVertexFog\(in\)/

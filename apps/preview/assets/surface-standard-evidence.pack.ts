@@ -224,6 +224,18 @@ export default definePack({
         roughness: 0.8,
         planarReflection: true,
       }),
+      // Glossy planar receivers by roughness (GGX-shaped capture blur evidence).
+      ...Object.fromEntries(
+        [0, 15, 25].map((percent) => [
+          `material/planar-glossy-${percent}`,
+          Materials.standard({
+            baseColor: [1, 1, 1, 1],
+            metallic: 1,
+            roughness: percent / 100,
+            planarReflection: true,
+          }),
+        ]),
+      ),
       'material/painted-evidence': defaultPhysical,
       'material/rusted-iron-custom-physical': customPhysical,
       'material/shore-sand': Materials.standard({

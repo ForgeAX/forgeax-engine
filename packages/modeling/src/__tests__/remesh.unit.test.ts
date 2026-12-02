@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ClearanceGrid } from '../compute/clearance';
 import { runComputeJob } from '../compute/job';
 import { PrimitiveGrid } from '../compute/mesh-query';
 import { tsProcessBackend } from '../compute/process-backend';
@@ -7,6 +8,48 @@ import { EDGE_SHARP, type EditMesh } from '../mesh';
 import { type Model, model, type OpReport } from '../model';
 import { isClosed } from '../ops';
 import { sel } from '../selectors';
+
+it('projects onto a collapsed triangle edge when two distinct corners coincide', () => {
+  const grid = new PrimitiveGrid(
+    new Float64Array([0, 0, 0, 0, 0, 0, 0, 2, 0]),
+    new Int32Array([0, 1, 2]),
+  );
+  const hit = grid.closest([1, 1, 0]);
+  expect(hit?.index).toBe(0);
+  expect(hit?.distance2).toBe(1);
+  expect(hit?.point).toEqual([0, 1, 0]);
+  expect(hit?.weights).toEqual([0.5, 0, 0.5]);
+});
+
+it('projects a distant point onto a collapsed triangle using its original coordinates', () => {
+  const grid = new PrimitiveGrid(new Float64Array([0, 0, 0]), new Int32Array([0, 0, 0]));
+  expect(grid.closest([1, 0, 0])).toEqual({
+    distance2: 1,
+    index: 0,
+    point: [0, 0, 0],
+    weights: [1, 0, 0],
+  });
+});
+
+it('releases clearance cells after their last triangle moves away', () => {
+  let x = 0;
+  const grid = new ClearanceGrid(
+    (v) => [x + (v === 1 ? 0.1 : 0), v === 2 ? 0.1 : 0, 0],
+    () => [0, 1, 2],
+    1,
+    0.01,
+  );
+  // Empty spatial buckets retain memory even though geometric queries cannot observe them.
+  const cells: ReadonlyMap<number, ReadonlySet<number>> = Reflect.get(grid, 'cells');
+  for (x = 0; x < 256; x++) {
+    grid.insert(0);
+    grid.insert(1);
+    grid.remove(0);
+    expect(cells.size).toBeGreaterThan(0);
+    grid.remove(1);
+  }
+  expect(cells.size).toBe(0);
+});
 
 function metrics(report: OpReport): Record<string, number> {
   const info = report.diagnostics?.find((d) => d.severity === 'info');

@@ -2,7 +2,6 @@
 // selected backend; recording and submission use the shared RHI contract.
 
 import {
-  type BindGroupLayout,
   type CommandBuffer,
   err,
   ok,
@@ -13,7 +12,6 @@ import {
   type RhiDevice,
   RhiError,
   type RhiRenderPassEncoder,
-  type Sampler,
   type ShaderModule,
   type Texture,
   type TextureView,
@@ -26,10 +24,16 @@ import {
 } from '@forgeax/engine-types';
 
 import {
+  copyMipToLayer,
+  drawMipmap,
   encodeNormalRoughnessMipmaps,
+  type MipmapSampling,
+  mipLayerView,
+  mipmapSourceGroup,
   type NormalRoughnessMipmapPipelines,
   prepareNormalRoughnessMipmapPipelines,
-} from './normal-roughness-mips.js';
+  recordMipmapBlit,
+} from './mipmap-passes.js';
 
 /** Inject the backend's async shader compiler without importing its implementation. */
 export type MipmapShaderModuleFactory = (
@@ -48,10 +52,8 @@ type MipmapPipelineKey = `${GPUTextureFormat}/${string}`;
  * Per-device pipeline cache structure (research F-2 SSOT).
  * The device owns the one module and layout shared by all admitted formats.
  */
-interface MipmapPipelineCache {
-  readonly sampler: Sampler;
+interface MipmapPipelineCache extends MipmapSampling {
   readonly module: ShaderModule;
-  readonly layout: BindGroupLayout;
   pipelineLayout?: PipelineLayout;
   readonly pipelines: Map<MipmapPipelineKey, RenderPipeline>;
   normalRoughness?: NormalRoughnessMipmapPipelines;
@@ -444,49 +446,14 @@ function encodeMipmapBlit(
     );
   for (let layer = 0; layer < arrayLayerCount; layer++) {
     for (let i = 1; i < levels; i++) {
-      const srcViewRes = device.createTextureView(texture, {
-        baseMipLevel: i - 1,
-        mipLevelCount: 1,
-        baseArrayLayer: layer,
-        arrayLayerCount: 1,
-        dimension: '2d',
-      });
+      const srcViewRes = mipLayerView(device, texture, i - 1, layer);
       if (!srcViewRes.ok) return srcViewRes;
-
-      const dstViewRes = device.createTextureView(texture, {
-        baseMipLevel: i,
-        mipLevelCount: 1,
-        baseArrayLayer: layer,
-        arrayLayerCount: 1,
-        dimension: '2d',
-      });
+      const dstViewRes = mipLayerView(device, texture, i, layer);
       if (!dstViewRes.ok) return dstViewRes;
 
-      const bindGroupRes = device.createBindGroup({
-        label: `mipmap-bg-${i}`,
-        layout: cache.layout,
-        entries: [
-          { binding: 0, resource: { kind: 'sampler', value: cache.sampler } },
-          { binding: 1, resource: { kind: 'textureView', value: srcViewRes.value } },
-        ],
-      });
-      if (!bindGroupRes.ok) return bindGroupRes;
-
-      const pass = encoder.beginRenderPass({
-        label: `mipmap-pass-${i}`,
-        colorAttachments: [
-          {
-            view: dstViewRes.value,
-            clearValue: { r: 0, g: 0, b: 0, a: 1 },
-            loadOp: 'clear',
-            storeOp: 'store',
-          },
-        ],
-      });
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(0, bindGroupRes.value);
-      pass.draw(3, 1, 0, 0);
-      pass.end();
+      const group = mipmapSourceGroup(device, cache, srcViewRes.value, `mipmap-bg-${i}`);
+      if (!group.ok) return group;
+      recordMipmapBlit(encoder, dstViewRes.value, pipeline, group.value, `mipmap-pass-${i}`);
     }
   }
 
@@ -546,36 +513,16 @@ function encodePhysicalMipmapChain(
       if (!source.ok) return err(source.error);
       const target = device.createTextureView(image, { dimension: '2d' });
       if (!target.ok) return err(target.error);
-      const group = device.createBindGroup({
-        label: `mipmap-physical-bg-${mip}`,
-        layout: cache.layout,
-        entries: [
-          { binding: 0, resource: { kind: 'sampler', value: cache.sampler } },
-          { binding: 1, resource: { kind: 'textureView', value: source.value } },
-        ],
-      });
+      const group = mipmapSourceGroup(device, cache, source.value, `mipmap-physical-bg-${mip}`);
       if (!group.ok) return err(group.error);
-      const pass = encoder.beginRenderPass({
-        label: `mipmap-physical-pass-${mip}`,
-        colorAttachments: [
-          {
-            view: target.value,
-            clearValue: { r: 0, g: 0, b: 0, a: 1 },
-            loadOp: 'clear',
-            storeOp: 'store',
-          },
-        ],
-      });
-      pass.setPipeline(mip === 0 ? stage : pipeline);
-      pass.setBindGroup(0, group.value);
-      pass.draw(3, 1, 0, 0);
-      pass.end();
-      if (mip > 0)
-        encoder.copyTextureToTexture(
-          { texture: image },
-          { texture, mipLevel: mip, origin: { x: 0, y: 0, z: layer } },
-          [mipDimension(descriptor.width, mip), mipDimension(descriptor.height, mip), 1],
-        );
+      recordMipmapBlit(
+        encoder,
+        target.value,
+        mip === 0 ? stage : pipeline,
+        group.value,
+        `mipmap-physical-pass-${mip}`,
+      );
+      if (mip > 0) copyMipToLayer(encoder, image, texture, mip, layer, descriptor);
       previous = image;
     }
   }
@@ -909,17 +856,8 @@ export function encodeMipmapLevel(
     cache = state?.cache;
   }
   if (cache === undefined) return missingMipmapPipeline(format);
-  const bindGroup = device.createBindGroup({
-    label: 'mipmap-graph-bind-group',
-    layout: cache.layout,
-    entries: [
-      { binding: 0, resource: { kind: 'sampler', value: cache.sampler } },
-      { binding: 1, resource: { kind: 'textureView', value: sourceView } },
-    ],
-  });
+  const bindGroup = mipmapSourceGroup(device, cache, sourceView, 'mipmap-graph-bind-group');
   if (!bindGroup.ok) return bindGroup;
-  pass.setPipeline(pipeline);
-  pass.setBindGroup(0, bindGroup.value);
-  pass.draw(3, 1, 0, 0);
+  drawMipmap(pass, pipeline, bindGroup.value);
   return ok(undefined);
 }

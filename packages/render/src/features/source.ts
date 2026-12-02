@@ -1,7 +1,7 @@
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import type { World } from '@forgeax/engine-ecs';
 import { type Asset, AssetError, err, ok, type Result } from '@forgeax/engine-types';
-import { prepareCloudShadowView } from '../cloud/lighting/shadow-view';
+import { prepareCloudShadowView } from '../cloud/lighting/shadow';
 import { createCloudFeatureFrameContext } from '../cloud/reconstruction/frame-context';
 import { stereoEyeCameras } from '../components/stereo-camera';
 import { type RenderError, RenderFeatureStageFailedError } from '../errors/render';

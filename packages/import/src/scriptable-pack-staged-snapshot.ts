@@ -1,7 +1,7 @@
-import { AssetGuid } from '@forgeax/engine-pack/guid';
 import type { PackAuthoringError } from '@forgeax/engine-pack/source';
 import type { AssetGuid as AssetGuidType, ImportError, Result } from '@forgeax/engine-types';
 import { AssetError, err, ok } from '@forgeax/engine-types';
+import { guidKey } from './pack-value.js';
 import type {
   ScriptablePackAssetSnapshot,
   ScriptablePackAssetSnapshotSource,
@@ -31,6 +31,8 @@ export interface ScriptablePackStagedSnapshotOptions {
   readonly generation: number;
   readonly owners: readonly ScriptablePackStagedOwner[];
   readonly declaredExternalOutputs?: readonly ScriptablePackStagedOutput[];
+  /** Determines how an unknown read is reported to the owning worklist. */
+  readonly missingOwner?: (guid: string) => AssetError;
 }
 
 function cycleError(
@@ -69,28 +71,27 @@ async function snapshotOf(
   };
 }
 
+export function missingPackDependency(key: string): AssetError {
+  return new AssetError({
+    code: 'asset-not-found',
+    expected: `an available Asset snapshot for ${key}`,
+    hint: 'publish the referenced Pack or repair the content dependency',
+  });
+}
+
 export function sourceWithPreparedPackOutputs(
   outputs: readonly ScriptablePackStagedOutput[],
   published: ScriptablePackAssetSnapshotSource | undefined,
 ): ScriptablePackAssetSnapshotSource | undefined {
   if (outputs.length === 0) return published;
-  const byGuid = new Map(
-    outputs.map((output) => [AssetGuid.format(output.guid).toLowerCase(), output]),
-  );
+  const byGuid = new Map(outputs.map((output) => [guidKey(output.guid), output]));
   return {
     async readByGuid(guid) {
-      const key = AssetGuid.format(guid).toLowerCase();
+      const key = guidKey(guid);
       const output = byGuid.get(key);
       if (output !== undefined)
         return ok(await snapshotOf(output, 1, scriptablePackFingerprintAsync));
-      if (published !== undefined) return published.readByGuid(guid);
-      return err(
-        new AssetError({
-          code: 'asset-not-found',
-          expected: `an available Asset snapshot for ${key}`,
-          hint: 'publish the referenced Pack or repair the content dependency',
-        }),
-      );
+      return published !== undefined ? published.readByGuid(guid) : err(missingPackDependency(key));
     },
   };
 }
@@ -105,19 +106,16 @@ export function createScriptablePackStagedAssetSnapshotSource(
   /** Materialize an owner without copying its asset into an inspection-only reader. */
   prepareByGuid(guid: AssetGuidType): Promise<Result<void, ScriptablePackSnapshotError>>;
 } {
-  const owners =
-    options.declaredExternalOutputs === undefined || options.declaredExternalOutputs.length === 0
-      ? options.owners
-      : [
-          {
-            id: '<declared-pack-external>',
-            guids: options.declaredExternalOutputs.map((output) => output.guid),
-            async build() {
-              return ok(options.declaredExternalOutputs ?? []);
-            },
-          } satisfies ScriptablePackStagedOwner,
-          ...options.owners,
-        ];
+  const owners = options.declaredExternalOutputs?.length
+    ? [
+        {
+          id: '<declared-pack-external>',
+          guids: options.declaredExternalOutputs.map((output) => output.guid),
+          build: async () => ok(options.declaredExternalOutputs ?? []),
+        } satisfies ScriptablePackStagedOwner,
+        ...options.owners,
+      ]
+    : options.owners;
   const ownerIds = new Set<string>();
   const ownerByGuid = new Map<string, ScriptablePackStagedOwner>();
   for (const owner of owners) {
@@ -125,11 +123,10 @@ export function createScriptablePackStagedAssetSnapshotSource(
       throw new TypeError('staged owner ids must be non-empty and unique');
     ownerIds.add(owner.id);
     for (const guid of owner.guids) {
-      const key = AssetGuid.format(guid).toLowerCase();
+      const key = guidKey(guid);
       const existing = ownerByGuid.get(key);
-      if (existing !== undefined) {
+      if (existing !== undefined)
         throw new TypeError(`staged GUID ${key} is owned by both ${existing.id} and ${owner.id}`);
-      }
       ownerByGuid.set(key, owner);
     }
   }
@@ -145,27 +142,44 @@ export function createScriptablePackStagedAssetSnapshotSource(
     visited.add(from);
     return [...(waits.get(from) ?? [])].some((next) => reaches(next, target, visited));
   };
+  const runOwnerBuild = async (
+    owner: ScriptablePackStagedOwner,
+    stack: readonly string[],
+  ): Promise<Result<void, ScriptablePackSnapshotError>> => {
+    const built = await owner.build(sourceFor([...stack, owner.id]));
+    if (!built.ok) return built;
+    const next = new Map<string, ScriptablePackAssetSnapshot>();
+    for (const output of built.value) {
+      const outputGuid = guidKey(output.guid);
+      if (ownerByGuid.get(outputGuid) !== owner) return missingOutputError(owner.id, outputGuid);
+      next.set(outputGuid, await snapshotOf(output, options.generation));
+    }
+    for (const declared of owner.guids) {
+      const declaredGuid = guidKey(declared);
+      if (!next.has(declaredGuid)) return missingOutputError(owner.id, declaredGuid);
+    }
+    for (const [outputGuid, snapshot] of next) snapshots.set(outputGuid, snapshot);
+    return ok(undefined);
+  };
   const sourceFor = (stack: readonly string[]) => ({
     async prepareByGuid(guid: AssetGuidType): Promise<Result<void, ScriptablePackSnapshotError>> {
-      const key = AssetGuid.format(guid).toLowerCase();
-      const cached = snapshots.get(key);
-      if (cached !== undefined) return ok(undefined);
+      const key = guidKey(guid);
+      if (snapshots.has(key)) return ok(undefined);
       const owner = ownerByGuid.get(key);
-      if (owner === undefined) {
+      if (owner === undefined)
         return err(
-          new AssetError({
-            code: 'asset-not-imported',
-            expected: 'a staged local owner for the requested GUID',
-            hint: 'declare the local ScriptablePack output before rebuilding the generation',
-          }),
+          options.missingOwner?.(key) ??
+            new AssetError({
+              code: 'asset-not-imported',
+              expected: 'a staged local owner for the requested GUID',
+              hint: 'declare the local ScriptablePack output before rebuilding the generation',
+            }),
         );
-      }
       if (stack.includes(owner.id)) return err(cycleError(stack, owner.id, key));
 
       const requester = stack.at(-1);
-      if (requester !== undefined && reaches(owner.id, requester)) {
+      if (requester !== undefined && reaches(owner.id, requester))
         return err(cycleError([...stack, owner.id], requester, key));
-      }
       const dependencies =
         requester === undefined ? undefined : (waits.get(requester) ?? new Set<string>());
       if (requester !== undefined && dependencies !== undefined) {
@@ -174,41 +188,17 @@ export function createScriptablePackStagedAssetSnapshotSource(
       }
       let building = builds.get(owner.id);
       if (building === undefined) {
-        let complete!: (result: Result<void, ScriptablePackSnapshotError>) => void;
-        let reject!: (reason: unknown) => void;
-        building = new Promise((resolve, fail) => {
-          complete = resolve;
-          reject = fail;
-        });
-        builds.set(owner.id, building);
-        void (async () => {
-          const built = await owner.build(sourceFor([...stack, owner.id]));
-          if (!built.ok) {
+        building = runOwnerBuild(owner, stack).then(
+          (result) => {
+            if (!result.ok) builds.delete(owner.id);
+            return result;
+          },
+          (reason: unknown) => {
             builds.delete(owner.id);
-            return built;
-          }
-          const next = new Map<string, ScriptablePackAssetSnapshot>();
-          for (const output of built.value) {
-            const outputGuid = AssetGuid.format(output.guid).toLowerCase();
-            if (ownerByGuid.get(outputGuid) !== owner) {
-              builds.delete(owner.id);
-              return missingOutputError(owner.id, outputGuid);
-            }
-            next.set(outputGuid, await snapshotOf(output, options.generation));
-          }
-          for (const declared of owner.guids) {
-            const declaredGuid = AssetGuid.format(declared).toLowerCase();
-            if (!next.has(declaredGuid)) {
-              builds.delete(owner.id);
-              return missingOutputError(owner.id, declaredGuid);
-            }
-          }
-          for (const [outputGuid, snapshot] of next) snapshots.set(outputGuid, snapshot);
-          return ok(undefined);
-        })().then(complete, (reason) => {
-          builds.delete(owner.id);
-          reject(reason);
-        });
+            throw reason;
+          },
+        );
+        builds.set(owner.id, building);
       }
       try {
         const built = await building;
@@ -223,7 +213,7 @@ export function createScriptablePackStagedAssetSnapshotSource(
     ): Promise<Result<ScriptablePackAssetSnapshot, ScriptablePackSnapshotError>> {
       const ready = await this.prepareByGuid(guid);
       if (!ready.ok) return ready;
-      const key = AssetGuid.format(guid).toLowerCase();
+      const key = guidKey(guid);
       const snapshot = snapshots.get(key);
       return snapshot === undefined
         ? missingOutputError('<prepared>', key)

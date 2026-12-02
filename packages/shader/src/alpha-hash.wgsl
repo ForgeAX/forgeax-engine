@@ -1,7 +1,37 @@
 #define_import_path forgeax_material::alpha_hash
 
-// Object-space, derivative-scaled hashed alpha, following Three.js r184 and
-// Wyman/McGuire 2017. No frame seed: camera jitter supplies temporal samples.
+// Hashed alpha has two regimes, selected by the View that draws it.
+//
+// Without a temporal filter: object-space, derivative-scaled hashing after
+// Three.js r184 and Wyman/McGuire 2017. The mask is fixed on the surface, so a
+// held or moving camera sees no flicker.
+//
+// Under TAA/TSR the filter must integrate the mask into fractional coverage.
+// An object-space hash sampled at jittered positions repeats with the jitter
+// sequence (8 or 11 phases) and leaves a fixed residual grain, and white-noise
+// thresholds leave whole 3x3 neighborhoods uncovered, which the resolver treats
+// as disocclusion. The temporal regime therefore follows Unreal's dithered
+// opacity: interleaved gradient noise of the raster pixel, spatially
+// stratified over every 3x3 neighborhood and independent of the jitter,
+// rotated each frame by a golden-ratio step so every pixel walks a
+// low-discrepancy threshold sequence.
+//
+// Raster entries of a display View stage this sample (viewAlphaHashSample)
+// before evaluating coverage: xy = raster pixel, z = frame rotation in [0, 1),
+// w = 1 when the View carries a temporal filter. Shadow, capture and ray
+// evaluation never stage it and keep the fixed object-space mask.
+var<private> alphaHashTemporalSample : vec4<f32>;
+
+// Jimenez 2014 interleaved gradient noise of an integer pixel position.
+fn alphaHashInterleavedGradient(pixel : vec2<f32>) -> f32 {
+  return fract(52.9829189 * fract(dot(floor(pixel), vec2<f32>(0.06711056, 0.00583715))));
+}
+
+fn alphaHashTemporalThreshold() -> f32 {
+  let threshold = fract(alphaHashInterleavedGradient(alphaHashTemporalSample.xy) + alphaHashTemporalSample.z);
+  return clamp(threshold, 1.0e-6, 1.0);
+}
+
 fn alphaHash2D(value : vec2<f32>) -> f32 {
   return fract(1.0e4 * sin(17.0 * value.x + 0.1 * value.y) *
     (0.1 + abs(sin(13.0 * value.y + value.x))));
@@ -12,6 +42,7 @@ fn alphaHash3D(value : vec3<f32>) -> f32 {
 }
 
 fn alphaHashThreshold(position : vec3<f32>, derivative : f32) -> f32 {
+  if (alphaHashTemporalSample.w > 0.5) { return alphaHashTemporalThreshold(); }
   // Degenerate projected coordinates must not create log2(infinity) or NaN.
   let scale = 1.0 / max(0.05 * derivative, 1.0e-6);
   let level = log2(scale);
@@ -58,6 +89,11 @@ fn alphaCoverageValue(alpha : f32, cutoff : f32, smoothing : f32) -> f32 {
   // edges while preserving the strict alpha-test boundary.
   let smoothed = smoothstep(cutoff, cutoff + max(width, 1e-7), alpha);
   return select(alpha, smoothed, cutoff > 0.0 && smoothing > 0.5);
+}
+
+// The Surface has already resolved its coverage threshold, including smoothing.
+fn surfaceAlphaRejected(opacity : f32, threshold : f32) -> bool {
+  return threshold > 0.0 && opacity <= threshold;
 }
 
 // Hard clip rejects `alpha <= cutoff`; smoothed coverage rejects exactly zero.

@@ -58,7 +58,7 @@ it('reads actual cooked layer channels through the Landscape fragment kernel and
     source('surface_v1.wgsl') +
     source('tbn.wgsl') +
     `
-struct Material { terrainLayerModes:vec4<f32>, terrainLayerRoots:vec4<f32>, terrainLayerIndices:vec4<f32>, terrainLayerLevels:vec4<f32>, strategy:f32, padding:f32, uv:vec2<f32>, terrainWeightDetailParams:vec2<f32> };
+struct Material { terrainLayerModes:vec4<f32>, terrainLayerRoots:vec4<f32>, terrainLayerIndices:vec4<f32>, terrainLayerLevels:vec4<f32>, strategy:f32, padding:f32, uv:vec2<f32>, terrainWeightDetailParams:vec2<f32>, terrainLayerFrequencies:vec4<f32> };
 @group(0) @binding(0) var<uniform> material:Material;
 @group(0) @binding(1) var terrainWeightTexture:texture_2d<f32>;
 @group(0) @binding(2) var terrainColorLayers:texture_2d_array<f32>;
@@ -79,6 +79,7 @@ struct Material { terrainLayerModes:vec4<f32>, terrainLayerRoots:vec4<f32>, terr
 }
 fn channels()->SurfaceData {
   var input:SurfaceInput; input.uv0=material.uv; input.vertexNormalWS=vec3<f32>(0.0,1.0,0.0);
+  input.positionOS=vec3<f32>(material.uv.x,0.0,material.uv.y);
   input.tangentWS=vec4<f32>(1.0,0.0,0.0,1.0); input.frontFacing=true;
   if (material.strategy == 1.0) { return evaluate_id_surface(input); }
   if (material.strategy == 2.0) { return evaluate_detail_surface(input); }
@@ -126,7 +127,7 @@ fn channels()->SurfaceData {
     .unwrap();
   const view = device.createTextureView(target, {}).unwrap();
   const read = device.createBuffer({ size: 256, usage: 0x01 | 0x08 }).unwrap();
-  const uniform = device.createBuffer({ size: 96, usage: 0x40 | 0x08 }).unwrap();
+  const uniform = device.createBuffer({ size: 112, usage: 0x40 | 0x08 }).unwrap();
   const sampler = device
     .createSampler({
       magFilter: 'linear',
@@ -260,6 +261,11 @@ fn channels()->SurfaceData {
           ...uv,
           1 / (controls?.weightDetail?.period ?? 1),
           controls?.weightDetail?.strength ?? 0,
+          // One repeat per metre: the fixed UV addresses the same texel as before.
+          1,
+          1,
+          1,
+          1,
         ]),
       )
       .unwrap();

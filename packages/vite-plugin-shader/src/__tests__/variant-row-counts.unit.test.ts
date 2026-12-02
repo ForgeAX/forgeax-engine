@@ -89,22 +89,23 @@ it('pins the published variant row count per engine material and program', async
     }
   }
   const total = Object.values(rows).reduce((sum, count) => sum + count, 0);
+  // Portable inline SSR adds 64 rows each for Standard and Skin, plus eight per Terrain root.
   expect({ total, rows }).toMatchInlineSnapshot(`
     {
       "rows": {
         "forgeax::default-shadow-caster": 576,
-        "forgeax::default-standard-pbr": 13000,
+        "forgeax::default-standard-pbr": 13064,
         "forgeax::default-unlit": 416,
         "forgeax::engine-ray-path-tracer": 2,
         "forgeax::engine-standard-deferred-lighting": 256,
         "forgeax::msdf-text": 6,
-        "forgeax::pbr-skin": 1420,
+        "forgeax::pbr-skin": 1484,
         "forgeax::sprite": 12,
         "forgeax::sprite-lit": 12,
-        "forgeax::standard-terrain": 176,
-        "forgeax::standard-terrain-detail": 176,
+        "forgeax::standard-terrain": 184,
+        "forgeax::standard-terrain-detail": 184,
         "forgeax::standard-terrain-detail-shadow": 16,
-        "forgeax::standard-terrain-ids": 176,
+        "forgeax::standard-terrain-ids": 184,
         "forgeax::standard-terrain-ids-shadow": 16,
         "forgeax::standard-terrain-shadow": 16,
         "forgeax::vfx-render.particles.beam": 3,
@@ -122,7 +123,7 @@ it('pins the published variant row count per engine material and program', async
         "forgeax::vfx-render.particles.trail": 3,
         "forgeax::vfx-render.particles.trail-inputs": 3,
       },
-      "total": 16351,
+      "total": 16503,
     }
   `);
 });

@@ -25,11 +25,7 @@ import type { RenderPipelineFrame } from '../render-pipeline';
 import { admitSsrSpatial } from '../ssr/admission';
 import { addSsrCompositionPass } from '../ssr/compose';
 import { addSsrSpatialPasses } from '../ssr/graph';
-import {
-  fullSsrColorViewport,
-  ssrColorExtent,
-  writeSsrColorViewport,
-} from '../ssr/scene-color-input';
+import { ssrColorExtent, writeFullSsrColorViewport } from '../ssr/scene-color-input';
 import { WATER_SSR_DEFAULT_PROFILE, WATER_SSR_PARAMS_BYTES } from '../ssr/water-profile';
 
 export const SSR_GPU_PROBE_WIDTH = 64;
@@ -931,9 +927,8 @@ export async function runSsrGpuDispatch(
     const buffer = device.createBuffer({ label: 'water-ssr-probe-params', size, usage }).unwrap();
     waterParamsBuffer = buffer;
     const values = new DataView(new ArrayBuffer(size));
-    const viewport = fullSsrColorViewport(SSR_GPU_PROBE_WIDTH, SSR_GPU_PROBE_HEIGHT);
-    writeSsrColorViewport(values, 0, viewport);
-    writeSsrColorViewport(values, 32, viewport);
+    writeFullSsrColorViewport(values, 0, SSR_GPU_PROBE_WIDTH, SSR_GPU_PROBE_HEIGHT);
+    writeFullSsrColorViewport(values, 32, SSR_GPU_PROBE_WIDTH, SSR_GPU_PROBE_HEIGHT);
     const profile = WATER_SSR_DEFAULT_PROFILE;
     for (const [index, value] of [water === 'history' ? 1 : 0, 1, profile.intensity, 0].entries())
       values.setFloat32(64 + index * 4, value, true);

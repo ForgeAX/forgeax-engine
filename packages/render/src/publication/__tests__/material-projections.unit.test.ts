@@ -1,6 +1,6 @@
 import type { MaterialRenderProjection } from '@forgeax/engine-assets-runtime';
 import { expect, it } from 'vitest';
-import { PublishedMaterialProjections } from '../material-projections';
+import { PublishedMaterialProjections } from '../publisher';
 
 const projection = (name: string) =>
   ({ materialGuid: name }) as unknown as MaterialRenderProjection;

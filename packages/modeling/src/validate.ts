@@ -7,10 +7,11 @@ import type { EdgeFlowOptions } from './edge-flow';
 import {
   cross,
   dot,
-  faceArea,
-  faceNormal,
   facesVolume,
+  firstFaceVertex,
   length,
+  newell,
+  normalize,
   sub,
   type Tuple3,
   triangulateLoop,
@@ -28,6 +29,8 @@ import { components, faceContacts } from './intersect';
 import type { LayoutCheckOptions } from './layout';
 import { type EditMesh, NONE } from './mesh';
 import { type MeshQualityLimits, meshQuality } from './mesh-quality';
+import type { CornerChannelView } from './mesh-store';
+import { faceVertexSet } from './mesh-topology';
 import { regionGroups } from './ops';
 import { sliverFaces } from './repair';
 import { type Coverage, coverageOf, type Issue, type UncheckedReason } from './report';
@@ -172,12 +175,11 @@ export interface ValidateOptions {
 
 /** The `shells` gate: crossings between edge-connected components, and the component count. */
 function checkShells(
-  mesh: EditMesh,
+  parts: ReturnType<typeof components>,
   crossing: readonly { readonly faces: readonly [number, number] }[],
   expected: number | undefined,
   issues: Issue<ValidationCode>[],
 ): void {
-  const parts = components(mesh);
   const between = crossing
     .map((c) => ({
       faces: c.faces,
@@ -251,19 +253,24 @@ const CAGE_CLIP = 'cage-clip';
 
 /** Coverage of the codes one validation stage owns; its subjects are enumerated before it runs. */
 export class CoverageLedger {
-  readonly enumerated: Partial<Record<ValidationCode, readonly string[]>> = {};
+  readonly enumerated: Partial<Record<ValidationCode, readonly string[] | ReadonlySet<string>>> =
+    {};
   readonly evaluated: Partial<Record<ValidationCode, ReadonlySet<string>>> = {};
   readonly skipped: Skipped[] = [];
 
   /** Every listed subject was evaluated (or only `done` of them). */
-  run(code: ValidationCode, subjects: readonly string[], done?: ReadonlySet<string>): void {
+  run(
+    code: ValidationCode,
+    subjects: readonly string[] | ReadonlySet<string>,
+    done?: ReadonlySet<string>,
+  ): void {
     this.enumerated[code] = subjects;
-    this.evaluated[code] = done ?? new Set(subjects);
+    this.evaluated[code] = done ?? (subjects instanceof Set ? subjects : new Set(subjects));
   }
 
   /** The check did not run on the whole mesh. */
   off(code: ValidationCode, reason: UncheckedReason): void {
-    this.enumerated[code] = ['mesh'];
+    this.enumerated[code] = MESH;
     this.skipped.push({ code, subject: 'mesh', reason });
   }
 
@@ -318,9 +325,12 @@ export function validateMesh(
   const issues: Issue<ValidationCode>[] = [];
   const faces = mesh.faces();
   const ledger = new CoverageLedger();
-  const faceNames = faces.map(String);
+  const faceNames = new Set<string>();
+  const channel = mesh.channels.get('uv0');
+  const uv = new UvValidation();
   const planar = new Set<string>();
   for (const f of faces) {
+    faceNames.add(String(f));
     const halves = mesh.faceHalves(f);
     if (halves.length !== (mesh.fLen[f] as number)) {
       issues.push({
@@ -350,20 +360,26 @@ export function validateMesh(
         issues.push({ code: 'topology-twin', severity: 'error', detail: { half: h } });
       }
     }
-    const area = faceArea(mesh, f);
-    if (area <= tolerance * tolerance) {
+    const points = halves.map((h) => mesh.position(mesh.hVert[h] as number));
+    const vector = newell(points);
+    const area = length(vector) / 2;
+    const degenerate = area <= tolerance * tolerance;
+    const triangles = degenerate && !channel ? undefined : triangulateLoop(points, vector);
+    if (channel) uv.face(channel, tolerance, f, halves, points, triangles);
+    if (degenerate) {
       issues.push({ code: 'face-degenerate', severity: 'error', detail: { face: f, area } });
       continue;
     }
     planar.add(String(f));
-    const n = faceNormal(mesh, f);
-    const points = mesh.faceVertices(f).map((v) => mesh.position(v));
-    const origin = points[0] as [number, number, number];
-    const deviation = maxOf(points.map((p) => Math.abs(dot(sub(p, origin), n))));
+    const n = normalize(vector);
+    const origin = points[0] as Tuple3;
+    let deviation = -Infinity;
+    for (const point of points)
+      deviation = Math.max(deviation, Math.abs(dot(sub(point, origin), n)));
     if (deviation > tolerance * 10) {
       issues.push({ code: 'face-nonplanar', severity: 'warn', detail: { face: f, deviation } });
     }
-    if (triangulateLoop(points) === undefined) {
+    if (triangles === undefined) {
       // Export would refuse it, and the contact and UV checks cannot sample it.
       issues.push({
         code: 'face-degenerate',
@@ -391,10 +407,12 @@ export function validateMesh(
     if (faces.length > 0) ledger.run(code, MESH);
     else ledger.off(code, 'missing-input');
   }
-  for (const e of boundaryScan(mesh).dead) {
+  const uvIssues = channel ? uv.finish() : undefined;
+  const boundary = boundaryScan(mesh);
+  for (const e of boundary.dead) {
     issues.push({ code: 'topology-dead-reference', severity: 'error', detail: { edge: e } });
   }
-  const counts = meshCounts(mesh);
+  const counts = meshCounts(mesh, faces, boundary.boundaryEdges);
   if (!counts.closed && faces.length > 0) {
     issues.push({
       code: 'mesh-open',
@@ -435,8 +453,7 @@ export function validateMesh(
     ledger.run('thin-wall', MESH);
   } else ledger.off('thin-wall', 'not-requested');
   if (options.slivers !== undefined) checkSlivers(mesh, faces, options.slivers, issues);
-  const used = new Set<number>();
-  for (const f of faces) for (const v of mesh.faceVertices(f)) used.add(v);
+  const used = faceVertexSet(mesh, faces);
   const isolated = mesh.vertices().filter((v) => !used.has(v));
   if (isolated.length > 0) {
     issues.push({
@@ -445,7 +462,7 @@ export function validateMesh(
       detail: { count: isolated.length, vertices: isolated.slice(0, MAX_CONTACT_PAIRS) },
     });
   }
-  checkUv(mesh, faces, tolerance, issues);
+  if (uvIssues) pushAll(issues, uvIssues);
   const uvReason: UncheckedReason | undefined = mesh.channels.has('uv0')
     ? undefined
     : 'missing-input';
@@ -509,9 +526,14 @@ export function validateMesh(
       });
     }
   }
-  const all = faceContacts(mesh, Number.MAX_SAFE_INTEGER, tolerance).contacts.filter(
-    (c) => !fits.some((fit) => fit(c.faces[0], c.faces[1])),
-  );
+  const parts = options.shells === undefined ? undefined : components(mesh);
+  const all = faceContacts(
+    mesh,
+    Number.MAX_SAFE_INTEGER,
+    tolerance,
+    undefined,
+    parts,
+  ).contacts.filter((c) => !fits.some((fit) => fit(c.faces[0], c.faces[1])));
   // Classify every contact first, then cap each class: a cap over the mixed list let touches
   // early in face order push a crossing out of the report (and a gate on warnings passed).
   const crossing = all.filter((c) => c.contact === 'cross');
@@ -528,8 +550,8 @@ export function validateMesh(
       },
     });
   }
-  if (options.shells !== undefined) {
-    checkShells(mesh, crossing, options.shells.expected, issues);
+  if (parts) {
+    checkShells(parts, crossing, options.shells?.expected, issues);
     if (faces.length > 0) ledger.run('shell-overlap', MESH);
     else ledger.off('shell-overlap', 'missing-input');
   } else ledger.off('shell-overlap', 'not-requested');
@@ -606,9 +628,9 @@ function boundaryScan(mesh: EditMesh): {
  */
 function meshCounts(
   mesh: EditMesh,
+  faces = mesh.faces(),
+  boundaryEdges = boundaryScan(mesh).boundaryEdges,
 ): Pick<ValidationReport, 'faces' | 'edges' | 'vertices' | 'boundaryEdges' | 'closed' | 'volume'> {
-  const faces = mesh.faces();
-  const { boundaryEdges } = boundaryScan(mesh);
   const closed = boundaryEdges === 0 && faces.length > 0;
   return {
     faces: faces.length,
@@ -739,64 +761,70 @@ const UV_COLLAPSE = 1e-3;
  * already degenerate in 3D at the tolerance (corners closer than it, or an area of at
  * most its square, as face-degenerate measures faces) may map to a point.
  */
-function checkUv(
-  mesh: EditMesh,
-  faces: readonly number[],
-  tolerance: number,
-  issues: Issue<ValidationCode>[],
-): void {
-  if (!mesh.channels.has('uv0')) return;
-  let missing = 0;
-  const degenerate: number[] = [];
-  const triangles: { face: number; uv: number; doubled: number; short: boolean }[] = [];
-  let areaUv = 0;
-  let area3d = 0;
-  for (const f of faces) {
-    const halves = mesh.faceHalves(f);
-    const uvs = halves.map((h) => mesh.corner('uv0', h));
-    if (uvs.some((uv) => uv === undefined)) {
-      missing++;
-      continue;
+class UvValidation {
+  private missing = 0;
+  private areaUv = 0;
+  private area3d = 0;
+  private readonly triangles: { face: number; uv: number; doubled: number }[] = [];
+  face(
+    channel: CornerChannelView,
+    tolerance: number,
+    face: number,
+    halves: readonly number[],
+    points: readonly Tuple3[],
+    tris: readonly number[] | undefined,
+  ): void {
+    const { values, set } = channel;
+    if (halves.some((h) => set[h] === 0)) {
+      this.missing++;
+      return;
     }
-    const points = halves.map((h) => mesh.position(mesh.hVert[h] as number));
-    const tris = triangulateLoop(points);
-    if (tris === undefined) continue;
+    if (!tris) return;
     for (let i = 0; i < tris.length; i += 3) {
-      const ids = [0, 1, 2].map((k) => tris[i + k] as number);
-      const [a, b, c] = ids.map((k) => uvs[k] as Float32Array) as [
-        Float32Array,
-        Float32Array,
-        Float32Array,
-      ];
-      const [p, q, r] = ids.map((k) => points[k]) as [Tuple3, Tuple3, Tuple3];
+      const a = tris[i] as number,
+        b = tris[i + 1] as number,
+        c = tris[i + 2] as number;
+      const u = (halves[a] as number) * 2,
+        v = (halves[b] as number) * 2,
+        w = (halves[c] as number) * 2;
+      const x = values[u] as number,
+        y = values[u + 1] as number;
       const uv =
-        ((b[0] as number) - (a[0] as number)) * ((c[1] as number) - (a[1] as number)) -
-        ((b[1] as number) - (a[1] as number)) * ((c[0] as number) - (a[0] as number));
-      const doubled = length(cross(sub(q, p), sub(r, p)));
-      areaUv += Math.abs(uv);
-      area3d += doubled;
-      const short =
-        doubled / 2 <= tolerance * tolerance ||
-        length(sub(q, p)) < tolerance ||
-        length(sub(r, q)) < tolerance ||
-        length(sub(p, r)) < tolerance;
-      triangles.push({ face: f, uv, doubled, short });
+        ((values[v] as number) - x) * ((values[w + 1] as number) - y) -
+        ((values[v + 1] as number) - y) * ((values[w] as number) - x);
+      const p = points[a] as Tuple3,
+        q = points[b] as Tuple3,
+        r = points[c] as Tuple3;
+      const pq = sub(q, p),
+        pr = sub(r, p);
+      const doubled = length(cross(pq, pr));
+      this.areaUv += Math.abs(uv);
+      this.area3d += doubled;
+      const t = tolerance;
+      if (doubled / 2 <= t * t || length(pq) < t || length(sub(r, q)) < t || length(pr) < t)
+        continue;
+      this.triangles.push({ face, uv, doubled });
     }
   }
-  const scale = area3d > 0 ? areaUv / area3d : 0;
-  for (const t of triangles) {
-    if (t.short || Math.abs(t.uv) > UV_COLLAPSE * scale * t.doubled) continue;
-    if (degenerate.at(-1) === t.face) continue;
-    degenerate.push(t.face);
-  }
-  if (missing > 0)
-    issues.push({ code: 'uv-missing', severity: 'info', detail: { faces: missing } });
-  if (degenerate.length > 0) {
-    issues.push({
-      code: 'uv-degenerate',
-      severity: 'warn',
-      detail: { count: degenerate.length, faces: degenerate.slice(0, MAX_CONTACT_PAIRS) },
-    });
+
+  finish(): Issue<ValidationCode>[] {
+    const issues: Issue<ValidationCode>[] = [];
+    const scale = this.area3d > 0 ? this.areaUv / this.area3d : 0;
+    const faces: number[] = [];
+    let count = 0,
+      previous: number | undefined;
+    for (const t of this.triangles) {
+      if (Math.abs(t.uv) > UV_COLLAPSE * scale * t.doubled || previous === t.face) continue;
+      previous = t.face;
+      count++;
+      if (faces.length < MAX_CONTACT_PAIRS) faces.push(t.face);
+    }
+    this.triangles.length = 0;
+    if (this.missing > 0)
+      issues.push({ code: 'uv-missing', severity: 'info', detail: { faces: this.missing } });
+    if (count > 0)
+      issues.push({ code: 'uv-degenerate', severity: 'warn', detail: { count, faces } });
+    return issues;
   }
 }
 
@@ -822,7 +850,7 @@ function checkOrientation(
     if (volume >= 0) continue;
     const inside = new Set(component);
     const others = faces.filter((f) => !inside.has(f));
-    const probe = mesh.position(mesh.faceVertices(component[0] as number)[0] as number);
+    const probe = mesh.position(firstFaceVertex(mesh, component[0] as number));
     if (others.length > 0 && windingNumber(mesh, others, probe) > 0.5) continue;
     inverted.push({ faces: component.length, volume });
   }

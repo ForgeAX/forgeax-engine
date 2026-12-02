@@ -4,19 +4,17 @@ import {
   deriveVertexLayoutProjection,
   unpackInterleavedVertexAttributes,
 } from '@forgeax/engine-geometry';
-import {
-  err,
-  type MeshAsset,
-  ok,
-  type Result,
-  type VertexAttributeMap,
-} from '@forgeax/engine-types';
+import { type MeshAsset, ok, type Result, type VertexAttributeMap } from '@forgeax/engine-types';
 import { maxOf, pushAll } from './arrays';
 import { TriangleBvh } from './compute/bvh';
 import { flagSharpness } from './crease';
 import { atan2, cos, hypot3 } from './dmath';
-import { type ModelingError, modelingError } from './errors';
-import { type ExportTopology, weldedTopology } from './export-topology';
+import {
+  degenerateGeometry,
+  failedPrecondition,
+  invalidArgument,
+  type ModelingError,
+} from './errors';
 import { decodeSnapshot } from './fxem';
 import {
   add,
@@ -31,7 +29,8 @@ import {
   triangulateLoop,
 } from './geom';
 import { type CornerChannelName, type EditMesh, NONE } from './mesh';
-import { type NurbsSurface, surfaceDerivatives, surfaceDomain } from './nurbs';
+import { type ExportTopology, UnionFind, weldedTopology } from './mesh-topology';
+import { type NurbsSurface, surfaceDerivatives, surfaceDomain, surfacePoint } from './nurbs';
 import type { OpDiagnostic } from './ops';
 import { type SurfaceContract, surfaceDiagnostics } from './surface-contract';
 
@@ -200,32 +199,6 @@ export interface ExportResult {
   readonly sidecar: ExportSidecar;
 }
 
-export class UnionFind {
-  readonly parent: Int32Array;
-  constructor(size: number) {
-    this.parent = new Int32Array(size);
-    for (let i = 0; i < size; i++) this.parent[i] = i;
-  }
-  find(i: number): number {
-    let root = i;
-    while ((this.parent[root] as number) !== root) root = this.parent[root] as number;
-    let node = i;
-    while ((this.parent[node] as number) !== root) {
-      const next = this.parent[node] as number;
-      this.parent[node] = root;
-      node = next;
-    }
-    return root;
-  }
-  union(a: number, b: number): void {
-    const ra = this.find(a);
-    const rb = this.find(b);
-    if (ra === rb) return;
-    if (ra < rb) this.parent[rb] = ra;
-    else this.parent[ra] = rb;
-  }
-}
-
 /** UV coordinates closer than this are one corner value. */
 const UV_EPSILON = 1e-6;
 
@@ -372,9 +345,7 @@ function transferSource(
   if (!decoded.ok) return decoded;
   const sourceNormals = normals.sourceNormals ?? { mode: 'smooth' };
   if ((sourceNormals as NormalMode).mode === 'transfer') {
-    return err(
-      modelingError('model-invalid-argument', 'transfer.sourceNormals is not a transfer', {}),
-    );
+    return invalidArgument('transfer.sourceNormals is not a transfer', {});
   }
   const source = exportMesh(decoded.value, { normals: sourceNormals });
   if (!source.ok) return source;
@@ -386,9 +357,7 @@ function transferSource(
   const position = attributes?.position;
   const normal = attributes?.normal;
   if (position === undefined || normal === undefined || indices === undefined) {
-    return err(
-      modelingError('model-degenerate', 'the transfer source exports positions and normals', {}),
-    );
+    return degenerateGeometry('the transfer source exports positions and normals', {});
   }
   const bvh = new TriangleBvh(position, indices);
   const triangles = indices.length / 3;
@@ -436,39 +405,30 @@ export function exportMesh(
 ): Result<ExportResult, ModelingError> {
   const normals = options.normals ?? { mode: 'smooth' };
   if (normals.split !== undefined && (normals.split !== 'seams' || normals.mode === 'flat')) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        "normals.split is 'seams' (not with flat) or absent",
-        { split: normals.split, mode: normals.mode },
-        "flat shading hardens every edge, so there is nothing for a seam-bounded split to soften: drop split, or use mode 'autoSmooth'",
-      ),
+    return invalidArgument(
+      "normals.split is 'seams' (not with flat) or absent",
+      { split: normals.split, mode: normals.mode },
+      "flat shading hardens every edge, so there is nothing for a seam-bounded split to soften: drop split, or use mode 'autoSmooth'",
     );
   }
   if (normals.mode === 'autoSmooth' && !(normals.angle >= 0 && normals.angle <= 180)) {
-    return err(
-      modelingError('model-invalid-argument', 'autoSmooth angle is within [0, 180]', {
-        angle: normals.angle,
-      }),
-    );
+    return invalidArgument('autoSmooth angle is within [0, 180]', {
+      angle: normals.angle,
+    });
   }
   if (normals.mode === 'weighted') {
     const borrow = normals.bevelBorrow;
     if (borrow !== undefined && !(borrow >= 0 && borrow <= 180)) {
-      return err(
-        modelingError('model-invalid-argument', 'weighted bevelBorrow is within [0, 180] degrees', {
-          bevelBorrow: borrow,
-        }),
-      );
+      return invalidArgument('weighted bevelBorrow is within [0, 180] degrees', {
+        bevelBorrow: borrow,
+      });
     }
     for (const [tag, weight] of Object.entries(normals.faceWeight ?? {})) {
       if (!(weight >= 0 && Number.isFinite(weight))) {
-        return err(
-          modelingError('model-invalid-argument', 'faceWeight values are finite and non-negative', {
-            tag,
-            weight,
-          }),
-        );
+        return invalidArgument('faceWeight values are finite and non-negative', {
+          tag,
+          weight,
+        });
       }
     }
   }
@@ -480,7 +440,7 @@ export function exportMesh(
   }
   const faces = mesh.faces();
   if (faces.length === 0) {
-    return err(modelingError('model-precondition', 'the mesh has at least one face to export', {}));
+    return failedPrecondition('the mesh has at least one face to export', {});
   }
   const exported = EXPORT_SLOTS.filter(([name]) => mesh.channels.has(name));
   for (const [name] of exported) {
@@ -488,27 +448,21 @@ export function exportMesh(
       mesh.faceHalves(f).some((h) => mesh.corner(name, h) === undefined),
     );
     if (missing.length > 0) {
-      return err(
-        modelingError(
-          'model-precondition',
-          `every face has ${name} values before export`,
-          { channel: name, missingFaces: missing.length, firstFace: missing[0] },
-          name === 'uv0'
-            ? "topology edits leave new faces without UVs; call m.uv.project({ mode: 'box', scale }) after the last topology edit"
-            : `write ${name} on every face or remove the channel`,
-        ),
+      return failedPrecondition(
+        `every face has ${name} values before export`,
+        { channel: name, missingFaces: missing.length, firstFace: missing[0] },
+        name === 'uv0'
+          ? "topology edits leave new faces without UVs; call m.uv.project({ mode: 'box', scale }) after the last topology edit"
+          : `write ${name} on every face or remove the channel`,
       );
     }
   }
   const uvChannel = exported.find(([name]) => name === 'uv0');
   if (uvChannel === undefined) {
-    return err(
-      modelingError(
-        'model-precondition',
-        'the mesh has uv0 values (tangents and the standard pipeline need UVs)',
-        {},
-        "call m.uv.project({ mode: 'box', scale }) before finish",
-      ),
+    return failedPrecondition(
+      'the mesh has uv0 values (tangents and the standard pipeline need UVs)',
+      {},
+      "call m.uv.project({ mode: 'box', scale }) before finish",
     );
   }
 
@@ -776,13 +730,10 @@ export function exportMesh(
       }
       const local = triangulateLoop(loopPts);
       if (local === undefined) {
-        return err(
-          modelingError(
-            'model-degenerate',
-            'every face can be triangulated by ear clipping in its best-fit plane',
-            { face: f },
-            'the face overlaps itself in its best-fit plane; split or rebuild it',
-          ),
+        return degenerateGeometry(
+          'every face can be triangulated by ear clipping in its best-fit plane',
+          { face: f },
+          'the face overlaps itself in its best-fit plane; split or rebuild it',
         );
       }
       for (let i = 0; i < local.length; i += 3) {
@@ -941,15 +892,13 @@ export function exportMesh(
       slivers.add(t);
       continue;
     }
-    return err(
-      modelingError('model-degenerate', 'no triangle collapses or inverts after f32 conversion', {
-        face,
-        triangle: t,
-        at: scale(add(add(exact[0], exact[1]), exact[2]), 1 / 3),
-        vertices: exact,
-        altitude,
-      }),
-    );
+    return degenerateGeometry('no triangle collapses or inverts after f32 conversion', {
+      face,
+      triangle: t,
+      at: scale(add(add(exact[0], exact[1]), exact[2]), 1 / 3),
+      vertices: exact,
+      altitude,
+    });
   }
   if (slivers.size > 0) {
     const kept: number[] = [];
@@ -991,11 +940,9 @@ export function exportMesh(
   const uv = channelData.get('uv0') as Float32Array;
   const tangent = computeTangentVec4(position, normal, uv, indexArray);
   if (!tangent.ok) {
-    return err(
-      modelingError('model-degenerate', 'tangents can be derived from positions, normals and UVs', {
-        cause: tangent.error.code,
-      }),
-    );
+    return degenerateGeometry('tangents can be derived from positions, normals and UVs', {
+      cause: tangent.error.code,
+    });
   }
   const attributes: Record<string, Float32Array> = { position, normal, tangent: tangent.value };
   for (const [name, key] of exported) attributes[key] = channelData.get(name) as Float32Array;
@@ -1007,12 +954,10 @@ export function exportMesh(
     materialSlots: slotNames.map((slotName) => ({ slotName })),
   }).build();
   if (!built.ok) {
-    return err(
-      modelingError('model-degenerate', 'the exported buffers form a valid MeshAsset', {
-        cause: built.error.code,
-        detail: built.error.detail,
-      }),
-    );
+    return degenerateGeometry('the exported buffers form a valid MeshAsset', {
+      cause: built.error.code,
+      detail: built.error.detail,
+    });
   }
   const aabb = built.value.aabb;
   const box: [number, number, number, number, number, number] = aabb
@@ -1198,9 +1143,7 @@ function surfaceNormals(
       let offset = Number.POSITIVE_INFINITY;
       for (const { surface } of candidates) {
         const [[u0, u1], [v0, v1]] = surfaceDomain(surface);
-        const q = (
-          surfaceDerivatives(surface, u0 + (u1 - u0) * s, v0 + (v1 - v0) * t, 0)[0] as Tuple3[]
-        )[0] as Tuple3;
+        const q = surfacePoint(surface, u0 + (u1 - u0) * s, v0 + (v1 - v0) * t);
         const d = length(sub(q, p));
         if (d < offset) {
           offset = d;

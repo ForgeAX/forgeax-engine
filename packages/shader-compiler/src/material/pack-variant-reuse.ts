@@ -26,9 +26,11 @@ import { deriveSurfaceShadowPasses } from './surface-shadow.js';
 
 // Two Standard contracts can exceed 128 context entries before approaching the
 // byte limit. Keep their working sets resident through a schema transition;
-// each entry still pays its actual compressed payload bytes.
+// each entry still pays its actual compressed payload bytes. Every forward
+// colour context also publishes its inline-reflection sibling, which doubles
+// the forward bytes of one Standard working set.
 const MAX_ENTRIES = 256;
-const MAX_RETAINED_BYTES = 64 * 1024 * 1024;
+const MAX_RETAINED_BYTES = 128 * 1024 * 1024;
 
 /** Unknown live objects keep the original compiler's observations. */
 function plainJson(value: unknown, visiting = new Set<object>()): boolean {
@@ -92,7 +94,7 @@ function contractKey(asset: MaterialAsset): string | undefined {
 
 /** Decoding the private cache yields a detached graph of previously validated data. */
 function freezeDecodedVariant<T>(value: T): T {
-  if (value !== null && typeof value === 'object') {
+  if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
     for (const child of Object.values(value)) freezeDecodedVariant(child);
     Object.freeze(value);
   }

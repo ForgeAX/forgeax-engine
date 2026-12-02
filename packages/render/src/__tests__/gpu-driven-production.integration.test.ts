@@ -887,7 +887,7 @@ describe('GPU-driven production projection', () => {
     const inspect = vi.spyOn(GpuDrivenProduction.prototype, 'inspect');
     const emit = vi.spyOn(gpuDrawReceipts, 'emitGpuDrivenDrawReceipts');
     const summarize = vi.spyOn(gpuDrawReceipts, 'summarizeGpuDrivenDraws');
-    const ssrInputs = vi.spyOn(mainPass, 'hasSsrSceneInputs');
+    const ssrInputs = vi.spyOn(mainPass, 'ssrSceneInputs');
     try {
       const changed = entities[371];
       if (changed === undefined) throw new Error('missing published entity');
@@ -973,8 +973,8 @@ describe('GPU-driven production projection', () => {
     const lodSnapshot: RenderableSnapshot = {
       ...source,
       lods: [
-        { mesh: middleGuid, screenCoverage: 0.5 },
-        { mesh: lowestGuid, screenCoverage: 0.2 },
+        { mesh: middleGuid, screenSize: 0.5 },
+        { mesh: lowestGuid, screenSize: 0.2 },
       ],
       gpuDrivenDraws: [
         {
@@ -1068,7 +1068,7 @@ describe('GPU-driven production projection', () => {
         ...base,
         material: sharedMaterial,
         materials: [sharedMaterial],
-        lods: [{ mesh: lodMeshGuid, screenCoverage: 0.5 }],
+        lods: [{ mesh: lodMeshGuid, screenSize: 0.5 }],
         gpuDrivenDraws: [{ ...draw, lodRanges: [{ first: 3, count: 1, baseVertex: 0 }] }],
       };
     };
@@ -2324,7 +2324,7 @@ describe('GPU-driven production projection', () => {
         ...base,
         material: sharedMaterial,
         materials: [sharedMaterial],
-        lods: [{ mesh: lodMeshGuid, screenCoverage: 0.5 }],
+        lods: [{ mesh: lodMeshGuid, screenSize: 0.5 }],
         gpuDrivenDraws: [{ ...draw, lodRanges: [{ first: 3, count: 1, baseVertex: 0 }] }],
       };
     };

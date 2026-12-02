@@ -1,7 +1,9 @@
 import { type BindGroup, type Buffer, err, ok, type Result, RhiError } from '@forgeax/engine-rhi';
-import type { GpuScene, GpuSceneTableBindingTarget } from '../gpu-scene';
+import type { GpuScene, GpuSceneResourceFrame, GpuSceneTableBindingTarget } from '../gpu-scene';
+import type { GpuSceneInputPreparation } from '../gpu-scene-inputs';
 import type { MaterialTableBindingPreparation } from '../record/material-bg-assembly-cache';
 import type { SkinTaskBinding } from '../record/skin-tasks';
+import type { PersistentGpuDrivenState } from '../scene/render-scene';
 import type { LiveRasterBatch, LiveRasterCache } from './live-raster';
 import {
   type PreparedRasterBundleCache,
@@ -17,13 +19,10 @@ import {
   rasterInputCurrent,
   rasterInputTarget,
 } from './raster-input-bindings';
-import type {
-  RetainedRasterEncodes,
-  RetainedRasterInputPreparation,
-} from './retained-raster-encode';
+import type { RetainedRasterEncodes } from './retained-raster-encode';
 import { publishReadonlyMap } from './shadow-projection-publication';
 import type { GpuDrivenView, ViewStorageTarget } from './view-gpu';
-import type { GpuViewInputPreparation } from './view-input-bindings';
+import { bindingPublication, type GpuViewInputPreparation } from './view-input-bindings';
 
 interface ShadowObservation {
   readonly projections: object;
@@ -44,11 +43,10 @@ export interface ProductionRasterInputs {
 }
 
 function stale(): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
-    expected: 'complete current Production raster input projections and native bundle mappings',
-    hint: 'finish numeric copying and prepare the actual idle main/shadow recording owners',
-  });
+  return RhiError.invalidDescriptor(
+    'complete current Production raster input projections and native bundle mappings',
+    'finish numeric copying and prepare the actual idle main/shadow recording owners',
+  );
 }
 
 function sameRows<K, V>(a: ReadonlyMap<K, V>, b: ReadonlyMap<K, V>): boolean {
@@ -75,36 +73,35 @@ function sameWindows(
   return true;
 }
 
+interface CapturedShadowSource {
+  readonly source: ShadowProjectionSource;
+  readonly facts: ShadowProjectionSource;
+}
+
 function sameSources(
   state: ProductionRasterInputs,
-  sources: ReadonlyMap<ShadowBatchProjections, ShadowProjectionSource | undefined>,
-  facts: ReadonlyMap<ShadowBatchProjections, ShadowProjectionSource>,
+  sources: ReadonlyMap<ShadowBatchProjections, CapturedShadowSource>,
 ): boolean {
-  for (const [projection, source] of sources) {
-    const actual = state.shadowSources.get(projection);
-    if (actual !== source) return false;
-    const expected = facts.get(projection);
-    if (actual === undefined || expected === undefined) continue;
-    if (Object.keys(actual).length !== Object.keys(expected).length) return false;
-    for (const key of Object.keys(expected) as (keyof ShadowProjectionSource)[])
-      if (actual[key] !== expected[key]) return false;
+  for (const [projection, { source, facts }] of sources) {
+    if (state.shadowSources.get(projection) !== source) return false;
+    if (Object.keys(source).length !== Object.keys(facts).length) return false;
+    for (const key of Object.keys(facts) as (keyof ShadowProjectionSource)[])
+      if (source[key] !== facts[key]) return false;
   }
   return true;
 }
 
 function captureProjectionFacts(state: ProductionRasterInputs, visible: ReadonlySet<Buffer>) {
   const liveWindows = new Map<LiveRasterBatch, LiveRasterBatch['visibleBindGroups']>();
-  const sources = new Map<ShadowBatchProjections, ShadowProjectionSource | undefined>();
-  const sourceFacts = new Map<ShadowBatchProjections, ShadowProjectionSource>();
+  const sources = new Map<ShadowBatchProjections, CapturedShadowSource>();
   if (state.main !== undefined && visible.has(state.main.visibleBuffer))
     for (const live of state.main.value) liveWindows.set(live, live.visibleBindGroups);
   for (const projection of state.shadows.values()) {
     const source = state.shadowSources.get(projection);
     if (source === undefined || !visible.has(source.visibleBuffer)) continue;
-    sources.set(projection, source);
-    sourceFacts.set(projection, { ...source });
+    sources.set(projection, { source, facts: { ...source } });
   }
-  return { liveWindows, sources, sourceFacts };
+  return { liveWindows, sources };
 }
 
 type MapWindows = (
@@ -171,6 +168,7 @@ function scopedAdapters(
     identity: object | undefined,
   ) => {
     if (adapter === undefined || identity !== adapter.visibleBindingIdentity) return false;
+    if (adapters.has(adapter)) return true;
     const status = adapter.inputBindingState(scene.inputs, target);
     if (status === 'foreign' || status === 'stale') return false;
     if (status === 'current' || storage) adapters.add(adapter);
@@ -214,72 +212,55 @@ export function prepareProductionRasterInputs(
   tables?: GpuSceneTableBindingTarget,
   materialPreparation?: MaterialTableBindingPreparation,
 ): Result<GpuViewInputPreparation, RhiError> {
-  let materialTables = materialPreparation;
-  let tableTarget = tables;
-  let before: ProductionRasterInputs | undefined = read();
-  let readOwner: typeof read | undefined = read;
-  let acceptOwner: typeof accept | undefined = accept;
-  let ownerCurrent: typeof current | undefined = current;
-  let inputs: GpuScene['inputs'] | undefined = scene.inputs;
-  let targetInput: RasterInputDemand | undefined = input;
-  const visibleFacts = new Map(views.map((view) => [view, view.visibleBuffer] as const));
-  const skinFacts = new Map(
-    views.map((view) => {
-      const binding = view.skinTaskBinding();
-      return [view, binding === undefined ? undefined : { ...binding }] as const;
-    }),
-  );
+  const before = read();
+  const inputs = scene.inputs;
   const visible = new Set<Buffer>();
+  const viewFacts: { view: GpuDrivenView; buffer: Buffer; skin: SkinTaskBinding | undefined }[] =
+    [];
   const storage = input.kind === 'current' ? input.storage : undefined;
-  for (const buffer of visibleFacts.values()) {
+  for (const view of views) {
+    const buffer = view.visibleBuffer;
     if (buffer === undefined) return err(stale());
     visible.add(buffer);
+    const skin = view.skinTaskBinding();
+    viewFacts.push({ view, buffer, skin: skin === undefined ? undefined : { ...skin } });
   }
   const scoped = scopedAdapters(before, scene, visible, tables, input.kind === 'current');
   if (!scoped.ok) return scoped;
-  const adapters = [...scoped.value];
-  let snapshot: ProductionRasterInputs | undefined;
+  const adapters = scoped.value;
   const materialTasks: GpuRasterInputPreparation[] = [];
   const materialsByIdentity = new Map<object, GpuRasterInputPreparation>();
   const bundleTasks: PreparedRasterWindowPreparation[] = [];
-  let retained: RetainedRasterInputPreparation | undefined;
+  let retained: GpuViewInputPreparation | undefined;
   const remaps = new Map<unknown, unknown>();
   const windows = new Map<BindGroup, BindGroup>();
-  const { liveWindows, sources, sourceFacts } = captureProjectionFacts(before, visible);
+  const { liveWindows, sources } = captureProjectionFacts(before, visible);
   const nextWindows = new Map<LiveRasterBatch, LiveRasterBatch['visibleBindGroups']>();
   const observations = new Map(before.unchanged);
   const shadowRows = new Map(before.shadows);
-  let nextShadows: ProductionRasterInputs['shadows'] | undefined = before.shadows;
+  let nextShadows: ProductionRasterInputs['shadows'] = before.shadows;
   let nextMain = before.main;
   const nextSources: (readonly [ShadowBatchProjections, ShadowProjectionSource])[] = [];
   const nextObservations: (readonly [string, ShadowObservation])[] = [];
   let closed = false;
   let ready = false;
-  let observing = false;
   const tableCurrent = () =>
-    tableTarget === undefined ||
-    (tableTarget.owner.inputs === inputs && tableTarget.owner.capacityTargetMatches(tableTarget));
+    tables === undefined ||
+    (tables.owner.inputs === inputs && tables.owner.capacityTargetMatches(tables));
   const stagingCurrent = () => !closed && tableCurrent();
   const rootCurrent = () => {
-    if (
-      !stagingCurrent() ||
-      ownerCurrent?.() !== true ||
-      !stagingCurrent() ||
-      before === undefined ||
-      readOwner === undefined
-    )
-      return false;
-    const expected = before;
-    const now = readOwner();
-    for (const [view, buffer] of visibleFacts) if (view.visibleBuffer !== buffer) return false;
-    if (!sameSkinTasks(skinFacts)) return false;
+    if (!stagingCurrent() || !current() || !stagingCurrent()) return false;
+    const now = read();
+    for (const { view, buffer, skin } of viewFacts)
+      if (view.visibleBuffer !== buffer || !sameSkinTask(view.skinTaskBinding(), skin))
+        return false;
     if (
       closed ||
-      !sameOwners(expected, now) ||
+      !sameOwners(before, now) ||
       !sameRows(shadowRows, now.shadows) ||
       !sameRows(observations, now.unchanged) ||
       !sameWindows(liveWindows) ||
-      !sameSources(now, sources, sourceFacts)
+      !sameSources(now, sources)
     )
       return false;
     return true;
@@ -290,59 +271,21 @@ export function prepareProductionRasterInputs(
   const allCurrent = () =>
     rootCurrent() &&
     materialTasks.every((task) => task.isCurrent()) &&
-    (materialTables?.isCurrent() ?? true) &&
+    (materialPreparation?.isCurrent() ?? true) &&
     bundleTasks.every((task) => task.isCurrent()) &&
     (retained?.isCurrent() ?? true);
   const release = () => {
     closed = true;
-    ready = false;
     retained?.release();
-    retained = undefined;
-    materialTables?.release();
-    materialTables = undefined;
-    tableTarget = undefined;
+    materialPreparation?.release();
     for (const task of bundleTasks) task.release();
     for (const task of materialTasks) task.release();
-    bundleTasks.length = 0;
-    materialTasks.length = 0;
-    remaps.clear();
-    windows.clear();
-    liveWindows.clear();
-    nextWindows.clear();
-    sources.clear();
-    sourceFacts.clear();
-    observations.clear();
-    shadowRows.clear();
-    nextSources.length = 0;
-    nextObservations.length = 0;
-    visibleFacts.clear();
-    skinFacts.clear();
-    visible.clear();
-    materialsByIdentity.clear();
-    adapters.length = 0;
-    snapshot = undefined;
-    before = undefined;
-    readOwner = undefined;
-    acceptOwner = undefined;
-    ownerCurrent = undefined;
-    inputs = undefined;
-    targetInput = undefined;
-    nextMain = undefined;
-    nextShadows = undefined;
   };
   const prepareMaterials = (): Result<void, RhiError> => {
-    const source = inputs,
-      candidate = targetInput;
-    if (source === undefined || candidate === undefined) return err(stale());
+    const visibleBuffers = [...visible];
     for (const adapter of adapters) {
       if (!rootCurrent()) return err(stale());
-      const task = adapter.prepareInputBindings(
-        source,
-        candidate,
-        [...visible],
-        rootCurrent,
-        tables,
-      );
+      const task = adapter.prepareInputBindings(inputs, input, visibleBuffers, rootCurrent, tables);
       if (!task.ok) return task;
       materialTasks.push(task.value);
       const identity = task.value.bindingIdentity();
@@ -352,37 +295,17 @@ export function prepareProductionRasterInputs(
     }
     return ok(undefined);
   };
-  const api: GpuViewInputPreparation = Object.freeze({
-    isCurrent: () => {
-      if (observing) return false;
-      observing = true;
-      try {
-        return ready && allCurrent();
-      } finally {
-        observing = false;
-      }
-    },
-    publish: () => {
-      if (observing) return err(stale());
-      observing = true;
-      try {
-        const activeInputs = inputs;
-        const target =
-          targetInput === undefined
-            ? undefined
-            : activeInputs === undefined
-              ? undefined
-              : rasterInputTarget(activeInputs, targetInput);
-        // After Inputs commits, its private target is consumed; each material
-        // task checks the exact accepted target and actual current buffer.
+  const api = bindingPublication(
+    {
+      isCurrent: () => ready && allCurrent(),
+      publish: () => {
+        const target = rasterInputTarget(inputs, input);
+        // After Inputs commits, its private target has transferred to the current buffer.
         if (
           !ready ||
           !allCurrent() ||
-          activeInputs === undefined ||
-          before === undefined ||
-          nextShadows === undefined ||
-          acceptOwner === undefined ||
-          (target !== undefined && !activeInputs.isCurrentBuffer(target.buffer))
+          closed ||
+          (target !== undefined && !inputs.isCurrentBuffer(target.buffer))
         )
           return err(stale());
         const held = retained?.publish();
@@ -391,21 +314,21 @@ export function prepareProductionRasterInputs(
         if (!bundles.ok) return bundles;
         const materials = publishBindings(materialTasks);
         if (!materials.ok) return materials;
+        if (closed) return err(stale());
         for (const [live, groups] of nextWindows) live.visibleBindGroups = groups;
         for (const [projection, source] of nextSources)
           before.shadowSources.set(projection, source);
         for (const [key, observation] of nextObservations) before.unchanged.set(key, observation);
-        const owners = publishBindings([materialTables]);
-        if (!owners.ok) return owners;
-        acceptOwner(nextMain, nextShadows);
-        release();
+        const owners = materialPreparation?.publish();
+        if (owners !== undefined && !owners.ok) return owners;
+        if (closed) return err(stale());
+        accept(nextMain, nextShadows);
         return ok(undefined);
-      } finally {
-        observing = false;
-      }
+      },
+      release,
     },
-    release,
-  });
+    stale,
+  );
   let accepted = false;
   try {
     if (!rootCurrent()) return err(stale());
@@ -417,7 +340,6 @@ export function prepareProductionRasterInputs(
     }
     if (!rasterInputAvailable(scene, input)) return err(stale());
     remapPhysicalInputs(remaps, scene, tables, storage);
-    snapshot = before;
     const preparedMaterials = prepareMaterials();
     if (!preparedMaterials.ok) return preparedMaterials;
     const mapWindow = (window: BindGroup) => {
@@ -430,18 +352,14 @@ export function prepareProductionRasterInputs(
           return replacement;
         }
       }
-      throw new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected:
-          storage === undefined
-            ? 'a retained Scene raster window'
-            : 'a retained View raster window',
-        hint: 'resolve the bundle window in the original raster binding owner',
-      });
+      throw RhiError.invalidDescriptor(
+        storage === undefined ? 'a retained Scene raster window' : 'a retained View raster window',
+        'resolve the bundle window in the original raster binding owner',
+      );
     };
     const mapMaterial = (group: BindGroup): BindGroup => {
-      if (materialTables === undefined) return group;
-      const mapped = materialTables.replacement(group);
+      if (materialPreparation === undefined) return group;
+      const mapped = materialPreparation.replacement(group);
       if (mapped === undefined) throw stale();
       remaps.set(group, mapped);
       return mapped;
@@ -470,7 +388,7 @@ export function prepareProductionRasterInputs(
     const caches = new Set<LiveRasterBatch['bundles']>();
     const identity = (value: unknown) => remaps.get(value) ?? value;
     nextMain = projectMainInputs(
-      snapshot,
+      before,
       visible,
       mapWindows,
       identity,
@@ -481,7 +399,7 @@ export function prepareProductionRasterInputs(
     );
     const shadowNext = new Map<string, ShadowBatchProjections>();
     for (const [key, projections] of shadowRows) {
-      const source = sourceFacts.get(projections);
+      const source = sources.get(projections)?.facts;
       if (source === undefined) {
         shadowNext.set(key, projections);
         continue;
@@ -494,9 +412,7 @@ export function prepareProductionRasterInputs(
               projection.deformation === 'skin'
                 ? source.skinVisibleBindingIdentity
                 : source.visibleBindingIdentity;
-            const owner = snapshot;
-            if (owner === undefined) throw stale();
-            const adapter = projection.deformation === 'skin' ? owner.skin : owner.rigid;
+            const adapter = projection.deformation === 'skin' ? before.skin : before.rigid;
             return [
               id,
               {
@@ -533,7 +449,7 @@ export function prepareProductionRasterInputs(
       storage,
     );
     if (!preparedBundles.ok) return preparedBundles;
-    const mapped = snapshot.retained.prepareInputs(
+    const mapped = before.retained.prepareInputs(
       remaps,
       (bundle) => {
         for (const task of bundleTasks) {
@@ -555,27 +471,23 @@ export function prepareProductionRasterInputs(
     if (cause instanceof RhiError) return err(cause);
     throw cause;
   } finally {
-    if (!accepted) release();
+    if (!accepted) api.release();
   }
 }
 
-function sameSkinTasks(facts: ReadonlyMap<GpuDrivenView, SkinTaskBinding | undefined>): boolean {
-  for (const [view, expected] of facts) {
-    const now = view.skinTaskBinding();
-    if (
-      expected === undefined
-        ? now !== undefined
-        : now === undefined ||
-          now.data !== expected.data ||
-          now.auxiliary !== expected.auxiliary ||
-          now.dataOffset !== expected.dataOffset ||
-          now.auxiliaryOffset !== expected.auxiliaryOffset ||
-          now.dataSize !== expected.dataSize ||
-          now.auxiliarySize !== expected.auxiliarySize
-    )
-      return false;
-  }
-  return true;
+function sameSkinTask(
+  now: SkinTaskBinding | undefined,
+  expected: SkinTaskBinding | undefined,
+): boolean {
+  return expected === undefined
+    ? now === undefined
+    : now !== undefined &&
+        now.data === expected.data &&
+        now.auxiliary === expected.auxiliary &&
+        now.dataOffset === expected.dataOffset &&
+        now.auxiliaryOffset === expected.auxiliaryOffset &&
+        now.dataSize === expected.dataSize &&
+        now.auxiliarySize === expected.auxiliarySize;
 }
 
 function publishBindings(
@@ -632,9 +544,9 @@ function remapPhysicalInputs(
 ): void {
   if (tables !== undefined) {
     remaps.set(scene.tableBindingIdentity, tables.identity);
-    remaps.set(scene.primitiveBuffer, tables.primitiveBuffer);
-    remaps.set(scene.instanceBuffer, tables.instanceBuffer);
-    remaps.set(scene.transformBuffer, tables.transformBuffer);
+    remaps.set(scene.primitiveBuffer, tables.geometry.primitiveBuffer);
+    remaps.set(scene.instanceBuffer, tables.geometry.instanceBuffer);
+    remaps.set(scene.transformBuffer, tables.geometry.transformBuffer);
     remaps.set(scene.materialBuffer, tables.materialBuffer);
   }
   if (storage !== undefined) {
@@ -642,4 +554,165 @@ function remapPhysicalInputs(
     remaps.set(storage.before.view, storage.after.view);
     remaps.set(storage.before.indirect, storage.after.indirect);
   }
+}
+
+/** Capacity-only replacement borrows the actual accepted Inputs; it creates no Inputs candidate. */
+export function prepareProductionStorageInputs(
+  scene: GpuScene,
+  storage: ViewStorageTarget,
+  views: readonly GpuDrivenView[],
+  read: () => ProductionRasterInputs,
+  accept: (
+    main: ProductionRasterInputs['main'],
+    shadows: ProductionRasterInputs['shadows'],
+  ) => void,
+): Result<GpuViewInputPreparation, RhiError> {
+  const buffer = storage.view.sceneInputBuffer;
+  if (buffer === undefined || !storage.isCurrent() || !scene.inputs.isCurrentBuffer(buffer))
+    return err(staleProduction());
+  return prepareProductionRasterInputs(
+    scene,
+    { kind: 'current', storage, buffer },
+    views,
+    read,
+    accept,
+    storage.isCurrent,
+  );
+}
+
+/** One Production's actual owned projections, never a complete Renderer claim. */
+export function prepareProductionInputBindings(
+  scene: GpuScene,
+  preparation: GpuSceneInputPreparation,
+  views: readonly GpuDrivenView[],
+  current: () => boolean,
+  finished: (task: GpuViewInputPreparation) => void,
+  raster: () => ProductionRasterInputs,
+  acceptRaster: (
+    main: ProductionRasterInputs['main'],
+    shadows: ProductionRasterInputs['shadows'],
+  ) => void,
+  tables?: GpuSceneTableBindingTarget,
+  materialTables?: MaterialTableBindingPreparation,
+): Result<GpuViewInputPreparation, RhiError> {
+  const target = scene.inputs.preparationTarget(preparation);
+  if (target === undefined || views.length === 0 || !current()) return err(staleProduction());
+  const leases: GpuViewInputPreparation[] = [];
+  let closed = false;
+  const live = () =>
+    !closed && current() && !closed && leases.every((lease) => lease.isCurrent()) && !closed;
+  const api = bindingPublication(
+    {
+      isCurrent: live,
+      publish: () => {
+        if (!live() || !scene.inputs.isCurrentBuffer(target.buffer)) return err(staleProduction());
+        // Raster owns dependent retained/native/window publications; the View pairs publish last.
+        for (const lease of leases) {
+          const published = lease.publish();
+          if (!published.ok) return published;
+        }
+        return ok(undefined);
+      },
+      release: () => {
+        closed = true;
+        for (const lease of leases) lease.release();
+        finished(api);
+      },
+    },
+    staleProduction,
+  );
+  let accepted = false;
+  try {
+    const preparedRaster = prepareProductionRasterInputs(
+      scene,
+      { kind: 'successor', preparation },
+      views,
+      raster,
+      acceptRaster,
+      current,
+      tables,
+      materialTables,
+    );
+    if (!preparedRaster.ok) return preparedRaster;
+    leases.push(preparedRaster.value);
+    for (const view of views) {
+      if (!current()) return err(staleProduction());
+      const prepared = view.prepareInputBindings(scene, preparation, tables);
+      if (!prepared.ok) return prepared;
+      leases.push(prepared.value);
+    }
+    if (!current() || scene.inputs.preparationTarget(preparation) !== target)
+      return err(staleProduction());
+    accepted = true;
+    return ok(api);
+  } finally {
+    if (!accepted) api.release();
+  }
+}
+
+export function sameInputViews(a: readonly GpuDrivenView[], b: readonly GpuDrivenView[]): boolean {
+  return a.length === b.length && a.every((view, index) => view === b[index]);
+}
+
+function staleProduction(): RhiError {
+  return RhiError.invalidDescriptor(
+    'the idle Production and its unchanged owned View/raster input projections',
+    'release this preparation and retry after ordinary recording settles',
+  );
+}
+
+export function bindSceneTables(
+  raster: MaterialAbiRasterAdapter,
+  scene: PersistentGpuDrivenState,
+  view: GpuDrivenView,
+): void {
+  raster.ensureSceneTables(
+    scene.scene.tableBindings.geometry,
+    view.visibleSurfaceRowsBuffer,
+    // Only morph rows read the arena; rigid scenes keep their raster groups (and
+    // retained bundles) stable when the arena reallocates.
+    scene.scene.hasMorphRows ? view.sceneInputBuffer : undefined,
+    scene.scene.hasMorphRows ? scene.scene.inputs : undefined,
+  );
+}
+
+export function readSourceResources<T, E>(
+  active: Set<GpuSceneResourceFrame>,
+  scene: GpuScene,
+  consume: (resources: GpuSceneResourceFrame) => Result<T, E>,
+): Result<T, E | RhiError> {
+  const captured = scene.captureResources();
+  if (!captured.ok) return captured;
+  const resources = captured.value;
+  active.add(resources);
+  let result: Result<T, E> | undefined;
+  let failure: { readonly cause: unknown } | undefined;
+  try {
+    result = consume(resources);
+  } catch (cause) {
+    failure = { cause };
+  } finally {
+    active.delete(resources);
+    try {
+      resources.release();
+    } catch (cause) {
+      failure = {
+        cause:
+          failure === undefined
+            ? cause
+            : new AggregateError(
+                [failure.cause, cause],
+                'Source preparation and read retirement failed',
+              ),
+      };
+    }
+  }
+  if (failure !== undefined) throw failure.cause;
+  if (result === undefined)
+    throw new RhiError({
+      code: 'internal-error',
+      expected: 'one actual Source read result',
+      hint: 'preserve the original read-domain failure',
+    });
+  return result;
 }

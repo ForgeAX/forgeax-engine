@@ -1,5 +1,11 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { type ModelingError, modelingError } from './errors';
+import {
+  buildMedianTriangleBvh,
+  type MedianTriangleBvh,
+  nearestMedianDistance2,
+  packedTriangleDistance2,
+} from './compute/mesh-query';
+import { invalidArgument, type ModelingError } from './errors';
 import type { Tuple3 } from './geom';
 import { cross, dot, length, sub } from './geom';
 import {
@@ -94,33 +100,19 @@ interface Patch {
   readonly max: Tuple3;
 }
 
-interface Triangle {
-  readonly a: Tuple3;
-  readonly b: Tuple3;
-  readonly c: Tuple3;
-  readonly min: Tuple3;
-  readonly max: Tuple3;
-  readonly center: Tuple3;
-  readonly index: number;
+interface MeshTarget {
+  readonly kind: 'mesh';
+  readonly positions: readonly number[];
+  readonly indices: readonly number[];
 }
 
-interface TriangleNode {
-  readonly min: Tuple3;
-  readonly max: Tuple3;
-  readonly left?: TriangleNode;
-  readonly right?: TriangleNode;
-  readonly triangles?: readonly Triangle[];
-}
-
-interface PreparedTarget {
-  readonly kind: 'points' | 'mesh' | 'surfaces';
-  readonly points: readonly Tuple3[];
-  readonly surfaces: readonly NurbsSurface[];
-  readonly triangles: readonly Triangle[];
-}
+type PreparedTarget =
+  | { readonly kind: 'points'; readonly points: readonly Tuple3[] }
+  | MeshTarget
+  | { readonly kind: 'surfaces'; readonly surfaces: readonly NurbsSurface[] };
 
 function invalid(expected: string, detail: Record<string, unknown> = {}) {
-  return err(modelingError('model-invalid-argument', expected, detail));
+  return invalidArgument(expected, detail);
 }
 
 function finiteTuple(value: unknown): value is Tuple3 {
@@ -165,28 +157,6 @@ function pointAt(positions: readonly number[], index: number): Tuple3 {
   ];
 }
 
-function triangleFor(a: Tuple3, b: Tuple3, c: Tuple3, index: number): Triangle {
-  const min: Tuple3 = [
-    Math.min(a[0], b[0], c[0]),
-    Math.min(a[1], b[1], c[1]),
-    Math.min(a[2], b[2], c[2]),
-  ];
-  const max: Tuple3 = [
-    Math.max(a[0], b[0], c[0]),
-    Math.max(a[1], b[1], c[1]),
-    Math.max(a[2], b[2], c[2]),
-  ];
-  return {
-    a,
-    b,
-    c,
-    min,
-    max,
-    center: [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2],
-    index,
-  };
-}
-
 function prepareTarget(target: unknown): Result<PreparedTarget, ModelingError> {
   if (typeof target !== 'object' || target === null)
     return invalid('target has exactly one of points, mesh or surfaces');
@@ -202,12 +172,12 @@ function prepareTarget(target: unknown): Result<PreparedTarget, ModelingError> {
         return invalid('target points are finite [x, y, z] tuples', { index, point });
       points.push([point[0], point[1], point[2]]);
     }
-    return ok({ kind, points, surfaces: [], triangles: [] });
+    return ok({ kind, points });
   }
   if (kind === 'surfaces') {
     const surfaces = checkedSurfaces(input.surfaces, 'target surfaces');
     if (!surfaces.ok) return surfaces;
-    return ok({ kind, points: [], surfaces: surfaces.value, triangles: [] });
+    return ok({ kind, surfaces: surfaces.value });
   }
 
   const mesh = input.mesh;
@@ -244,19 +214,7 @@ function prepareTarget(target: unknown): Result<PreparedTarget, ModelingError> {
       });
     indexValues.push(value);
   }
-  const triangles: Triangle[] = [];
-  for (let index = 0; index < indexValues.length; index += 3) {
-    triangles.push(
-      triangleFor(
-        pointAt(values, indexValues[index] as number),
-        pointAt(values, indexValues[index + 1] as number),
-        pointAt(values, indexValues[index + 2] as number),
-        index / 3,
-      ),
-    );
-  }
-  const points = Array.from({ length: vertexCount }, (_, index) => pointAt(values, index));
-  return ok({ kind: 'mesh', points, surfaces: [], triangles });
+  return ok({ kind: 'mesh', positions: values, indices: indexValues });
 }
 
 function squaredDistance(a: Tuple3, b: Tuple3): number {
@@ -281,143 +239,23 @@ function pointBoxDistanceSquared(point: Tuple3, min: Tuple3, max: Tuple3): numbe
   return distanceSquared;
 }
 
-function buildTriangleTree(triangles: readonly Triangle[]): TriangleNode | undefined {
-  if (triangles.length === 0) return undefined;
-  const min: Tuple3 = [Infinity, Infinity, Infinity];
-  const max: Tuple3 = [-Infinity, -Infinity, -Infinity];
-  const centerMin: Tuple3 = [Infinity, Infinity, Infinity];
-  const centerMax: Tuple3 = [-Infinity, -Infinity, -Infinity];
-  for (const triangle of triangles) {
-    for (let axis = 0; axis < 3; axis++) {
-      min[axis] = Math.min(min[axis] as number, triangle.min[axis] as number);
-      max[axis] = Math.max(max[axis] as number, triangle.max[axis] as number);
-      centerMin[axis] = Math.min(centerMin[axis] as number, triangle.center[axis] as number);
-      centerMax[axis] = Math.max(centerMax[axis] as number, triangle.center[axis] as number);
-    }
-  }
-  if (triangles.length <= 8) return { min, max, triangles };
-  let axis = 0;
-  for (let candidate = 1; candidate < 3; candidate++)
-    if (
-      (centerMax[candidate] as number) - (centerMin[candidate] as number) >
-      (centerMax[axis] as number) - (centerMin[axis] as number)
-    )
-      axis = candidate;
-  const ordered = [...triangles].sort(
-    (a, b) => (a.center[axis] as number) - (b.center[axis] as number) || a.index - b.index,
-  );
-  const middle = Math.floor(ordered.length / 2);
-  return {
-    min,
-    max,
-    left: buildTriangleTree(ordered.slice(0, middle)) as TriangleNode,
-    right: buildTriangleTree(ordered.slice(middle)) as TriangleNode,
-  };
-}
-
-function closestOnSegment(point: Tuple3, a: Tuple3, b: Tuple3): Tuple3 {
-  const ab = sub(b, a);
-  const denominator = dot(ab, ab);
-  if (denominator === 0) return a;
-  const ap = sub(point, a);
-  const t = Math.min(1, Math.max(0, dot(ap, ab) / denominator));
-  return [a[0] + t * ab[0], a[1] + t * ab[1], a[2] + t * ab[2]];
-}
-
-function closestOnTriangle(point: Tuple3, a: Tuple3, b: Tuple3, c: Tuple3): Tuple3 {
-  const ab = sub(b, a);
-  const ac = sub(c, a);
-  const normal = cross(ab, ac);
-  if (dot(normal, normal) === 0) {
-    const candidates = [
-      closestOnSegment(point, a, b),
-      closestOnSegment(point, b, c),
-      closestOnSegment(point, c, a),
-    ];
-    let closest = candidates[0] as Tuple3;
-    let best = squaredDistance(point, closest);
-    for (let index = 1; index < candidates.length; index++) {
-      const candidate = candidates[index] as Tuple3;
-      const distance = squaredDistance(point, candidate);
-      if (distance < best) {
-        closest = candidate;
-        best = distance;
-      }
-    }
-    return closest;
-  }
-  const ap = sub(point, a);
-  const d1 = dot(ab, ap);
-  const d2 = dot(ac, ap);
-  if (d1 <= 0 && d2 <= 0) return a;
-  const bp = sub(point, b);
-  const d3 = dot(ab, bp);
-  const d4 = dot(ac, bp);
-  if (d3 >= 0 && d4 <= d3) return b;
-  const vc = d1 * d4 - d3 * d2;
-  if (vc <= 0 && d1 >= 0 && d3 <= 0) {
-    const v = d1 / (d1 - d3);
-    return [a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2]];
-  }
-  const cp = sub(point, c);
-  const d5 = dot(ab, cp);
-  const d6 = dot(ac, cp);
-  if (d6 >= 0 && d5 <= d6) return c;
-  const vb = d5 * d2 - d1 * d6;
-  if (vb <= 0 && d2 >= 0 && d6 <= 0) {
-    const w = d2 / (d2 - d6);
-    return [a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2]];
-  }
-  const va = d3 * d6 - d5 * d4;
-  if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
-    const w = (d4 - d3) / (d4 - d3 + d5 - d6);
-    const bc = sub(c, b);
-    return [b[0] + w * bc[0], b[1] + w * bc[1], b[2] + w * bc[2]];
-  }
-  const denominator = va + vb + vc;
-  const v = vb / denominator;
-  const w = vc / denominator;
-  return [a[0] + v * ab[0] + w * ac[0], a[1] + v * ab[1] + w * ac[1], a[2] + v * ab[2] + w * ac[2]];
-}
-
 function closestOnMesh(
-  point: Tuple3,
-  root: TriangleNode | undefined,
+  p: Tuple3,
+  mesh: MeshTarget,
+  tree: MedianTriangleBvh,
+  out: Float64Array,
 ): { point: Tuple3; distance: number } | undefined {
-  if (root === undefined) return undefined;
-  let bestPoint: Tuple3 | undefined;
-  let bestSquared = Infinity;
-  const visit = (node: TriangleNode) => {
-    if (pointBoxDistanceSquared(point, node.min, node.max) >= bestSquared) return;
-    if (node.triangles !== undefined) {
-      for (const triangle of node.triangles) {
-        const candidate = closestOnTriangle(point, triangle.a, triangle.b, triangle.c);
-        const distance = squaredDistance(point, candidate);
-        if (distance < bestSquared) {
-          bestSquared = distance;
-          bestPoint = candidate;
-        }
-      }
-      return;
-    }
-    const left = node.left;
-    const right = node.right;
-    if (left === undefined || right === undefined) return;
-    if (
-      pointBoxDistanceSquared(point, left.min, left.max) <=
-      pointBoxDistanceSquared(point, right.min, right.max)
-    ) {
-      visit(left);
-      visit(right);
-    } else {
-      visit(right);
-      visit(left);
-    }
-  };
-  visit(root);
-  return bestPoint === undefined
-    ? undefined
-    : { point: bestPoint, distance: Math.sqrt(bestSquared) };
+  const { positions: v, indices } = mesh;
+  let closest: Tuple3 | undefined;
+  const distance = nearestMedianDistance2(tree, p, (t, best) => {
+    const a = 3 * (indices[3 * t] as number),
+      b = 3 * (indices[3 * t + 1] as number),
+      c = 3 * (indices[3 * t + 2] as number);
+    const d = packedTriangleDistance2(v, a, b, c, p[0], p[1], p[2], out, true);
+    if (d < best) closest = [out[0] as number, out[1] as number, out[2] as number];
+    return d;
+  });
+  return closest === undefined ? undefined : { point: closest, distance: Math.sqrt(distance) };
 }
 
 function normalFromDerivatives(derivatives: Tuple3[][]): Tuple3 | undefined {
@@ -649,33 +487,38 @@ export function surfaceDeviation(
   const inputPatches = inputSurfaces.map(patchOf);
   const bandLimits = bands as readonly number[];
   const toSurfaces: Measurement[] = [];
-  const targetSamples =
-    targetData.kind === 'surfaces'
-      ? surfaceSamples(targetData.surfaces, samples).map(({ point }) => point)
-      : targetData.kind === 'mesh'
-        ? [
-            ...targetData.points,
-            ...targetData.triangles.map(
-              (triangle): Tuple3 => [
-                (triangle.a[0] + triangle.b[0] + triangle.c[0]) / 3,
-                (triangle.a[1] + triangle.b[1] + triangle.c[1]) / 3,
-                (triangle.a[2] + triangle.b[2] + triangle.c[2]) / 3,
-              ],
-            ),
-          ]
-        : targetData.points;
-  for (const point of targetSamples) {
+  const measure = (point: Tuple3) => {
     const hit = closestOnPatches(inputPatches, point);
     if (hit !== undefined)
       toSurfaces.push(record(point, hit.point, hit.normal, hit.distance, hit.patch, hit.u, hit.v));
-  }
+  };
+  if (targetData.kind === 'mesh') {
+    const { positions, indices } = targetData;
+    for (let i = 0; i < positions.length; i += 3) measure(pointAt(positions, i / 3));
+    for (let i = 0; i < indices.length; i += 3) {
+      const center: Tuple3 = [0, 0, 0],
+        a = 3 * (indices[i] as number),
+        b = 3 * (indices[i + 1] as number),
+        c = 3 * (indices[i + 2] as number);
+      for (let k = 0; k < 3; k++)
+        center[k] =
+          ((positions[a + k] as number) +
+            (positions[b + k] as number) +
+            (positions[c + k] as number)) /
+          3;
+      measure(center);
+    }
+  } else if (targetData.kind === 'surfaces') {
+    for (const { point } of surfaceSamples(targetData.surfaces, samples)) measure(point);
+  } else for (const point of targetData.points) measure(point);
 
   let toTargetMeasurements: Measurement[] | undefined;
-  if (targetData.kind === 'mesh' && targetData.triangles.length > 0) {
-    const tree = buildTriangleTree(targetData.triangles);
+  if (targetData.kind === 'mesh' && targetData.indices.length > 0) {
+    const tree = buildMedianTriangleBvh(targetData.positions, targetData.indices, 8, 'box');
+    const foot = new Float64Array(6);
     toTargetMeasurements = [];
     for (const sample of surfaceSamples(inputSurfaces, samples)) {
-      const hit = closestOnMesh(sample.point, tree);
+      const hit = closestOnMesh(sample.point, targetData, tree, foot);
       if (hit !== undefined)
         toTargetMeasurements.push(
           record(

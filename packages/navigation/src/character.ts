@@ -1,3 +1,4 @@
+import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import {
   defineComponent,
   defineResource,
@@ -22,12 +23,95 @@ import {
 } from '@forgeax/engine-physics';
 import type { Plugin } from '@forgeax/engine-plugin';
 import { GlobalTransform, propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { type AssetError, type AssetHandle, err, type Result } from '@forgeax/engine-types';
+import {
+  type AssetError,
+  type AssetHandle,
+  type AssetReferenceOwner,
+  err,
+  type NavigationMeshAsset,
+  ok,
+  type Result,
+  type ResultOk,
+} from '@forgeax/engine-types';
 import { NavigationAgent, NavigationAgentStatus, navigationPlugin } from './agent';
 import { type AvoidanceAgent, type AvoidanceOptions, solveNavigationAvoidance } from './avoidance';
 import { invalidInput, type NavigationError } from './errors';
-import type { NavigationMesh, NavigationPoint } from './navmesh';
-import { NavigationSurface } from './surface-binding';
+import { createNavigationMesh, type NavigationMesh, type NavigationPoint } from './navmesh';
+
+type SurfaceError = NavigationError | AssetError;
+
+class NavigationSurface {
+  version: string;
+  private disposed = false;
+
+  private constructor(
+    private readonly owner: AssetReferenceOwner,
+    private handle: AssetHandle<'navigation-mesh'>,
+    private revision: number,
+    private prepared: ResultOk<NavigationMesh>,
+  ) {
+    this.version = `${handle}:${revision}`;
+  }
+
+  static create(
+    owner: AssetReferenceOwner | undefined,
+    handle: AssetHandle<'navigation-mesh'>,
+  ): Result<NavigationSurface, SurfaceError> {
+    if (owner === undefined)
+      return err(invalidInput('World.assets', undefined, 'Bind the owning runtime asset service'));
+    const records = runtimeAssets(owner);
+    const held = owner.retain(handle, 'navigation-mesh');
+    if (!held.ok) return held;
+    const revision = records.version(handle);
+    if (!revision.ok) {
+      owner.release(handle).unwrap();
+      return revision;
+    }
+    const content = records.resolveAsset<NavigationMeshAsset>(handle);
+    const prepared = content.ok ? createNavigationMesh(content.value) : content;
+    if (!prepared.ok) {
+      owner.release(handle).unwrap();
+      return prepared;
+    }
+    return ok(new NavigationSurface(owner, handle, revision.value, prepared));
+  }
+
+  current(): Result<NavigationMesh, SurfaceError> {
+    const records = runtimeAssets(this.owner);
+    const revision = records.version(this.handle);
+    if (!revision.ok) return revision;
+    if (revision.value === this.revision) return this.prepared;
+    const content = records.resolveAsset<NavigationMeshAsset>(this.handle);
+    const prepared = content.ok ? createNavigationMesh(content.value) : content;
+    if (!prepared.ok) return prepared;
+    this.prepared = prepared;
+    this.revision = revision.value;
+    this.version = `${this.handle}:${revision.value}`;
+    return prepared;
+  }
+
+  replace(handle: AssetHandle<'navigation-mesh'>): Result<void, SurfaceError> {
+    if (handle === this.handle) {
+      const current = this.current();
+      return current.ok ? ok(undefined) : current;
+    }
+    const candidate = NavigationSurface.create(this.owner, handle);
+    if (!candidate.ok) return candidate;
+    const previous = this.handle;
+    this.handle = candidate.value.handle;
+    this.revision = candidate.value.revision;
+    this.prepared = candidate.value.prepared;
+    this.version = candidate.value.version;
+    this.owner.release(previous).unwrap();
+    return ok(undefined);
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    if (this.owner.validate(this.handle).ok) this.owner.release(this.handle).unwrap();
+  }
+}
 
 export const NavigationCharacter = defineComponent(
   'NavigationCharacter',
@@ -54,6 +138,19 @@ export function setNavigationMesh(
     return err(invalidInput('NavigationMesh', undefined, 'Install navigationCharacterPlugin'));
   return world.getResource(SURFACE).replace(mesh);
 }
+function capsuleMetrics(
+  m: ArrayLike<number>,
+  c: { readonly radius: number; readonly halfHeight: number },
+) {
+  const sx = Math.hypot(m[0] as number, m[1] as number, m[2] as number),
+    sy = Math.hypot(m[4] as number, m[5] as number, m[6] as number),
+    sz = Math.hypot(m[8] as number, m[9] as number, m[10] as number);
+  const radius = c.radius * Math.max(sx, sz);
+  return { sx, sy, sz, radius, height: 2 * (radius + c.halfHeight * sy) };
+}
+
+const ZERO_MOTION = { desired: [0, 0, 0], actual: [0, 0, 0], verticalSpeed: 0 };
+
 /** Synchronous query/assignment: no late callback can revive an old entity or route. */
 export function setNavigationTarget(
   world: World,
@@ -70,16 +167,8 @@ export function setNavigationTarget(
     return err(invalidInput('Transform', propagated.error, 'Valid propagated Scene transforms'));
   const matrix = world.get(entity, GlobalTransform);
   if (!matrix.ok) return matrix;
-  const m = matrix.value.world,
-    collider = world.get(entity, Collider).unwrap();
-  const radius =
-    collider.radius *
-    Math.max(
-      Math.hypot(m[0] as number, m[1] as number, m[2] as number),
-      Math.hypot(m[8] as number, m[9] as number, m[10] as number),
-    );
-  const height =
-    2 * (radius + collider.halfHeight * Math.hypot(m[4] as number, m[5] as number, m[6] as number));
+  const m = matrix.value.world;
+  const { radius, height } = capsuleMetrics(m, world.get(entity, Collider).unwrap());
   const binding = world.getResource(SURFACE);
   const current = binding.current();
   if (!current.ok) return current;
@@ -105,9 +194,7 @@ export function setNavigationTarget(
       stalledFor: 0,
       bestDistance: 1e20,
       recoveryAttempts: 0,
-      verticalSpeed: 0,
-      desired: [0, 0, 0],
-      actual: [0, 0, 0],
+      ...ZERO_MOTION,
     })
     .unwrap();
   return world.set(entity, NavigationAgent, {
@@ -242,11 +329,7 @@ export function navigationCharacterPlugin(
               c = world.get(entity, Collider).unwrap(),
               body = world.get(entity, RigidBody).unwrap(),
               cc = world.get(entity, CharacterController).unwrap();
-            const sx = Math.hypot(m[0] as number, m[1] as number, m[2] as number),
-              sy = Math.hypot(m[4] as number, m[5] as number, m[6] as number),
-              sz = Math.hypot(m[8] as number, m[9] as number, m[10] as number);
-            const radius = c.radius * Math.max(sx, sz),
-              height = 2 * (radius + c.halfHeight * sy);
+            const { sx, sy, sz, radius, height } = capsuleMetrics(m, c);
             let live = agent;
             if (character.surfaceVersion && character.surfaceVersion !== binding.version) {
               world
@@ -257,12 +340,7 @@ export function navigationCharacterPlugin(
                 })
                 .unwrap();
               world
-                .set(entity, NavigationCharacter, {
-                  surfaceVersion: '',
-                  desired: [0, 0, 0],
-                  actual: [0, 0, 0],
-                  verticalSpeed: 0,
-                })
+                .set(entity, NavigationCharacter, { surfaceVersion: '', ...ZERO_MOTION })
                 .unwrap();
               live = world.get(entity, NavigationAgent).unwrap();
             }
@@ -430,13 +508,7 @@ export function navigationCharacterPlugin(
                 Array.from(c.desired).some((v) => v !== 0) ||
                 Array.from(c.actual).some((v) => v !== 0)
               )
-                world
-                  .set(r.entity, NavigationCharacter, {
-                    desired: [0, 0, 0],
-                    actual: [0, 0, 0],
-                    verticalSpeed: 0,
-                  })
-                  .unwrap();
+                world.set(r.entity, NavigationCharacter, ZERO_MOTION).unwrap();
               continue;
             }
             const vx = v.x,

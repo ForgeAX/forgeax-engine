@@ -1,7 +1,13 @@
-import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
-import { posix, resolve } from 'node:path';
+import { readFile, writeFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { sha256 } from '@forgeax/engine-types';
-import { isFilesystemPathWithin } from './filesystem-path.js';
+import {
+  fileHashScratch,
+  hashFile,
+  isFilesystemPathWithin,
+  mapFileHashes,
+  sortedFilePaths,
+} from './filesystem-path.js';
 import type { BuildOptions, CommandResult, ProjectFacts } from './types.js';
 import { failCommand } from './types.js';
 
@@ -67,39 +73,15 @@ export function withDistBytes(
   return { ...artifact, bytes: bytes.byteLength, sha256: sha256(bytes) };
 }
 
-async function filesUnder(root: string, prefix = ''): Promise<string[]> {
-  const result: string[] = [];
-  for (const name of (await readdir(resolve(root, prefix))).sort()) {
-    const path = posix.join(prefix, name);
-    const info = await stat(resolve(root, path));
-    if (info.isDirectory()) result.push(...(await filesUnder(root, path)));
-    else if (info.isFile() && name !== DIST_MANIFEST_FILE) result.push(path);
-  }
-  return result;
-}
-
 /** Inventory the producer's current files before selecting a delivery transport. */
 export async function collectDistArtifacts(rootInput: string): Promise<DistArtifact[]> {
   const root = resolve(rootInput);
-  const paths = await filesUnder(root);
-  const artifacts: DistArtifact[] = [];
-  // A cooked project can contain thousands of shader artifacts. Keep the
-  // manifest complete while bounding the file descriptors used to hash it.
-  for (let offset = 0; offset < paths.length; offset += 32) {
-    artifacts.push(
-      ...(await Promise.all(
-        paths
-          .slice(offset, offset + 32)
-          .map(async (path) =>
-            withDistBytes(
-              { path, mediaType: mediaType(path) },
-              await readFile(resolve(root, path)),
-            ),
-          ),
-      )),
-    );
-  }
-  return artifacts;
+  const paths = await sortedFilePaths(root, { skipFile: DIST_MANIFEST_FILE });
+  return mapFileHashes(root, paths, (path, hash) => ({
+    path,
+    mediaType: mediaType(path),
+    ...hash,
+  }));
 }
 
 export async function writeDistManifest(
@@ -169,10 +151,14 @@ export async function collectDistManifest(
   };
 }
 
-async function invalidDistArtifact(path: string, artifact: DistManifest['artifacts'][number]) {
-  const bytes = await readFile(path).catch(() => undefined);
-  const missing = bytes === undefined;
-  if (missing || !matchesArtifactBytes(bytes, artifact))
+async function invalidDistArtifact(
+  path: string,
+  artifact: DistArtifact,
+  buffer: ReturnType<typeof fileHashScratch>,
+) {
+  const actual = await hashFile(path, buffer).catch(() => undefined);
+  const missing = actual === undefined;
+  if (missing || actual.bytes !== artifact.bytes || actual.sha256 !== artifact.sha256)
     return failCommand(
       missing ? 'dist-artifact-missing' : 'dist-artifact-mismatch',
       missing
@@ -206,34 +192,32 @@ export async function verifyDist(rootInput: string): Promise<CommandResult<DistM
     (manifest.materialProfile !== undefined && manifest.materialProfile !== 'webgpu-storage') ||
     (manifest.materialProfile !== undefined && manifest.target === 'wechat') ||
     !supportsDistTarget(target)
-  ) {
+  )
     return failCommand(
       'dist-manifest-invalid',
       'forgeax-dist schema 1.0.0',
       'Rebuild the game with a compatible ForgeAX DevKit.',
       { root },
     );
-  }
   const declaredPaths = new Set(manifest.artifacts.map((artifact) => artifact.path));
-  if (declaredPaths.size !== manifest.artifacts.length) {
+  if (declaredPaths.size !== manifest.artifacts.length)
     return failCommand(
       'dist-artifact-duplicate',
       'every dist artifact path to be declared exactly once',
       'Rebuild the derived dist manifest.',
       { root },
     );
-  }
+  const buffer = fileHashScratch();
   for (const artifact of manifest.artifacts) {
     const path = resolve(root, artifact.path);
-    if (!isFilesystemPathWithin(root, path)) {
+    if (!isFilesystemPathWithin(root, path))
       return failCommand(
         'dist-path-escape',
         'every artifact path to remain inside dist',
         'Rebuild the derived dist manifest.',
         { path: artifact.path },
       );
-    }
-    const invalid = await invalidDistArtifact(path, artifact);
+    const invalid = await invalidDistArtifact(path, artifact, buffer);
     if (invalid !== undefined) return invalid;
   }
   for (const required of [
@@ -241,24 +225,22 @@ export async function verifyDist(rootInput: string): Promise<CommandResult<DistM
     manifest.runtime.packIndexUrl,
     manifest.runtime.shaderManifestUrl,
   ]) {
-    if (!declaredPaths.has(required)) {
+    if (!declaredPaths.has(required))
       return failCommand(
         'dist-required-artifact-missing',
         'target entry, Pack index, and Shader manifest in the dist closure',
         'Rebuild after repairing the owning producer.',
         { path: required },
       );
-    }
   }
-  for (const artifactPath of await filesUnder(root)) {
-    if (!declaredPaths.has(artifactPath)) {
+  for (const artifactPath of await sortedFilePaths(root, { skipFile: DIST_MANIFEST_FILE })) {
+    if (!declaredPaths.has(artifactPath))
       return failCommand(
         'dist-artifact-undeclared',
         'every file in dist to be covered by forgeax-dist.json',
         'Remove the foreign file or rebuild the complete dist.',
         { path: artifactPath },
       );
-    }
   }
   return { ok: true, value: manifest };
 }

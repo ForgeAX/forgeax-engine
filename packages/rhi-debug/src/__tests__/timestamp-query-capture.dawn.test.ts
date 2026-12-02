@@ -4,6 +4,7 @@ import { decodeTape } from '../protocol/codec';
 import { validateTape } from '../protocol/validation';
 import { wrap } from '../recorder';
 import { assembleTape } from '../recorder/assemble';
+import { recordedFrame } from './recorded-frame.fixture';
 
 describe('timestamp query capture ownership', () => {
   it.each([
@@ -37,7 +38,7 @@ describe('timestamp query capture ownership', () => {
       device.queue.submit([encoder.finish().unwrap()]).unwrap();
       await device.queue.onSubmittedWorkDone();
       recorded.onFrameEnd();
-      const tape = recorded.getTape();
+      const tape = recordedFrame(recorded);
       if (tape === undefined || !('events' in tape)) throw new Error('Missing captured tape');
       const pass = tape.events.find(
         (event) => event.kind === 'beginRenderPass' || event.kind === 'beginComputePass',

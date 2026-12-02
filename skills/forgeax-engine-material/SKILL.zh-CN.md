@@ -153,6 +153,8 @@ glTF extension 经同字段导入，越界为 gltf-material-physical-invalid。
 
 ## 投影与非 PBR 材质
 
+按消费者选材质工厂。网格使用 `Materials.surface(...)`；投影盒使用 `Materials.decal(...)`，只写声明的底色、法线和粗糙度通道。在 Pack 中用 `Materials.volume.cloud(...)` 声明云介质，加载后把句柄交给云层。全屏滤镜用 `Materials.postProcess({ module })`；需要场景深度时指定 `reads: ['color', 'depth']`。把加载后的滤镜按执行顺序放进 `Camera.postEffects`。[材质域契约](../../packages/render/README.md#material-domains)
+
 | 需求 | 入口 |
 |:--|:--|
 | 无可用 UV 的 rock/terrain/kitbash | Materials.standard 的 triplanar:{space:'world'或'object',scale,sharpness}。 |

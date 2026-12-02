@@ -8,7 +8,9 @@ import {
   SCREEN_PROBE_RECONSTRUCTION_WGSL,
 } from '@forgeax/engine-shader';
 import {
+  type EngineShaderSource,
   SURFACE_SLOT_MODULE,
+  stockShaderVariants,
   terrainProgramSource,
   waterDeformationAbiSource,
 } from '@forgeax/engine-shader-compiler';
@@ -17,9 +19,7 @@ export { SURFACE_SLOT_MODULE } from '@forgeax/engine-shader-compiler';
 
 import {
   assertMaterialAsset,
-  type MaterialDeformationDeclaration,
   type MaterialProgram,
-  type MaterialSurfaceModel,
   type ShaderProgramContract,
   WATER_DEFORMATION_INPUTS,
   WATER_DEFORMATION_VERSION,
@@ -27,16 +27,8 @@ import {
 
 const DEFINE_IMPORT_PATH_RE = /^\s*#define_import_path\s+([A-Za-z0-9_.:-]+)/m;
 
-export interface EngineShaderFile {
-  readonly id: string;
+export interface EngineShaderFile extends Omit<EngineShaderSource, 'paramSchema'> {
   readonly defines?: Readonly<Record<string, boolean>>;
-  readonly source: string;
-  readonly reservedIdentifier?: string | undefined;
-  readonly program?: MaterialProgram;
-  /** Engine-owned fixed Surface composition, prepared only at build time. */
-  readonly surfaceModule?: string;
-  readonly surfaceModel?: MaterialSurfaceModel;
-  readonly deformation?: MaterialDeformationDeclaration;
   /** Non-reflectable numerical and output-format facts published with this WGSL entry. */
   readonly programContract?: ShaderProgramContract;
 }
@@ -91,16 +83,136 @@ async function resolveEntries<T extends Record<string, unknown>>(
 /** The same source bytes used by Standard and the Build-only cloud material probe. */
 const readShaderText = (path: string): Promise<string> => readFile(path, 'utf8');
 
+function engineShaderSrcDir(): string {
+  return resolve(
+    dirname(createRequire(import.meta.url).resolve('@forgeax/engine-shader/package.json')),
+    'src',
+  );
+}
+
+const ATMOSPHERE_DEFINES = { ATMOSPHERE_UTILITY_SHADOWS: true } as const;
+
+const ENGINE_IMPORT_FILES = {
+  'forgeax_skin::task': 'skin-task.wgsl',
+  'forgeax_vfx::strip_geometry': 'particle-strip-geometry.wgsl',
+  'forgeax_vfx::mesh_vertex': 'particle-mesh-vertex.wgsl',
+  'forgeax_material::terrain_vertex': 'terrain-vertex.wgsl',
+  'forgeax_material::terrain_layer_sampling': 'terrain-layer-sampling.wgsl',
+  'forgeax_material::terrain_surface': 'terrain-surface.wgsl',
+  'forgeax_material::terrain_detail_surface': 'terrain-detail-surface.wgsl',
+  'forgeax_material::terrain_id_surface': 'terrain-id-surface.wgsl',
+  'forgeax_ray::screen_probe': 'ray-screen-probe.wgsl',
+  'forgeax_ray::irradiance_field_sample': 'ray-irradiance-field-sample.wgsl',
+  'forgeax_ray::screen_candidate': 'ray-screen-candidate.wgsl',
+  'forgeax_ray::traversal': 'ray-traversal.wgsl',
+  'forgeax_lighting::light_texture_resample_kernel': 'light-texture-resample-kernel.wgsl',
+  'forgeax_material::ray_abi': 'ray-material-abi.wgsl',
+  'forgeax_pbr::ray_bsdf': 'ray-bsdf.wgsl',
+  'forgeax_material::texture_coordinates': 'texture-coordinates.wgsl',
+  'forgeax_material::displacement': 'standard-displacement.wgsl',
+  'forgeax_material::standard_surface': 'standard-surface.wgsl',
+  'forgeax_clipping::planes': 'clipping.wgsl',
+  'forgeax_shadow::surface': 'shadow-surface.wgsl',
+  'forgeax_shadow::capsule': 'capsule-shadow.wgsl',
+  'forgeax_view::common': 'common.wgsl',
+  'forgeax_view::depth_of_field_tiles': 'depth-of-field-tiles.wgsl',
+  'forgeax_view::bloom_filter': 'bloom-filter.wgsl',
+  'forgeax_view::output_encoding': 'output-encoding.wgsl',
+  'forgeax_view::tone_mapping': 'tone-mapping.wgsl',
+  'forgeax_view::smaa_blend': 'smaa-blend.wgsl',
+  'forgeax_material::fragment_output': 'material/fragment-output.wgsl',
+  'forgeax_pbr::brdf': 'brdf.wgsl',
+  'forgeax_pbr::specular_aa': 'specular-aa.wgsl',
+  'forgeax_pbr::temporal': 'pbr-temporal.wgsl',
+  forgeax_scene_temporal: 'scene-temporal.wgsl',
+  'forgeax_view::fog': 'fog.wgsl',
+  'forgeax_pbr::contact_shadow': 'contact-shadow.wgsl',
+  'forgeax_standard::cluster': 'standard-cluster.wgsl',
+  'forgeax_standard::cluster_layout': 'standard-cluster-layout.wgsl',
+  'forgeax_pbr::ibl_shared': 'ibl-shared.wgsl',
+  'forgeax_pbr::ibl_equirect_to_cube': 'ibl-equirect-to-cube.wgsl',
+  'forgeax_pbr::sky_sh_polynomial': 'sky-sh-polynomial.wgsl',
+  'forgeax_pbr::ibl_prefilter': 'ibl-prefilter.wgsl',
+  'forgeax_pbr::ibl_brdf_lut': 'ibl-brdf-lut.wgsl',
+  'forgeax_pbr::ibl_sampling': 'ibl-sampling.wgsl',
+  'forgeax_pbr::pmrem': 'ibl-pmrem.wgsl',
+  'forgeax_pbr::tbn': 'tbn.wgsl',
+  'forgeax_geometry::tangent_frame32': 'tangent-frame32.wgsl',
+  'forgeax_pbr::lighting_directional': 'lighting-directional.wgsl',
+  'forgeax_pbr::lighting_punctual': 'lighting-punctual.wgsl',
+  'forgeax_pbr::lighting_spot_modifiers': 'lighting-spot-modifiers.wgsl',
+  'forgeax_pbr::lighting_ies_profile': 'lighting-ies-profile.wgsl',
+  'forgeax_pbr::lighting_rect_area': 'lighting-rect-area.wgsl',
+  'forgeax_pbr::lighting_probe': 'lighting-probe.wgsl',
+  'forgeax_pbr::lighting_attenuation': 'lighting-attenuation.wgsl',
+  'forgeax_pbr::lighting_spot_projector': 'lighting-spot-projector.wgsl',
+  'forgeax_view::fxaa': 'fxaa.wgsl',
+  'forgeax_view::bloom_horizontal': 'bloom-horizontal.wgsl',
+  'forgeax_view::bloom_vertical': 'bloom-vertical.wgsl',
+  'forgeax_view::bloom_composite': 'bloom-composite.wgsl',
+  'forgeax_view::skybox': 'skybox.wgsl',
+  'forgeax_view::atmosphere': 'view-atmosphere.wgsl',
+  'forgeax_atmosphere::visibility': 'atmosphere-visibility.wgsl',
+  'forgeax_atmosphere::sampling': 'atmosphere-sampling.wgsl',
+  'forgeax_atmosphere::table_access': 'atmosphere-table-access.wgsl',
+  'forgeax_standard::cluster_texture_data': 'cluster-texture-data.wgsl',
+  'forgeax_atmosphere::optics': 'atmosphere-optics.wgsl',
+  'forgeax_atmosphere::coordinates': 'atmosphere-coordinates.wgsl',
+  'forgeax_atmosphere::table_kernels': 'atmosphere-table-kernels.wgsl',
+  'forgeax_cloud::geometry': 'cloud/geometry.wgsl',
+  'forgeax_cloud::lighting': 'cloud/lighting.wgsl',
+  'forgeax_cloud::shadow': 'cloud/shadow.wgsl',
+  'forgeax_cloud::depth_minmax': 'cloud/depth-minmax.wgsl',
+  'forgeax_cloud::reconstruct': 'cloud/reconstruct.wgsl',
+  'forgeax_cloud::compose': 'cloud/compose.wgsl',
+  'forgeax_cloud::aerial': 'cloud/aerial.wgsl',
+  'forgeax_cloud::trace': 'cloud/trace.wgsl',
+  'forgeax_hdrp::ssao': 'hdrp-ssao.wgsl',
+  'forgeax_pbr::standard_lighting': 'standard-lighting.wgsl',
+  'forgeax_pbr::planar_reflection': 'planar-reflection.wgsl',
+  'forgeax_pbr::gbuffer': 'standard-gbuffer.wgsl',
+  'forgeax_pbr::gbuffer_output': 'standard-gbuffer-output.wgsl',
+  'forgeax_depth_pyramid::sample': 'depth-pyramid-sample.wgsl',
+  'forgeax_ssr::forward': 'ssr-forward.wgsl',
+  'forgeax_ssr::ray': 'ssr-ray.wgsl',
+  'forgeax_pbr::shadow_pcf': 'shadow-pcf.wgsl',
+  'forgeax_pbr::clearcoat': 'material/physical/clearcoat.wgsl',
+  'forgeax_pbr::anisotropy': 'material/physical/anisotropy.wgsl',
+  'forgeax_pbr::sheen': 'material/physical/sheen.wgsl',
+  'forgeax_material::thin_translucent': 'thin-translucent.wgsl',
+  'forgeax_pbr::iridescence': 'material/physical/iridescence.wgsl',
+  'forgeax_material::alpha_hash': 'alpha-hash.wgsl',
+  'forgeax_material::oit': 'oit.wgsl',
+  'forgeax_material::surface_v1': 'surface_v1.wgsl',
+  'forgeax_material::water_waves': 'water-waves.wgsl',
+  'forgeax_material::water_transition_continuity': 'water-transition-continuity.wgsl',
+  'forgeax_material::water_deformation_default': 'water-deformation-default.wgsl',
+  'forgeax_material::water_deformation_input': 'water-deformation-input.wgsl',
+  'forgeax_material::single_layer_water_surface_v1': 'single-layer-water-surface_v1.wgsl',
+  'forgeax_material::default_single_layer_water_surface': 'default_single_layer_water_surface.wgsl',
+  'forgeax_material::water_surface': 'water-surface.wgsl',
+  'forgeax_material::water_fluid': 'water-fluid.wgsl',
+  'forgeax_material::water_underwater': 'water-underwater.wgsl',
+  'forgeax_material::single_layer_medium_surface_v1': 'single-layer-medium-surface_v1.wgsl',
+  'forgeax_material::default_single_layer_medium_surface':
+    'default_single_layer_medium_surface.wgsl',
+  'forgeax_material::default_standard_surface': 'default_standard_surface.wgsl',
+  'forgeax_material::standard_physical_inputs': 'material/standard-physical-inputs.wgsl',
+  'forgeax_material::standard_raster_surface': 'material/standard-raster-surface.wgsl',
+  'forgeax_material::standard_surface_maps': 'material/standard-surface-maps.wgsl',
+  'forgeax_material::surface_sampling': 'surface-sampling.wgsl',
+} as const;
+
 export async function loadCloudDensityModules(readText = readShaderText) {
-  const require = createRequire(import.meta.url);
-  const srcDir = resolve(dirname(require.resolve('@forgeax/engine-shader/package.json')), 'src');
+  const srcDir = engineShaderSrcDir();
   const modules = {
     'forgeax_cloud::coordinates': resolve(srcDir, 'cloud/coordinates.wgsl'),
     'forgeax_cloud::medium': resolve(srcDir, 'cloud/medium.wgsl'),
   } as const;
-  const coordinates = await readText(modules['forgeax_cloud::coordinates']);
-  const medium = await readText(modules['forgeax_cloud::medium']);
-  const imports = { 'forgeax_cloud::coordinates': coordinates, 'forgeax_cloud::medium': medium };
+  const imports = {
+    'forgeax_cloud::coordinates': await readText(modules['forgeax_cloud::coordinates']),
+    'forgeax_cloud::medium': await readText(modules['forgeax_cloud::medium']),
+  };
   const identity = createHash('sha256').update(JSON.stringify(imports)).digest('hex');
   return { imports, identity, sourcePaths: Object.values(modules) };
 }
@@ -108,10 +220,11 @@ export async function loadCloudDensityModules(readText = readShaderText) {
 /** Load canonical Engine shader entries and their import closure. */
 export async function loadCloudRendererModules(readText = readShaderText) {
   const engine = await loadEngineShaderEntries(readText);
-  const require = createRequire(import.meta.url);
-  const srcDir = resolve(dirname(require.resolve('@forgeax/engine-shader/package.json')), 'src');
-  const names = await readdir(srcDir);
-  const cloudNames = await readdir(resolve(srcDir, 'cloud'));
+  const srcDir = engineShaderSrcDir();
+  const [names, cloudNames] = await Promise.all([
+    readdir(srcDir),
+    readdir(resolve(srcDir, 'cloud')),
+  ]);
   return {
     imports: engine.imports,
     sourcePaths: [
@@ -125,9 +238,7 @@ export async function loadCloudRendererModules(readText = readShaderText) {
 
 /** Load canonical Engine shader entries and their import closure. */
 export async function loadEngineShaderEntries(readText = readShaderText) {
-  const require = createRequire(import.meta.url);
-  const packageJsonPath = require.resolve('@forgeax/engine-shader/package.json');
-  const srcDir = resolve(dirname(packageJsonPath), 'src');
+  const srcDir = engineShaderSrcDir();
   const sourceReads = new Map<string, Promise<string>>();
   const readSource = (fileName: string): Promise<string> => {
     let source = sourceReads.get(fileName);
@@ -148,6 +259,50 @@ export async function loadEngineShaderEntries(readText = readShaderText) {
       ...(defines === undefined ? {} : { defines }),
       ...(reservedIdentifier === undefined ? {} : { reservedIdentifier }),
     }));
+  // A package snapshot may contain standalone entries or the compact family.
+  // Read the physical roster once so explicit standalone variants keep precedence.
+  const physicalFiles = await readdir(srcDir);
+  const readFamily = (template: string) => {
+    let variants: Promise<ReturnType<typeof stockShaderVariants>> | undefined;
+    const hasTemplate = physicalFiles.includes(template);
+    return async (name: string, reservedIdentifier?: string): Promise<EngineShaderFile> => {
+      if (hasTemplate && (name === template || !physicalFiles.includes(name))) {
+        variants ??= readSource(template).then(
+          (source) => stockShaderVariants(template, source),
+          (cause: unknown) => {
+            if ((cause as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return undefined;
+            throw cause;
+          },
+        );
+        const variant = (await variants)?.find((entry) => entry.fileName === name);
+        if (variant !== undefined) {
+          return {
+            id: resolve(srcDir, name),
+            source: variant.source,
+            ...(reservedIdentifier === undefined ? {} : { reservedIdentifier }),
+          };
+        }
+      }
+      return readEntry(name, reservedIdentifier);
+    };
+  };
+  const readStandardPbr = readFamily('default-standard-pbr.wgsl');
+  const readSprite = readFamily('sprite.wgsl');
+  const readWaterInfo = readFamily('water-info-raster.wgsl');
+  const readDepthOfField = readFamily('depth-of-field.wgsl');
+  const waterInfoRaster = async (
+    pass: 'water' | 'ground' | 'dilation',
+  ): Promise<EngineShaderFile> => {
+    const name = `water-info-raster-${pass}`;
+    const file = await readWaterInfo(`${name}.wgsl`);
+    const module = extractDefineImportPath(file.source);
+    if (module === undefined) throw new Error(`Missing module identifier in ${file.id}`);
+    return {
+      ...file,
+      reservedIdentifier: `forgeax::${name}`,
+      program: { module, bindings: 'group-0' },
+    };
+  };
   const readFragmentEntry = (fileName: string, identifier: string): Promise<EngineShaderFile> =>
     readEntry(fileName, identifier, { PORTABLE_FRAGMENT: true }).then((file) => ({
       ...file,
@@ -169,8 +324,10 @@ export async function loadEngineShaderEntries(readText = readShaderText) {
     gbufferEntry(file, 'standard-gbuffer/4');
   const readGBufferEntry = (...args: Parameters<typeof readEntry>) =>
     readEntry(...args).then(gbufferEntry);
-  const readGBufferFragmentEntry = (...args: Parameters<typeof readFragmentEntry>) =>
-    readFragmentEntry(...args).then(gbufferEntry);
+  const readCompactGBufferEntry = (...args: Parameters<typeof readEntry>) =>
+    readEntry(...args).then(compactGbufferEntry);
+  const readCompactGBufferFragmentEntry = (...args: Parameters<typeof readFragmentEntry>) =>
+    readFragmentEntry(...args).then(compactGbufferEntry);
   const density = loadCloudDensityModules(readText);
   const cloudSampled = Promise.all(
     [false, true].map(async (detail) => {
@@ -182,9 +339,7 @@ export async function loadEngineShaderEntries(readText = readShaderText) {
       return {
         ...entry,
         id: `${entry.id}?detail=${detail}`,
-        source: `${entry.source}
-const CLOUD_DETAIL: bool = ${detail};
-`,
+        source: `${entry.source}\nconst CLOUD_DETAIL: bool = ${detail};\n`,
       };
     }),
   );
@@ -218,8 +373,11 @@ const CLOUD_DETAIL: bool = ${detail};
     ),
   );
   const entries = {
-    defaultStandardPbr: readEntry('default-standard-pbr.wgsl', 'forgeax::default-standard-pbr'),
-    defaultStandardPbrSkin: readEntry('default-standard-pbr-skin.wgsl', 'forgeax::pbr-skin'),
+    defaultStandardPbr: readStandardPbr(
+      'default-standard-pbr.wgsl',
+      'forgeax::default-standard-pbr',
+    ),
+    defaultStandardPbrSkin: readStandardPbr('default-standard-pbr-skin.wgsl', 'forgeax::pbr-skin'),
     singleLayerMedium: readEntry('single-layer-medium.wgsl', 'forgeax::single-layer-medium'),
     singleLayerWater: readEntry('single-layer-water.wgsl', 'forgeax::single-layer-water', {
       WATER_WAVES_AVAILABLE: true,
@@ -245,16 +403,7 @@ const CLOUD_DETAIL: bool = ${detail};
         inputs: WATER_DEFORMATION_INPUTS,
       },
     })),
-    waterInfoRasterWater: readEntry(
-      'water-info-raster-water.wgsl',
-      'forgeax::water-info-raster-water',
-    ).then((file) => ({
-      ...file,
-      program: {
-        module: 'forgeax_material::water_info_raster_water',
-        bindings: 'group-0' as const,
-      },
-    })),
+    waterInfoRasterWater: waterInfoRaster('water'),
     waterMeshRaster: readEntry('water-mesh-raster.wgsl', 'forgeax::water-mesh-raster').then(
       (file) => ({
         ...file,
@@ -265,26 +414,8 @@ const CLOUD_DETAIL: bool = ${detail};
     waterMeshPreciseMsaa: readEntry('water-mesh-precise.wgsl', 'forgeax::water-mesh-precise-msaa', {
       WATER_PRECISE_MSAA: true,
     }).then((file) => ({ ...file, id: `${file.id}#msaa` })),
-    waterInfoRasterGround: readEntry(
-      'water-info-raster-ground.wgsl',
-      'forgeax::water-info-raster-ground',
-    ).then((file) => ({
-      ...file,
-      program: {
-        module: 'forgeax_material::water_info_raster_ground',
-        bindings: 'group-0' as const,
-      },
-    })),
-    waterInfoRasterDilation: readEntry(
-      'water-info-raster-dilation.wgsl',
-      'forgeax::water-info-raster-dilation',
-    ).then((file) => ({
-      ...file,
-      program: {
-        module: 'forgeax_material::water_info_raster_dilation',
-        bindings: 'group-0' as const,
-      },
-    })),
+    waterInfoRasterGround: waterInfoRaster('ground'),
+    waterInfoRasterDilation: waterInfoRaster('dilation'),
     unlit: readEntry('unlit.wgsl', 'forgeax::default-unlit'),
     standardClusterLayoutProbe: readEntry('standard-cluster-layout-probe.wgsl', undefined, {
       STORAGE_BUFFER_AVAILABLE: true,
@@ -303,13 +434,13 @@ const CLOUD_DETAIL: bool = ${detail};
     cloudMode0Compose: readEntry('cloud/mode0-compose.wgsl', 'forgeax::cloud-mode0-compose'),
     taaResolve: readEntry('taa-resolve.wgsl'),
     motionBlur: readEntry('motion-blur.wgsl'),
-    depthOfField: readEntry('depth-of-field.wgsl'),
-    depthOfFieldMsaa: readEntry('depth-of-field-msaa.wgsl'),
+    depthOfField: readDepthOfField('depth-of-field.wgsl'),
+    depthOfFieldMsaa: readDepthOfField('depth-of-field-msaa.wgsl'),
     shadowCaster: readEntry('shadow_caster.wgsl', 'forgeax::default-shadow-caster', {
       STANDARD_STOCK_SURFACE_AVAILABLE: true,
     }),
-    sprite: readEntry('sprite.wgsl', 'forgeax::sprite'),
-    spriteLit: readEntry('sprite-lit.wgsl', 'forgeax::sprite-lit'),
+    sprite: readSprite('sprite.wgsl', 'forgeax::sprite'),
+    spriteLit: readSprite('sprite-lit.wgsl', 'forgeax::sprite-lit'),
     msdfText: readEntry('msdf-text.wgsl', 'forgeax::msdf-text'),
     iblEquirectToCube: readEntry('ibl-equirect-to-cube.wgsl'),
     iblPrefilter: readEntry('ibl-prefilter.wgsl'),
@@ -325,34 +456,24 @@ const CLOUD_DETAIL: bool = ${detail};
     volumeComposite: readEntry('volume/volume-composite.wgsl'),
     skybox: readEntry('skybox.wgsl'),
     atmosphereCube: readEntry('atmosphere-cubemap.wgsl'),
-    atmosphereBackground: readEntry('atmosphere-background.wgsl', undefined, {
-      ATMOSPHERE_UTILITY_SHADOWS: true,
-    }),
-    atmosphereLutsFragment: readEntry('atmosphere-luts-fragment.wgsl', undefined, {
-      ATMOSPHERE_UTILITY_SHADOWS: true,
-    }),
-    atmosphereLuts: readEntry('atmosphere-luts.wgsl', undefined, {
-      ATMOSPHERE_UTILITY_SHADOWS: true,
-    }),
-    atmosphereCompose: readEntry('atmosphere-compose.wgsl', undefined, {
-      ATMOSPHERE_UTILITY_SHADOWS: true,
-    }),
-    hdrpSsao: readEntry('hdrp-ssao.wgsl').then((file) => gbufferEntry(file, 'standard-gbuffer/4')),
+    atmosphereBackground: readEntry('atmosphere-background.wgsl', undefined, ATMOSPHERE_DEFINES),
+    atmosphereLutsFragment: readEntry(
+      'atmosphere-luts-fragment.wgsl',
+      undefined,
+      ATMOSPHERE_DEFINES,
+    ),
+    atmosphereLuts: readEntry('atmosphere-luts.wgsl', undefined, ATMOSPHERE_DEFINES),
+    atmosphereCompose: readEntry('atmosphere-compose.wgsl', undefined, ATMOSPHERE_DEFINES),
+    hdrpSsao: readCompactGBufferEntry('hdrp-ssao.wgsl'),
     hdrpGtaoCompute: readGBufferEntry('hdrp-gtao-compute.wgsl'),
     lightTextureResampleCompute: readEntry(
       'light-texture-resample-compute.wgsl',
       'forgeax::engine-light-texture-resample-compute',
-    ).then((file) => ({
-      ...file,
-      programContract: RESAMPLE_COMPUTE_PROGRAM_CONTRACT,
-    })),
+    ).then((file) => ({ ...file, programContract: RESAMPLE_COMPUTE_PROGRAM_CONTRACT })),
     lightTextureResampleFragment: readEntry(
       'light-texture-resample-fragment.wgsl',
       'forgeax::engine-light-texture-resample-fragment',
-    ).then((file) => ({
-      ...file,
-      programContract: RESAMPLE_FRAGMENT_PROGRAM_CONTRACT,
-    })),
+    ).then((file) => ({ ...file, programContract: RESAMPLE_FRAGMENT_PROGRAM_CONTRACT })),
     depthPyramidSeed: readEntry('depth-pyramid-seed.wgsl'),
     depthPyramidReduce: readEntry('depth-pyramid-reduce.wgsl'),
     depthPyramidSeedFragment: readFragmentEntry(
@@ -363,16 +484,16 @@ const CLOUD_DETAIL: bool = ${detail};
       'depth-pyramid-reduce.wgsl',
       'forgeax::depth-pyramid-reduce-fragment',
     ),
-    ssrTrace: readGBufferEntry('ssr-trace.wgsl').then(compactGbufferEntry),
-    ssrTraceFragment: readGBufferFragmentEntry(
+    ssrTrace: readCompactGBufferEntry('ssr-trace.wgsl'),
+    ssrTraceFragment: readCompactGBufferFragmentEntry(
       'ssr-trace.wgsl',
       'forgeax::ssr-trace-fragment',
-    ).then(compactGbufferEntry),
-    ssrCompose: readGBufferEntry('ssr-compose.wgsl').then(compactGbufferEntry),
-    ssrComposeFragment: readGBufferFragmentEntry(
+    ),
+    ssrCompose: readCompactGBufferEntry('ssr-compose.wgsl'),
+    ssrComposeFragment: readCompactGBufferFragmentEntry(
       'ssr-compose.wgsl',
       'forgeax::ssr-compose-fragment',
-    ).then(compactGbufferEntry),
+    ),
     rayQuery: readEntry('ray-query.wgsl'),
     rayPathTracer: readEntry('ray-path-tracer.wgsl', 'forgeax::engine-ray-path-tracer'),
     rayRasterSource: readGBufferEntry('ray-raster-source.wgsl'),
@@ -398,18 +519,11 @@ const CLOUD_DETAIL: bool = ${detail};
       IRRADIANCE_FIELD_RADIANCE_ATLAS: true,
     }),
     rayReflectionComposite: readGBufferEntry('ray-reflection-composite.wgsl'),
-    standardDeferred: readGBufferEntry(
+    // Two-Sided Foliage pixels carry diffuse transmission; other pixels pass zero.
+    standardDeferred: readCompactGBufferEntry(
       'standard-deferred-lighting.wgsl',
       'forgeax::engine-standard-deferred-lighting',
-    ).then(
-      (file): EngineShaderFile => ({
-        ...file,
-        programContract: {
-          ...file.programContract,
-          schemaVersion: 'shader-program-contract/1',
-          compactGbuffer: 'standard-gbuffer/4',
-        },
-      }),
+      { DIFFUSE_TRANSMISSION_AVAILABLE: true },
     ),
     forwardDirectionalShadow: readEntry(
       'forward-directional-shadow.wgsl',
@@ -424,143 +538,25 @@ const CLOUD_DETAIL: bool = ${detail};
       'forward-contact-shadow.wgsl',
       'forgeax::engine-forward-contact-shadow',
     ),
-    decalProject: readGBufferEntry('decal-project.wgsl', 'forgeax::engine-decal-project').then(
-      compactGbufferEntry,
-    ),
-    decalApply: readGBufferEntry('decal-apply.wgsl', 'forgeax::engine-decal-apply').then(
-      compactGbufferEntry,
-    ),
+    decalProject: readCompactGBufferEntry('decal-project.wgsl', 'forgeax::engine-decal-project'),
+    decalApply: readCompactGBufferEntry('decal-apply.wgsl', 'forgeax::engine-decal-apply'),
     subsurfaceDiffusion: readGBufferEntry(
       'subsurface-diffusion.wgsl',
       'forgeax::engine-subsurface-diffusion',
     ),
   };
   const imports = {
-    'forgeax_skin::task': readSource('skin-task.wgsl'),
-    'forgeax_vfx::mesh_vertex': readSource('particle-mesh-vertex.wgsl'),
-    'forgeax_material::terrain_vertex': readSource('terrain-vertex.wgsl'),
-    'forgeax_material::terrain_layer_sampling': readSource('terrain-layer-sampling.wgsl'),
-    'forgeax_material::terrain_surface': readSource('terrain-surface.wgsl'),
-    'forgeax_material::terrain_detail_surface': readSource('terrain-detail-surface.wgsl'),
-    'forgeax_material::terrain_id_surface': readSource('terrain-id-surface.wgsl'),
-    'forgeax_ray::screen_probe': readSource('ray-screen-probe.wgsl'),
-    'forgeax_ray::irradiance_field_sample': readSource('ray-irradiance-field-sample.wgsl'),
-    'forgeax_ray::screen_candidate': readSource('ray-screen-candidate.wgsl'),
+    ...(Object.fromEntries(
+      Object.entries(ENGINE_IMPORT_FILES).map(([mod, file]) => [mod, readSource(file)]),
+    ) as { [K in keyof typeof ENGINE_IMPORT_FILES]: Promise<string> }),
     'forgeax_ray::screen_reconstruction': SCREEN_PROBE_RECONSTRUCTION_WGSL,
     'forgeax_ray::field_visibility': FIELD_VISIBILITY_BOUNDS_WGSL,
-    'forgeax_ray::traversal': readSource('ray-traversal.wgsl'),
-    'forgeax_lighting::light_texture_resample_kernel': readSource(
-      'light-texture-resample-kernel.wgsl',
-    ),
-    'forgeax_material::ray_abi': readSource('ray-material-abi.wgsl'),
-    'forgeax_pbr::ray_bsdf': readSource('ray-bsdf.wgsl'),
-    'forgeax_material::texture_coordinates': readSource('texture-coordinates.wgsl'),
-    'forgeax_material::displacement': readSource('standard-displacement.wgsl'),
-    'forgeax_material::standard_surface': readSource('standard-surface.wgsl'),
-    'forgeax_clipping::planes': readSource('clipping.wgsl'),
-    'forgeax_shadow::surface': readSource('shadow-surface.wgsl'),
-    'forgeax_shadow::capsule': readSource('capsule-shadow.wgsl'),
-    'forgeax_view::common': readSource('common.wgsl'),
-    'forgeax_view::depth_of_field_tiles': readSource('depth-of-field-tiles.wgsl'),
-    'forgeax_view::bloom_filter': readSource('bloom-filter.wgsl'),
-    'forgeax_view::output_encoding': readSource('output-encoding.wgsl'),
-    'forgeax_view::tone_mapping': readSource('tone-mapping.wgsl'),
-    'forgeax_view::smaa_blend': readSource('smaa-blend.wgsl'),
-    'forgeax_material::fragment_output': readSource('material/fragment-output.wgsl'),
-    'forgeax_pbr::brdf': readSource('brdf.wgsl'),
-    'forgeax_pbr::specular_aa': readSource('specular-aa.wgsl'),
-    'forgeax_pbr::temporal': readSource('pbr-temporal.wgsl'),
-    forgeax_scene_temporal: readSource('scene-temporal.wgsl'),
-    'forgeax_view::fog': readSource('fog.wgsl'),
     'forgeax_cloud::layer': entries.cloudLayer.then((file) => file.source),
-    'forgeax_pbr::contact_shadow': readSource('contact-shadow.wgsl'),
-    'forgeax_standard::cluster': readSource('standard-cluster.wgsl'),
-    'forgeax_standard::cluster_layout': readSource('standard-cluster-layout.wgsl'),
-    'forgeax_pbr::ibl_shared': readSource('ibl-shared.wgsl'),
-    'forgeax_pbr::ibl_equirect_to_cube': readSource('ibl-equirect-to-cube.wgsl'),
-    'forgeax_pbr::sky_sh_polynomial': readSource('sky-sh-polynomial.wgsl'),
-    'forgeax_pbr::ibl_prefilter': readSource('ibl-prefilter.wgsl'),
-    'forgeax_pbr::ibl_brdf_lut': readSource('ibl-brdf-lut.wgsl'),
-    'forgeax_pbr::ibl_sampling': readSource('ibl-sampling.wgsl'),
-    'forgeax_pbr::pmrem': readSource('ibl-pmrem.wgsl'),
-    'forgeax_pbr::tbn': readSource('tbn.wgsl'),
-    'forgeax_geometry::tangent_frame32': readSource('tangent-frame32.wgsl'),
-    'forgeax_pbr::lighting_directional': readSource('lighting-directional.wgsl'),
-    'forgeax_pbr::lighting_punctual': readSource('lighting-punctual.wgsl'),
-    'forgeax_pbr::lighting_spot_modifiers': readSource('lighting-spot-modifiers.wgsl'),
-    'forgeax_pbr::lighting_ies_profile': readSource('lighting-ies-profile.wgsl'),
-    'forgeax_pbr::lighting_rect_area': readSource('lighting-rect-area.wgsl'),
-    'forgeax_pbr::lighting_probe': readSource('lighting-probe.wgsl'),
-    'forgeax_pbr::lighting_attenuation': readSource('lighting-attenuation.wgsl'),
-    'forgeax_pbr::lighting_spot_projector': readSource('lighting-spot-projector.wgsl'),
-    'forgeax_view::fxaa': readSource('fxaa.wgsl'),
-    'forgeax_view::bloom_horizontal': readSource('bloom-horizontal.wgsl'),
-    'forgeax_view::bloom_vertical': readSource('bloom-vertical.wgsl'),
-    'forgeax_view::bloom_composite': readSource('bloom-composite.wgsl'),
-    'forgeax_view::skybox': readSource('skybox.wgsl'),
-    'forgeax_view::atmosphere': readSource('view-atmosphere.wgsl'),
-    'forgeax_atmosphere::visibility': readSource('atmosphere-visibility.wgsl'),
-    'forgeax_atmosphere::sampling': readSource('atmosphere-sampling.wgsl'),
-    'forgeax_atmosphere::table_access': readSource('atmosphere-table-access.wgsl'),
-    'forgeax_standard::cluster_texture_data': readSource('cluster-texture-data.wgsl'),
-    'forgeax_atmosphere::optics': readSource('atmosphere-optics.wgsl'),
-    'forgeax_atmosphere::coordinates': readSource('atmosphere-coordinates.wgsl'),
-    'forgeax_atmosphere::table_kernels': readSource('atmosphere-table-kernels.wgsl'),
     'forgeax_cloud::coordinates': density.then(
       ({ imports }) => imports['forgeax_cloud::coordinates'],
     ),
-    'forgeax_cloud::geometry': readSource('cloud/geometry.wgsl'),
-    'forgeax_cloud::lighting': readSource('cloud/lighting.wgsl'),
-    'forgeax_cloud::shadow': readSource('cloud/shadow.wgsl'),
-    'forgeax_cloud::depth_minmax': readSource('cloud/depth-minmax.wgsl'),
-    'forgeax_cloud::reconstruct': readSource('cloud/reconstruct.wgsl'),
-    'forgeax_cloud::compose': readSource('cloud/compose.wgsl'),
-    'forgeax_cloud::aerial': readSource('cloud/aerial.wgsl'),
     'forgeax_cloud::medium': density.then(({ imports }) => imports['forgeax_cloud::medium']),
-    'forgeax_cloud::trace': readSource('cloud/trace.wgsl'),
-    'forgeax_hdrp::ssao': readSource('hdrp-ssao.wgsl'),
-    'forgeax_pbr::standard_lighting': readSource('standard-lighting.wgsl'),
-    'forgeax_pbr::planar_reflection': readSource('planar-reflection.wgsl'),
-    'forgeax_pbr::gbuffer': readSource('standard-gbuffer.wgsl'),
-    'forgeax_pbr::gbuffer_output': readSource('standard-gbuffer-output.wgsl'),
-    'forgeax_depth_pyramid::sample': readSource('depth-pyramid-sample.wgsl'),
-    'forgeax_ssr::forward': readSource('ssr-forward.wgsl'),
-    'forgeax_ssr::ray': readSource('ssr-ray.wgsl'),
-    'forgeax_pbr::shadow_pcf': readSource('shadow-pcf.wgsl'),
-    'forgeax_pbr::clearcoat': readSource('material/physical/clearcoat.wgsl'),
-    'forgeax_pbr::anisotropy': readSource('material/physical/anisotropy.wgsl'),
-    'forgeax_pbr::sheen': readSource('material/physical/sheen.wgsl'),
-    'forgeax_material::thin_translucent': readSource('thin-translucent.wgsl'),
-    'forgeax_pbr::iridescence': readSource('material/physical/iridescence.wgsl'),
-    'forgeax_material::alpha_hash': readSource('alpha-hash.wgsl'),
-    'forgeax_material::oit': readSource('oit.wgsl'),
-    'forgeax_material::surface_v1': readSource('surface_v1.wgsl'),
-    'forgeax_material::water_waves': readSource('water-waves.wgsl'),
-    'forgeax_material::water_transition_continuity': readSource('water-transition-continuity.wgsl'),
     'forgeax_material::water_deformation_v1': Promise.resolve(waterDeformationAbiSource()),
-    'forgeax_material::water_deformation_default': readSource('water-deformation-default.wgsl'),
-    'forgeax_material::water_deformation_input': readSource('water-deformation-input.wgsl'),
-    'forgeax_material::single_layer_water_surface_v1': readSource(
-      'single-layer-water-surface_v1.wgsl',
-    ),
-    'forgeax_material::default_single_layer_water_surface': readSource(
-      'default_single_layer_water_surface.wgsl',
-    ),
-    'forgeax_material::water_surface': readSource('water-surface.wgsl'),
-    'forgeax_material::water_fluid': readSource('water-fluid.wgsl'),
-    'forgeax_material::water_underwater': readSource('water-underwater.wgsl'),
-    'forgeax_material::single_layer_medium_surface_v1': readSource(
-      'single-layer-medium-surface_v1.wgsl',
-    ),
-    'forgeax_material::default_single_layer_medium_surface': readSource(
-      'default_single_layer_medium_surface.wgsl',
-    ),
-    'forgeax_material::default_standard_surface': readSource('default_standard_surface.wgsl'),
-    'forgeax_material::standard_physical_inputs': readSource(
-      'material/standard-physical-inputs.wgsl',
-    ),
-    'forgeax_material::standard_surface_maps': readSource('material/standard-surface-maps.wgsl'),
-    'forgeax_material::surface_sampling': readSource('surface-sampling.wgsl'),
     [SURFACE_SLOT_MODULE]: readSource('default_standard_surface.wgsl').then(
       projectSurfaceSlotSource,
     ),

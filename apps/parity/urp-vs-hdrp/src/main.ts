@@ -97,12 +97,18 @@ async function bootstrap() {
   const [directRendererResult, clusteredRendererResult] = await Promise.all([
     constructRuntimeRendererHost(
       directCanvas,
-      { standardProfile: { ...PARITY_PROFILE, renderPath: 'forward' } },
+      {
+        surfaceAlphaMode: 'premultiplied',
+        standardProfile: { ...PARITY_PROFILE, renderPath: 'forward' },
+      },
       forgeaxBundlerAdapter(),
     ),
     constructRuntimeRendererHost(
       clusteredCanvas,
-      { standardProfile: { ...PARITY_PROFILE, renderPath: 'deferred' } },
+      {
+        surfaceAlphaMode: 'premultiplied',
+        standardProfile: { ...PARITY_PROFILE, renderPath: 'deferred' },
+      },
       forgeaxBundlerAdapter(),
     ),
   ]);

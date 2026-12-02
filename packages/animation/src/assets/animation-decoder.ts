@@ -24,12 +24,18 @@ const invalid = (guid: string, expected: string) =>
     detail: { guid, reason: 'animation owner validation failed' },
   });
 
+const isNonNegInt = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
+
+function toFloat32(raw: unknown): Float32Array | undefined {
+  if (raw instanceof Float32Array) return raw;
+  if (Array.isArray(raw) && raw.every((value) => typeof value === 'number'))
+    return new Float32Array(raw);
+  return undefined;
+}
+
 function refGuid(value: unknown, refs: readonly string[]): string | undefined {
   if (typeof value === 'string' && value.length > 0) return value;
-  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
-    return refs[value];
-  }
-  return undefined;
+  return isNonNegInt(value) ? refs[value] : undefined;
 }
 
 function graphNode(value: unknown, refs: readonly string[]): AnimationGraphNode | undefined {
@@ -41,74 +47,53 @@ function graphNode(value: unknown, refs: readonly string[]): AnimationGraphNode 
     return clip === undefined ? undefined : { type: 'clip', clip, weight: source.weight };
   }
   if (source.type === 'blend') {
-    return Array.isArray(source.children) &&
-      source.children.every((child) => Number.isSafeInteger(child) && (child as number) >= 0)
-      ? { type: 'blend', children: source.children as number[], weight: source.weight }
+    return Array.isArray(source.children) && source.children.every(isNonNegInt)
+      ? { type: 'blend', children: source.children, weight: source.weight }
       : undefined;
   }
   if (source.type === 'add') {
-    return typeof source.base === 'number' &&
-      Number.isSafeInteger(source.base) &&
-      source.base >= 0 &&
+    return isNonNegInt(source.base) &&
       Array.isArray(source.additive) &&
-      source.additive.every((child) => Number.isSafeInteger(child) && (child as number) >= 0)
-      ? {
-          type: 'add',
-          base: source.base,
-          additive: source.additive as number[],
-          weight: source.weight,
-        }
+      source.additive.every(isNonNegInt)
+      ? { type: 'add', base: source.base, additive: source.additive, weight: source.weight }
       : undefined;
   }
   return undefined;
 }
 
+const VALID_PROPERTIES = new Set(['translation', 'rotation', 'scale', 'weights', 'property']);
+const VALID_INTERPOLATIONS = new Set(['LINEAR', 'STEP', 'CUBICSPLINE']);
+
 function clipPayload(payload: Record<string, unknown>): AnimationClip | undefined {
   const duration = typeof payload.duration === 'number' ? payload.duration : 0;
-  if (!Number.isFinite(duration) || duration < 0) return undefined;
-  const channelsRaw = payload.channels;
-  if (!Array.isArray(channelsRaw)) return undefined;
+  if (!Number.isFinite(duration) || duration < 0 || !Array.isArray(payload.channels))
+    return undefined;
   const channels: AnimationChannel[] = [];
-  for (const ch of channelsRaw) {
+  for (const ch of payload.channels) {
     if (typeof ch !== 'object' || ch === null) return undefined;
     const chObj = ch as Record<string, unknown>;
-    const targetId = chObj.targetId;
-    const property = chObj.property;
+    const { targetId, property } = chObj;
     const samplerObj = chObj.sampler as Record<string, unknown> | undefined;
     if (
       !isAnimationTargetId(targetId) ||
+      typeof property !== 'string' ||
+      !VALID_PROPERTIES.has(property) ||
       Object.keys(chObj).some(
         (key) =>
           key !== 'targetId' &&
           key !== 'property' &&
           key !== 'sampler' &&
-          !(chObj.property === 'property' && key === 'binding'),
-      )
-    ) {
-      return undefined;
-    }
-    if (
-      property !== 'translation' &&
-      property !== 'rotation' &&
-      property !== 'scale' &&
-      property !== 'weights' &&
-      property !== 'property'
+          !(property === 'property' && key === 'binding'),
+      ) ||
+      samplerObj === null ||
+      typeof samplerObj !== 'object' ||
+      Array.isArray(samplerObj)
     )
       return undefined;
-    if (samplerObj === null || typeof samplerObj !== 'object' || Array.isArray(samplerObj))
-      return undefined;
-    const inputRaw = samplerObj.input;
-    const outputRaw = samplerObj.output;
-    const interpolation = samplerObj.interpolation;
-    let input: Float32Array;
-    if (inputRaw instanceof Float32Array) {
-      input = inputRaw;
-    } else if (Array.isArray(inputRaw) && inputRaw.every((value) => typeof value === 'number')) {
-      input = new Float32Array(inputRaw as number[]);
-    } else {
-      return undefined;
-    }
+    const { input: inputRaw, output: outputRaw, interpolation } = samplerObj;
+    const input = toFloat32(inputRaw);
     if (
+      !input ||
       input.length === 0 ||
       input.some(
         (time, index) =>
@@ -116,36 +101,30 @@ function clipPayload(payload: Record<string, unknown>): AnimationClip | undefine
       )
     )
       return undefined;
+    const binding =
+      property === 'property'
+        ? typeof chObj.binding === 'string' && chObj.binding.length > 0
+          ? chObj.binding
+          : undefined
+        : undefined;
+    if (property === 'property' && binding === undefined) return undefined;
     if (
       property === 'property' &&
       Array.isArray(outputRaw) &&
       (outputRaw.every((value) => typeof value === 'string') ||
         outputRaw.every((value) => typeof value === 'boolean'))
     ) {
-      if (
-        interpolation !== 'STEP' ||
-        outputRaw.length !== input.length ||
-        typeof chObj.binding !== 'string' ||
-        chObj.binding.length === 0
-      )
-        return undefined;
+      if (interpolation !== 'STEP' || outputRaw.length !== input.length) return undefined;
       channels.push({
         targetId: targetId as AnimationChannel['targetId'],
         property,
-        binding: chObj.binding,
+        binding: binding as string,
         sampler: { input, output: outputRaw as string[] | boolean[], interpolation },
       });
       continue;
     }
-    let output: Float32Array;
-    if (outputRaw instanceof Float32Array) {
-      output = outputRaw;
-    } else if (Array.isArray(outputRaw) && outputRaw.every((value) => typeof value === 'number')) {
-      output = new Float32Array(outputRaw as number[]);
-    } else {
-      return undefined;
-    }
-    if (interpolation !== 'LINEAR' && interpolation !== 'STEP' && interpolation !== 'CUBICSPLINE')
+    const output = toFloat32(outputRaw);
+    if (!output || typeof interpolation !== 'string' || !VALID_INTERPOLATIONS.has(interpolation))
       return undefined;
     const factor = interpolation === 'CUBICSPLINE' ? 3 : 1;
     const width = output.length / input.length / factor;
@@ -159,20 +138,12 @@ function clipPayload(payload: Record<string, unknown>): AnimationClip | undefine
       (property === 'weights' && width > 8)
     )
       return undefined;
-    if (property === 'property') {
-      if (typeof chObj.binding !== 'string' || chObj.binding.length === 0) return undefined;
-      channels.push({
-        targetId: targetId as AnimationChannel['targetId'],
-        property,
-        binding: chObj.binding,
-        sampler: { input, output, interpolation },
-      });
-    } else
-      channels.push({
-        targetId: targetId as AnimationChannel['targetId'],
-        property,
-        sampler: { input, output, interpolation },
-      });
+    channels.push({
+      targetId: targetId as AnimationChannel['targetId'],
+      property: property as AnimationChannel['property'],
+      ...(binding === undefined ? {} : { binding }),
+      sampler: { input, output, interpolation: interpolation as 'LINEAR' | 'STEP' | 'CUBICSPLINE' },
+    } as AnimationChannel);
   }
   if (payload.events !== undefined && !Array.isArray(payload.events)) return undefined;
   return {

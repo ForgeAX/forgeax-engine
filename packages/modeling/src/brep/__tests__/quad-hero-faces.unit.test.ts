@@ -2,8 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { boltPlate, moduleSlot, triggerBlade } from '../../../examples/qf-m6d/cases';
 import { faceLoops } from '../faces';
 import { type QuadResult, quadrangulate } from '../quad';
-import { hexEdges } from '../quad-hex';
-import { roundRectOf } from '../quad-rrect';
+import { hexEdges, roundRectOf } from '../quad-tri';
 import type { Shape } from '../types';
 
 function mesh(shape: Shape): QuadResult {

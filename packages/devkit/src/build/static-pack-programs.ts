@@ -1,7 +1,5 @@
-import { readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
 import type { AuthoredRuntimePack } from '@forgeax/engine-app';
-import { inventoryScriptablePackSource } from '@forgeax/engine-pack/source-node';
 import { normalizePath } from 'vite';
 import type { ProjectFacts } from '../types.js';
 import {
@@ -26,25 +24,20 @@ export async function staticPackProgramsSource(
     ...pluginAssetClosure(inventory, facts.roots.engine),
     ...pluginAssetClosure(inventory, facts.roots.frontend),
   ];
-  const programPaths = [
-    ...new Set(
-      (
-        await Promise.all(
-          records
-            .filter((record) => inventory.sourceInputs.has(record.module))
-            .map(async (record) =>
-              (await inventoryScriptablePackSource(record.module)).map((entry) => entry.path),
-            ),
-        )
-      )
-        .flat()
-        .filter((path) => path.endsWith('.program.mjs')),
-    ),
-  ].sort();
+  const roots = new Set(records.map((record) => record.module));
+  const closures = await Promise.all(
+    [...roots]
+      .filter((path) => inventory.sourceInputs.has(path))
+      .map((path) => inventory.sourceSnapshot.inventory(path)),
+  );
+  const programPaths = new Set<string>();
+  for (const entries of closures) {
+    for (const { path } of entries) if (path.endsWith('.program.mjs')) programPaths.add(path);
+  }
   const programs: StaticProgramEntry[] = await Promise.all(
-    programPaths.map(async (path) => {
+    [...programPaths].sort().map(async (path) => {
       const entry = basename(path);
-      return { path, entry, modules: { [entry]: await readFile(path, 'utf8') } };
+      return { path, entry, modules: { [entry]: await inventory.sourceSnapshot.readText(path) } };
     }),
   );
   if (runtime !== undefined)

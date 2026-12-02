@@ -104,14 +104,11 @@ export interface Ktx2Parsed {
  * not maintain a second descriptor-side color field.
  */
 export function ktx2ColorSpace(parsed: Ktx2Parsed): 'srgb' | 'linear' | undefined {
-  switch (parsed.dfd?.transferFunction) {
-    case 1:
-      return 'linear';
-    case 2:
-      return 'srgb';
-    default:
-      return undefined;
-  }
+  return parsed.dfd?.transferFunction === 1
+    ? 'linear'
+    : parsed.dfd?.transferFunction === 2
+      ? 'srgb'
+      : undefined;
 }
 
 const DFD_MODEL_ETC1S = 163;
@@ -145,16 +142,8 @@ export function ktx2ChannelLanes(parsed: Ktx2Parsed): {
 
 let textDecoder: TextDecoder | undefined;
 
-function readU32(bytes: Uint8Array, byteOffset: number): number {
-  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(byteOffset, true);
-}
-
-/** Read u64 LE as Number (safe for values < 2^53; all KTX2 offsets fit). */
-function readU64(bytes: Uint8Array, byteOffset: number): number {
-  return Number(
-    new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(byteOffset, true),
-  );
-}
+const makeView = (bytes: Uint8Array): DataView =>
+  new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
 /** Check that offset + length is within the byte array; throw if not. */
 function assertBounds(bytes: Uint8Array, offset: number, length: number, context: string): void {
@@ -165,335 +154,176 @@ function assertBounds(bytes: Uint8Array, offset: number, length: number, context
   }
 }
 
-// ---------------------------------------------------------------------------
-// DFD parser (spec sections 5.1-5.3)
-// ---------------------------------------------------------------------------
-
 function parseDfd(bytes: Uint8Array): Ktx2Dfd {
-  const totalSize = readU32(bytes, 0);
+  let view = makeView(bytes);
+  const totalSize = view.getUint32(0, true);
   assertBounds(bytes, 0, totalSize, 'DFD-block');
   if (totalSize < 28) throw new Error('DFD requires a complete descriptor header');
-  const descriptorBlockSize = readU32(bytes, 8) >>> 16;
+  const descriptorBlockSize = view.getUint32(8, true) >>> 16;
   if (descriptorBlockSize < 24 || (descriptorBlockSize - 24) % 16 !== 0)
     throw new Error('DFD descriptor requires a header and complete samples');
   assertBounds(bytes.subarray(0, totalSize), 4, descriptorBlockSize, 'DFD-descriptor');
   bytes = bytes.subarray(4, 4 + descriptorBlockSize);
-  const dbOff = 0;
-
-  const word0 = readU32(bytes, dbOff);
-  const vendorId = word0 & 0x1ffff;
-  const descriptorType = (word0 >>> 17) & 0x7fff;
-
-  const word1 = readU32(bytes, dbOff + 4);
-  const versionNumber = word1 & 0xffff;
-
-  const word2 = readU32(bytes, dbOff + 8);
-  const colorModel = word2 & 0xff;
-  const colorPrimaries = (word2 >>> 8) & 0xff;
-  const transferFunction = (word2 >>> 16) & 0xff;
-  const flags = (word2 >>> 24) & 0xff;
-
-  const word3 = readU32(bytes, dbOff + 12);
-  const texelBlockDim0 = word3 & 0xff;
-  const texelBlockDim1 = (word3 >>> 8) & 0xff;
-  const texelBlockDim2 = (word3 >>> 16) & 0xff;
-  const texelBlockDim3 = (word3 >>> 24) & 0xff;
-
-  const word4 = readU32(bytes, dbOff + 16);
-  const word5 = readU32(bytes, dbOff + 20);
-  const bytesPlane: readonly number[] = [
-    word4 & 0xff,
-    (word4 >>> 8) & 0xff,
-    (word4 >>> 16) & 0xff,
-    (word4 >>> 24) & 0xff,
-    word5 & 0xff,
-    (word5 >>> 8) & 0xff,
-    (word5 >>> 16) & 0xff,
-    (word5 >>> 24) & 0xff,
-  ];
-
-  // Samples: each 16 bytes = 4 u32 words, after 24-byte descriptor header
-  const sampleBase = dbOff + 24;
-  const numSamples = (descriptorBlockSize - 24) / 16;
+  view = makeView(bytes);
+  const word0 = view.getUint32(0, true);
   const samples: Ktx2DfdSample[] = [];
-  for (let i = 0; i < numSamples; i++) {
-    const so = sampleBase + i * 16;
-    const sw0 = readU32(bytes, so);
-    const sw1 = readU32(bytes, so + 4);
-    const sw2 = readU32(bytes, so + 8);
-    const sw3 = readU32(bytes, so + 12);
-
-    // Khronos Data Format 1.3 section 5.17: bitOffset 0-15, bitLength - 1 16-23,
-    // channelType 24-27, qualifiers 28-31.
+  for (let so = 24; so < descriptorBlockSize; so += 16) {
+    const sw0 = view.getUint32(so, true);
     samples.push({
       bitOffset: sw0 & 0xffff,
       bitLength: ((sw0 >>> 16) & 0xff) + 1,
       channelType: (sw0 >>> 24) & 0xf,
       qualifiers: (sw0 >>> 28) & 0xf,
       samplePosition: [
-        sw1 & 0xff,
-        (sw1 >>> 8) & 0xff,
-        (sw1 >>> 16) & 0xff,
-        (sw1 >>> 24) & 0xff,
+        bytes[so + 4] as number,
+        bytes[so + 5] as number,
+        bytes[so + 6] as number,
+        bytes[so + 7] as number,
       ] as const,
-      sampleLower: sw2,
-      sampleUpper: sw3,
+      sampleLower: view.getUint32(so + 8, true),
+      sampleUpper: view.getUint32(so + 12, true),
     });
   }
-
   return {
     totalSize,
-    vendorId,
-    descriptorType,
-    versionNumber,
+    vendorId: word0 & 0x1ffff,
+    descriptorType: (word0 >>> 17) & 0x7fff,
+    versionNumber: view.getUint32(4, true) & 0xffff,
     descriptorBlockSize,
-    colorModel,
-    colorPrimaries,
-    transferFunction,
-    flags,
-    texelBlockDimension: [texelBlockDim0, texelBlockDim1, texelBlockDim2, texelBlockDim3] as const,
-    bytesPlane,
+    colorModel: bytes[8] as number,
+    colorPrimaries: bytes[9] as number,
+    transferFunction: bytes[10] as number,
+    flags: bytes[11] as number,
+    texelBlockDimension: [
+      bytes[12] as number,
+      bytes[13] as number,
+      bytes[14] as number,
+      bytes[15] as number,
+    ] as const,
+    bytesPlane: Array.from(bytes.subarray(16, 24)),
     samples,
   };
 }
 
-// ---------------------------------------------------------------------------
-// KV metadata parser (spec section 6)
-// ---------------------------------------------------------------------------
-
 function parseKv(bytes: Uint8Array): Ktx2KvEntry[] {
   const entries: Ktx2KvEntry[] = [];
+  const view = makeView(bytes);
   let pos = 0;
-
   while (pos < bytes.length) {
     assertBounds(bytes, pos, 4, 'KV-keyAndValueByteLength');
-    const keyAndValueByteLength = readU32(bytes, pos);
+    const len = view.getUint32(pos, true);
     pos += 4;
-
-    assertBounds(bytes, pos, keyAndValueByteLength, 'KV-payload');
-
-    const raw = bytes.slice(pos, pos + keyAndValueByteLength);
-    // Key is NUL-terminated UTF-8
-    let nulIdx = raw.indexOf(0);
-    if (nulIdx === -1) nulIdx = raw.length;
+    assertBounds(bytes, pos, len, 'KV-payload');
+    const raw = bytes.subarray(pos, pos + len);
+    const nulIdx = raw.indexOf(0);
+    const keyEnd = nulIdx === -1 ? raw.length : nulIdx;
     textDecoder ??= new TextDecoder();
-    const key = textDecoder.decode(raw.slice(0, nulIdx));
-    const value = raw.slice(nulIdx + 1);
-
-    entries.push({ key, value });
-
-    pos += keyAndValueByteLength;
-
-    // align(4) padding per spec section 6
-    const remainder = pos & 3;
-    if (remainder !== 0) {
-      pos += 4 - remainder;
-    }
+    entries.push({
+      key: textDecoder.decode(raw.subarray(0, keyEnd)),
+      value: raw.slice(keyEnd + 1),
+    });
+    pos = (pos + len + 3) & ~3;
   }
-
   return entries;
 }
 
-// ---------------------------------------------------------------------------
-// Main parser (spec section 12, steps 1-6)
-// ---------------------------------------------------------------------------
+function readSection(
+  bytes: Uint8Array,
+  offset: number,
+  length: number,
+  context: string,
+): Uint8Array | null {
+  if (length <= 0) return null;
+  assertBounds(bytes, offset, length, context);
+  return bytes.subarray(offset, offset + length);
+}
 
-/**
- * Parse a KTX2 2.0 binary container into its five structural parts:
- * header, index, level index, DFD, KV metadata, and SGD.
- *
- * Does NOT interpret block-compressed payload content (OOS-6).
- *
- * Rejects unsupported supercompression schemes (BasisLZ=1, ZLIB=3, etc.)
- * with `ktx2-unsupported-scheme` that echoes the scheme value.
- */
 export function parseKtx2(bytes: Uint8Array): CodecResult<Ktx2Parsed> {
+  const fail = (reason: string) => codecError('ktx2-parse-failed', { reason });
   try {
-    // 1. Validate identifier (12 bytes, spec section 1)
-    if (bytes.length < 12) {
-      return codecError('ktx2-parse-failed', {
-        reason: 'truncated-identifier: file shorter than 12-byte KTX2 magic',
-      });
-    }
-    for (let i = 0; i < 12; i++) {
-      const expectedByte = KTX2_IDENTIFIER[i];
-      if (expectedByte === undefined || bytes[i] !== expectedByte) {
-        return codecError('ktx2-parse-failed', {
-          reason: 'invalid-identifier: not a KTX2 2.0 file',
-        });
-      }
-    }
-
-    // 2. Header + index: identifier(12) + 9*u32(36) + 4*u32(16) + 2*u64(16) = 80
-    if (bytes.length < 80) {
-      return codecError('ktx2-parse-failed', {
-        reason: 'truncated-header: file too short for KTX2 header + index (min 80 bytes)',
-      });
-    }
-
+    if (bytes.length < 12)
+      return fail('truncated-identifier: file shorter than 12-byte KTX2 magic');
+    for (let i = 0; i < 12; i++)
+      if (bytes[i] !== KTX2_IDENTIFIER[i]) return fail('invalid-identifier: not a KTX2 2.0 file');
+    if (bytes.length < 80)
+      return fail('truncated-header: file too short for KTX2 header + index (min 80 bytes)');
+    const view = makeView(bytes);
+    const u32 = (o: number) => view.getUint32(o, true);
+    const u64 = (o: number) => Number(view.getBigUint64(o, true));
     const header: Ktx2Header = {
-      vkFormat: readU32(bytes, 12),
-      typeSize: readU32(bytes, 16),
-      pixelWidth: readU32(bytes, 20),
-      pixelHeight: readU32(bytes, 24),
-      pixelDepth: readU32(bytes, 28),
-      layerCount: readU32(bytes, 32),
-      faceCount: readU32(bytes, 36),
-      levelCount: readU32(bytes, 40),
-      supercompressionScheme: readU32(bytes, 44),
+      vkFormat: u32(12),
+      typeSize: u32(16),
+      pixelWidth: u32(20),
+      pixelHeight: u32(24),
+      pixelDepth: u32(28),
+      layerCount: u32(32),
+      faceCount: u32(36),
+      levelCount: u32(40),
+      supercompressionScheme: u32(44),
     };
-
     const index: Ktx2Index = {
-      dfdByteOffset: readU32(bytes, 48),
-      dfdByteLength: readU32(bytes, 52),
-      kvdByteOffset: readU32(bytes, 56),
-      kvdByteLength: readU32(bytes, 60),
-      sgdByteOffset: readU64(bytes, 64),
-      sgdByteLength: readU64(bytes, 72),
+      dfdByteOffset: u32(48),
+      dfdByteLength: u32(52),
+      kvdByteOffset: u32(56),
+      kvdByteLength: u32(60),
+      sgdByteOffset: u64(64),
+      sgdByteLength: u64(72),
     };
-
-    // 3. Reject unsupported supercompression schemes (spec section 2.9).
-    // scheme 0 = none, 1 = BasisLZ (Basis ETC1S payload, Loop 2 transcode arm),
-    // 2 = Zstandard. scheme 3 (ZLIB) and any future scheme are still rejected;
-    // scheme=1 is opened here (F-1 single-point gate) so the Basis payload passes
-    // through to the transcode layer -- parseKtx2 itself does not interpret it.
     const scheme = header.supercompressionScheme;
-    if (scheme !== 0 && scheme !== 1 && scheme !== 2) {
+    if (scheme !== 0 && scheme !== 1 && scheme !== 2)
       return codecError('ktx2-unsupported-scheme', { scheme });
-    }
 
-    // 4. Level index: N = max(1, levelCount) per spec section 4
     const numLevels = Math.max(1, header.levelCount);
-    const levelIndexStart = 80;
-    assertBounds(bytes, levelIndexStart, numLevels * 24, 'level-index');
-
+    assertBounds(bytes, 80, numLevels * 24, 'level-index');
     const levelIndex: Ktx2LevelEntry[] = [];
     for (let i = 0; i < numLevels; i++) {
-      const off = levelIndexStart + i * 24;
-      const byteOffset = readU64(bytes, off);
-      const byteLength = readU64(bytes, off + 8);
-      const uncompressedByteLength = readU64(bytes, off + 16);
-
-      // Validate level data OOB
-      if (byteOffset + byteLength > bytes.length) {
-        return codecError('ktx2-parse-failed', {
-          reason: `level-index-OOB: level ${i} byteOffset=${byteOffset} byteLength=${byteLength} exceeds file size=${bytes.length}`,
-        });
-      }
-
-      levelIndex.push({ byteOffset, byteLength, uncompressedByteLength });
+      const off = 80 + i * 24;
+      const byteOffset = u64(off);
+      const byteLength = u64(off + 8);
+      if (byteOffset + byteLength > bytes.length)
+        return fail(
+          `level-index-OOB: level ${i} byteOffset=${byteOffset} byteLength=${byteLength} exceeds file size=${bytes.length}`,
+        );
+      levelIndex.push({ byteOffset, byteLength, uncompressedByteLength: u64(off + 16) });
     }
-
-    // 5. DFD (spec section 5)
-    let dfd: Ktx2Dfd | null = null;
-    if (index.dfdByteLength > 0) {
-      assertBounds(bytes, index.dfdByteOffset, index.dfdByteLength, 'DFD');
-      dfd = parseDfd(
-        bytes.subarray(index.dfdByteOffset, index.dfdByteOffset + index.dfdByteLength),
-      );
-    }
-
-    // 6. KV metadata (spec section 6)
-    let kvEntries: Ktx2KvEntry[] = [];
-    if (index.kvdByteLength > 0) {
-      assertBounds(bytes, index.kvdByteOffset, index.kvdByteLength, 'KVD');
-      kvEntries = parseKv(
-        bytes.subarray(index.kvdByteOffset, index.kvdByteOffset + index.kvdByteLength),
-      );
-    }
-
-    // 7. Supercompression Global Data (spec section 7)
-    let sgd: Uint8Array | null = null;
-    if (index.sgdByteLength > 0) {
-      assertBounds(bytes, index.sgdByteOffset, index.sgdByteLength, 'SGD');
-      sgd = bytes.slice(index.sgdByteOffset, index.sgdByteOffset + index.sgdByteLength);
-    }
-
+    const dfdRaw = readSection(bytes, index.dfdByteOffset, index.dfdByteLength, 'DFD');
+    const kvdRaw = readSection(bytes, index.kvdByteOffset, index.kvdByteLength, 'KVD');
+    const sgdRaw = readSection(bytes, index.sgdByteOffset, index.sgdByteLength, 'SGD');
     return {
       ok: true,
       value: {
         header,
         index,
         levelIndex,
-        dfd,
-        kvEntries,
-        sgd,
+        dfd: dfdRaw ? parseDfd(dfdRaw) : null,
+        kvEntries: kvdRaw ? parseKv(kvdRaw) : [],
+        sgd: sgdRaw ? sgdRaw.slice() : null,
         rawBytes: bytes,
       },
     };
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
-    return codecError('ktx2-parse-failed', { reason: `internal: ${message}` });
+    return fail(`internal: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
-// ---------------------------------------------------------------------------
-// Levels → RGBA extraction (spec section 12, step 7)
-// ---------------------------------------------------------------------------
-
-/**
- * Map a mip level number to its levelIndex entry. The level index is ordered
- * base level first (KTX 2.0 section 3.9: `levels[0]` describes mip 0); only
- * the level payloads themselves are laid out smallest-first in the file.
- */
-function levelIndexForMip(totalLevels: number, mipLevel: number): number {
-  return mipLevel >= 0 && mipLevel < totalLevels ? mipLevel : -1;
-}
-
-/**
- * Extract RGBA pixel bytes from a parsed KTX2 container at a given mip level.
- *
- * - scheme=0 (uncompressed): returns raw level payload directly.
- *   mipPadding between levels is handled by using levelIndex byteOffsets.
- * - scheme=2 (Zstandard supercompression): decompresses with `decompressZstd`,
- *   the same function used by the asset-layer fetchBinary gate (AC-04).
- * - Other schemes: not reached (parseKtx2 rejects them), but defensively
- *   returns `ktx2-unsupported-scheme`.
- *
- * @param parsed  Result from `parseKtx2`.
- * @param level   Mip level number (0 = base/largest, default 0).
- */
 export async function ktx2LevelsToRGBA(
   parsed: Ktx2Parsed,
   level: number = 0,
 ): Promise<CodecResult<Uint8Array>> {
-  const totalLevels = parsed.levelIndex.length;
-  const entryIdx = levelIndexForMip(totalLevels, level);
-  if (entryIdx < 0) {
+  const entry =
+    level >= 0 && level < parsed.levelIndex.length ? parsed.levelIndex[level] : undefined;
+  if (!entry)
     return codecError('ktx2-parse-failed', { reason: `mip level ${level} does not exist` });
-  }
-  const entry = parsed.levelIndex[entryIdx];
-  if (!entry) {
-    return codecError('ktx2-parse-failed', {
-      reason: `mip level ${level} has no level index entry`,
-    });
-  }
-
-  if (parsed.header.supercompressionScheme === 0) {
-    // Uncompressed — extract raw byte slice from source
-    const slice = parsed.rawBytes.slice(entry.byteOffset, entry.byteOffset + entry.byteLength);
-    return { ok: true, value: new Uint8Array(slice) };
-  }
-
-  if (parsed.header.supercompressionScheme === 2) {
-    // Zstandard — decompress with same function as asset-layer (AC-04)
-    const compressedSlice = parsed.rawBytes.slice(
-      entry.byteOffset,
-      entry.byteOffset + entry.byteLength,
-    );
-    const result = await decompressZstd(new Uint8Array(compressedSlice));
-    if (!result.ok) {
-      return codecError('ktx2-parse-failed', {
+  const scheme = parsed.header.supercompressionScheme;
+  if (scheme !== 0 && scheme !== 2) return codecError('ktx2-unsupported-scheme', { scheme });
+  const slice = parsed.rawBytes.slice(entry.byteOffset, entry.byteOffset + entry.byteLength);
+  if (scheme === 0) return { ok: true, value: slice };
+  const result = await decompressZstd(slice);
+  return result.ok
+    ? result
+    : codecError('ktx2-parse-failed', {
         reason: `zstd decompression failed for level ${level}: ${result.error.detail}`,
       });
-    }
-    return result;
-  }
-
-  // Defensive: unsupported schemes should have been rejected by parseKtx2
-  return codecError('ktx2-unsupported-scheme', {
-    scheme: parsed.header.supercompressionScheme,
-  });
 }
 
 // ---------------------------------------------------------------------------
@@ -576,7 +406,7 @@ export function inspectKtx2Native(parsed: Ktx2Parsed): CodecResult<Ktx2NativeIns
   const scheme = header.supercompressionScheme;
   if (scheme !== 0 && scheme !== 2) return nativeError(header.vkFormat, 'scheme');
   for (let level = 0; level < levelCount; level++) {
-    const entry = levelIndex[levelIndexForMip(levelCount, level)];
+    const entry = levelIndex[level];
     const expected = nativeLevelBytes(
       format,
       Math.max(1, width >> level),

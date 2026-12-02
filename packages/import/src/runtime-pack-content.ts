@@ -17,6 +17,7 @@ import {
   validatePackDefinition,
 } from '@forgeax/engine-pack/source';
 import { ok } from '@forgeax/engine-types';
+import { isRecord } from './pack-value.js';
 import type {
   RuntimePackContent,
   RuntimePackSnapshot,
@@ -24,17 +25,18 @@ import type {
 } from './runtime-pack.js';
 import { scriptablePackFingerprint as fingerprint } from './scriptable-pack-fingerprint.js';
 
-function record(value: unknown): Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value))
-    throw new TypeError('expected a data record');
-  return value as Record<string, unknown>;
-}
-function fields(value: unknown, allowed: readonly string[]): Record<string, unknown> {
+const record = (value: unknown): Record<string, unknown> => {
+  if (!isRecord(value)) throw new TypeError('expected a data record');
+  return value;
+};
+function fields(value: unknown, allowed: readonly string[]) {
   const object = record(value);
   for (const key of Object.keys(object))
     if (!allowed.includes(key)) throw new TypeError(`unknown field ${key}`);
   return object;
 }
+const optionalEntries = (value: unknown) =>
+  value === undefined ? [] : Object.entries(record(value));
 function text(value: unknown): asserts value is string {
   if (typeof value !== 'string' || !value.length) throw new TypeError('expected non-empty text');
 }
@@ -48,10 +50,21 @@ function guid(value: unknown): void {
   if (!parsed.ok || AssetGuid.format(parsed.value) !== value)
     throw new TypeError('expected a canonical asset GUID');
 }
-function list(value: unknown): unknown[] {
+function canonicalPackageId(value: unknown, field = 'packageId'): void {
+  text(value);
+  if (PackageId.format(definePackageId(value)) !== value)
+    throw new TypeError(`expected a canonical ${field}`);
+}
+function guidDigestMap(value: unknown): void {
+  for (const [id, hash] of optionalEntries(value)) {
+    guid(id);
+    digest(hash);
+  }
+}
+const list = (value: unknown): unknown[] => {
   if (!Array.isArray(value)) throw new TypeError('expected an array');
   return value;
-}
+};
 export function runtimeGeneratorDefinition(
   source: RuntimeScriptablePackSource,
   build: unknown,
@@ -64,18 +77,12 @@ export function runtimeGeneratorDefinition(
     runtime,
     ...definition
   } = source;
-  let runtimeMetadata = runtime;
   // Older saved source records include the former build option. Preserve
   // their serialized identity and omit that option from the runtime capability.
-  if (
-    runtime &&
-    typeof runtime === 'object' &&
-    typeof runtime.export === 'string' &&
-    'fallback' in runtime &&
-    runtime.fallback === 'build'
-  ) {
+  let runtimeMetadata = runtime;
+  if (isRecord(runtime) && typeof runtime.export === 'string' && runtime.fallback === 'build') {
     const { fallback: _obsolete, ...capability } = runtime;
-    runtimeMetadata = capability;
+    runtimeMetadata = capability as typeof runtime;
   }
   return validatePackDefinition({
     ...definition,
@@ -84,12 +91,51 @@ export function runtimeGeneratorDefinition(
     build,
   }).unwrap();
 }
+function validateProgramSource(
+  sourceValue: unknown,
+  artifact: {
+    readonly entry: string;
+    readonly export: string;
+    readonly modules: Readonly<Record<string, string>>;
+    readonly imports?: Readonly<Record<string, string>>;
+  },
+): void {
+  const original = fields(sourceValue, ['entry', 'export', 'modules', 'imports']);
+  text(original.entry);
+  text(original.export);
+  if (original.export !== artifact.export)
+    throw new TypeError('source export differs from its artifact');
+  const modules = record(original.modules);
+  if (!Object.hasOwn(modules, original.entry)) throw new TypeError('missing original entry module');
+  for (const [path, source] of Object.entries(modules)) {
+    if (
+      !/^(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\/)*[A-Za-z0-9_-][A-Za-z0-9._-]*\.(?:ts|mts|js|mjs)$/.test(
+        path,
+      ) ||
+      typeof source !== 'string'
+    )
+      throw new TypeError('expected original module paths and source text');
+  }
+  for (const [name, identity] of optionalEntries(original.imports)) {
+    text(name);
+    text(identity);
+  }
+  const emitted = (path: string) => path.replace(/\.mts$/, '.mjs').replace(/\.ts$/, '.js');
+  if (
+    emitted(original.entry) !== artifact.entry ||
+    fingerprint(Object.keys(modules).map(emitted).sort()) !==
+      fingerprint(Object.keys(artifact.modules).sort()) ||
+    fingerprint(original.imports ?? {}) !== fingerprint(artifact.imports ?? {})
+  )
+    throw new TypeError('source closure differs from its artifact');
+  for (const [path, source] of Object.entries(modules))
+    if (/\.(?:js|mjs)$/.test(path) && artifact.modules[path] !== source)
+      throw new TypeError('JavaScript original differs from its executable module');
+}
 function content(value: unknown): void {
   const input = fields(value, ['source', 'programs', 'blobs', 'dependencies']);
   const source = record(input.source);
-  text(source.packageId);
-  if (PackageId.format(definePackageId(source.packageId)) !== source.packageId)
-    throw new TypeError('expected a canonical packageId');
+  canonicalPackageId(source.packageId);
   if (source.kind === 'scriptable-pack-source') {
     fields(source, [
       'schemaVersion',
@@ -108,87 +154,39 @@ function content(value: unknown): void {
       throw new TypeError('generator requires runtime capability and its local program');
   } else if (parsePackSourceJson(source).unwrap().format !== 'direct')
     throw new TypeError('expected a direct Pack source');
-  for (const [name, value] of Object.entries(
-    input.programs === undefined ? {} : record(input.programs),
-  )) {
+  for (const [name, value] of optionalEntries(input.programs)) {
     text(name);
     const program = fields(value, ['artifact', 'source']);
     const artifact = verifyPackProgram(program.artifact as never).unwrap();
-    if (program.source !== undefined) {
-      const original = fields(program.source, ['entry', 'export', 'modules', 'imports']);
-      text(original.entry);
-      text(original.export);
-      if (original.export !== artifact.export)
-        throw new TypeError('source export differs from its artifact');
-      const modules = record(original.modules);
-      if (!Object.hasOwn(modules, original.entry))
-        throw new TypeError('missing original entry module');
-      for (const [path, source] of Object.entries(modules)) {
-        if (
-          !/^(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\/)*[A-Za-z0-9_-][A-Za-z0-9._-]*\.(?:ts|mts|js|mjs)$/.test(
-            path,
-          ) ||
-          typeof source !== 'string'
-        )
-          throw new TypeError('expected original module paths and source text');
-      }
-      for (const [name, identity] of Object.entries(
-        original.imports === undefined ? {} : record(original.imports),
-      )) {
-        text(name);
-        text(identity);
-      }
-      const emitted = (path: string) => path.replace(/\.mts$/, '.mjs').replace(/\.ts$/, '.js');
-      if (
-        emitted(original.entry) !== artifact.entry ||
-        fingerprint(Object.keys(modules).map(emitted).sort()) !==
-          fingerprint(Object.keys(artifact.modules).sort()) ||
-        fingerprint(original.imports ?? {}) !== fingerprint(artifact.imports ?? {})
-      )
-        throw new TypeError('source closure differs from its artifact');
-      for (const [path, text] of Object.entries(modules))
-        if (/\.(?:js|mjs)$/.test(path) && artifact.modules[path] !== text)
-          throw new TypeError('JavaScript original differs from its executable module');
-    }
+    if (program.source !== undefined) validateProgramSource(program.source, artifact);
   }
-  for (const [path, values] of Object.entries(
-    input.blobs === undefined ? {} : record(input.blobs),
-  )) {
+  for (const [path, values] of optionalEntries(input.blobs)) {
     if (
       !/^(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+$/.test(path) ||
       path.split('/').some((part) => part === '..' || part === '.')
     )
       throw new TypeError(`invalid blob path ${path}`);
-    validatePackBlob(values);
-    if (!(values instanceof Uint8Array)) record(input.blobs)[path] = decodePackBlob(values);
+    if (values instanceof Uint8Array) validatePackBlob(values);
+    else record(input.blobs)[path] = decodePackBlob(values);
   }
-  for (const [id, version] of Object.entries(
-    input.dependencies === undefined ? {} : record(input.dependencies),
-  )) {
-    guid(id);
-    digest(version);
-  }
+  guidDigestMap(input.dependencies);
+}
+function parseCopied<T>(value: unknown, validate: (copy: unknown) => void): T {
+  const copy = copyPackData(value);
+  validate(copy);
+  return copy as T;
 }
 export function parseRuntimePackContent(value: unknown): RuntimePackContent {
-  const copy = copyPackData(value);
-  content(copy);
-  return copy as RuntimePackContent;
+  return parseCopied(value, content);
 }
 function instance(value: unknown): void {
-  const parsed = parsePackSourceJson(value).unwrap();
-  if (parsed.format !== 'instance') throw new TypeError('expected a Pack instance');
+  if (parsePackSourceJson(value).unwrap().format !== 'instance')
+    throw new TypeError('expected a Pack instance');
   const source = record(value);
-  for (const field of ['packageId', 'parent']) {
-    const id = source[field];
-    text(id);
-    if (PackageId.format(definePackageId(id)) !== id)
-      throw new TypeError(`expected a canonical ${field}`);
-  }
+  for (const field of ['packageId', 'parent']) canonicalPackageId(source[field], field);
 }
 export function parseRuntimePackInstance(value: unknown): PackInstanceJson {
-  const copy = copyPackData(value);
-  instance(copy);
-  return copy as PackInstanceJson;
+  return parseCopied(value, instance);
 }
 
 function validateRecipeOutputs(value: unknown): void {
@@ -224,13 +222,13 @@ export function parseRuntimePackSnapshot(value: unknown): RuntimePackSnapshot {
   for (const root of copy.recipeRoots === undefined ? [] : list(copy.recipeRoots)) digest(root);
   if (copy.closure !== undefined) {
     const closure = fields(copy.closure, ['contents', 'recipes', 'bindings']);
-    for (const [id, value] of Object.entries(record(closure.contents))) {
+    for (const [id, item] of Object.entries(record(closure.contents))) {
       digest(id);
-      content(value);
+      content(item);
     }
-    for (const [id, value] of Object.entries(record(closure.recipes))) {
+    for (const [id, item] of Object.entries(record(closure.recipes))) {
       digest(id);
-      const recipe = fields(value, ['content', 'instance', 'fixed', 'outputs', 'dependencies']);
+      const recipe = fields(item, ['content', 'instance', 'fixed', 'outputs', 'dependencies']);
       if ('fixed' in recipe) {
         if ('content' in recipe || 'instance' in recipe)
           throw new TypeError('fixed recipe cannot contain authoring inputs');
@@ -241,17 +239,11 @@ export function parseRuntimePackSnapshot(value: unknown): RuntimePackSnapshot {
       }
       if (legacy || !('fixed' in recipe) || recipe.outputs !== undefined)
         validateRecipeOutputs(recipe.outputs);
-      for (const [id, recipeId] of Object.entries(record(recipe.dependencies))) {
-        guid(id);
-        digest(recipeId);
-      }
+      guidDigestMap(record(recipe.dependencies));
     }
-    for (const [id, value] of Object.entries(record(closure.bindings))) {
+    for (const [id, item] of Object.entries(record(closure.bindings))) {
       digest(id);
-      for (const [guidKey, recipeId] of Object.entries(record(value))) {
-        guid(guidKey);
-        digest(recipeId);
-      }
+      guidDigestMap(record(item));
     }
   }
   return copy as unknown as RuntimePackSnapshot;

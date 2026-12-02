@@ -9,26 +9,24 @@
 
 import {
   closeFrameSource,
+  createManagedVideoElement,
   isVideoFrameRequest,
+  stopManagedVideoElement,
   type VideoFrameBridgeError,
   type VideoFrameBridgeErrorCode,
   type VideoFramePort,
   type VideoFrameRequest,
   videoFrameBridgeError,
-} from './video-frame-protocol';
+} from './video-source-provider';
 
 type FrameCapture = (
   video: HTMLVideoElement,
   timestamp: number,
 ) => Promise<VideoFrame | ImageBitmap>;
 
-/** Some browsers lack `requestVideoFrameCallback`; the host then paces on animation frames. */
-function hasVideoFrameCallback(video: HTMLVideoElement): boolean {
-  return (
-    typeof (video as { requestVideoFrameCallback?: unknown }).requestVideoFrameCallback ===
-    'function'
-  );
-}
+const hasVideoFrameCallback = (video: HTMLVideoElement): boolean =>
+  typeof (video as { requestVideoFrameCallback?: unknown }).requestVideoFrameCallback ===
+  'function';
 
 export interface VideoFrameHostOptions {
   /** Defaults to `document`. */
@@ -57,26 +55,20 @@ export interface VideoFrameHost {
 
 const GESTURES = ['pointerdown', 'keydown', 'touchend'] as const;
 
-/** Default frame capture: zero-copy VideoFrame first, ImageBitmap where WebCodecs is absent. */
 export function defaultVideoFrameCapture(): FrameCapture | undefined {
-  const scope = globalThis as {
+  const { VideoFrame: Frame, createImageBitmap: bitmap } = globalThis as {
     VideoFrame?: typeof VideoFrame;
     createImageBitmap?: typeof createImageBitmap;
   };
-  const Frame = scope.VideoFrame;
   if (typeof Frame === 'function')
     return (video, timestamp) => Promise.resolve(new Frame(video, { timestamp }));
-  const bitmap = scope.createImageBitmap;
-  if (typeof bitmap === 'function') return (video) => bitmap(video);
-  return undefined;
+  return typeof bitmap === 'function' ? (video) => bitmap(video) : undefined;
 }
 
-function defaultGestureTarget(): VideoFrameHostOptions['gestureTarget'] {
-  const scope = globalThis as Partial<EventTarget>;
-  return typeof scope.addEventListener === 'function'
+const defaultGestureTarget = (): VideoFrameHostOptions['gestureTarget'] =>
+  typeof (globalThis as Partial<EventTarget>).addEventListener === 'function'
     ? (globalThis as unknown as EventTarget)
     : undefined;
-}
 
 interface HostContext {
   readonly port: VideoFramePort;
@@ -105,15 +97,9 @@ class PageVideo {
     private readonly ctx: HostContext,
   ) {
     const doc = ctx.options.document ?? (document as Pick<Document, 'createElement'>);
-    const video = doc.createElement('video');
-    video.muted = ctx.options.muted ?? true;
-    video.playsInline = true;
-    video.preload = 'auto';
-    video.loop = loop;
-    video.crossOrigin = ctx.options.crossOrigin ?? 'anonymous';
+    const video = createManagedVideoElement(doc, url, ctx.options, loop);
     video.addEventListener('loadeddata', this.onLoaded);
     video.addEventListener('error', this.onError);
-    video.src = url;
     video.load();
     this.video = video;
     if (ctx.capture === undefined) this.report('video-frame-unsupported');
@@ -152,9 +138,7 @@ class PageVideo {
     this.stopPacing();
     this.video.removeEventListener('loadeddata', this.onLoaded);
     this.video.removeEventListener('error', this.onError);
-    this.video.pause();
-    this.video.removeAttribute('src');
-    this.video.load();
+    stopManagedVideoElement(this.video);
   }
 
   private readonly onLoaded = (): void => this.send();

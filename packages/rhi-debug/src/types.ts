@@ -1,11 +1,10 @@
-// @forgeax/engine-rhi-debug/src/types — RhiCallEvent closed union, Tape, RhiCapsRecorded.
+// @forgeax/engine-rhi-debug/src/types — RhiCallEvent closed union and recorded device capabilities.
 //
 // Shape:
 // - RhiCallEvent: closed union (~40 kind incl. initialData + frameMark), each kind name 1:1 with RHI method name.
 //   Query-set lifecycle, occlusion resolve and BLAS/TLAS calls are ordinary events;
 //   timestamp writes and render-bundle execution remain deferred.
 //   Includes: core RHI + copyExternalImageToTexture + clearBuffer (per IS-11).
-// - Tape: header with formatVersion, rhiCapsRecorded, events array, blobPool map.
 // - RhiCapsRecorded: subset of RhiCaps relevant to cross-device replay.
 //
 // Related: requirements IS-3 / IS-5 / IS-11; plan-strategy §3.1 types.ts module + §8 naming conv.
@@ -667,30 +666,6 @@ export type RhiCallEvent =
       readonly passHandleId: HandleId;
     }
   | RhiCallEventInitialData;
-
-// ============================================================================
-// Tape
-// ============================================================================
-
-/**
- * A recorded frame tape.
- *
- * Contains the sequence of RHI calls (events) plus a binary blob pool
- * for buffer data that is hash-deduplicated across events.
- *
- * formatVersion: integer version of the tape format. Mismatch with runtime
- *   version causes deserialize to reject with 'tape-format-version-mismatch'.
- * rhiCapsRecorded: the caps of the recording device for cross-device matching.
- * events: the ordered sequence of RHI call events including frameMark boundaries.
- * blobPool: hash-deduplicated binary data (buffer contents, shader source, etc).
- *   Keyed by hash string, valued as ArrayBuffer.
- */
-export interface Tape {
-  readonly formatVersion: number;
-  readonly rhiCapsRecorded: RhiCapsRecorded;
-  readonly events: readonly RhiCallEvent[];
-  readonly blobPool: ReadonlyMap<string, ArrayBuffer>;
-}
 
 /**
  * RHI commands that are known to be out-of-scope for current capture.

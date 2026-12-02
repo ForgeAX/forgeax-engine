@@ -8,6 +8,62 @@
 // Related: plan-strategy §1.1 file layering (_internal/scalar.ts) + D-P13 _internal not exported;
 //          requirements §duplicate-code elimination strategy D mixed.
 
+import type { Quat } from '../types';
+
+/** Vector lengths below this value are treated as zero (normalize fall-back). */
+export const EPS_NORMALIZE = 1e-12;
+
+/** Matrix determinants below this value are treated as singular (invert falls back to identity, D-P1). */
+export const EPS_DET = 1e-8;
+
+/** Threshold for treating two unit vectors as nearly collinear / opposite (fromUnitVectors / slerp inputs). */
+export const EPS_QUAT_PARALLEL = 1e-6;
+
+/** In quat.slerp, |dot| above this value is treated as endpoint coincidence; falls back to nlerp (D-P6). */
+export const EPS_SLERP_DOT_LIMIT = 1e-6;
+
+/** Extract rotation from column-major basis scalars without temporary storage. */
+export function rotationToQuat(
+  out: Quat,
+  m00: number,
+  m01: number,
+  m02: number,
+  m10: number,
+  m11: number,
+  m12: number,
+  m20: number,
+  m21: number,
+  m22: number,
+): Quat {
+  const trace = m00 + m11 + m22;
+  if (trace > 0) {
+    const s = 0.5 / Math.sqrt(trace + 1);
+    out[0] = (m12 - m21) * s;
+    out[1] = (m20 - m02) * s;
+    out[2] = (m01 - m10) * s;
+    out[3] = 0.25 / s;
+  } else if (m00 > m11 && m00 > m22) {
+    const s = 2 * Math.sqrt(1 + m00 - m11 - m22);
+    out[0] = 0.25 * s;
+    out[1] = (m10 + m01) / s;
+    out[2] = (m20 + m02) / s;
+    out[3] = (m12 - m21) / s;
+  } else if (m11 > m22) {
+    const s = 2 * Math.sqrt(1 + m11 - m00 - m22);
+    out[0] = (m10 + m01) / s;
+    out[1] = 0.25 * s;
+    out[2] = (m21 + m12) / s;
+    out[3] = (m20 - m02) / s;
+  } else {
+    const s = 2 * Math.sqrt(1 + m22 - m00 - m11);
+    out[0] = (m20 + m02) / s;
+    out[1] = (m21 + m12) / s;
+    out[2] = 0.25 * s;
+    out[3] = (m01 - m10) / s;
+  }
+  return out;
+}
+
 /**
  * Scalar linear interpolation. t is not clamped (extrapolation semantics preserved,
  * matches glam Vec3.lerp / wgpu-matrix).

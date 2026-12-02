@@ -1,4 +1,4 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import {
   type ComputeJobRequest,
   type ComputeJobResult,
@@ -9,10 +9,12 @@ import {
 } from './compute/job';
 import { tsProcessBackend } from './compute/process-backend';
 import { decodeSdf, type SdfData, sampleSdf } from './compute/voxel-ts';
-import { type ModelingError, modelingError } from './errors';
-import { decodeSnapshot, encodeSnapshot } from './fxem';
-import { cross, dot, facesVolume, length, sub, type Tuple3 } from './geom';
+import { degenerateGeometry, invalidArgument, type ModelingError, modelingFailure } from './errors';
+import { decodeSnapshot, encodeSnapshotWithMaps } from './fxem';
+import { cross, dot, facesVolume, firstFaceVertex, length, sub, type Tuple3 } from './geom';
 import type { EditMesh } from './mesh';
+import { takeMeshState } from './mesh';
+import { jobRunOptions, pickDefined } from './model-helpers';
 import {
   type Attribution,
   deleteFaces,
@@ -141,13 +143,7 @@ export function runProcessJob<K extends 'voxel' | 'remesh'>(
   context: ProcessContext,
   options: { readonly compute?: ComputePolicy; readonly budget?: number },
 ): Result<ComputeJobResult<K>, ModelingError> {
-  const budget = options.budget ?? context.budget;
-  return runComputeJob(request, tsProcessBackend, {
-    policy: options.compute ?? context.policy,
-    ...(context.native === undefined ? {} : { native: context.native }),
-    ...(context.signal === undefined ? {} : { signal: context.signal }),
-    ...(budget === undefined ? {} : { budget }),
-  });
+  return runComputeJob(request, tsProcessBackend, jobRunOptions(context, options));
 }
 
 /** The info diagnostic every compute-job operation reports. */
@@ -176,17 +172,15 @@ function checkSurface(options: VoxelSurfaceOptions): Result<void, ModelingError>
     const smooth = requireSegments('smooth', options.smooth, 0);
     if (!smooth.ok) return smooth;
     if (options.smooth > MAX_SMOOTH) {
-      return err(
-        modelingError('model-invalid-argument', `smooth is at most ${MAX_SMOOTH}`, {
-          smooth: options.smooth,
-        }),
-      );
+      return invalidArgument(`smooth is at most ${MAX_SMOOTH}`, {
+        smooth: options.smooth,
+      });
     }
   }
   if (options.sharp !== undefined && typeof options.sharp !== 'boolean') {
-    return err(
-      modelingError('model-invalid-argument', 'sharp is a boolean', { sharp: options.sharp }),
-    );
+    return invalidArgument('sharp is a boolean', {
+      sharp: options.sharp,
+    });
   }
   return ok(undefined);
 }
@@ -194,17 +188,20 @@ function checkSurface(options: VoxelSurfaceOptions): Result<void, ModelingError>
 function checkSign(sign: unknown): Result<VoxelSign, ModelingError> {
   const value = sign ?? 'winding';
   if (!SIGNS.includes(value as VoxelSign)) {
-    return err(
-      modelingError('model-invalid-argument', `sign is one of ${SIGNS.join(', ')}`, { sign }),
-    );
+    return invalidArgument(`sign is one of ${SIGNS.join(', ')}`, {
+      sign,
+    });
   }
   return ok(value as VoxelSign);
 }
 
 /** Session faces as ascending FXEM face indices of `encodeSnapshot(mesh)`. */
-function fxemFaces(mesh: EditMesh, faces: readonly number[]): number[] | 'all' {
-  if (faces.length === mesh.faceCount) return 'all';
-  const { faceMap } = mesh.compact();
+function fxemFaces(
+  faceCount: number,
+  faceMap: Int32Array,
+  faces: readonly number[],
+): number[] | 'all' {
+  if (faces.length === faceCount) return 'all';
   return faces.map((f) => faceMap[f] as number).sort((a, b) => a - b);
 }
 
@@ -266,34 +263,27 @@ function checkJobSurface(
   if (!decoded.ok) return decoded;
   const surface = decoded.value;
   if (surface.faceCount === 0) {
-    return err(
-      modelingError(
-        'model-op-no-effect',
-        `${op} extracts a non-empty iso surface`,
-        { metrics: result.report.metrics },
-        'no grid sample lies inside at this level: check the sign mode (open input needs winding), lower voxelSize, or adjust iso / distance',
-      ),
+    return modelingFailure(
+      'model-op-no-effect',
+      `${op} extracts a non-empty iso surface`,
+      { metrics: result.report.metrics },
+      'no grid sample lies inside at this level: check the sign mode (open input needs winding), lower voxelSize, or adjust iso / distance',
     );
   }
   const provenance = result.provenance[0]?.face;
   if (provenance === undefined || provenance.length !== surface.faceCount) {
-    return err(
-      modelingError(
-        'model-op-no-effect',
-        'the voxel job maps every surface face to a source face or -1',
-        { backend: result.report.backend, faces: surface.faceCount },
-        'the backend broke the voxel contract; rerun with compute: ts to compare',
-      ),
+    return modelingFailure(
+      'model-op-no-effect',
+      'the voxel job maps every surface face to a source face or -1',
+      { backend: result.report.backend, faces: surface.faceCount },
+      'the backend broke the voxel contract; rerun with compute: ts to compare',
     );
   }
   if (!isClosed(surface)) {
-    return err(
-      modelingError(
-        'model-degenerate',
-        `${op} returns a closed surface`,
-        { backend: result.report.backend },
-        'the backend broke the voxel contract; rerun with compute: ts to compare',
-      ),
+    return degenerateGeometry(
+      `${op} returns a closed surface`,
+      { backend: result.report.backend },
+      'the backend broke the voxel contract; rerun with compute: ts to compare',
     );
   }
   return ok({ surface, provenance });
@@ -312,14 +302,14 @@ export function voxelize(
   if (!band.ok) return band;
   const sign = checkSign(options.sign);
   if (!sign.ok) return sign;
-  const input = encodeSnapshot(mesh);
+  const { bytes: input, faceMap } = encodeSnapshotWithMaps(mesh);
   const job = runProcessJob(
     {
       kind: 'voxel',
       inputs: [input],
       params: {
         operation: 'sdf',
-        faces: fxemFaces(mesh, faces),
+        faces: fxemFaces(mesh.faceCount, faceMap, faces),
         voxelSize: h.value,
         band: band.value,
         sign: sign.value,
@@ -363,13 +353,10 @@ export function gridToMesh(
   diagnostics: OpDiagnostic[],
 ): Result<RoleCounts, ModelingError> {
   if (!(grid instanceof SdfGrid) || grid.isEmpty) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'grid is a non-empty SdfGrid from m.voxel.fromMesh',
-        {},
-        'the fromMesh that produced it failed or was skipped; fix that call first',
-      ),
+    return invalidArgument(
+      'grid is a non-empty SdfGrid from m.voxel.fromMesh',
+      {},
+      'the fromMesh that produced it failed or was skipped; fix that call first',
     );
   }
   const surfaceOptions = checkSurface(options);
@@ -378,13 +365,10 @@ export function gridToMesh(
   if (!iso.ok) return iso;
   const reach = grid.band * grid.voxelSize;
   if (Math.abs(iso.value) >= reach) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        `|iso| is below the grid's band (${reach} m)`,
-        { iso: iso.value, band: grid.band, voxelSize: grid.voxelSize },
-        'rebuild the grid with a wider band',
-      ),
+    return invalidArgument(
+      `|iso| is below the grid's band (${reach} m)`,
+      { iso: iso.value, band: grid.band, voxelSize: grid.voxelSize },
+      'rebuild the grid with a wider band',
     );
   }
   const job = runProcessJob(
@@ -398,8 +382,7 @@ export function gridToMesh(
         band: grid.band,
         sign: 'winding',
         iso: iso.value,
-        ...(options.smooth === undefined ? {} : { smooth: options.smooth }),
-        ...(options.sharp === undefined ? {} : { sharp: options.sharp }),
+        ...pickDefined(options, ['smooth', 'sharp']),
       },
     },
     context,
@@ -463,9 +446,7 @@ function cappedOpenings(
   }
   // The caps share the face set's tetrahedron apex, so the capped total is a closed volume.
   const apex: Tuple3 =
-    faces.length === 0
-      ? [0, 0, 0]
-      : mesh.position(mesh.faceVertices(faces[0] as number)[0] as number);
+    faces.length === 0 ? [0, 0, 0] : mesh.position(firstFaceVertex(mesh, faces[0] as number));
   let volume = facesVolume(mesh, faces, apex);
   const openings: Opening[] = [];
   const used = new Set<number>();
@@ -526,7 +507,7 @@ export function voxelRebuild(
     const r = requireFinite('radius', (options as VoxelUnionOptions).radius);
     if (!r.ok) return r;
     if (r.value < 0) {
-      return err(modelingError('model-invalid-argument', 'radius is >= 0', { radius: r.value }));
+      return invalidArgument('radius is >= 0', { radius: r.value });
     }
     radius = r.value;
     reach = radius;
@@ -534,9 +515,9 @@ export function voxelRebuild(
     const d = requireFinite('distance', (options as VoxelOffsetOptions).distance);
     if (!d.ok) return d;
     if (d.value === 0) {
-      return err(
-        modelingError('model-invalid-argument', 'distance is non-zero', { distance: d.value }),
-      );
+      return invalidArgument('distance is non-zero', {
+        distance: d.value,
+      });
     }
     distance = d.value;
     reach = Math.abs(distance);
@@ -547,13 +528,10 @@ export function voxelRebuild(
     const b = requireSegments('band', options.band, 1);
     if (!b.ok) return b;
     if (b.value < needed) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          `band is at least ${needed} voxels (the ${operation === 'union' ? 'radius' : 'distance'} plus two voxels)`,
-          { band: b.value, needed },
-          'omit band to use the minimum',
-        ),
+      return invalidArgument(
+        `band is at least ${needed} voxels (the ${operation === 'union' ? 'radius' : 'distance'} plus two voxels)`,
+        { band: b.value, needed },
+        'omit band to use the minimum',
       );
     }
     band = b.value;
@@ -567,21 +545,20 @@ export function voxelRebuild(
     const f2 = mesh.hFace[e * 2 + 1] as number;
     if ((chosen.has(f1) || chosen.has(f2)) && (f1 < 0 || f2 < 0)) openEdges++;
   }
-  const input = encodeSnapshot(mesh);
+  const { bytes: input, faceMap } = encodeSnapshotWithMaps(mesh);
   const job = runProcessJob(
     {
       kind: 'voxel',
       inputs: [input],
       params: {
         operation,
-        faces: fxemFaces(mesh, faces),
+        faces: fxemFaces(mesh.faceCount, faceMap, faces),
         voxelSize: h.value,
         band,
         sign: sign.value,
         ...(operation === 'union' ? { radius } : {}),
         ...(operation === 'offset' ? { distance } : {}),
-        ...(options.smooth === undefined ? {} : { smooth: options.smooth }),
-        ...(options.sharp === undefined ? {} : { sharp: options.sharp }),
+        ...pickDefined(options, ['smooth', 'sharp']),
       },
     },
     context,
@@ -659,6 +636,6 @@ export function voxelRebuild(
       closedBefore ? { volumeBefore, volumeAfter } : { volumeAfter },
     ),
   );
-  mesh.assign(next);
+  takeMeshState(mesh, next);
   return ok({ surface: placed.value.faces });
 }

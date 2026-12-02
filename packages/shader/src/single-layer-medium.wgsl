@@ -27,6 +27,9 @@
 #endif
 #import forgeax_pbr::standard_lighting::{SkylightUniforms, sampleSkylightDiffuse, sampleStandardReflectionRadiance}
 #import forgeax_pbr::ibl_sampling::{environmentReflectionDirection}
+#ifdef EXTENDED_LIGHTING_AVAILABLE
+#import forgeax_ssr::forward::{forwardSsrMedium}
+#endif
 #import forgeax_pbr::lighting_probe::{evaluateProbeDiffuse}
 #import forgeax_pbr::lighting_directional::{evalDirectionalShadowFactorAtPixel}
 #ifdef CLUSTER_FORWARD_AVAILABLE
@@ -116,6 +119,12 @@ struct SingleLayerMediumSceneMaterialRow {
 @group(1) @binding(13) var surfaceNearestDepthSampler: sampler;
 @group(1) @binding(14) var surfaceNearestDepthTexture: texture_2d<f32>;
 #import forgeax_pbr::planar_reflection::{PlanarReflectionUniform, samplePlanarReflection}
+#ifdef EXTENDED_LIGHTING_AVAILABLE
+// The opaque depth pyramid and opaque colour the colour pass binds for screen-space
+// reflections; other passes and frames without SSR keep the 1x1 defaults.
+@group(0) @binding(27) var forwardHiZ: texture_2d<f32>;
+@group(0) @binding(28) var forwardSsrColor: texture_2d<f32>;
+#endif
 @group(1) @binding(15) var planarReflectionTexture: texture_2d<f32>;
 @group(1) @binding(16) var<uniform> planarReflection: PlanarReflectionUniform;
 
@@ -742,7 +751,17 @@ fn composeColor(input: SingleLayerMediumSurfaceInput, surface: SingleLayerMedium
 #endif
   let planar = samplePlanarReflection(planarReflection, planarReflectionTexture,
     surfaceBackdropSampler, input.positionWS, orientedNormal, viewDirection, roughness);
-  let reflection = planar.rgb + sampleSkyReflection(orientedNormal, viewDirection, roughness, input.positionWS) * (1.0 - planar.a);
+  let skyReflection = sampleSkyReflection(orientedNormal, viewDirection, roughness, input.positionWS);
+#ifdef EXTENDED_LIGHTING_AVAILABLE
+  // A planar capture wins where it covers; a screen-space hit on opaque depth replaces
+  // the sky behind it, and a miss keeps the sky.
+  let screenReflection = forwardSsrMedium(forwardHiZ, forwardSsrColor, view,
+    input.positionWS, orientedNormal, viewDirection, roughness);
+  let tracedReflection = screenReflection.rgb + skyReflection * (1.0 - screenReflection.a);
+#else
+  let tracedReflection = skyReflection;
+#endif
+  let reflection = planar.rgb + tracedReflection * (1.0 - planar.a);
 
   let foam = clamp(surface.foam, 0.0, 1.0);
   var foamTint=vec3<f32>(0.9,0.95,1.0);

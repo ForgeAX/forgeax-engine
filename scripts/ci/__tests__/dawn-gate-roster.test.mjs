@@ -1339,6 +1339,8 @@ test('actual core discovery uses matching costs and conserves every ordinary fil
           'packages/render/src/__tests__/ssr-hit-color.dawn.test.ts',
           'packages/render/src/__tests__/ssr-texel-crossing.dawn.test.ts',
           'packages/render/src/__tests__/ssr-trace-pyramid-rescue.dawn.test.ts',
+          'packages/render/src/__tests__/water-brush-jump-flood.dawn.test.ts',
+          'packages/render/src/__tests__/water-brush-weight-composite.dawn.test.ts',
           'packages/shader/src/__tests__/ssao-cluster-pack.dawn.test.ts',
         ]);
         for (const file of retired) {

@@ -152,14 +152,15 @@ export interface OutputColorSpaceState {
 }
 
 /**
- * How the page composites the canvas. `'premultiplied'` blends it over the
- * content behind using the alpha the frame wrote; `'opaque'` ignores that alpha.
+ * How the page composites the canvas. `'opaque'` (default) ignores the alpha
+ * the frame wrote so Standard HDR can use packed `rg11b10ufloat` when
+ * supported; `'premultiplied'` blends the canvas over the content behind it.
  */
 export type SurfaceAlphaMode = 'premultiplied' | 'opaque';
 
 export function createOutputColorSpaceState(
   requested: OutputColorSpace,
-  alphaMode: SurfaceAlphaMode = 'premultiplied',
+  alphaMode: SurfaceAlphaMode = 'opaque',
 ): OutputColorSpaceState {
   return { requested, report: appliedOutputColorSpace(requested), alphaMode };
 }

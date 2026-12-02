@@ -118,10 +118,10 @@ describe('C-015 Pack mesh LOD chain on the real renderer (Dawn)', () => {
     expect(
       root.mesh.lods?.map((level) => [
         AssetGuid.format(level.mesh as never).toLowerCase(),
-        level.screenCoverage,
+        level.screenSize,
       ]),
     ).toEqual(
-      WHEEL_RIM_LODS.levels.map((level, i) => [guid(KEYS[i + 1] as string), level.screenCoverage]),
+      WHEEL_RIM_LODS.levels.map((level, i) => [guid(KEYS[i + 1] as string), level.screenSize]),
     );
     const counts = meshes.map(({ mesh }) => triangles(mesh));
     for (let i = 1; i < counts.length; i++) expect(counts[i]).toBeLessThan(counts[i - 1] as number);
@@ -213,7 +213,7 @@ describe('C-015 Pack mesh LOD chain on the real renderer (Dawn)', () => {
           ? {}
           : {
               requestedRatio: WHEEL_RIM_LODS.levels[i - 1]?.triangleRatio,
-              screenCoverage: WHEEL_RIM_LODS.levels[i - 1]?.screenCoverage,
+              screenSize: WHEEL_RIM_LODS.levels[i - 1]?.screenSize,
               errorBudget: WHEEL_RIM_LODS.levels[i - 1]?.maxError ?? WHEEL_RIM_LODS.maxError,
               error: reports[i - 1]?.error,
               targetReached: reports[i - 1]?.targetReached,
@@ -258,7 +258,7 @@ describe('C-015 Pack mesh LOD chain on the real renderer (Dawn)', () => {
                   : {
                       level: level.lod,
                       triangleRatio: level.requestedRatio,
-                      screenCoverage: level.screenCoverage,
+                      screenSize: level.screenSize,
                       maxError: level.errorBudget,
                     },
               result: {

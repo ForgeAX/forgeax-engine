@@ -1,6 +1,12 @@
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import {
+  createExecutionReport,
+  EXECUTION_CAPABILITY_NAMES,
+  type ExecutionCapabilities,
+  selectExecutionWorkers,
+} from '@forgeax/engine-app';
 import type { ToolExecutionContext } from '@forgeax/engine-tool-runtime';
 import type { Page } from 'playwright';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -19,6 +25,7 @@ import {
   externalRequestsField,
   finalCaptureCheck,
   finalFields,
+  groupPlayWarnings,
   PLAY_COMPACT_BYTES,
   PLAY_WARNING_BYTES,
   PLAY_WARNING_KINDS,
@@ -42,10 +49,11 @@ import {
   summarizeValue,
   warningsField,
 } from '../play.js';
-import { PLAY_CONTEXT_REFERENCE } from '../play-context-reference.js';
 import { acquirePlayLock } from '../play-lock.js';
-import { groupPlayWarnings } from '../play-warnings.js';
-import { createUnifiedCommandContributions } from '../tools/unified-contributions.js';
+import {
+  createUnifiedCommandContributions,
+  PLAY_CONTEXT_REFERENCE,
+} from '../tools/unified-contributions.js';
 
 function recorder(): PlayRecorder {
   return {
@@ -887,6 +895,85 @@ describe('play in a dev owner session', () => {
     return root;
   }
 
+  it.each([
+    { frameTimeoutMs: undefined, expected: 15_000 },
+    { frameTimeoutMs: null, expected: 15_000 },
+    { frameTimeoutMs: 2_000, expected: 15_000 },
+    { frameTimeoutMs: 45_000, expected: 45_000 },
+    { frameTimeoutMs: 180_000, expected: 120_000 },
+  ])('applies the explicit frame budget $frameTimeoutMs to strict captures', async ({
+    frameTimeoutMs,
+    expected,
+  }) => {
+    const root = await project('play-frame-budget');
+    try {
+      await writeFile(
+        resolve(root, 'package.json'),
+        JSON.stringify({
+          name: 'play-frame-budget',
+          forgeax: { frameTimeoutMs },
+        }),
+      );
+      const capabilities = Object.fromEntries(
+        EXECUTION_CAPABILITY_NAMES.map((name) => [name, { available: true, reason: 'observed' }]),
+      ) as unknown as ExecutionCapabilities;
+      const initial = createExecutionReport(
+        capabilities,
+        selectExecutionWorkers({ capabilities }).unwrap(),
+      );
+      const execution = {
+        ...initial,
+        engine: { ...initial.engine, health: 'running' },
+        frame: { ...initial.frame, submitted: 1, completed: 1 },
+      };
+      const page = {
+        viewportSize: () => ({ width: 800, height: 450 }),
+        setViewportSize: async () => undefined,
+        waitForFunction: async () => ({
+          jsonValue: async () => true,
+          dispose: async () => undefined,
+        }),
+        evaluate: async (read: unknown) => (String(read).includes('.renderer?') ? execution : null),
+      };
+      const capture = vi.fn<BrowserCaptureSession['capture']>(
+        async (_, captureOptions) =>
+          ({
+            output: captureOptions?.output,
+            digest: 'sha256:rendered',
+            pixels: { rendered: true },
+            runtime: { fatalError: null, domUi: { rootChildren: 1 } },
+          }) as unknown as BrowserCaptureRecord,
+      );
+      const session = {
+        page: page as unknown as Page,
+        capture,
+        report: () => ({ captures: [], consoleErrors: [], pageErrors: [], inputWarnings: [] }),
+      } as unknown as BrowserCaptureSession;
+      const result = await playCommand(
+        {
+          root,
+          script: 'ok.mjs',
+          viewports: '640x360,800x450',
+          progress: false,
+          session: true,
+          requireUi: true,
+        },
+        { sessionHost: { open: async () => session } },
+      );
+      expect(result).toMatchObject({ ok: true });
+      expect(capture).toHaveBeenCalledTimes(2);
+      for (const call of capture.mock.calls) {
+        expect(call[1]).toMatchObject({
+          purpose: 'validate',
+          requireUi: true,
+          timeoutMs: expected,
+        });
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('runs in the borrowed page, never closes it and restores its size', async () => {
     const root = await project('play-session-host');
     try {
@@ -902,7 +989,14 @@ describe('play in a dev owner session', () => {
         waitForFunction: async () => {
           throw new Error('timeout');
         },
-        evaluate: async () => null,
+        evaluate: async (read: unknown) =>
+          String(read).includes('__forgeaxStartup')
+            ? {
+                activity: 'Preparing shaders and pipelines',
+                submittedFrameId: 35,
+                completedFrameId: 3,
+              }
+            : null,
       };
       const session = {
         page: page as unknown as Page,
@@ -939,6 +1033,14 @@ describe('play in a dev owner session', () => {
         await readFile(resolve(root, 'artifacts/play/ok/play.json'), 'utf8'),
       ) as PlayReport;
       expect(written.mode).toBe('session');
+      expect(written.failure?.cause).toMatchObject({
+        code: 'input-readiness-timeout',
+        detail: {
+          activity: 'Preparing shaders and pipelines',
+          submittedFrameId: 35,
+          completedFrameId: 3,
+        },
+      });
       expect(written.timings.openMs).toBeTypeOf('number');
     } finally {
       await rm(root, { recursive: true, force: true });

@@ -15,7 +15,6 @@ import { BARREL_DISTORTION_POST_PROCESS_ID } from '../features/barrel-distortion
 import { prepareStandardLighting } from '../pipeline/standard-lighting/prepare';
 import { deriveStandardTopologyInput } from '../pipeline/standard-lighting/topology';
 import { AUTO_EXPOSURE_PARAMETERS_BYTES } from '../pipeline/standard-output/auto-exposure/gpu';
-import { createStandardOutputPlan } from '../pipeline/standard-output/graph';
 import { standardPipeline } from '../pipeline/standard-pipeline';
 import {
   DEFAULT_STANDARD_PROFILE,
@@ -31,12 +30,13 @@ import type {
 } from '../render-pipeline';
 import { admitSsrSpatial } from '../ssr/admission';
 import {
-  SUBSURFACE_ATTACHMENT_BYTES,
-  SUBSURFACE_DEFERRED_COLOR_FORMATS,
+  CUSTOM_DATA_ATTACHMENT_BYTES,
+  CUSTOM_DATA_DEFERRED_COLOR_FORMATS,
 } from '../standard-attachments';
 import { addTypedFullscreenPass } from '../typed-render-graph-primitives';
 import { type OpaquePassPlan, planOpaque } from '../world/pass-plan-systems';
 import { selectTestStandardClusterTransport as selectStandardClusterTransport } from './cluster-test-abi';
+import { createStandardOutputPlan } from './helpers/standard-output-graph';
 import type { SurfaceProfile } from './render-system-driver';
 
 const rawOnlyProfile: SurfaceProfile = {
@@ -762,7 +762,7 @@ describe('scene fullscreen temporal placement', () => {
 
 describe('subsurface receiver-channel attachment admission', () => {
   it('derives the complete post-ROI17 attachment tuple from every producer format', () => {
-    expect(SUBSURFACE_DEFERRED_COLOR_FORMATS).toEqual([
+    expect(CUSTOM_DATA_DEFERRED_COLOR_FORMATS).toEqual([
       'rgba16float',
       'rg32uint',
       'r32uint',
@@ -770,7 +770,7 @@ describe('subsurface receiver-channel attachment admission', () => {
       'rg32uint',
       'rg32uint',
     ]);
-    expect(SUBSURFACE_ATTACHMENT_BYTES).toEqual({
+    expect(CUSTOM_DATA_ATTACHMENT_BYTES).toEqual({
       surface: 40,
       temporal: 48,
       visibleSurface: 56,

@@ -1,15 +1,15 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { cos, sin } from '../dmath';
-import { type ModelingError, modelingError } from '../errors';
+import { invalidArgument, type ModelingError } from '../errors';
 import type { DesignedContact } from '../interference';
 import { type Model, model } from '../model';
 import type { Point2 } from '../primitives';
 import { sel } from '../selectors';
 import {
-  checkAll,
+  arc2d,
+  checkRanges,
   degrees,
   finishPart,
-  inRange,
   type Range,
   type RecipeNaming,
   type RecipePart,
@@ -66,13 +66,6 @@ export function fitSegments(r: number, g: number, min = 32): number {
   return n;
 }
 
-function arc(radius: number, from: number, to: number, steps: number): Point2[] {
-  return Array.from({ length: steps + 1 }, (_, i) => {
-    const a = ((from + ((to - from) * i) / steps) * Math.PI) / 180;
-    return [radius * cos(a), radius * sin(a)] as Point2;
-  });
-}
-
 /**
  * A plate across the +Y pin axis with a bore at the origin, from y = y0 to y0 + t:
  * its rounded end (radius `r`) faces -X when `toward` is +1 (the body runs to +X) and +X
@@ -92,8 +85,8 @@ function eyePlate(
   const steps = Math.max(8, n / 2);
   const points: Point2[] =
     toward === 1
-      ? [[reach, -r], [reach, r], ...arc(r, 90, 270, steps)]
-      : [...arc(r, -90, 90, steps), [-reach, r], [-reach, -r]];
+      ? [[reach, -r], [reach, r], ...arc2d(r, Math.PI / 2, (3 * Math.PI) / 2, steps)]
+      : [...arc2d(r, -Math.PI / 2, Math.PI / 2, steps), [-reach, r], [-reach, -r]];
   // Built apart, so plates sharing a label (two clevis cheeks) move independently.
   const plate = model();
   plate.extrudePolygon({ points, holes: [revolveCircle(bore, n)], depth: t, label });
@@ -154,16 +147,13 @@ function clevisBody(s: JointShape, label: string): Result<Uint8Array, ModelingEr
 function shapeOf(name: string, options: PinJointOptions): Result<JointShape, ModelingError> {
   const d = options.d;
   const e = options.lug?.e ?? 1.5;
-  const checked = checkAll([() => inRange('d', d, PIN_JOINT_RANGES.d)]);
+  const checked = checkRanges([['d', d, PIN_JOINT_RANGES.d]]);
   if (!checked.ok) return checked;
   if (typeof e !== 'number' || !Number.isFinite(e) || e < 1.5) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'a lug edge distance e/D of at least 1.5',
-        { e },
-        'below e/D = 1.5 shear-out and hoop tension govern the lug (USAF stress manual §9); raise lug.e to 1.5 or more, or use a larger lug',
-      ),
+    return invalidArgument(
+      'a lug edge distance e/D of at least 1.5',
+      { e },
+      'below e/D = 1.5 shear-out and hoop tension govern the lug (USAF stress manual §9); raise lug.e to 1.5 or more, or use a larger lug',
     );
   }
   const fit = isoFit(d, options.fit ?? 'H11/c11');
@@ -176,22 +166,19 @@ function shapeOf(name: string, options: PinJointOptions): Result<JointShape, Mod
   const radial = fit.value.clearanceMid / 2;
   const least = fitSegments(fit.value.shaftMid / 2, radial);
   const n = options.segments ?? least;
-  const ranges = checkAll([
-    () => inRange('lug.e', e, PIN_JOINT_RANGES.e),
-    () => inRange('lug.thickness', t2, [0.25 * d, 2 * d]),
-    () => inRange('lug.length', length, [r + 0.5 * d, r + 20 * d]),
-    () => inRange('wall', t1, [0.25 * d, 1.5 * d]),
-    () => inRange('gap', gap, [0, 0.5 * d]),
+  const ranges = checkRanges([
+    ['lug.e', e, PIN_JOINT_RANGES.e],
+    ['lug.thickness', t2, [0.25 * d, 2 * d]],
+    ['lug.length', length, [r + 0.5 * d, r + 20 * d]],
+    ['wall', t1, [0.25 * d, 1.5 * d]],
+    ['gap', gap, [0, 0.5 * d]],
   ]);
   if (!ranges.ok) return ranges;
   if (!Number.isInteger(n) || n % 4 !== 0 || n < least || n > PIN_JOINT_RANGES.segments[1]) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        `segments is a multiple of 4 within [${least}, ${PIN_JOINT_RANGES.segments[1]}]`,
-        { segments: n, least },
-        `fewer than ${least} segments let the faceted pin reach past half the ${(radial * 1e6).toFixed(0)} um radial gap when it turns; use a looser fit or more segments`,
-      ),
+    return invalidArgument(
+      `segments is a multiple of 4 within [${least}, ${PIN_JOINT_RANGES.segments[1]}]`,
+      { segments: n, least },
+      `fewer than ${least} segments let the faceted pin reach past half the ${(radial * 1e6).toFixed(0)} um radial gap when it turns; use a looser fit or more segments`,
     );
   }
   return ok({
@@ -260,11 +247,9 @@ export function pinJoint(options: PinJointOptions): Result<RecipePart, ModelingE
     options.retainer !== 'ring' &&
     options.retainer !== 'none'
   ) {
-    return err(
-      modelingError('model-invalid-argument', "retainer 'ring' | 'none'", {
-        retainer: options.retainer,
-      }),
-    );
+    return invalidArgument("retainer 'ring' | 'none'", {
+      retainer: options.retainer,
+    });
   }
   const bore = vertexRadius(fit.holeMid / 2, n);
   const pinR = vertexRadius(fit.shaftMid / 2, n);

@@ -147,7 +147,7 @@ describe('advanced shallow compute resource contract', () => {
       expect(blocked.source.simulationGeneration).toBe(first.source.simulationGeneration);
       expect(
         blocked.executions
-          .flatMap((execution) => execution.materialTextureTargets ?? [])
+          .flatMap((execution) => execution.retainedTextureTargets ?? [])
           .some((target) => target.name === accepted?.foam.name),
       ).toBe(true);
       expect(waterAdvancedShallowFoamTargets(blocked.source, blocked.executions)).toBeUndefined();

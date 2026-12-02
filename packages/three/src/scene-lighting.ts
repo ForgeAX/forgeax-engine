@@ -100,45 +100,23 @@ export function hasLightingEnvironment(lighting: SceneLighting): boolean {
   return lighting.lighting !== NO_EQUIRECT || lighting.targetEnvironment !== undefined;
 }
 
+const isNonNegF32 = (value: number) => Number.isFinite(Math.fround(value)) && value >= 0;
+
 export function projectFog(scene: Scene) {
   const fog = scene.fog;
   if (fog === null) return undefined;
   if (!(fog instanceof Fog || fog instanceof FogExp2))
     return unsupported('Scene.fog type', scene.uuid).unwrap();
   const color = fog.color.toArray();
-  if (!color.every((value) => Number.isFinite(Math.fround(value)) && value >= 0))
-    invalid('Scene.fog.color', scene.uuid).unwrap();
+  if (!color.every(isNonNegF32)) invalid('Scene.fog.color', scene.uuid).unwrap();
+  const common = { color, heightFalloff: 0, maxOpacity: 1, skyOpacity: 1 };
   if (fog instanceof Fog) {
-    if (
-      !Number.isFinite(Math.fround(fog.near)) ||
-      !Number.isFinite(Math.fround(fog.far)) ||
-      fog.near < 0 ||
-      fog.far <= fog.near
-    )
+    if (!isNonNegF32(fog.near) || !isNonNegF32(fog.far) || fog.far <= fog.near)
       invalid('Scene.fog.near/far', scene.uuid).unwrap();
-    return {
-      color,
-      mode: FogModeValue.linear,
-      near: fog.near,
-      far: fog.far,
-      density: 0,
-      heightFalloff: 0,
-      maxOpacity: 1,
-      skyOpacity: 1,
-    };
+    return { ...common, mode: FogModeValue.linear, near: fog.near, far: fog.far, density: 0 };
   }
-  if (!Number.isFinite(Math.fround(fog.density)) || fog.density < 0)
-    invalid('Scene.fog.density', scene.uuid).unwrap();
-  return {
-    color,
-    mode: FogModeValue.exp2,
-    density: fog.density,
-    near: 0,
-    far: 100,
-    heightFalloff: 0,
-    maxOpacity: 1,
-    skyOpacity: 1,
-  };
+  if (!isNonNegF32(fog.density)) invalid('Scene.fog.density', scene.uuid).unwrap();
+  return { ...common, mode: FogModeValue.exp2, density: fog.density, near: 0, far: 100 };
 }
 
 type RGB = [number, number, number];

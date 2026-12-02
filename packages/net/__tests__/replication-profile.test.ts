@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { defineComponent } from '@forgeax/engine-ecs';
 import { defineReplication } from '../src/replication/profile';
-import { validateHandshake } from '../src/replication/handshake';
+import { validateHandshake } from '../src/replication/profile';
 
 const NetworkedProfile = defineComponent('NetworkedProfile', { enabled: 'bool' });
 const PositionProfile = defineComponent('PositionProfile', { x: 'f32', y: 'f32' });

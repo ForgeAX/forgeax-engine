@@ -1,10 +1,22 @@
+import { normalize as unit3 } from '../geom';
+
+export { unit3 };
+
 // Plain indexed triangle mesh used by the field stages, with the half-edge topology they need.
 // Half-edge h = 3 t + k runs from triangles[3t+k] to triangles[3t+(k+1)%3].
 
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { atan2, cos } from '../dmath';
-import { type ModelingError, modelingError } from '../errors';
-import type { EditMesh } from '../mesh';
+import {
+  degenerateGeometry,
+  failedPrecondition,
+  invalidArgument,
+  type ModelingError,
+  modelingError,
+} from '../errors';
+import { cross as cross3, dot as dot3, length as norm3, sub as sub3 } from '../geom';
+
+export { cross3, dot3, norm3, sub3 };
 
 export interface TriMesh {
   /** x, y, z per vertex. */
@@ -40,27 +52,6 @@ export function vec(values: Float64Array, i: number): Vec3 {
   return [values[o] as number, values[o + 1] as number, values[o + 2] as number];
 }
 
-export function sub3(a: Vec3, b: Vec3): Vec3 {
-  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-}
-
-export function dot3(a: Vec3, b: Vec3): number {
-  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-
-export function cross3(a: Vec3, b: Vec3): Vec3 {
-  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-}
-
-export function norm3(a: Vec3): number {
-  return Math.sqrt(dot3(a, a));
-}
-
-export function unit3(a: Vec3): Vec3 {
-  const l = norm3(a);
-  return l > 0 ? [a[0] / l, a[1] / l, a[2] / l] : [0, 0, 0];
-}
-
 export function corner(mesh: TriMesh, h: number): number {
   return mesh.triangles[h] as number;
 }
@@ -89,58 +80,25 @@ export function diagonal(mesh: TriMesh): number {
   return norm3(sub3(hi, lo));
 }
 
-/** Triangle mesh of an EditMesh; every face must already be a triangle. */
-export function triMeshFromEdit(mesh: EditMesh): Result<TriMesh, ModelingError> {
-  const ids = new Map<number, number>();
-  const positions: number[] = [];
-  const triangles: number[] = [];
-  for (const f of mesh.faces()) {
-    const loop = mesh.faceVertices(f);
-    if (loop.length !== 3)
-      return err(
-        modelingError('model-precondition', 'every face is a triangle', {
-          reason: 'not-triangle',
-          face: f,
-          sides: loop.length,
-        }),
-      );
-    for (const v of loop) {
-      let id = ids.get(v);
-      if (id === undefined) {
-        id = ids.size;
-        ids.set(v, id);
-        const p = mesh.position(v);
-        positions.push(p[0], p[1], p[2]);
-      }
-      triangles.push(id);
-    }
-  }
-  return ok({ positions: new Float64Array(positions), triangles: new Uint32Array(triangles) });
-}
-
 /** Validate coordinates, triangle areas and manifoldness, then build the half-edge topology. */
 export function triTopology(mesh: TriMesh): Result<TriTopology, ModelingError> {
   const vertexCount = mesh.positions.length / 3;
   const faceCount = mesh.triangles.length / 3;
   if (!Number.isInteger(vertexCount) || !Number.isInteger(faceCount) || faceCount === 0)
-    return err(
-      modelingError('model-invalid-argument', 'positions has 3n and triangles 3m > 0 entries', {
-        reason: 'bad-array-length',
-      }),
-    );
+    return invalidArgument('positions has 3n and triangles 3m > 0 entries', {
+      reason: 'bad-array-length',
+    });
   for (let i = 0; i < mesh.positions.length; i++)
     if (!Number.isFinite(mesh.positions[i] as number))
-      return err(
-        modelingError('model-invalid-argument', 'finite coordinates', {
-          reason: 'non-finite',
-          vertex: Math.floor(i / 3),
-        }),
-      );
+      return invalidArgument('finite coordinates', {
+        reason: 'non-finite',
+        vertex: Math.floor(i / 3),
+      });
   const diag = diagonal(mesh);
   if (!(diag > 0))
-    return err(
-      modelingError('model-degenerate', 'a mesh with positive extent', { reason: 'zero-extent' }),
-    );
+    return degenerateGeometry('a mesh with positive extent', {
+      reason: 'zero-extent',
+    });
   const range = rangeIssue(mesh, diag);
   if (range !== null) return err(range);
   for (let t = 0; t < faceCount; t++) {
@@ -148,12 +106,10 @@ export function triTopology(mesh: TriMesh): Result<TriTopology, ModelingError> {
       b = mesh.triangles[3 * t + 1] as number,
       c = mesh.triangles[3 * t + 2] as number;
     if (a >= vertexCount || b >= vertexCount || c >= vertexCount)
-      return err(
-        modelingError('model-invalid-argument', 'vertex ids in range', {
-          reason: 'index-out-of-range',
-          face: t,
-        }),
-      );
+      return invalidArgument('vertex ids in range', {
+        reason: 'index-out-of-range',
+        face: t,
+      });
     const area2 = norm3(
       cross3(
         sub3(vec(mesh.positions, b), vec(mesh.positions, a)),
@@ -161,12 +117,10 @@ export function triTopology(mesh: TriMesh): Result<TriTopology, ModelingError> {
       ),
     );
     if (a === b || b === c || a === c || area2 <= DEGENERATE_AREA * diag * diag)
-      return err(
-        modelingError('model-degenerate', 'triangles with positive area', {
-          reason: 'degenerate-triangle',
-          face: t,
-        }),
-      );
+      return degenerateGeometry('triangles with positive area', {
+        reason: 'degenerate-triangle',
+        face: t,
+      });
   }
   const twin = new Int32Array(3 * faceCount).fill(-1);
   const directed = new Map<number, number>();
@@ -175,12 +129,10 @@ export function triTopology(mesh: TriMesh): Result<TriTopology, ModelingError> {
     const b = headOf(mesh, h);
     const key = a * vertexCount + b;
     if (directed.has(key))
-      return err(
-        modelingError('model-precondition', 'a consistently oriented manifold mesh', {
-          reason: 'non-manifold-edge',
-          edge: [a, b],
-        }),
-      );
+      return failedPrecondition('a consistently oriented manifold mesh', {
+        reason: 'non-manifold-edge',
+        edge: [a, b],
+      });
     directed.set(key, h);
   }
   let edges = 0;
@@ -217,12 +169,10 @@ export function triTopology(mesh: TriMesh): Result<TriTopology, ModelingError> {
       h = back;
     } while (h !== start && order.length <= hs.length);
     if (order.length !== hs.length)
-      return err(
-        modelingError('model-precondition', 'a manifold vertex (one fan of triangles)', {
-          reason: 'non-manifold-vertex',
-          vertex: v,
-        }),
-      );
+      return failedPrecondition('a manifold vertex (one fan of triangles)', {
+        reason: 'non-manifold-vertex',
+        vertex: v,
+      });
     for (const x of order) ring.push(x);
   }
   ringStart[vertexCount] = ring.length;
@@ -320,12 +270,10 @@ export function featureEdges(
 ): Result<Uint8Array, ModelingError> {
   const degrees = options.sharpDegrees ?? 30;
   if (!(degrees >= 0 && degrees <= 180))
-    return err(
-      modelingError('model-invalid-argument', 'sharpDegrees in [0, 180]', {
-        reason: 'bad-sharp-degrees',
-        sharpDegrees: degrees,
-      }),
-    );
+    return invalidArgument('sharpDegrees in [0, 180]', {
+      reason: 'bad-sharp-degrees',
+      sharpDegrees: degrees,
+    });
   const normals = faceNormals(mesh);
   const threshold = cos((degrees * Math.PI) / 180);
   const marks = new Uint8Array(3 * topo.faceCount);
@@ -351,12 +299,10 @@ export function featureEdges(
           ? undefined
           : (lookup.get(a * topo.vertexCount + b) ?? lookup.get(b * topo.vertexCount + a));
       if (h === undefined)
-        return err(
-          modelingError('model-invalid-argument', 'feature edges are mesh edges', {
-            reason: 'unknown-feature-edge',
-            edge: [a, b],
-          }),
-        );
+        return invalidArgument('feature edges are mesh edges', {
+          reason: 'unknown-feature-edge',
+          edge: [a, b],
+        });
       marks[h] = 1;
       const o = topo.twin[h] as number;
       if (o !== -1) marks[o] = 1;

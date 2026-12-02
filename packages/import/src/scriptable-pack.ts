@@ -55,40 +55,30 @@ export interface AssetOutputInput {
   readonly projectRoot?: string;
 }
 
-type MaterialPackPayload = Omit<MaterialAsset, 'parent' | 'values'> & {
-  readonly parent?: number;
-  readonly values?: Readonly<Record<string, unknown>>;
-};
-
-type ScenePackPayload = { readonly kind: 'scene'; readonly [key: string]: unknown };
-
-type FontPackPayload = Omit<FontAsset, 'atlas' | 'sampler'> & {
-  readonly atlasGuid: string;
-  readonly samplerGuid: string;
-};
-
-type TilesetPackPayload = Omit<TilesetAsset, 'atlases'> & { readonly atlases: readonly number[] };
-
-type AnimationGraphPackPayload = Omit<AnimationGraph, 'nodes'> & {
-  readonly nodes: readonly (
-    | Exclude<AnimationGraph['nodes'][number], { readonly type: 'clip' }>
-    | (Omit<Extract<AnimationGraph['nodes'][number], { readonly type: 'clip' }>, 'clip'> & {
-        readonly clip: number;
-      })
-  )[];
-};
-
 /** Serialized producer payloads; runtime Assets never carry ref indices. */
 type SerializedPayloads = {
   readonly 'gpu-texture': Pick<GpuTextureAsset, 'kind' | 'source'>;
   readonly mesh: (Omit<MeshAsset, 'distanceField'> | { readonly kind: 'mesh' }) & {
     readonly distanceField?: MeshDistanceFieldDescriptor;
   };
-  readonly material: MaterialPackPayload;
-  readonly scene: ScenePackPayload;
-  readonly font: FontPackPayload;
-  readonly tileset: TilesetPackPayload;
-  readonly 'animation-graph': AnimationGraphPackPayload;
+  readonly material: Omit<MaterialAsset, 'parent' | 'values'> & {
+    readonly parent?: number;
+    readonly values?: Readonly<Record<string, unknown>>;
+  };
+  readonly scene: { readonly kind: 'scene'; readonly [key: string]: unknown };
+  readonly font: Omit<FontAsset, 'atlas' | 'sampler'> & {
+    readonly atlasGuid: string;
+    readonly samplerGuid: string;
+  };
+  readonly tileset: Omit<TilesetAsset, 'atlases'> & { readonly atlases: readonly number[] };
+  readonly 'animation-graph': Omit<AnimationGraph, 'nodes'> & {
+    readonly nodes: readonly (
+      | Exclude<AnimationGraph['nodes'][number], { readonly type: 'clip' }>
+      | (Omit<Extract<AnimationGraph['nodes'][number], { readonly type: 'clip' }>, 'clip'> & {
+          readonly clip: number;
+        })
+    )[];
+  };
   readonly audio: {
     readonly kind: 'audio';
     readonly sourceKey: string;

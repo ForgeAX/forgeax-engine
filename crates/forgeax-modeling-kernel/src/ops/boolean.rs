@@ -1,11 +1,12 @@
 //! Exact BSP-tree CSG boolean operator (`difference`, `union`, `intersection`)
 //! matching `@forgeax/engine-modeling`'s `bsp.ts` + `boolean-ts.ts` semantics in native Rust.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::error::KernelError;
-use crate::mesh::geom::{add, cross, dot, length, newell, scale, sub, Vec3};
-use crate::mesh::{EditMesh, NONE};
+use crate::mesh::geom::{add, cross, dot, length, newell, normalize, scale, sub, Vec3};
+use crate::mesh::rewrite::{merge_flags, triangulate_loop};
+use crate::mesh::{EditMesh, EDGE_SHARP, NONE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -367,20 +368,22 @@ impl BspTree {
     }
 }
 
+struct SourceEdge {
+    start: Vec3,
+    end: Vec3,
+    flags: u8,
+}
+
 struct SourceMeta {
-    operand: u8,
     mat_name: String,
     label_name: String,
     role_name: String,
     flags: u8,
     tags: Vec<String>,
+    edges: Vec<SourceEdge>,
 }
 
-fn mesh_to_components(
-    mesh: &EditMesh,
-    operand: u8,
-    sources: &mut Vec<SourceMeta>,
-) -> Vec<Vec<Poly>> {
+fn mesh_to_components(mesh: &EditMesh, sources: &mut Vec<SourceMeta>, eps: f64) -> Vec<Vec<Poly>> {
     let faces = mesh.faces();
     if faces.is_empty() {
         return Vec::new();
@@ -440,24 +443,55 @@ fn mesh_to_components(
             }
             let src_idx = sources.len();
             sources.push(SourceMeta {
-                operand,
                 mat_name,
                 label_name,
                 role_name,
                 flags: mesh.f_flags[f as usize],
                 tags,
+                edges: mesh
+                    .face_halves(f)
+                    .into_iter()
+                    .filter_map(|h| {
+                        let flags = mesh.e_flags[(h >> 1) as usize];
+                        (flags != 0).then(|| {
+                            let [a, b] = mesh.edge_vertices(h >> 1);
+                            SourceEdge {
+                                start: mesh.position(a),
+                                end: mesh.position(b),
+                                flags,
+                            }
+                        })
+                    })
+                    .collect(),
             });
-            // Fan triangulation (convex faces) or ear-clipping for concave faces
-            let p0 = mesh.position(verts[0]);
-            for i in 1..(verts.len() - 1) {
-                let p1 = mesh.position(verts[i]);
-                let p2 = mesh.position(verts[i + 1]);
-                if let Some(plane) = plane_of(p0, p1, p2) {
-                    polys.push(Poly {
-                        points: vec![p0, p1, p2],
-                        plane,
-                        source: src_idx,
-                    });
+            let points: Vec<_> = verts.iter().map(|&v| mesh.position(v)).collect();
+            if let Some(plane) = planar_plane(&points, eps).filter(|plane| {
+                (0..points.len()).all(|i| {
+                    let origin = points[i];
+                    let edge = sub(points[(i + 1) % points.len()], origin);
+                    let side = cross(plane.n, edge);
+                    points
+                        .iter()
+                        .all(|&p| dot(side, sub(p, origin)) >= -eps * length(edge))
+                })
+            }) {
+                // BSP can clip a convex face directly. Its artificial triangulation diagonals
+                // otherwise become more vertices whenever a cutter crosses them.
+                polys.push(Poly {
+                    points,
+                    plane,
+                    source: src_idx,
+                });
+            } else if let Some(indices) = triangulate_loop(&points) {
+                for tri in indices.chunks_exact(3) {
+                    let [a, b, c] = [points[tri[0]], points[tri[1]], points[tri[2]]];
+                    if let Some(plane) = plane_of(a, b, c) {
+                        polys.push(Poly {
+                            points: vec![a, b, c],
+                            plane,
+                            source: src_idx,
+                        });
+                    }
                 }
             }
         }
@@ -627,6 +661,232 @@ fn segment_insertions(loops: &[Vec<usize>], positions: &[Vec3], eps: f64) -> Vec
         .collect()
 }
 
+fn planar_plane(points: &[Vec3], eps: f64) -> Option<Plane> {
+    let normal = newell(points);
+    let magnitude = length(normal);
+    if magnitude <= eps * eps {
+        return None;
+    }
+    let n = scale(normal, 1.0 / magnitude);
+    let w = dot(n, points[0]);
+    points
+        .iter()
+        .all(|&p| (dot(n, p) - w).abs() <= eps)
+        .then_some(Plane { n, w })
+}
+
+/// Cancel shared half-edges and trace the oriented boundaries of a planar face region.
+fn region_boundaries<'a>(
+    fragments: impl IntoIterator<Item = &'a [usize]>,
+) -> Option<Vec<Vec<usize>>> {
+    let mut edges = HashSet::new();
+    for lp in fragments {
+        for (&a, &b) in lp.iter().zip(lp.iter().cycle().skip(1)).take(lp.len()) {
+            if !edges.remove(&(b, a)) && !edges.insert((a, b)) {
+                return None;
+            }
+        }
+    }
+    let mut next = BTreeMap::new();
+    for (a, b) in edges {
+        if next.insert(a, b).is_some() {
+            return None;
+        }
+    }
+    let mut loops = Vec::new();
+    while let Some((&start, _)) = next.first_key_value() {
+        let mut boundary = Vec::new();
+        let mut vertex = start;
+        while let Some(following) = next.remove(&vertex) {
+            boundary.push(vertex);
+            vertex = following;
+        }
+        if vertex != start || boundary.len() < 3 {
+            return None;
+        }
+        loops.push(boundary);
+    }
+    Some(loops)
+}
+
+fn polygon_points(lp: &[usize], positions: &[Vec3]) -> Vec<Vec3> {
+    lp.iter().map(|&v| positions[v]).collect()
+}
+
+/// One shared plane cuts every fragment that crosses it. Both sides of a split edge
+/// reference the same new vertex so internal edges still cancel exactly.
+fn split_band(
+    fragments: Vec<Vec<usize>>,
+    axis: Vec3,
+    offset: f64,
+    positions: &mut Vec<Vec3>,
+    eps: f64,
+) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
+    let mut lower = Vec::new();
+    let mut upper = Vec::new();
+    let mut inserted = HashMap::new();
+    for lp in fragments {
+        let distances: Vec<_> = lp
+            .iter()
+            .map(|&v| dot(positions[v], axis) - offset)
+            .collect();
+        if !distances.iter().any(|&d| d > eps) {
+            lower.push(lp);
+            continue;
+        }
+        if !distances.iter().any(|&d| d < -eps) {
+            upper.push(lp);
+            continue;
+        }
+        let mut below = Vec::new();
+        let mut above = Vec::new();
+        for i in 0..lp.len() {
+            let j = (i + 1) % lp.len();
+            let [a, b] = [lp[i], lp[j]];
+            let [da, db] = [distances[i], distances[j]];
+            if da <= eps {
+                below.push(a);
+            }
+            if da >= -eps {
+                above.push(a);
+            }
+            if (da > eps && db < -eps) || (da < -eps && db > eps) {
+                let x = *inserted.entry((a.min(b), a.max(b))).or_insert_with(|| {
+                    let p = add(
+                        positions[a],
+                        scale(sub(positions[b], positions[a]), da / (da - db)),
+                    );
+                    let x = positions.len();
+                    positions.push(p);
+                    x
+                });
+                below.push(x);
+                above.push(x);
+            }
+        }
+        lower.push(below);
+        upper.push(above);
+    }
+    (lower, upper)
+}
+
+/// Split a source region along its long axis through every inner loop. This keeps
+/// the bore and replaces the unrelated BSP fragments with hole-free editable faces.
+fn rebuild_source_region(
+    fragments: &[usize],
+    loops: &[Vec<usize>],
+    positions: &mut Vec<Vec3>,
+    eps: f64,
+) -> Option<Vec<Vec<usize>>> {
+    let plane = planar_plane(&polygon_points(&loops[fragments[0]], positions), eps)?;
+    if fragments
+        .iter()
+        .flat_map(|&i| &loops[i])
+        .any(|&v| (dot(positions[v], plane.n) - plane.w).abs() > eps)
+    {
+        return None;
+    }
+    let boundaries = region_boundaries(fragments.iter().map(|&i| loops[i].as_slice()))?;
+    let is_inner = |lp: &[usize], positions: &[Vec3]| {
+        dot(newell(&polygon_points(lp, positions)), plane.n) < 0.0
+    };
+    if !boundaries.iter().any(|lp| is_inner(lp, positions)) {
+        return boundaries
+            .iter()
+            .all(|lp| triangulate_loop(&polygon_points(lp, positions)).is_some())
+            .then_some(boundaries);
+    }
+    let basis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let seed = (0..3)
+        .min_by(|&a, &b| plane.n[a].abs().total_cmp(&plane.n[b].abs()))
+        .unwrap();
+    let x = normalize(sub(basis[seed], scale(plane.n, plane.n[seed])));
+    let y = cross(plane.n, x);
+    let projection_range = |axis: Vec3, vertices: &mut dyn Iterator<Item = &usize>| {
+        vertices.fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], &v| {
+            let t = dot(positions[v], axis);
+            [lo.min(t), hi.max(t)]
+        })
+    };
+    let [xmin, xmax] = projection_range(x, &mut boundaries.iter().flatten());
+    let [ymin, ymax] = projection_range(y, &mut boundaries.iter().flatten());
+    let across = if xmax - xmin >= ymax - ymin { y } else { x };
+    let mut spans: Vec<_> = boundaries
+        .iter()
+        .filter(|lp| is_inner(lp, positions))
+        .map(|lp| projection_range(across, &mut lp.iter()))
+        .collect();
+    spans.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    let mut cuts = Vec::new();
+    for [lo, hi] in spans {
+        if !cuts.iter().any(|&cut| cut > lo + eps && cut < hi - eps) {
+            cuts.push(lo + (hi - lo) * 0.5);
+        }
+    }
+    cuts.sort_unstable_by(f64::total_cmp);
+    let mut out = Vec::new();
+    let mut pending: Vec<_> = fragments.iter().map(|&i| loops[i].clone()).collect();
+    for cut in cuts {
+        let (below, above) = split_band(pending, across, cut, positions, eps);
+        out.extend(region_boundaries(below.iter().map(Vec::as_slice))?);
+        pending = above;
+    }
+    out.extend(region_boundaries(pending.iter().map(Vec::as_slice))?);
+    if out.is_empty()
+        || out.iter().any(|lp| {
+            is_inner(lp, positions) || triangulate_loop(&polygon_points(lp, positions)).is_none()
+        })
+    {
+        return None;
+    }
+    Some(out)
+}
+
+fn on_source_edge(point: Vec3, edge: &SourceEdge, eps: f64) -> bool {
+    let axis = sub(edge.end, edge.start);
+    let length = length(axis);
+    if length <= eps {
+        return false;
+    }
+    let axis = scale(axis, 1.0 / length);
+    let delta = sub(point, edge.start);
+    let t = dot(delta, axis);
+    let perpendicular = cross(delta, axis);
+    t >= -eps && t <= length + eps && dot(perpendicular, perpendicular) <= eps * eps
+}
+
+fn remove_straight_vertices(
+    loops: &mut [Vec<usize>],
+    source_ids: &[usize],
+    sources: &[SourceMeta],
+    positions: &[Vec3],
+    eps: f64,
+) {
+    let mut must_keep = vec![false; positions.len()];
+    for (lp, &source) in loops.iter().zip(source_ids) {
+        for (i, &v) in lp.iter().enumerate() {
+            let prev = positions[lp[(i + lp.len() - 1) % lp.len()]];
+            let next = positions[lp[(i + 1) % lp.len()]];
+            let incoming = sub(positions[v], prev);
+            let outgoing = sub(next, positions[v]);
+            // A seam vertex can disappear only if every incident face can bypass it.
+            if lp.len() == 3
+                || dot(incoming, outgoing) <= 0.0
+                || length(cross(incoming, outgoing)) > eps * length(sub(next, prev))
+                || sources[source].edges.iter().any(|e| {
+                    length(sub(positions[v], e.start)) <= eps
+                        || length(sub(positions[v], e.end)) <= eps
+                })
+            {
+                must_keep[v] = true;
+            }
+        }
+    }
+    for lp in loops {
+        lp.retain(|&v| must_keep[v]);
+    }
+}
+
 /// Execute CSG boolean (`Union`, `Difference`, `Intersection`) between `target` and `tool`,
 /// replacing `target` in place with the welded, manifold result mesh.
 pub fn boolean_op(
@@ -635,9 +895,22 @@ pub fn boolean_op(
     op: BooleanOp,
     eps: f64,
 ) -> Result<usize, KernelError> {
+    *target = boolean_mesh(target, tool, op, eps)?;
+    Ok(target.face_count())
+}
+
+/// Execute CSG boolean (`Union`, `Difference`, `Intersection`) between `target` and `tool`,
+/// returning the welded, manifold result mesh without mutating `target`.
+pub fn boolean_mesh(
+    target: &EditMesh,
+    tool: &EditMesh,
+    op: BooleanOp,
+    eps: f64,
+) -> Result<EditMesh, KernelError> {
     let mut sources: Vec<SourceMeta> = Vec::new();
-    let a_comps = mesh_to_components(target, 0, &mut sources);
-    let b_comps = mesh_to_components(tool, 1, &mut sources);
+    let a_comps = mesh_to_components(target, &mut sources, eps);
+    let target_sources = sources.len();
+    let b_comps = mesh_to_components(tool, &mut sources, eps);
     if a_comps.is_empty() || b_comps.is_empty() {
         return Err(KernelError::precondition(
             "boolean",
@@ -779,7 +1052,56 @@ pub fn boolean_op(
     }
 
     // Insert T-junction vertices along open seam edges
-    let fixed_loops = segment_insertions(&clean_loops, &positions, eps * 4.0);
+    let welded_loops = segment_insertions(&clean_loops, &positions, eps * 4.0);
+    let welded_vertices = positions.len();
+    let mut fragments_by_source = vec![Vec::new(); sources.len()];
+    for (face, &source) in clean_srcs.iter().enumerate() {
+        fragments_by_source[source].push(face);
+    }
+    let mut replacements = vec![None; sources.len()];
+    for (source, fragments) in fragments_by_source
+        .iter()
+        .enumerate()
+        .filter(|(_, group)| group.len() > 1)
+    {
+        let start = positions.len();
+        replacements[source] = rebuild_source_region(fragments, &welded_loops, &mut positions, eps);
+        if replacements[source].is_none() {
+            positions.truncate(start);
+        }
+    }
+    let mut fixed_loops = Vec::new();
+    let mut fixed_sources = Vec::new();
+    for (face, (lp, source)) in welded_loops.into_iter().zip(clean_srcs).enumerate() {
+        if let Some(replacement) = &mut replacements[source] {
+            if face == fragments_by_source[source][0] {
+                fixed_sources.extend(std::iter::repeat_n(source, replacement.len()));
+                fixed_loops.append(replacement);
+            }
+        } else {
+            fixed_loops.push(lp);
+            fixed_sources.push(source);
+        }
+    }
+    if positions.len() != welded_vertices {
+        // Adjacent source regions may independently cut the same edge at the same
+        // point. Weld their band endpoints before propagating splits to neighbours.
+        let mut weld = Welder::new(eps);
+        for &point in &positions {
+            weld.add(point);
+        }
+        for lp in &mut fixed_loops {
+            for v in lp.iter_mut() {
+                *v = weld.find(*v);
+            }
+            lp.dedup();
+            if lp.first() == lp.last() {
+                lp.pop();
+            }
+        }
+        fixed_loops = segment_insertions(&fixed_loops, &positions, eps * 4.0);
+    }
+    remove_straight_vertices(&mut fixed_loops, &fixed_sources, &sources, &positions, eps);
 
     // Rebuild EditMesh cleanly preserving material slots, tags, labels, roles
     let mut next_mesh = EditMesh::new();
@@ -798,8 +1120,9 @@ pub fn boolean_op(
     }
 
     let mut used_v: HashMap<usize, i32> = HashMap::new();
-    let mut added_count = 0usize;
-    for (lp, src_idx) in fixed_loops.into_iter().zip(clean_srcs.into_iter()) {
+    let mut output_sources = Vec::new();
+    let mut normals = Vec::new();
+    for (lp, src_idx) in fixed_loops.into_iter().zip(fixed_sources) {
         if lp.len() < 3 {
             continue;
         }
@@ -826,112 +1149,170 @@ pub fn boolean_op(
         }
         let meta = &sources[src_idx];
         let mat = next_mesh.name_index_material(&meta.mat_name);
-        let add_with_meta = |mesh: &mut EditMesh, loop_v: &[i32]| -> bool {
-            if let Ok(nf) = mesh.add_face(loop_v, mat) {
-                mesh.f_flags[nf as usize] = meta.flags;
-                if !meta.label_name.is_empty() {
-                    mesh.f_label[nf as usize] = mesh.name_index_label(&meta.label_name);
-                    mesh.f_role[nf as usize] = mesh.name_index_role(&meta.role_name);
-                }
-                for t in &meta.tags {
-                    let ti = mesh.tag_index(t, true);
-                    mesh.add_tag(nf, ti);
-                }
-                true
-            } else {
-                false
-            }
-        };
-
-        if v_ids.len() == 3 {
-            if add_with_meta(&mut next_mesh, &v_ids) {
-                added_count += 1;
-            }
-        } else {
-            // Check strict convexity in best-fit plane; if T-junction insertion created collinear
-            // or near-collinear edges, triangulate cleanly while keeping all boundary vertices.
-            let pts: Vec<Vec3> = v_ids.iter().map(|&id| next_mesh.position(id)).collect();
-            let n_raw = newell(&pts);
-            let n_len = length(n_raw);
-            if n_len <= min_area {
-                continue;
-            }
-            let n_unit = scale(n_raw, 1.0 / n_len);
-            let m = pts.len();
-            let mut strictly_convex = true;
-            for i in 0..m {
-                let a = pts[(i + m - 1) % m];
-                let b = pts[i];
-                let c = pts[(i + 1) % m];
-                let e1 = sub(b, a);
-                let e2 = sub(c, b);
-                let cross_n = dot(cross(e1, e2), n_unit);
-                let scale_ref = length(e1) * length(e2);
-                if scale_ref <= 1e-18 || cross_n <= scale_ref * 1e-4 {
-                    strictly_convex = false;
-                    break;
-                }
-            }
-            if strictly_convex {
-                if add_with_meta(&mut next_mesh, &v_ids) {
-                    added_count += 1;
-                }
-            } else {
-                // Find pivot vertex maximizing minimum fan-triangle signed area
-                let mut best_pivot: Option<usize> = None;
-                let mut best_min_area = 1e-12_f64;
-                for p in 0..m {
-                    let vp = pts[p];
-                    let mut min_tri = f64::INFINITY;
-                    for k in 1..(m - 1) {
-                        let a = pts[(p + k) % m];
-                        let b = pts[(p + k + 1) % m];
-                        let area2 = dot(cross(sub(a, vp), sub(b, vp)), n_unit);
-                        if area2 < min_tri {
-                            min_tri = area2;
-                        }
-                    }
-                    if min_tri > best_min_area {
-                        best_min_area = min_tri;
-                        best_pivot = Some(p);
-                    }
-                }
-                if let Some(p) = best_pivot {
-                    for k in 1..(m - 1) {
-                        let tri = [v_ids[p], v_ids[(p + k) % m], v_ids[(p + k + 1) % m]];
-                        if add_with_meta(&mut next_mesh, &tri) {
-                            added_count += 1;
-                        }
-                    }
-                } else {
-                    // Fallback: fan around polygon centroid so every T-junction edge stays intact
-                    let mut c = [0.0; 3];
-                    for pt in &pts {
-                        c[0] += pt[0];
-                        c[1] += pt[1];
-                        c[2] += pt[2];
-                    }
-                    let inv = 1.0 / (m as f64);
-                    if let Ok(cv) = next_mesh.add_vertex(c[0] * inv, c[1] * inv, c[2] * inv) {
-                        for i in 0..m {
-                            let tri = [cv, v_ids[i], v_ids[(i + 1) % m]];
-                            if add_with_meta(&mut next_mesh, &tri) {
-                                added_count += 1;
-                            }
-                        }
-                    }
-                }
-            }
+        let face = next_mesh.add_face(&v_ids, mat)?;
+        next_mesh.f_flags[face as usize] = meta.flags;
+        if !meta.label_name.is_empty() {
+            next_mesh.f_label[face as usize] = next_mesh.name_index_label(&meta.label_name);
+            next_mesh.f_role[face as usize] = next_mesh.name_index_role(&meta.role_name);
         }
-        let _ = meta.operand;
+        for tag in &meta.tags {
+            let index = next_mesh.tag_index(tag, true);
+            next_mesh.add_tag(face, index);
+        }
+        output_sources.push(src_idx);
+        normals.push(crate::mesh::geom::face_normal(&next_mesh, face));
     }
 
-    if added_count == 0 {
+    if output_sources.is_empty() {
         return Err(KernelError::degenerate(
             "boolean",
             "boolean operation produced an empty mesh",
         ));
     }
-    *target = next_mesh;
-    Ok(added_count)
+    const CREASE_COS: f64 = 0.9999;
+    for edge in next_mesh.edges() {
+        let [a, b] = next_mesh.edge_vertices(edge);
+        let [a, b] = [next_mesh.position(a), next_mesh.position(b)];
+        let [left, right] = [
+            next_mesh.h_face[edge as usize * 2],
+            next_mesh.h_face[edge as usize * 2 + 1],
+        ];
+        let mut flags = 0;
+        for face in [left, right].into_iter().filter(|&f| f != NONE) {
+            for source_edge in &sources[output_sources[face as usize]].edges {
+                if on_source_edge(a, source_edge, eps * 4.0)
+                    && on_source_edge(b, source_edge, eps * 4.0)
+                {
+                    flags = merge_flags(flags, source_edge.flags);
+                }
+            }
+        }
+        if left != NONE && right != NONE {
+            let (left, right) = (left as usize, right as usize);
+            if (output_sources[left] < target_sources) != (output_sources[right] < target_sources)
+                && dot(normals[left], normals[right]) <= CREASE_COS
+            {
+                flags = merge_flags(flags, EDGE_SHARP);
+            }
+        }
+        next_mesh.e_flags[edge as usize] = flags;
+    }
+    Ok(next_mesh)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::primitives::{append_box, Attribution};
+
+    fn box_mesh(size: Vec3, center: Vec3, name: &str) -> EditMesh {
+        let mut mesh = EditMesh::new();
+        let attr = Attribution {
+            material: mesh.name_index_material(name),
+            label: mesh.name_index_label(name),
+            tag: mesh.tag_index(name, true),
+        };
+        append_box(&mut mesh, size, [1; 3], center, attr).unwrap();
+        mesh
+    }
+
+    fn assert_solid(mesh: &EditMesh, expected_volume: f64) -> usize {
+        let mut triangles = 0;
+        let mut volume = 0.0;
+        for face in mesh.faces() {
+            for h in mesh.face_halves(face) {
+                assert_ne!(
+                    mesh.h_face[(h ^ 1) as usize],
+                    NONE,
+                    "open edge on face {face}"
+                );
+            }
+            let name = mesh.label_names[mesh.f_label[face as usize] as usize].as_str();
+            assert!(!name.is_empty());
+            assert_eq!(
+                mesh.material_names[mesh.f_material[face as usize] as usize],
+                name
+            );
+            assert!(mesh.has_tag(
+                face,
+                mesh.tag_names.iter().position(|tag| tag == name).unwrap() as i32
+            ));
+            let points: Vec<_> = mesh
+                .face_vertices(face)
+                .iter()
+                .map(|&v| mesh.position(v))
+                .collect();
+            for tri in triangulate_loop(&points).unwrap().chunks_exact(3) {
+                let [a, b, c] = [points[tri[0]], points[tri[1]], points[tri[2]]];
+                assert!(length(cross(sub(b, a), sub(c, a))) > 1e-12);
+                volume += dot(a, cross(b, c)) / 6.0;
+                triangles += 1;
+            }
+        }
+        assert!(
+            (volume - expected_volume).abs() < 1e-9,
+            "signed volume {volume}"
+        );
+        triangles
+    }
+
+    #[test]
+    fn box_booleans_have_no_bsp_only_export_triangles() {
+        for (op, volume, budget) in [
+            (BooleanOp::Union, 1.252, 36),
+            (BooleanOp::Difference, 0.58, 20),
+            (BooleanOp::Intersection, 0.42, 12),
+        ] {
+            let mut target = box_mesh([1.0; 3], [0.0; 3], "body");
+            let tool = box_mesh([0.7, 0.8, 1.2], [0.25, 0.2, 0.0], "tool");
+            boolean_op(&mut target, &tool, op, 1e-7).unwrap();
+            let triangles = assert_solid(&target, volume);
+            assert!(
+                triangles <= budget,
+                "{op:?} exported {triangles} > {budget} triangles"
+            );
+        }
+    }
+
+    #[test]
+    fn bore_mouths_keep_folded_rims_and_drop_partition_only_triangles() {
+        use crate::ops::cut::hole_cut;
+        let mut mesh = box_mesh([1.0, 0.4, 1.0], [0.0; 3], "body");
+        let top = mesh
+            .faces()
+            .into_iter()
+            .find(|&f| crate::mesh::geom::face_normal(&mesh, f)[1] > 0.99)
+            .unwrap();
+        let attr = Attribution {
+            material: mesh.name_index_material("bore"),
+            label: mesh.name_index_label("bore"),
+            tag: mesh.tag_index("bore", true),
+        };
+        hole_cut(&mut mesh, top, &[[0.0; 2]], 0.2, 0.1, 12, attr, 1e-5).unwrap();
+        let triangles = assert_solid(&mesh, 0.397);
+        assert!(
+            triangles <= 68,
+            "blind bore exported {triangles} > 68 triangles"
+        );
+        let rims: Vec<_> = mesh
+            .edges()
+            .into_iter()
+            .filter(|&e| {
+                let [a, b] = [mesh.h_face[2 * e as usize], mesh.h_face[2 * e as usize + 1]];
+                mesh.f_material[a as usize] != mesh.f_material[b as usize]
+            })
+            .collect();
+        assert!(rims.len() >= 12);
+        assert!(rims
+            .iter()
+            .all(|&e| mesh.e_flags[e as usize] & crate::mesh::EDGE_SHARP != 0));
+    }
+
+    #[test]
+    fn cut_leaves_a_through_hole_when_a_source_face_has_two_boundaries() {
+        let mut target = box_mesh([1.0; 3], [0.0; 3], "body");
+        let tool = box_mesh([0.4, 0.4, 2.0], [0.0; 3], "tool");
+        boolean_op(&mut target, &tool, BooleanOp::Difference, 1e-7).unwrap();
+        assert_solid(&target, 0.84);
+    }
 }

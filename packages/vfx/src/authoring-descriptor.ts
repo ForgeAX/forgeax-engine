@@ -76,20 +76,22 @@ export interface VfxAuthoringDescriptor {
 }
 
 const V3_CAPABILITIES: readonly VfxAuthoringCapabilityDescriptor[] = Object.freeze([
-  Object.freeze({ id: 'wgsl-behavior', state: 'executable' }),
-  Object.freeze({ id: 'multi-emitter', state: 'executable' }),
-  Object.freeze({ id: 'deterministic-replay', state: 'executable' }),
-  Object.freeze({ id: 'gpu-warmup', state: 'executable' }),
-  Object.freeze({ id: 'deterministic-emission-jitter', state: 'executable' }),
-  Object.freeze({ id: 'emitter-visibility', state: 'executable' }),
-  Object.freeze({ id: 'runtime-parameters', state: 'executable' }),
-  Object.freeze({ id: 'custom-attributes', state: 'executable' }),
-  Object.freeze({ id: 'force-fields', state: 'executable' }),
-  Object.freeze({ id: 'renderer-semantics', state: 'executable' }),
-  Object.freeze({ id: 'material-particle-inputs', state: 'executable' }),
+  ...[
+    'wgsl-behavior',
+    'multi-emitter',
+    'deterministic-replay',
+    'gpu-warmup',
+    'deterministic-emission-jitter',
+    'emitter-visibility',
+    'runtime-parameters',
+    'custom-attributes',
+    'force-fields',
+    'renderer-semantics',
+    'material-particle-inputs',
+  ].map((id) => Object.freeze({ id, state: 'executable' as const })),
   Object.freeze({
     id: 'data-interfaces',
-    state: 'partial',
+    state: 'partial' as const,
     reason: 'camera, single-sample scene depth, and noise require generation-owned providers',
   }),
 ]);
@@ -183,37 +185,20 @@ function reflectionNodes(
 ): VfxAuthoringNodeDescriptor[] {
   const nodes: VfxAuthoringNodeDescriptor[] = [];
   const layout = emitter.reflection.layout;
-  if (layout !== undefined && layout.parameters.fields.length > 0) {
+  for (const [role, struct] of [
+    ['parameters', layout?.parameters],
+    ['custom', layout?.custom],
+  ] as const) {
+    if (!struct || struct.fields.length === 0) continue;
     nodes.push(
       node({
-        id: `parameters:${emitter.id}`,
-        role: 'parameters',
-        label: layout.parameters.name,
+        id: `${role}:${emitter.id}`,
+        role,
+        label: struct.name,
         sourcePath: `${path}.program`,
         fields: Object.freeze(
-          layout.parameters.fields.map((entry) =>
-            field(`parameters.${entry.name}`, {
-              type: entry.type,
-              offset: entry.offset,
-              size: entry.size,
-              alignment: entry.alignment,
-              defaultValue: entry.defaultValue ?? null,
-            }),
-          ),
-        ),
-      }),
-    );
-  }
-  if (layout !== undefined && layout.custom.fields.length > 0) {
-    nodes.push(
-      node({
-        id: `custom:${emitter.id}`,
-        role: 'custom',
-        label: layout.custom.name,
-        sourcePath: `${path}.program`,
-        fields: Object.freeze(
-          layout.custom.fields.map((entry) =>
-            field(`custom.${entry.name}`, {
+          struct.fields.map((entry) =>
+            field(`${role}.${entry.name}`, {
               type: entry.type,
               offset: entry.offset,
               size: entry.size,
@@ -239,6 +224,23 @@ function reflectionNodes(
   return nodes;
 }
 
+function namedNodes<T extends { readonly id: string }>(
+  items: readonly T[] | undefined,
+  role: 'channel' | 'event',
+  emitterId: string,
+  basePath: string,
+): VfxAuthoringNodeDescriptor[] {
+  return (items ?? []).map((item, index) =>
+    node({
+      id: `${role}:${emitterId}:${item.id}`,
+      role,
+      label: item.id,
+      sourcePath: `${basePath}[${index}]`,
+      fields: fields(`${basePath}[${index}]`, item, ['id']),
+    }),
+  );
+}
+
 function emitterNode(emitter: VfxGpuEmitterProgram, index: number): VfxAuthoringEmitterDescriptor {
   const path = `emitters[${index}]`;
   const children: VfxAuthoringNodeDescriptor[] = [
@@ -253,24 +255,8 @@ function emitterNode(emitter: VfxGpuEmitterProgram, index: number): VfxAuthoring
       ]),
     }),
     ...reflectionNodes(emitter, path),
-    ...(emitter.channels ?? []).map((channel, channelIndex) =>
-      node({
-        id: `channel:${emitter.id}:${channel.id}`,
-        role: 'channel',
-        label: channel.id,
-        sourcePath: `${path}.channels[${channelIndex}]`,
-        fields: fields(`${path}.channels[${channelIndex}]`, channel, ['id']),
-      }),
-    ),
-    ...(emitter.events ?? []).map((event, eventIndex) =>
-      node({
-        id: `event:${emitter.id}:${event.id}`,
-        role: 'event',
-        label: event.id,
-        sourcePath: `${path}.events[${eventIndex}]`,
-        fields: fields(`${path}.events[${eventIndex}]`, event, ['id']),
-      }),
-    ),
+    ...namedNodes(emitter.channels, 'channel', emitter.id, `${path}.channels`),
+    ...namedNodes(emitter.events, 'event', emitter.id, `${path}.events`),
     ...emitter.renderers.map((renderer, rendererIndex) =>
       node({
         id: `renderer:${emitter.id}:${rendererIndex}`,

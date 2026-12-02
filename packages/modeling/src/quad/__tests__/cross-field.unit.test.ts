@@ -7,8 +7,9 @@ import {
   flangedTee,
   lumpy,
 } from '../../../examples/quad-field/models';
+import { DEFAULT_WORK_BUDGET, WorkMeter } from '../../compute/job';
+import { solveSparse, TripletList } from '../../compute/sparse';
 import { type CrossFieldOptions, crossField } from '../cross-field';
-import { conjugateGradient, Triplets } from '../sparse';
 import { type TriMesh, triTopology } from '../trimesh';
 
 function solve(mesh: TriMesh, options: CrossFieldOptions = {}) {
@@ -144,24 +145,34 @@ describe('crossField fails closed', () => {
 describe('conjugateGradient', () => {
   it('solves an SPD system to the requested residual', () => {
     const n = 50;
-    const a = new Triplets(n);
+    const a = new TripletList(n, n);
     for (let i = 0; i < n; i++) {
       a.add(i, i, 2.5);
       if (i > 0) a.add(i, i - 1, -1);
       if (i + 1 < n) a.add(i, i + 1, -1);
     }
     const b = Float64Array.from({ length: n }, (_, i) => (i % 7) - 3);
-    const r = conjugateGradient(a.build(), b, { tolerance: 1e-13 });
+    const r = solveSparse(
+      a.toCsr(),
+      b,
+      { method: 'pcg-jacobi', tolerance: 1e-13 },
+      new WorkMeter(DEFAULT_WORK_BUDGET),
+    );
     expect(r.ok && r.value.residual).toBeLessThanOrEqual(1e-11);
   });
 
   it('fails closed on an indefinite system', () => {
-    const a = new Triplets(2);
+    const a = new TripletList(2, 2);
     a.add(0, 0, 1);
     a.add(0, 1, 3);
     a.add(1, 0, 3);
     a.add(1, 1, 1);
-    const r = conjugateGradient(a.build(), new Float64Array([1, 0]));
+    const r = solveSparse(
+      a.toCsr(),
+      new Float64Array([1, 0]),
+      { method: 'pcg-jacobi' },
+      new WorkMeter(DEFAULT_WORK_BUDGET),
+    );
     expect(!r.ok && r.error.code).toBe('model-solver-diverged');
   });
 });

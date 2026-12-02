@@ -4,7 +4,7 @@ import { extrude } from '../build';
 import { faceLoops } from '../faces';
 import type { QuadResult } from '../quad';
 import { quadrangulate } from '../quad';
-import { roundRectOf } from '../quad-rrect';
+import { roundRectOf } from '../quad-tri';
 import type { Shape } from '../types';
 
 /** Rounded rectangle polygon: `n` chord segments per corner, counter-clockwise from the right side. */

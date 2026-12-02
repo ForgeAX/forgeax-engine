@@ -1,9 +1,9 @@
-import { err, type Result } from '@forgeax/engine-types';
+import type { Result } from '@forgeax/engine-types';
 import type { ModelingError } from '../errors';
 import { booleanSolids } from './boolean';
 import { box, cylinder } from './build';
 import { IDENTITY_PLACEMENT, transformShape } from './transform';
-import { brepError, type Shape } from './types';
+import { brepFail, type Shape } from './types';
 
 export interface HousingOptions {
   /** Base box size [x, y, z], centred on the origin. */
@@ -25,7 +25,7 @@ export interface HousingOptions {
  * base and the boss.
  */
 export function housing(options: HousingOptions): Result<Shape, ModelingError> {
-  const bad = (why: string) => err(brepError('brep-bad-argument', why));
+  const bad = (why: string) => brepFail('brep-bad-argument', why);
   const { size, bossX, bossRadius, bossHeight, boreRadius } = options;
   if (!size.every((s) => Number.isFinite(s) && s > 0)) return bad('size is positive');
   if (!(Number.isFinite(bossRadius) && bossRadius > 0)) return bad('bossRadius is positive');

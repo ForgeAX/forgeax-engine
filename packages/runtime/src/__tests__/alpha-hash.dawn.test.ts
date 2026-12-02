@@ -88,24 +88,33 @@ function alphaShadowEvidence(shadowAttachment: ReplayReadbackResult, reverse: bo
   };
 }
 
+// TSR on Deferred is the reported path: hashed coverage must resolve under
+// either temporal filter, not only TAA.
+const CASES = [
+  { kind: 'standard', taaRenderPath: 'forward', temporal: 'taa' },
+  { kind: 'unlit', taaRenderPath: 'forward', temporal: 'taa' },
+  { kind: 'skin', taaRenderPath: 'forward', temporal: 'taa' },
+  { kind: 'standard', taaRenderPath: 'deferred', temporal: 'taa' },
+  { kind: 'skin', taaRenderPath: 'deferred', temporal: 'taa' },
+  { kind: 'standard', taaRenderPath: 'deferred', temporal: 'tsr' },
+] as const;
+
 const nativeDevices = observeNativeDeviceRequests();
 afterAll(() => {
   try {
-    nativeDevices.assertMaximum(12);
+    // The five TAA cases stay within 12 devices; the TSR case adds its
+    // renderer and replay device.
+    nativeDevices.assertMaximum(14);
   } finally {
     nativeDevices.restore();
   }
 });
 
-it.each([
-  { kind: 'standard', taaRenderPath: 'forward' },
-  { kind: 'unlit', taaRenderPath: 'forward' },
-  { kind: 'skin', taaRenderPath: 'forward' },
-  { kind: 'standard', taaRenderPath: 'deferred' },
-  { kind: 'skin', taaRenderPath: 'deferred' },
-] as const)('alpha hash $kind / TAA $taaRenderPath: coverage, temporal stability and fresh RHI replay', {
+it.each(
+  CASES,
+)('alpha hash $kind / $temporal $taaRenderPath: coverage, temporal stability and fresh RHI replay', {
   timeout: 180_000,
-}, async ({ kind, taaRenderPath }) => {
+}, async ({ kind, taaRenderPath, temporal }) => {
   let texture: GPUTexture | undefined;
   const canvas = {
     width: ALPHA_HASH_SIZE,
@@ -132,12 +141,13 @@ it.each([
   );
   if (!constructed.ok) throw new Error(JSON.stringify(constructed.error));
   const host = constructed.value;
-  const directory = `artifacts/alpha-hash/${kind}${taaRenderPath === 'deferred' ? '-taa-deferred' : ''}`;
+  const directory = `artifacts/alpha-hash/${kind}${taaRenderPath === 'deferred' ? `-${temporal}-deferred` : temporal === 'tsr' ? '-tsr' : ''}`;
   mkdirSync(directory, { recursive: true });
   try {
     const evidence = await verifyAlphaHash(host.renderer, host.assets, {
       kind,
       taaRenderPath,
+      temporal,
       shadowMapSize: SHADOW_MAP_SIZE,
       recorder,
       image(name, bytes, metadata) {

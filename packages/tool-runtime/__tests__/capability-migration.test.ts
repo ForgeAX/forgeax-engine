@@ -4,8 +4,8 @@ import {
   createMigrationRecipe,
   probeMigrationTarget,
   validateMigrationPayload,
-} from '../src/migration.js';
-import type { MigrationCapabilityProbe } from '../src/migration.js';
+} from '../src/capability.js';
+import type { MigrationCapabilityProbe } from '../src/capability.js';
 
 const source: MigrationCapabilityProbe = {
   realm: 'host',

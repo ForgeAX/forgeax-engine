@@ -11,13 +11,12 @@ import { minOf } from '../arrays';
 // The interior lattice is not a field-aligned grid: its triangle edges come from the CDT, the field
 // only chooses among them. A lattice that follows the field through singularities is M-QF8.
 
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { pcurvePoint } from '../brep/curves';
 import { faceLoops } from '../brep/faces';
-import { scaledJacobian } from '../brep/quad';
-import { rowFrontInner } from '../brep/quad-row';
 import {
   quadrangulateTrimmed,
+  rowFrontInner,
   type TrimmedQuadFailure,
   type TrimmedQuadOptions,
 } from '../brep/quad-trimmed';
@@ -26,7 +25,7 @@ import type { TrimRing } from '../brep/tessellate-trimmed';
 import type { Coedge, Edge, Face, Shape, Surface } from '../brep/types';
 import { dist3, type P2, type P3 } from '../brep/vec';
 import { atan2, cos as dcos, hypot3 } from '../dmath';
-import { type ModelingError, modelingError } from '../errors';
+import { type ModelingError, modelingFailure } from '../errors';
 import { EditMesh } from '../mesh';
 import {
   type ConstrainedField,
@@ -34,6 +33,7 @@ import {
   type ConstrainedFieldReport,
   constrainedFaceField,
 } from './constrained-field';
+import { diagonalJacobian as scaledJacobian } from './quality';
 
 export interface FieldQuadsOptions {
   /** Passed to `constrainedFaceField` (`faces` is set to the chosen face). */
@@ -113,17 +113,15 @@ type Reason =
   | `quad-${TrimmedQuadFailure['reason']}`;
 
 function fail(reason: Reason, detail: Record<string, unknown> = {}): Result<never, ModelingError> {
-  return err(
-    modelingError(
-      reason === 'unknown-face' ||
-        reason === 'bad-spacing' ||
-        reason === 'bad-rows' ||
-        reason === 'bad-weight'
-        ? 'model-invalid-argument'
-        : 'model-partial',
-      'a field-guided quad network on a trimmed face',
-      { ...detail, reason } as never,
-    ),
+  return modelingFailure(
+    reason === 'unknown-face' ||
+      reason === 'bad-spacing' ||
+      reason === 'bad-rows' ||
+      reason === 'bad-weight'
+      ? 'model-invalid-argument'
+      : 'model-partial',
+    'a field-guided quad network on a trimmed face',
+    { ...detail, reason } as never,
   );
 }
 
@@ -166,7 +164,7 @@ function denseLoop(
   const end = pcurvePoint(last.pcurve, last.reversed ? le.t0 : le.t1);
   const first = uv[0] as P2;
   if (Math.abs(end[0] - first[0]) > CLOSE || Math.abs(end[1] - first[1]) > CLOSE) {
-    return err(modelingError('model-partial', 'a closed trim loop'));
+    return modelingFailure('model-partial', 'a closed trim loop');
   }
   return ok({ uv, xyz: uv.map((q) => surfacePoint(surface, q[0], q[1])) });
 }

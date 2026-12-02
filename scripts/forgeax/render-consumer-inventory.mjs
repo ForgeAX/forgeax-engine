@@ -6,16 +6,16 @@ import { pathToFileURL } from 'node:url';
 const root = process.cwd();
 const channels = ['ts', 'executable', 'config'];
 const rules = [
-  ['renderer.ready', 'T-M6-04', 'packages/app/src/create-app.ts'],
-  ['renderer.device', 'T-M6-04', 'packages/app/src/create-app.ts'],
-  ['renderer.store', 'T-M6-04', 'packages/app/src/create-app.ts'],
-  ['renderer.assets', 'T-M6-04', 'packages/app/src/create-app.ts'],
-  ['renderer.readPixels', 'T-M6-04', 'packages/app/src/create-app.ts'],
-  ['renderer.observeCurrentFrame', 'T-M6-04', 'packages/app/src/create-app.ts'],
+  ['renderer.ready', 'T-M6-04', 'packages/app/src/app-assembly.ts'],
+  ['renderer.device', 'T-M6-04', 'packages/app/src/app-assembly.ts'],
+  ['renderer.store', 'T-M6-04', 'packages/app/src/app-assembly.ts'],
+  ['renderer.assets', 'T-M6-04', 'packages/app/src/app-assembly.ts'],
+  ['renderer.readPixels', 'T-M6-04', 'packages/app/src/app-assembly.ts'],
+  ['renderer.observeCurrentFrame', 'T-M6-04', 'packages/app/src/app-assembly.ts'],
   ['renderer.installRenderFeature', 'T-M6-04', 'packages/render/src/render-contract.ts'],
   ['renderer.uninstallRenderFeature', 'T-M6-04', 'packages/render/src/render-contract.ts'],
-  ['renderer.attachWorld', 'T-M6-04', 'packages/app/src/create-app.ts'],
-  ['renderer.detachWorld', 'T-M6-04', 'packages/app/src/create-app.ts'],
+  ['renderer.attachWorld', 'T-M6-04', 'packages/app/src/app-assembly.ts'],
+  ['renderer.detachWorld', 'T-M6-04', 'packages/app/src/app-assembly.ts'],
   ['renderer.registerPipeline', 'T-M6-04', 'packages/render/src/render-contract.ts'],
   ['renderer.postProcess', 'T-M6-04', 'packages/render/src/render-contract.ts'],
   ['RendererCreateOptions', 'T-M6-04', 'packages/runtime/src/createRenderer.ts'],
@@ -28,7 +28,7 @@ const rules = [
   ['rawQueue', 'T-M6-04', 'packages/render/src/render-contract.ts'],
   ['rawEncoder', 'T-M6-04', 'packages/render/src/render-contract.ts'],
   ['render-v2', 'T-M6-04', 'packages/render/src/render-contract.ts'],
-  ['host.device', 'T-M6-04', 'packages/app/src/internal/debug-draw.ts'],
+  ['host.device', 'T-M6-04', 'packages/app/src/internal/main-engine-profile.ts'],
   ['host.assetRegistry', 'T-M6-04', 'packages/render/src/assembly/host-contract.ts'],
   ['host._internal_', 'T-M6-04', 'packages/render/src/assembly/host-contract.ts'],
 ];

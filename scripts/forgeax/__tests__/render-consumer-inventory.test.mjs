@@ -18,5 +18,5 @@ test('raw-handle exclusion is path- and token-scoped', () => {
     isRhiOwnedRawHandle('apps/hello/m3-programmable-rendering/src/m10-browser.ts', 'host.device'),
     true,
   );
-  assert.equal(isRhiOwnedRawHandle('packages/app/src/create-app.ts', 'host.device'), false);
+  assert.equal(isRhiOwnedRawHandle('packages/app/src/app-assembly.ts', 'host.device'), false);
 });

@@ -1,15 +1,21 @@
 export {
+  ensureModelingKernelWasm,
   getModelingKernelWasm,
   initModelingKernelWasm,
   initModelingKernelWasmSync,
+  isModelingKernelExplicitlyInitialized,
+  loadModelingKernel,
   type ModelingKernelWasmExports,
   modelingKernelWasmUrl,
 } from '@forgeax/modeling-kernel-wasm';
 export * from './bake-bvh';
+export * from './bake-jobs';
 export * from './edit-mesh';
 export * from './layout';
 export * from './mesh-builder';
+export * from './mesh-ops';
 export * from './ops-ext';
+export * from './ops-ext-jobs';
 export {
   err,
   errorCodeFromId,
@@ -20,6 +26,9 @@ export {
   ok,
 } from './result';
 export {
+  type BakedMeshMapSet,
+  type BakeMeshMapsOptions,
+  bakeMeshMaps,
   createRustImageBuffer,
   createRustImageBufferFromFloat32,
   createRustPbrSurface,
@@ -42,3 +51,4 @@ export {
   type WorleyModeName,
 } from './surface';
 export * from './triangle-frames';
+export * from './uv-jobs';

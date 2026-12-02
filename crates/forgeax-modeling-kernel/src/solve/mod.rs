@@ -2,4 +2,4 @@
 
 pub mod sparse;
 
-pub use sparse::{build_cotangent_laplacian, solve_pcg, CsrMatrix, TripletList};
+pub use sparse::{build_cotangent_laplacian, solve_pcg, solve_pcg_warm, CsrMatrix, TripletList};

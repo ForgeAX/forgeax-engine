@@ -1,72 +1,9 @@
 import {
-  MaterialPipelineRequestCache,
-  type MaterialPipelineRequestFacts,
-} from '../assembly/material/pipeline-request-cache';
-import type { ViewportHitDraw } from '../assembly/viewport-hit-proxy';
-import { PassMeshVertexBindings } from '../device/mesh-vertex-streams';
-import { viewForPipeline } from '../environment/bindings';
-import { isDepthVelocityEntry } from '../gpu-driven/raster-selection';
-import { issuedSectionIndex } from '../gpu-driven/source-draw-indices';
-import { materialAlphaMask } from '../material-alpha-mask';
-import { MATERIAL_RASTER_ALPHA_MASK, ownedMaterialRasterFlags } from '../material-resource';
-import { materialRasterSource } from '../pipeline-builder';
-import { pipelineStripIndexFormat, renderStateHash } from '../pipeline-spec';
-import { createPrimitiveBindGroup, primitiveForPipeline } from '../reflection/primitive-bindings';
-import {
-  RecordingDrawRow,
-  recordingDrawPose,
-  recordingDrawReflected,
-  recordingDrawRowAt,
-  visitRecordingDrawRows,
-  visitSubmittedDrawRows,
-} from './draw-row-pages';
-import type { DrawRows } from './frame-snapshot';
-import { PassMeshBindGroup, rasterMaterialOffset } from './geometry-bind-offsets';
-import { GeometryDrawOrder } from './geometry-draw-order';
-import {
-  createGeometryPipelineRequests,
-  drawVertexLayout,
-  type GeometryPipelineRequestOptions,
-  geometryPipelineRequestContext,
-  prepareGeometryPipelineRequests,
-} from './geometry-pipeline-requests';
-import { geometryVertexBuffer } from './geometry-vertex-buffer';
-import { ordinaryMaterialViewGroup } from './ordinary-material-depth';
-import { selectStandardForwardScreenEntry } from './standard-opaque-entry';
-
-export {
-  authoredTransparentDepthWrite,
-  geometryRenderStateForPass,
-  isHdrGeometryTarget,
-  resolveGeometryMaterialVariantSet,
-  variantSetForCoveragePass,
-} from './geometry-pipeline-requests';
-
-import { meshSsboBufferBinding } from '../assembly/mesh-ssbo-grow';
-import { waterProgramEntryPoints } from '../material-program-inputs';
-
-import type { FrameList } from '../scene/frame-list';
-import { recordContext } from '../world/view-record-context';
-import {
-  includeMaterialPass,
-  type MaterialHandles,
-  MaterialPasses,
-  type MaterialSelectionRows,
-  type PreparedGeometryMaterialPasses,
-} from './material-pass-groups';
-
-export { effectiveMaterialLayoutIdentity } from '../material-layout-facts';
-export { sameOpaqueTemporalDraw } from './material-pass-groups';
-
-// @forgeax/engine-runtime - RendererState record stage: main-pass geometry draws.
-// feat-20260704 M5/w31: further-split from main-pass.ts (AC-05 <=1500 lines/file).
-// recordGeometryDraws + resolveGeometryInstanceBuffer, moved verbatim.
-
-import {
   type BindGroup,
   type BindGroupLayout,
   type Buffer,
   type RenderPipeline,
+  type Result,
   RhiError,
   type RhiRenderPassEncoder,
   type TextureView,
@@ -78,10 +15,21 @@ import {
   type PrimitiveTopology,
 } from '@forgeax/engine-types';
 import { waterBodyOwnerKey } from '@forgeax/engine-water';
+import { bgBuf, bgView, getOrInit } from '../assembly/bgl-helpers';
+import {
+  MaterialPipelineRequestCache,
+  type MaterialPipelineRequestFacts,
+} from '../assembly/material/pipeline-request-cache';
+import { meshSsboBufferBinding } from '../assembly/mesh-ssbo-grow';
+import type { ViewportHitDraw } from '../assembly/viewport-hit-proxy';
+import type { MeshGpuRange } from '../device/gpu-residency';
+import { PassMeshVertexBindings } from '../device/mesh-vertex-streams';
 import { dynamicCapacity, shouldShrinkCapacity } from '../dynamic-capacity';
+import { viewForPipeline } from '../environment/bindings';
 import { gpuDrivenSourceDrawItemIndex } from '../extract/gpu-driven';
+import { FrameKeyRoster } from '../frame-key-roster';
+import { issuedSectionIndex } from '../gpu-driven/source-draw-indices';
 import { GpuBuffer } from '../gpu-resource';
-import type { GpuSceneTableTextures } from '../gpu-scene';
 import { GPU_SCENE_LAYOUTS } from '../gpu-scene-schema';
 import {
   GPU_BUFFER_USAGE_COPY_DST,
@@ -96,15 +44,15 @@ import type {
 import { type InstanceOrdinalOrder, SAME_INSTANCE_ORDINALS } from '../instance-generations';
 import {
   type InstanceCollectionFailureCode,
+  type InstanceDirtyRange,
+  type InstancePreviousPairing,
   type InstanceSubmissionLane,
   instancePreviousPairing,
   planInstanceUpload,
 } from '../instances';
-import {
-  classifyOitDraw,
-  OIT_FRAGMENT_ENTRY,
-  OIT_PREMULTIPLIED_FRAGMENT_ENTRY,
-} from '../oit/eligibility';
+import { materialAlphaMask } from '../material-alpha-mask';
+import { type MaterialProgramInputs, waterProgramEntryPoints } from '../material-program-inputs';
+import { MATERIAL_RASTER_ALPHA_MASK, ownedMaterialRasterFlags } from '../material-resource';
 import {
   createPbrSkinMeshBindGroupEntries,
   isStandardPbrMaterialShader,
@@ -112,8 +60,13 @@ import {
   projectedStandardMaterialLayout,
   standardPipelineMaterialLayoutIndex,
 } from '../pbr-pipeline';
-import type { PointsLinesRecordPlan } from '../points-lines/record';
-import { POINTS_LINES_MATERIAL_SHADER_ID } from '../points-lines/record';
+import { materialRasterSource } from '../pipeline-builder';
+import { pipelineStripIndexFormat, renderStateHash } from '../pipeline-spec';
+import {
+  POINTS_LINES_MATERIAL_SHADER_ID,
+  type PointsLinesRecordPlan,
+} from '../points-lines/record';
+import { createPrimitiveBindGroup, primitiveForPipeline } from '../reflection/primitive-bindings';
 import type { RenderRecordPhase } from '../render-contract';
 import type { RenderPipelineGpuDrivenFilter } from '../render-pipeline';
 import type {
@@ -123,7 +76,12 @@ import type {
   RenderableSnapshot,
 } from '../render-system-extract';
 import { markPipelinePreparationPending } from '../render-system-presentation';
-import { PROBE_BLEND_RECORD_BYTE_SIZE, probeBlendRecordOffset } from '../scene/probe-blend-record';
+import type { FrameList } from '../scene/frame-list';
+import {
+  PROBE_BLEND_RECORD_BYTE_SIZE,
+  type ProbeBlendRecord,
+  probeBlendRecordOffset,
+} from '../scene/probe-blend-record';
 import { waterGpuMeshDrawBuffers } from '../water/gpu-mesh-draw';
 import { waterMaterialReadsBakedSource } from '../water/material-admission';
 import {
@@ -133,12 +91,39 @@ import {
   waterMaterialSystemBindGroup,
 } from '../water/wave-material';
 import { renderWorldFor } from '../world/render-world';
+import type {
+  WaterBakedDrawBindingReceipt,
+  WaterBakedSourceDrawReceipt,
+} from '../world/view-draw-receipt';
+import { recordContext } from '../world/view-record-context';
 import { cpuInstanceLodDraws } from './cpu-lod';
+import {
+  drawPositionAt,
+  RecordingDrawRow,
+  recordingDrawPose,
+  recordingDrawReflected,
+  recordingDrawRowAt,
+  visitDrawPositions,
+  visitRecordingDrawRows,
+  visitSubmittedDrawRows,
+} from './draw-row-pages';
 import { createFoldedDrawRecorder, resolveFoldInstanceBuffer } from './fold-instance-buffer';
 import { meshBufferBindGroup } from './frame-lighting';
-import type { ValidatedRenderable } from './frame-snapshot';
-
-import { getOpaqueResourceIdentity, instanceCollectionCacheKey } from './frame-snapshot';
+import {
+  type DrawRows,
+  getOpaqueResourceIdentity,
+  instanceCollectionCacheKey,
+  type ValidatedRenderable,
+} from './frame-snapshot';
+import { PassMeshBindGroup, rasterMaterialOffset } from './geometry-bind-offsets';
+import {
+  createGeometryPipelineRequests,
+  drawVertexLayout,
+  type GeometryPipelineRequestOptions,
+  geometryPipelineRequestContext,
+  prepareGeometryPipelineRequests,
+  resolveOitDrawEntry,
+} from './geometry-pipeline-requests';
 import { countDirectGeometry } from './geometry-recording';
 import { type RenderableDrawReceipt, selectSubmittedMaterialProgram } from './gpu-draw-receipts';
 import {
@@ -146,10 +131,16 @@ import {
   type MaterialBindingAddress,
   selectMaterialGroup2,
 } from './main-pass-material';
+import {
+  includeMaterialPass,
+  type MaterialHandles,
+  MaterialPasses,
+  type MaterialPassLookup,
+  type MaterialSelectionRows,
+  type PreparedGeometryMaterialPasses,
+} from './material-pass-groups';
 import { materialFromSubmittedSlots, submittedMaterialRow } from './material-pass-selection';
 import {
-  bindGroupChainLeaf2,
-  bindGroupChainLeaf3,
   type FoldDraw,
   getOrCreateFromChain,
   INSTANCE_STORAGE_STRIDE_FLOATS,
@@ -161,26 +152,124 @@ import {
   MeshDrawUploads,
   meshDrawSlot,
   packInstanceStorageRange,
-  rememberBindGroup,
 } from './mesh-ssbo';
+import { ordinaryMaterialViewGroup } from './ordinary-material-depth';
 import { ensureProbeBlendRecordBuffer } from './probe-blend-buffer';
-import type {
-  _InternalRenderPipelineContext,
-  MaterialShaderPipelineEntry,
-  RecordProfileRunner,
-} from './render-context';
+import type { _InternalRenderPipelineContext, MaterialShaderPipelineEntry } from './render-context';
 import type { SkinTaskBinding } from './skin-tasks';
 import { resolveSpriteInstanceDraws } from './sprite-instance-buffer';
+import { selectStandardForwardScreenEntry } from './standard-opaque-entry';
 import { submeshRange } from './submesh-range';
-
 import { POINTS_LINES_VIEW_SLOT_STRIDE, writePointsLinesViewUbo } from './view-ubo';
 
+export { effectiveMaterialLayoutIdentity } from '../material-layout-facts';
+export {
+  authoredTransparentDepthWrite,
+  geometryRenderStateForPass,
+  isHdrGeometryTarget,
+  resolveGeometryMaterialVariantSet,
+  variantSetForCoveragePass,
+} from './geometry-pipeline-requests';
+export { sameOpaqueTemporalDraw } from './material-pass-groups';
+
 const EMPTY_MATERIAL_DRAWS: readonly DispatchEntry[] = Object.freeze([]);
+const EMPTY_ORDER = new Uint32Array(0);
+const SELECTED = -1;
+const unavailable = (expected: string, hint: string) => RhiError.unavailable(expected, hint);
+const unwrapRhi = <T>(r: Result<T, RhiError>) => {
+  if (!r.ok) throw r.error;
+  return r.value;
+};
+
+/** Resolve the same physical stream for surface, depth and caster draws. */
+export function geometryVertexBuffer(
+  runtime: Pick<_InternalRenderPipelineContext['runtime'], 'viewOwner' | 'errorRegistry'>,
+  entry: ValidatedRenderable,
+) {
+  const gpuVertex = entry.source.gpuVertexSource;
+  if (!gpuVertex) return entry.mesh.vertexBuffer.handle;
+  const output = runtime.viewOwner?.preparedResolver.gpuWork.resolveNamedBuffer(
+    gpuVertex.feature,
+    gpuVertex.resource,
+  );
+  if (!output || output.size < entry.mesh.vboBytes || (output.physicalUsage & 32) === 0) {
+    runtime.errorRegistry.fire(
+      unavailable(
+        'current feature vertex output matches the actual MeshAsset layout and extent',
+        'prepare the declared storage/vertex buffer through the native RenderFeature before rendering this mesh',
+      ),
+    );
+    return undefined;
+  }
+  return output.buffer;
+}
+
+/** One active geometry pass borrows this workspace for its alternate recording order. */
+export class GeometryDrawOrder {
+  private readonly remaining = new FrameKeyRoster<number, number>((source) => source);
+  private positions = EMPTY_ORDER;
+  private count = 0;
+  private peak = 0;
+  private frame = -1;
+
+  admitPass(frame: number, rows: number): void {
+    if (frame !== this.frame) {
+      if (shouldShrinkCapacity(Math.max(this.peak, rows), this.positions.length)) {
+        this.positions = EMPTY_ORDER;
+        this.remaining.reset();
+      }
+      this.peak = 0;
+      this.frame = frame;
+    }
+    this.peak = Math.max(this.peak, rows);
+  }
+
+  private readonly index = (source: number, position: number) => {
+    if (!this.remaining.replace(source, position)) this.remaining.add(source, position);
+  };
+
+  prepare(
+    rows: DrawRows,
+    passes: Pick<MaterialPassLookup, 'size' | 'keys'>,
+  ): GeometryDrawOrder | undefined {
+    this.count = 0;
+    if (passes.size === rows.length) {
+      let ordinal = 0;
+      for (const key of passes.keys()) {
+        if (drawPositionAt(rows, ordinal) !== key) break;
+        ordinal++;
+      }
+      if (ordinal === rows.length) return undefined;
+    }
+    if (this.positions.length < rows.length)
+      this.positions = new Uint32Array(dynamicCapacity(rows.length));
+    const { remaining, positions } = this;
+    try {
+      visitDrawPositions(rows, this.index);
+      for (const key of passes.keys()) {
+        const position = remaining.get(key);
+        if (position === undefined || position === SELECTED) continue;
+        positions[this.count++] = position;
+        remaining.replace(key, SELECTED);
+      }
+      for (let i = 0; i < remaining.size; i++) {
+        const position = remaining.versionAt(i);
+        if (position !== SELECTED) positions[this.count++] = position;
+      }
+    } finally {
+      remaining.clear();
+    }
+    return this;
+  }
+
+  at(index: number): number {
+    return index < this.count ? (this.positions[index] as number) : index;
+  }
+}
 
 export type GeometryInstanceDraw = {
   readonly instanceBuffer: Buffer;
   readonly instanceBindGroup: BindGroup;
-  /** Producer-owned Probe buffer paired with probeOffset, when present. */
   readonly probeBuffer?: Buffer;
   /** -1 means the no-probe layout and therefore no dynamic offset. */
   readonly probeOffset: number;
@@ -189,28 +278,10 @@ export type GeometryInstanceDraw = {
   readonly firstInstanceOrdinal?: number;
   readonly firstInstance?: number;
   readonly lodLevel?: number;
-  readonly range?: import('../device/gpu-residency').MeshGpuRange;
+  readonly range?: MeshGpuRange;
   readonly surfaceFrameBase?: number;
   readonly surfaceMemberIds?: readonly string[];
 };
-
-type InstanceUploadResult =
-  | {
-      readonly ok: true;
-      readonly ranges: readonly {
-        readonly start: number;
-        readonly end: number;
-      }[];
-      readonly bytes: number;
-    }
-  | {
-      readonly ok: false;
-      readonly ranges: readonly {
-        readonly start: number;
-        readonly end: number;
-      }[];
-      readonly bytes: number;
-    };
 
 type GeometryBindingState = {
   pipeline: RenderPipeline | null;
@@ -225,44 +296,38 @@ function gpuDrivenDrawIndicesBySubmesh(
   source: RenderableSnapshot,
   mesh: ValidatedRenderable['mesh'],
   indices: (number | undefined)[],
-): readonly (number | undefined)[] | undefined {
+) {
   const draws = source.gpuDrivenDraws;
-  if (draws === undefined || draws.length === 0) return undefined;
+  if (!draws?.length) return undefined;
   indices.length = 0;
-  let hasStableSourceIdentity = false;
+  let hasStable = false;
   // Indexed loops: entries() tuples allocated per draw for every renderable.
-  for (let compactIndex = 0; compactIndex < draws.length; compactIndex++) {
-    const drawItemIndex = (draws[compactIndex] as (typeof draws)[number]).drawItemIndex;
-    if (drawItemIndex === undefined) continue;
-    hasStableSourceIdentity = true;
-    if (
-      mesh.submeshes[drawItemIndex] !== undefined &&
-      Number.isInteger(drawItemIndex) &&
-      drawItemIndex >= 0
-    )
-      indices[drawItemIndex] = compactIndex;
+  for (let i = 0; i < draws.length; i++) {
+    const idx = draws[i]?.drawItemIndex;
+    if (idx === undefined) continue;
+    hasStable = true;
+    if (mesh.submeshes[idx] !== undefined && Number.isInteger(idx) && idx >= 0) indices[idx] = i;
   }
-  if (hasStableSourceIdentity) return indices;
-
+  if (hasStable) return indices;
   // Legacy snapshots predating drawItemIndex are matched by their compact
   // geometry facts. New extracted snapshots never take this path.
   let nonIndexedFirst = 0;
   let drawCursor = 0;
-  for (let submeshIndex = 0; submeshIndex < mesh.submeshes.length; submeshIndex++) {
-    const submesh = mesh.submeshes[submeshIndex] as (typeof mesh.submeshes)[number];
-    const first = mesh.indexed ? submesh.indexOffset : nonIndexedFirst;
-    const count = mesh.indexed ? submesh.indexCount : submesh.vertexCount;
-    if (!mesh.indexed) nonIndexedFirst += submesh.vertexCount;
+  for (let i = 0; i < mesh.submeshes.length; i++) {
+    const sm = mesh.submeshes[i];
+    if (!sm) continue;
+    const first = mesh.indexed ? sm.indexOffset : nonIndexedFirst;
+    const count = mesh.indexed ? sm.indexCount : sm.vertexCount;
+    if (!mesh.indexed) nonIndexedFirst += sm.vertexCount;
     const draw = draws[drawCursor];
     if (
-      draw !== undefined &&
+      draw &&
       draw.first === first &&
       draw.count === count &&
-      draw.materialSlot === submesh.materialSlot &&
-      draw.topology === submesh.topology
+      draw.materialSlot === sm.materialSlot &&
+      draw.topology === sm.topology
     ) {
-      if (Number.isInteger(submeshIndex) && submeshIndex >= 0) indices[submeshIndex] = drawCursor;
-      drawCursor += 1;
+      indices[i] = drawCursor++;
     }
   }
   return indices;
@@ -299,149 +364,118 @@ export function recordIblPipelineBinding(
   );
 }
 
-function geometryRecordPhase(
-  passKind: PassKind,
-  segment: GeometryRecordProfileSegment,
-): RenderRecordPhase {
-  const pass = passKind === 'deferred' ? 'g-buffer' : 'forward';
-  return `record/graph-execute/${pass}/${segment}` as RenderRecordPhase;
-}
+const geometryRecordPhase = (passKind: PassKind, segment: GeometryRecordProfileSegment) =>
+  `record/graph-execute/${passKind === 'deferred' ? 'g-buffer' : 'forward'}/${segment}` as RenderRecordPhase;
 
-// The resolver reads only whether a Pass was selected; its shader, state and
-// entries are compared as candidate facts. Per-draw dispatch entries share one key.
 /** Color, depth and shadow draws bind the same generation-qualified water closure. */
 export function waterGeometryGroup2(
   c: _InternalRenderPipelineContext,
   source: RenderableSnapshot,
   meshBinding: { readonly buffer: Buffer; readonly byteOffset: number },
   layout: BindGroupLayout,
-  inputs: import('../material-program-inputs').MaterialProgramInputs | undefined,
+  inputs: MaterialProgramInputs | undefined,
   gpu: ReturnType<typeof waterGpuMeshDrawBuffers>,
-): {
-  readonly group: BindGroup;
-  readonly offsets: readonly number[];
-  readonly sourceBodyIndices: readonly number[];
-  readonly bakedSources: readonly import('../world/view-draw-receipt').WaterBakedSourceDrawReceipt[];
-  readonly readsBakedSource: boolean;
-  readonly viewIdentity: string;
-  readonly frameGeneration: number;
-  readonly deviceGeneration: number;
-  readonly drawBinding: import('../world/view-draw-receipt').WaterBakedDrawBindingReceipt;
-} {
+) {
   const entryPoints = waterProgramEntryPoints(inputs);
-  if (entryPoints === undefined)
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'certified Water system inputs of the admitted compiled program',
-      hint: 'retain compiled reads and the matching water-frame/3 receipt with the pipeline',
-    });
+  if (!entryPoints)
+    throw unavailable(
+      'certified Water system inputs of the admitted compiled program',
+      'retain compiled reads and the matching water-frame/3 receipt with the pipeline',
+    );
   const water = c.resolveWaterMaterialDrawBinding?.(source);
-  if (water === undefined)
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected:
-        'same-view wave/WaterInfo binding and current Body row for the selected deformation',
-      hint: 'prepare the generation-qualified Water material closure before recording this draw',
-    });
-  const sourceIndices = (() => {
-    if (source.waterGpuMesh === undefined) return water.sourceBodyIndices;
-    const owner = source.waterOwner ?? source.waterMeshTiles;
-    if (owner === undefined)
-      throw new RhiError({
-        code: 'rhi-not-available',
-        expected: 'generation-qualified Water GPU mesh owner identity',
-        hint: 'record GPU WaterMesh draws from the selected Zone owner',
-      });
-    return source.waterGpuMesh.sourceBodies.map((body) => {
-      const key = waterBodyOwnerKey(
-        owner.worldIdentity,
-        body.guid,
-        body.generation,
-        owner.zoneGeneration,
-      );
-      const index = water.frameBindings.bodyIndices.get(key);
-      if (index === undefined || water.frameBindings.bodyGenerations.get(key) !== body.generation)
-        throw new RhiError({
-          code: 'rhi-not-available',
-          expected: 'generation-qualified WaveParam rows for all GPU Water material sources',
-          hint: 'prepare the exact same-frame Water body closure',
-        });
-      return index;
-    });
-  })();
-  requireWaterMaterialBakedSources(water.frameBindings, sourceIndices, inputs);
-  const bakedSourceBindings = waterMaterialBakedSourceBindings(water.frameBindings, sourceIndices);
-  const bakedSources = bakedSourceBindings.map(({ source: bakedSource, ...binding }) =>
+  if (!water)
+    throw unavailable(
+      'same-view wave/WaterInfo binding and current Body row for the selected deformation',
+      'prepare the generation-qualified Water material closure before recording this draw',
+    );
+  const fb = water.frameBindings;
+  const sourceIndices =
+    source.waterGpuMesh === undefined
+      ? water.sourceBodyIndices
+      : (() => {
+          const owner = source.waterOwner ?? source.waterMeshTiles;
+          if (!owner)
+            throw unavailable(
+              'generation-qualified Water GPU mesh owner identity',
+              'record GPU WaterMesh draws from the selected Zone owner',
+            );
+          return source.waterGpuMesh.sourceBodies.map((body) => {
+            const key = waterBodyOwnerKey(
+              owner.worldIdentity,
+              body.guid,
+              body.generation,
+              owner.zoneGeneration,
+            );
+            const index = fb.bodyIndices.get(key);
+            if (index === undefined || fb.bodyGenerations.get(key) !== body.generation)
+              throw unavailable(
+                'generation-qualified WaveParam rows for all GPU Water material sources',
+                'prepare the exact same-frame Water body closure',
+              );
+            return index;
+          });
+        })();
+  requireWaterMaterialBakedSources(fb, sourceIndices, inputs);
+  const descriptorBufferIdentity = getOpaqueResourceIdentity(fb.bakedDescriptorBuffer as object);
+  const sampleBufferIdentity = getOpaqueResourceIdentity(fb.bakedSamplesBuffer as object);
+  const frameMeta = {
+    viewIdentity: fb.viewIdentity,
+    frameGeneration: fb.frameGeneration,
+    deviceGeneration: fb.deviceGeneration,
+  };
+  const bakedSources: WaterBakedSourceDrawReceipt[] = waterMaterialBakedSourceBindings(
+    fb,
+    sourceIndices,
+  ).map(({ source: s, ...binding }) =>
     Object.freeze({
-      worldIdentity: bakedSource.worldIdentity,
-      bodyIndex: bakedSource.bodyIndex,
-      bodyGuid: bakedSource.bodyGuid,
-      bodyGeneration: bakedSource.bodyGeneration,
-      zoneGeneration: bakedSource.zoneGeneration,
-      descriptorRange: bakedSource.descriptorRange,
-      sampleRange: bakedSource.sampleRange,
+      worldIdentity: s.worldIdentity,
+      bodyIndex: s.bodyIndex,
+      bodyGuid: s.bodyGuid,
+      bodyGeneration: s.bodyGeneration,
+      zoneGeneration: s.zoneGeneration,
+      descriptorRange: s.descriptorRange,
+      sampleRange: s.sampleRange,
       binding: Object.freeze({
         ...binding,
-        descriptorBufferIdentity: getOpaqueResourceIdentity(
-          water.frameBindings.bakedDescriptorBuffer as object,
-        ),
-        sampleBufferIdentity: getOpaqueResourceIdentity(
-          water.frameBindings.bakedSamplesBuffer as object,
-        ),
-        descriptorBufferByteLength: water.frameBindings.bakedDescriptorBytes.byteLength,
-        sampleBufferByteLength: water.frameBindings.bakedSampleBytes.byteLength,
-        viewIdentity: water.frameBindings.viewIdentity,
-        frameGeneration: water.frameBindings.frameGeneration,
-        deviceGeneration: water.frameBindings.deviceGeneration,
+        descriptorBufferIdentity,
+        sampleBufferIdentity,
+        descriptorBufferByteLength: fb.bakedDescriptorBytes.byteLength,
+        sampleBufferByteLength: fb.bakedSampleBytes.byteLength,
+        ...frameMeta,
       }),
-      ...(bakedSource.lineage === undefined ? {} : { lineage: bakedSource.lineage }),
+      ...(s.lineage === undefined ? {} : { lineage: s.lineage }),
     }),
   );
-  const readsBakedSource = waterMaterialReadsBakedSource(inputs);
-  const waterMeshInstanceDynamicOffset = gpu?.headerOffset ?? water.waterMeshInstanceDynamicOffset;
-  const waterMeshInstanceBuffer = gpu?.tiles.buffer ?? water.frameBindings.waterMeshInstanceBuffer;
-  const waterMeshInstanceBindingSize =
-    gpu?.bindingBytes ?? water.frameBindings.waterMeshInstanceBindingSize;
-  const waterMeshInstanceRange = Object.freeze([
-    waterMeshInstanceDynamicOffset,
-    waterMeshInstanceDynamicOffset + waterMeshInstanceBindingSize,
-  ]) as readonly [number, number];
-  const drawBinding = Object.freeze({
-    viewIdentity: water.frameBindings.viewIdentity,
-    frameGeneration: water.frameBindings.frameGeneration,
-    deviceGeneration: water.frameBindings.deviceGeneration,
-    drawDataBufferIdentity: getOpaqueResourceIdentity(water.frameBindings.drawDataBuffer as object),
+  const meshInstOffset = gpu?.headerOffset ?? water.waterMeshInstanceDynamicOffset;
+  const meshInstSize = gpu?.bindingBytes ?? fb.waterMeshInstanceBindingSize;
+  const drawBinding: WaterBakedDrawBindingReceipt = Object.freeze({
+    ...frameMeta,
+    drawDataBufferIdentity: getOpaqueResourceIdentity(fb.drawDataBuffer as object),
     drawDataDynamicOffset: water.dynamicOffset,
     ...(water.waterInfoDynamicOffset === undefined
       ? {}
       : { waterInfoDynamicOffset: water.waterInfoDynamicOffset }),
-    waterMeshInstanceBufferIdentity: getOpaqueResourceIdentity(waterMeshInstanceBuffer as object),
-    waterMeshInstanceBufferByteLength:
-      gpu?.tiles.size ?? water.frameBindings.waterMeshInstanceBytes.byteLength,
-    waterMeshInstanceDynamicOffset,
-    waterMeshInstanceRange,
-    bakedDescriptorBufferIdentity: getOpaqueResourceIdentity(
-      water.frameBindings.bakedDescriptorBuffer as object,
+    waterMeshInstanceBufferIdentity: getOpaqueResourceIdentity(
+      (gpu?.tiles.buffer ?? fb.waterMeshInstanceBuffer) as object,
     ),
-    bakedSamplesBufferIdentity: getOpaqueResourceIdentity(
-      water.frameBindings.bakedSamplesBuffer as object,
-    ),
+    waterMeshInstanceBufferByteLength: gpu?.tiles.size ?? fb.waterMeshInstanceBytes.byteLength,
+    waterMeshInstanceDynamicOffset: meshInstOffset,
+    waterMeshInstanceRange: Object.freeze([meshInstOffset, meshInstOffset + meshInstSize]) as [
+      number,
+      number,
+    ],
+    bakedDescriptorBufferIdentity: descriptorBufferIdentity,
+    bakedSamplesBufferIdentity: sampleBufferIdentity,
   });
-  const group = waterMaterialSystemBindGroup(
-    c.runtime.device,
-    layout,
-    water.frameBindings,
-    entryPoints,
-    {
-      mesh: {
-        buffer: meshBinding.buffer,
-        size: c.runtime.device.caps.storageBuffer
-          ? MESH_PER_ENTITY_STRIDE
-          : MESH_UBO_FULL_ARRAY_BYTES,
-      },
-      tiles: gpu === undefined ? undefined : { buffer: gpu.tiles.buffer, size: gpu.bindingBytes },
+  const group = waterMaterialSystemBindGroup(c.runtime.device, layout, fb, entryPoints, {
+    mesh: {
+      buffer: meshBinding.buffer,
+      size: c.runtime.device.caps.storageBuffer
+        ? MESH_PER_ENTITY_STRIDE
+        : MESH_UBO_FULL_ARRAY_BYTES,
     },
-  );
+    tiles: gpu === undefined ? undefined : { buffer: gpu.tiles.buffer, size: gpu.bindingBytes },
+  });
   return {
     group,
     offsets: [
@@ -452,19 +486,19 @@ export function waterGeometryGroup2(
             ? {}
             : { waterInfo: water.waterInfoDynamicOffset }),
           body: water.dynamicOffset,
-          mesh: gpu?.headerOffset ?? water.waterMeshInstanceDynamicOffset,
+          mesh: meshInstOffset,
         },
         entryPoints,
-        water.frameBindings.waterInfoTextureView !== undefined,
+        fb.waterInfoTextureView !== undefined,
       ),
     ],
-    sourceBodyIndices: Object.freeze([...sourceIndices]),
-    bakedSources: Object.freeze(bakedSources),
-    readsBakedSource,
-    viewIdentity: water.frameBindings.viewIdentity,
-    frameGeneration: water.frameBindings.frameGeneration,
-    deviceGeneration: water.frameBindings.deviceGeneration,
-    drawBinding,
+    readsBakedSource: waterMaterialReadsBakedSource(inputs),
+    baked: Object.freeze({
+      sourceBodyIndices: Object.freeze([...sourceIndices]),
+      bakedSources: Object.freeze(bakedSources),
+      ...frameMeta,
+      drawBinding,
+    }),
   };
 }
 
@@ -509,6 +543,83 @@ export class GeometryPassWorkspace {
   };
   private readonly selections: MutableDrawPipelineSelection[] = [];
   private used = 0;
+  prevFacts: Readonly<MaterialPipelineRequestFacts> = this.drawFacts;
+  prevMaterial: MaterialSnapshot | undefined;
+  prevState: MaterialSnapshot['renderState'];
+  prevSelection: DrawPipelineSelection | false | undefined;
+
+  matchesPrevious(
+    m: MaterialSnapshot,
+    s: MaterialSnapshot['renderState'],
+    flags: number,
+    layout: ValidatedRenderable['mesh']['layoutProjection'],
+    strip: GPUIndexFormat | undefined,
+    topo: PrimitiveTopology,
+    shader: string | undefined,
+    vs: string | undefined,
+    fs: string | undefined,
+    variant: string | undefined,
+  ) {
+    const f = this.prevFacts;
+    return (
+      this.prevSelection !== undefined &&
+      this.prevMaterial === m &&
+      this.prevState === s &&
+      f[1] === flags &&
+      f[2] === layout &&
+      f[3] === strip &&
+      f[4] === topo &&
+      f[5] === shader &&
+      f[7] === vs &&
+      f[8] === fs &&
+      f[9] === variant
+    );
+  }
+
+  lookupDraw(
+    material: MaterialSnapshot,
+    state: MaterialSnapshot['renderState'],
+    flags: number,
+    layout: ValidatedRenderable['mesh']['layoutProjection'],
+    strip: GPUIndexFormat | undefined,
+    topo: PrimitiveTopology,
+    shader: string | undefined,
+    vs: string | undefined,
+    fs: string | undefined,
+    variant: string | undefined,
+    materialFlags: number | undefined,
+  ) {
+    const f = this.drawFacts;
+    f[0] = materialFlags === undefined ? material : undefined;
+    f[1] = flags;
+    f[2] = layout;
+    f[3] = strip;
+    f[4] = topo;
+    f[5] = shader;
+    f[6] = materialFlags !== undefined && state !== undefined ? renderStateHash(state) : state;
+    f[7] = vs;
+    f[8] = fs;
+    f[9] = variant;
+    if (materialFlags !== undefined) {
+      f[10] = material.standardTextureMask;
+      f[11] = material.surfaceModel;
+      f[12] = materialFlags;
+    } else f.length = 10;
+    return this.drawPipelines.get(f);
+  }
+
+  rememberDraw(
+    facts: Readonly<MaterialPipelineRequestFacts>,
+    material: MaterialSnapshot,
+    state: MaterialSnapshot['renderState'],
+    selection: DrawPipelineSelection | false,
+  ) {
+    this.prevFacts = facts;
+    this.prevMaterial = material;
+    this.prevState = state;
+    this.prevSelection = selection;
+    return selection;
+  }
 
   selection(source: Omit<DrawPipelineSelection, 'viewGroup'>): DrawPipelineSelection {
     const index = this.used;
@@ -520,12 +631,7 @@ export class GeometryPassWorkspace {
       this.selections[index] = created;
       return created;
     }
-    held.pipeline = source.pipeline;
-    held.material = source.material;
-    held.probeBlend = source.probeBlend;
-    held.viewOffset = source.viewOffset;
-    held.shader = source.shader;
-    held.sceneDirect = source.sceneDirect;
+    Object.assign(held, source);
     held.viewGroup = undefined;
     return held;
   }
@@ -536,16 +642,16 @@ export class GeometryPassWorkspace {
     this.materialPipelines.clear();
     this.drawFacts.fill(undefined);
     this.materialFacts.fill(undefined);
+    this.prevFacts = this.drawFacts;
+    this.prevMaterial = this.prevState = this.prevSelection = undefined;
     delete this.materialAddress.capture;
     this.materialAddress.reflection = undefined;
     this.materialAddress.byteOffset = 0;
     this.materialAddress.dynamicOffsetCount = 1;
     for (let i = 0; i < this.used; i++) {
       const held = this.selections[i] as MutableDrawPipelineSelection;
-      held.pipeline = null;
-      held.material = null;
-      held.shader = undefined;
-      held.viewGroup = undefined;
+      held.pipeline = held.material = null;
+      held.shader = held.viewGroup = undefined;
     }
     this.used = 0;
     this.inUse = false;
@@ -555,75 +661,17 @@ export class GeometryPassWorkspace {
 const REFLECTED_DRAW = 4;
 
 /** These pipeline axes belong to the row and apply to every issued submesh pass. */
-function rowPipelineFlags(entry: ValidatedRenderable): number {
-  const source = entry.source;
+function rowPipelineFlags(entry: ValidatedRenderable) {
+  const s = entry.source;
   return (
-    (source.skinBinding !== undefined ? 1 : 0) |
-    (source.probeBlendRecord !== undefined ? 2 : 0) |
+    (s.skinBinding !== undefined ? 1 : 0) |
+    (s.probeBlendRecord !== undefined ? 2 : 0) |
     (recordingDrawReflected(entry) ? REFLECTED_DRAW : 0) |
-    (source.spriteInstances !== undefined ? 8 : 0)
+    (s.spriteInstances !== undefined ? 8 : 0)
   );
 }
 
-function profileGeometrySegment<T>(
-  c: _InternalRenderPipelineContext,
-  passKind: PassKind,
-  segment: GeometryRecordProfileSegment,
-  action: () => T,
-): T {
-  const profilePhase = c.profilePhase;
-  return profilePhase === undefined
-    ? action()
-    : profilePhase(geometryRecordPhase(passKind, segment), action);
-}
-
-/** Each recording owns the operands of its synchronous profiling action. */
-function profiledMaterialBinding(
-  resolve: MainPassMaterialBindingResolver,
-  profile: RecordProfileRunner | undefined,
-  passKind: PassKind,
-): MainPassMaterialBindingResolver {
-  if (profile === undefined) return resolve;
-  const phase = geometryRecordPhase(passKind, 'material-bind-groups');
-  let slot: number;
-  let material: MaterialSnapshot;
-  let entity: number | undefined;
-  let world: Parameters<MainPassMaterialBindingResolver>[3];
-  let address: MaterialBindingAddress;
-  let shader: string | undefined;
-  let layoutIndex: number | undefined;
-  let layout: MaterialShaderPipelineEntry['rasterMaterialLayout'];
-  const action = () => resolve(slot, material, entity, world, address, shader, layoutIndex, layout);
-  return (
-    nextSlot,
-    nextMaterial,
-    nextEntity,
-    nextWorld,
-    nextAddress,
-    nextShader,
-    nextIndex,
-    nextLayout,
-  ) => {
-    slot = nextSlot;
-    material = nextMaterial;
-    entity = nextEntity;
-    world = nextWorld;
-    address = nextAddress;
-    shader = nextShader;
-    layoutIndex = nextIndex;
-    layout = nextLayout;
-    return profile(phase, action);
-  };
-}
-
-type WaterBakedSubmission = {
-  readonly sourceBodyIndices: readonly number[];
-  readonly bakedSources: readonly import('../world/view-draw-receipt').WaterBakedSourceDrawReceipt[];
-  readonly viewIdentity: string;
-  readonly frameGeneration: number;
-  readonly deviceGeneration: number;
-  readonly drawBinding: import('../world/view-draw-receipt').WaterBakedDrawBindingReceipt;
-};
+type WaterBakedSubmission = ReturnType<typeof waterGeometryGroup2>['baked'];
 
 /** An actual Water draw owns the exact submitted baked source lineage. */
 function waterBakedDrawFact(
@@ -635,11 +683,12 @@ function waterBakedDrawFact(
   baked: WaterBakedSubmission,
   graphGeneration: number,
 ): NonNullable<RenderableDrawReceipt['waterBaked']> {
-  const source = entry.source;
-  const publication = material.materialPublication;
-  const identity = publication?.identity;
-  const selectedProgram = selectSubmittedMaterialProgram(
-    publication?.programs,
+  const { source, mesh } = entry;
+  const pub = material.materialPublication;
+  const id = pub?.identity;
+  const owner = source.waterOwner ?? source.waterMeshTiles;
+  const prog = selectSubmittedMaterialProgram(
+    pub?.programs,
     passIndex !== undefined,
     passIndex ?? 0,
     shader,
@@ -647,33 +696,30 @@ function waterBakedDrawFact(
   return Object.freeze({
     entityKey: source.entityKey,
     submeshIndex: submesh,
-    materialSlot: entry.mesh.submeshes[submesh]?.materialSlot ?? -1,
+    materialSlot: mesh.submeshes[submesh]?.materialSlot ?? -1,
     viewIdentity: baked.viewIdentity,
     frameId: baked.frameGeneration,
     deviceGeneration: baked.deviceGeneration,
     graphGeneration,
-    drawKey: source.waterOwner?.drawKey ?? source.waterMeshTiles?.drawKey ?? '',
-    ownerWorldIdentity:
-      source.waterOwner?.worldIdentity ?? source.waterMeshTiles?.worldIdentity ?? '',
+    drawKey: owner?.drawKey ?? '',
+    ownerWorldIdentity: owner?.worldIdentity ?? '',
     drawBinding: baked.drawBinding,
     materialIdentity: Object.freeze({
-      materialGuid: identity?.materialGuid ?? '',
-      publicationGeneration: identity?.publicationGeneration ?? -1,
-      ...(identity?.specializationKey === undefined
-        ? {}
-        : { specializationKey: identity.specializationKey }),
-      ...(identity?.artifactHash === undefined ? {} : { artifactHash: identity.artifactHash }),
-      ...(selectedProgram === undefined ? {} : { programKey: selectedProgram.specializationKey }),
+      materialGuid: id?.materialGuid ?? '',
+      publicationGeneration: id?.publicationGeneration ?? -1,
+      ...(id?.specializationKey === undefined ? {} : { specializationKey: id.specializationKey }),
+      ...(id?.artifactHash === undefined ? {} : { artifactHash: id.artifactHash }),
+      ...(prog === undefined ? {} : { programKey: prog.specializationKey }),
     }),
-    ...(selectedProgram === undefined
+    ...(prog === undefined
       ? {}
       : {
           programIdentity: Object.freeze({
-            pass: selectedProgram.pass,
-            context: Object.freeze({ ...selectedProgram.context }),
-            address: selectedProgram.address,
-            specializationKey: selectedProgram.specializationKey,
-            artifactHash: selectedProgram.artifactHash,
+            pass: prog.pass,
+            context: Object.freeze({ ...prog.context }),
+            address: prog.address,
+            specializationKey: prog.specializationKey,
+            artifactHash: prog.artifactHash,
           }),
         }),
     sourceBodyIndices: baked.sourceBodyIndices,
@@ -687,13 +733,13 @@ function submitSubmeshDraws(
   pipeline: RenderPipeline,
   instanceDraws: readonly GeometryInstanceDraw[],
   indexed: boolean,
-  defaultRange: import('../device/gpu-residency').MeshGpuRange,
+  defaultRange: MeshGpuRange,
   visibleSurfaceBase: number | undefined,
   water: ReturnType<typeof waterGpuMeshDrawBuffers>,
   onDraw?: (
     draw: GeometryInstanceDraw,
     command: 'draw' | 'draw-indexed',
-    range: import('../device/gpu-residency').MeshGpuRange,
+    range: MeshGpuRange,
     firstInstance: number,
   ) => void,
 ): void {
@@ -783,15 +829,14 @@ export function geometrySkinBindGroup(
     frameState.meshBindGroupCache,
     [layout, meshBinding.buffer, task.data, task.auxiliary],
     'pbr-skin-mesh',
-    () => {
-      const result = createPrimitiveBindGroup(runtime.device, {
-        label: 'pbr-skin-mesh-bg',
-        layout,
-        entries: createPbrSkinMeshBindGroupEntries(meshBinding.buffer, meshBindSize, task),
-      });
-      if (!result.ok) throw result.error;
-      return result.value;
-    },
+    () =>
+      unwrapRhi(
+        createPrimitiveBindGroup(runtime.device, {
+          label: 'pbr-skin-mesh-bg',
+          layout,
+          entries: createPbrSkinMeshBindGroupEntries(meshBinding.buffer, meshBindSize, task),
+        }),
+      ),
     bindGroupCounts,
   );
   if (skinStats !== undefined) {
@@ -801,34 +846,11 @@ export function geometrySkinBindGroup(
   return bindGroup;
 }
 
-function geometryRecordingPass(
-  c: _InternalRenderPipelineContext,
-  pass: RhiRenderPassEncoder | undefined,
-  passKind: PassKind,
-  coverageOnly: boolean,
-  surfacePass: MaterialSurfacePassKind | undefined,
-  oit: 'accumulate' | 'residual' | undefined,
-) {
-  if (
-    pass === undefined ||
-    c.profilePhase === undefined ||
-    c.frameState.renderBundleCounters === undefined
-  )
-    return undefined;
-  const view =
-    c.camera?.captureProjection === undefined
-      ? 'display'
-      : c.camera.planarReflection !== undefined
-        ? 'reflection'
-        : 'target';
-  return `${view}/${passKind}/${coverageOnly ? 'depth' : (surfacePass ?? oit ?? 'color')}`;
-}
-
 function supportsViewportHitCoverage(
   raster: NonNullable<ReturnType<typeof materialRasterSource>>,
   material: MaterialSnapshot,
   seededDepth: boolean,
-): boolean {
+) {
   const effects = raster.fragmentEffects;
   // Fresh pick depth cannot assume that the color pass already applied alpha rejection.
   return (
@@ -844,35 +866,32 @@ function supportsViewportHitCoverage(
   );
 }
 
-function geometryViewportHit(
-  context: _InternalRenderPipelineContext,
+const geometryRecordingPass = (
+  c: _InternalRenderPipelineContext,
+  pass: RhiRenderPassEncoder | undefined,
+  passKind: PassKind,
+  coverageOnly: boolean,
+  surfacePass: MaterialSurfacePassKind | undefined,
+  oit: 'accumulate' | 'residual' | undefined,
+) =>
+  pass && c.profilePhase && c.frameState.renderBundleCounters
+    ? `${c.camera?.captureProjection === undefined ? 'display' : c.camera.planarReflection !== undefined ? 'reflection' : 'target'}/${passKind}/${coverageOnly ? 'depth' : (surfacePass ?? oit ?? 'color')}`
+    : undefined;
+
+const geometryViewportHit = (
+  c: _InternalRenderPipelineContext,
   passKind: PassKind,
   colorTargets: number,
   coverageOnly: boolean,
-) {
-  const hit = context.viewportHit;
-  return hit?.camera === context.camera &&
-    colorTargets > 0 &&
-    !coverageOnly &&
-    (passKind === 'forward' || passKind === 'deferred')
-    ? hit
+) =>
+  c.viewportHit?.camera === c.camera &&
+  colorTargets > 0 &&
+  !coverageOnly &&
+  (passKind === 'forward' || passKind === 'deferred')
+    ? c.viewportHit
     : undefined;
-}
 
-/**
- * feat-20260704 M3/w19: per-entity geometry (main colour) draw loop, extracted
- * verbatim from encodeMainPass. Walks `c.validatedOrdered`, selects the
- * per-entity / per-submesh PBR / unlit / skin pipeline, uploads the per-submesh
- * material UBO slices, binds view / material / mesh / instances bind groups, and
- * issues the per-submesh draws into the already-begun geometry `pass`. Fully-
- * transparent entities are skipped here (drawn in the LDR blend sub-pass);
- * mixed meshes draw their opaque submeshes here and skip transparent submeshes.
- * The pass-selector match set, per-entity material-slot start table, MSAA sample
- * count, Standard group(2) bind group, fallback mesh group(2) bind group, and
- * the shared per-submesh material BG builder are threaded in explicitly.
- *
- * @internal
- */
+/** Per-entity geometry draw loop into an active render pass. */
 export function recordGeometryDraws(
   c: _InternalRenderPipelineContext,
   ...args: GeometryRecordArguments
@@ -981,31 +1000,25 @@ function recordGeometryDrawsWithWorkspace(
   const { bindOffsetWord, materialAddress, meshGroup2DynamicOffsets } = workspace;
   let lastStencilReference: number | null = null;
   let lastViewOffset = viewBindGroupDynamicOffset;
-  // feat-20260625-refactor-sprite-as-transparent-mesh M3 / w14 (D-7):
-  // sprite PSO selection no longer maintains a dedicated tag — the
-  // generic materialShaderId path covers sprite via the same per-
-  // MaterialShader pipeline cache PBR / unlit use. The 4-placeholder
-  // BG bindings (D-1 candidate b) still apply via the generic per-
-  // submesh BG construction below; sprite's `forgeax::sprite` shader
-  // module ships through the same cache key formula.
   const pipelineContext = geometryPipelineRequestContext(c);
+  const pipelineOptions = {
+    passKind,
+    sampleCount,
+    colorFormats,
+    coverageOnly,
+    tonemapActive,
+    msaaActive,
+    viewBindGroupDynamicOffset,
+    transparentDepthWrite,
+    seededDepth,
+    depthPrepass,
+    opaqueDepthPrimed,
+    ...(surfacePass === undefined ? {} : { surfacePass }),
+    oit,
+  };
   const pipelineRequests = createGeometryPipelineRequests(
     pipelineContext,
-    {
-      passKind,
-      sampleCount,
-      colorFormats,
-      coverageOnly,
-      tonemapActive,
-      msaaActive,
-      viewBindGroupDynamicOffset,
-      transparentDepthWrite,
-      seededDepth,
-      depthPrepass,
-      opaqueDepthPrimed,
-      ...(surfacePass === undefined ? {} : { surfacePass }),
-      oit,
-    },
+    pipelineOptions,
     c.profilePhase,
     geometryRecordPhase(passKind, 'pipeline-selection'),
     workspace,
@@ -1014,156 +1027,93 @@ function recordGeometryDrawsWithWorkspace(
     pipelineRequests;
   // The index answers only this pass; its owner reuses the empty storage.
   const { drawPipelines, drawFacts } = workspace;
-  let previousDrawFacts: Readonly<MaterialPipelineRequestFacts> = drawFacts;
-  let previousDrawMaterial: MaterialSnapshot | undefined;
-  let previousDrawState: MaterialSnapshot['renderState'];
-  let previousDrawSelection: DrawPipelineSelection | false | undefined;
-  // Continue a run from the previous draw's exact inputs. The class index
-  // still shares selections across distinct material handles and draw runs.
-  const adjacentDrawSelection = (
-    material: MaterialSnapshot,
-    state: MaterialSnapshot['renderState'],
-    flags: number,
-    stripFormat: GPUIndexFormat | undefined,
-    topology: PrimitiveTopology,
-    shaderId: string | undefined,
-    vertexEntry: string | undefined,
-    fragmentEntry: string | undefined,
-    variantSet: string | undefined,
-  ) =>
-    previousDrawMaterial === material &&
-    previousDrawState === state &&
-    previousDrawFacts[1] === flags &&
-    previousDrawFacts[2] === rowLayout &&
-    previousDrawFacts[3] === stripFormat &&
-    previousDrawFacts[4] === topology &&
-    previousDrawFacts[5] === shaderId &&
-    previousDrawFacts[7] === vertexEntry &&
-    previousDrawFacts[8] === fragmentEntry &&
-    previousDrawFacts[9] === variantSet
-      ? previousDrawSelection
-      : undefined;
-  const rememberDrawSelection = (
-    facts: Readonly<MaterialPipelineRequestFacts>,
-    material: MaterialSnapshot,
-    state: MaterialSnapshot['renderState'],
-    selection: DrawPipelineSelection | false,
-  ) => {
-    previousDrawFacts = facts;
-    previousDrawMaterial = material;
-    previousDrawState = state;
-    previousDrawSelection = selection;
-    return selection;
-  };
-  const publishDrawSelection = (
-    resolved: boolean,
-    issued: MaterialPipelineRequestFacts | undefined,
-    material: MaterialSnapshot,
-    state: MaterialSnapshot['renderState'],
-  ): DrawPipelineSelection | boolean => {
-    // A nested callback may have used the adjacent selection while resolving.
-    previousDrawSelection = undefined;
-    if (issued === undefined || pipelineRequests.reported) return resolved;
-    // A pass that never shades this program skips every draw of the class alike.
-    if (!resolved) {
-      if (pipelineSelection.skipped) {
-        drawPipelines.set(issued, false);
-        rememberDrawSelection(issued, material, state, false);
-      }
-      return false;
-    }
-    // A fallback without a material pipeline entry may still be pending.
-    if (pipelineSelection.pipeline === null || pipelineSelection.material === null) return true;
-    const selection = workspace.selection(pipelineSelection);
-    drawPipelines.set(issued, selection);
-    return rememberDrawSelection(issued, material, state, selection);
-  };
   let rowLayout: ValidatedRenderable['mesh']['layoutProjection'] | undefined;
   let rowFlags = 0;
   const resolveSharedDrawPipeline = (
-    entry: import('./frame-snapshot').ValidatedRenderable,
-    smTopology: PrimitiveTopology,
-    submeshMaterial: MaterialSnapshot,
-    selectedPass: Omit<DispatchEntry, 'entityIndex' | 'renderableIndex'> | undefined,
-    selectedShaderId: string | undefined,
-    selectedRenderState: MaterialSnapshot['renderState'],
-    vertexEntry: string | undefined,
-    fragmentEntry: string | undefined,
-    oitAccumulateDraw: boolean,
-    authoredVariantSet: string | undefined,
+    entry: ValidatedRenderable,
+    topo: PrimitiveTopology,
+    material: MaterialSnapshot,
+    selectedPass: DispatchEntry | undefined,
+    shader: string | undefined,
+    state: MaterialSnapshot['renderState'],
+    vs: string | undefined,
+    fs: string | undefined,
+    oitAccum: boolean,
+    variant: string | undefined,
     sceneDirect: boolean,
   ): DrawPipelineSelection | boolean => {
-    const source = entry.source;
     if (rowLayout === undefined) {
       rowLayout = drawVertexLayout(entry);
       rowFlags = rowPipelineFlags(entry);
     }
-    const flags =
-      rowFlags | (oitAccumulateDraw ? 16 : 0) | (sceneDirect ? 32 : 0) | (selectedPass ? 64 : 0);
-    let materialFlags: number | undefined;
+    const flags = rowFlags | (oitAccum ? 16 : 0) | (sceneDirect ? 32 : 0) | (selectedPass ? 64 : 0);
+    const materialFlags = prepared === undefined ? undefined : ownedMaterialRasterFlags(material);
     let issued: MaterialPipelineRequestFacts | undefined;
-    if (source.waterOwner === undefined) {
-      const stripFormat = pipelineStripIndexFormat(smTopology, entry.mesh.indexFormat);
-      const adjacent = adjacentDrawSelection(
-        submeshMaterial,
-        selectedRenderState,
+    if (entry.source.waterOwner === undefined) {
+      const strip = pipelineStripIndexFormat(topo, entry.mesh.indexFormat);
+      if (
+        workspace.matchesPrevious(
+          material,
+          state,
+          flags,
+          rowLayout,
+          strip,
+          topo,
+          shader,
+          vs,
+          fs,
+          variant,
+        )
+      )
+        return workspace.prevSelection as DrawPipelineSelection | false;
+      const selection = workspace.lookupDraw(
+        material,
+        state,
         flags,
-        stripFormat,
-        smTopology,
-        selectedShaderId,
-        vertexEntry,
-        fragmentEntry,
-        authoredVariantSet,
+        rowLayout,
+        strip,
+        topo,
+        shader,
+        vs,
+        fs,
+        variant,
+        materialFlags,
       );
-      if (adjacent !== undefined) return adjacent;
-      materialFlags =
-        prepared === undefined ? undefined : ownedMaterialRasterFlags(submeshMaterial);
-      // Captured draws share the selected program and its raster inputs, across material
-      // handles and uniform values. Borrowed snapshots retain their own identity.
-      drawFacts[0] = materialFlags === undefined ? submeshMaterial : undefined;
-      drawFacts[1] = flags;
-      drawFacts[2] = rowLayout;
-      drawFacts[3] = stripFormat;
-      drawFacts[4] = smTopology;
-      drawFacts[5] = selectedShaderId;
-      drawFacts[6] =
-        materialFlags !== undefined && selectedRenderState !== undefined
-          ? renderStateHash(selectedRenderState)
-          : selectedRenderState;
-      drawFacts[7] = vertexEntry;
-      drawFacts[8] = fragmentEntry;
-      drawFacts[9] = authoredVariantSet;
-      if (materialFlags !== undefined) {
-        drawFacts[10] = submeshMaterial.standardTextureMask;
-        drawFacts[11] = submeshMaterial.surfaceModel;
-        drawFacts[12] = materialFlags;
-      } else drawFacts.length = 10;
-      const selection = drawPipelines.get(drawFacts);
       if (selection !== undefined)
-        return rememberDrawSelection(drawFacts, submeshMaterial, selectedRenderState, selection);
-      // Nested device callbacks may issue another draw before this request returns.
+        return workspace.rememberDraw(drawFacts, material, state, selection);
       issued = drawPipelines.captureFacts(drawFacts);
-    } else if (prepared !== undefined) materialFlags = ownedMaterialRasterFlags(submeshMaterial);
-    previousDrawSelection = undefined;
+    }
+    workspace.prevSelection = undefined;
     pipelineRequests.reported = false;
     const resolved = resolveDrawPipeline(
       entry,
-      smTopology,
-      submeshMaterial,
+      topo,
+      material,
       selectedPass,
-      selectedShaderId,
-      selectedRenderState,
-      vertexEntry,
-      fragmentEntry,
-      oitAccumulateDraw,
-      authoredVariantSet,
+      shader,
+      state,
+      vs,
+      fs,
+      oitAccum,
+      variant,
       rowLayout,
       (rowFlags & REFLECTED_DRAW) !== 0,
       false,
       sceneDirect,
       materialFlags === undefined ? undefined : (materialFlags & MATERIAL_RASTER_ALPHA_MASK) !== 0,
     );
-    return publishDrawSelection(resolved, issued, submeshMaterial, selectedRenderState);
+    if (issued === undefined || pipelineRequests.reported) return resolved;
+    if (!resolved) {
+      if (pipelineSelection.skipped) {
+        drawPipelines.set(issued, false);
+        workspace.rememberDraw(issued, material, state, false);
+      }
+      return false;
+    }
+    if (pipelineSelection.pipeline === null || pipelineSelection.material === null) return true;
+    const selection = workspace.selection(pipelineSelection);
+    drawPipelines.set(issued, selection);
+    return workspace.rememberDraw(issued, material, state, selection);
   };
 
   if (preparationPassMatches !== undefined)
@@ -1177,16 +1127,7 @@ function recordGeometryDrawsWithWorkspace(
           : { pipelinePreparationEntries: c.pipelinePreparationEntries }),
       },
       {
-        passKind,
-        sampleCount,
-        colorFormats,
-        coverageOnly,
-        tonemapActive,
-        msaaActive,
-        viewBindGroupDynamicOffset,
-        transparentDepthWrite,
-        seededDepth,
-        oit,
+        ...pipelineOptions,
         ...(fragmentEntryPoint === undefined ? {} : { fragmentEntryPoint }),
       },
       preparationPassMatches,
@@ -1201,17 +1142,13 @@ function recordGeometryDrawsWithWorkspace(
   let skinOffsets: number[] | undefined;
 
   if (resolveMaterialBinding === undefined)
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'geometry drawing has material bindings',
-      hint: 'use preparation-only mode without a render pass or supply the draw material resolver',
-    });
+    throw unavailable(
+      'geometry drawing has material bindings',
+      'use preparation-only mode without a render pass or supply the draw material resolver',
+    );
 
-  const resolveSubmeshBinding = profiledMaterialBinding(
-    resolveMaterialBinding,
-    c.profilePhase,
-    passKind,
-  );
+  const materialPhase = geometryRecordPhase(passKind, 'material-bind-groups');
+  const drawSubmitPhase = geometryRecordPhase(passKind, 'draw-submit');
   const directInstanceDraw: SceneDirectDraw[] = [];
 
   // Rebuilt per source and owned by this invocation, including nested recording.
@@ -1238,7 +1175,9 @@ function recordGeometryDrawsWithWorkspace(
       );
       addressedEntityDraws = true;
     }
-    return submeshDrawIndex(entityDrawIndices, submesh);
+    return entityDrawIndices !== undefined && Object.hasOwn(entityDrawIndices, submesh)
+      ? entityDrawIndices[submesh]
+      : undefined;
   };
   let entityMeshBinding: ReturnType<typeof meshSsboBufferBinding> | undefined;
   let entityPackedDraws: readonly GeometryInstanceDraw[] | undefined;
@@ -1250,15 +1189,24 @@ function recordGeometryDrawsWithWorkspace(
   let entitySkinTask: SkinTaskBinding | undefined;
   let group2DynamicOffsets: readonly number[] = meshGroup2DynamicOffsets;
 
+  const resolveMeshPageGroup = (buffer: Buffer) =>
+    (entityPageGroup ??= meshBufferBindGroup(
+      runtime.device,
+      c.frameState,
+      pipelineState,
+      c.bindGroupCounts,
+      buffer,
+    ));
+
   // One admitted row owns the same physical mesh payload across its
   // submeshes. Other rows and passes still consult the actual slot mirror.
-  const stageEntityMesh = (entry: ValidatedRenderable): void => {
+  const stageEntityMesh = (entry: ValidatedRenderable) => {
     if (prepared !== undefined && entityMeshStaged) return;
     meshUploads.stage(entry, entityFold !== undefined, entityMeshSlot);
     entityMeshStaged = true;
   };
 
-  const bindStencilReference = (stencilReference: number): void => {
+  const bindStencilReference = (stencilReference: number) => {
     if (stencilReference === lastStencilReference) return;
     pass.setStencilReference(stencilReference);
     lastStencilReference = stencilReference;
@@ -1268,99 +1216,82 @@ function recordGeometryDrawsWithWorkspace(
   // prepared once by the renderer owner, while this loop remains the sole
   // pass/draw submission owner and preserves the authored topology.
   const recordPointsLines = (
-    entry: import('./frame-snapshot').ValidatedRenderable,
+    entry: ValidatedRenderable,
     submission: NonNullable<ReturnType<NonNullable<typeof c.pointsLines>['submission']>>,
     style: NonNullable<RenderableSnapshot['pointsLines']>['style'],
-  ): void => {
+  ) => {
     bindStencilReference(entry.stencilReference ?? 0);
-    const pointsLinesOffset = (c.pointsLines?.slot(entry) ?? 0) * POINTS_LINES_VIEW_SLOT_STRIDE;
+    const plOffset = (c.pointsLines?.slot(entry) ?? 0) * POINTS_LINES_VIEW_SLOT_STRIDE;
     // Like a transparent submesh, a blended point/line draw belongs to the
     // LDR blend sub-pass only; drawing it here too would blend it twice.
-    const pointsLinesMaterial = materialFromSubmittedSlots(c.materialSlots, entityMaterialSlots);
+    const plMaterial = materialFromSubmittedSlots(c.materialSlots, entityMaterialSlots);
     if (
       splitLdrSprite &&
-      (pointsLinesMaterial.transparent === true ||
-        pointsLinesMaterial.renderState?.blend !== undefined)
+      (plMaterial.transparent === true || plMaterial.renderState?.blend !== undefined)
     )
       return;
-    const pointsLinesBinding = resolveMaterialBinding(
+    const plBinding = resolveMaterialBinding(
       entityBindingSlots?.[0] ?? 0,
-      pointsLinesMaterial,
+      plMaterial,
       entry.source.entityKey,
       entry.world ?? c.world,
       materialAddress,
       POINTS_LINES_MATERIAL_SHADER_ID,
     );
-    const pointsLinesPipelineEntry = resolvePointsLinesPipeline(
-      pointsLinesMaterial,
+    const plPipeline = resolvePointsLinesPipeline(
+      plMaterial,
       style,
       submission.layoutProjection,
-    );
-    if (pointsLinesPipelineEntry === null) return;
-    const pointsLinesPipeline = pointsLinesPipelineEntry.pipeline;
-    const pointsLinesBuffer = pipelineState.pointsLinesViewBuffer;
-    if (pointsLinesBuffer === undefined)
-      throw new Error('Points/Lines draw has no prepared View buffer');
+    )?.pipeline;
+    if (!plPipeline) return;
+    const plBuffer = pipelineState.pointsLinesViewBuffer;
+    if (!plBuffer) throw new Error('Points/Lines draw has no prepared View buffer');
     writePointsLinesViewUbo(
       runtime.device.queue,
-      pointsLinesBuffer,
+      plBuffer,
       c.camera,
       c.targetW,
       c.targetH,
       recordingDrawPose(entry),
       style,
-      pointsLinesOffset,
+      plOffset,
     );
     const offsets = workspace.pointsLinesOffsets;
-    offsets[0] = viewOffsetForBlend(
-      pointsLinesMaterial.renderState?.blend,
-      pointsLinesMaterial.renderState?.fog,
-    );
-    offsets[1] = pointsLinesOffset;
+    offsets[0] = viewOffsetForBlend(plMaterial.renderState?.blend, plMaterial.renderState?.fog);
+    offsets[1] = plOffset;
     pass.setBindGroup(
       0,
-      viewForPipeline(
-        runtime.device,
-        pointsLinesPipeline,
-        viewBindGroup as BindGroup,
-        pointsLinesBuffer,
-      ),
+      viewForPipeline(runtime.device, plPipeline, viewBindGroup as BindGroup, plBuffer),
       offsets,
       0,
       offsets.length,
     );
-    pass.setPipeline(pointsLinesPipeline);
-    bindingState.pipeline = pointsLinesPipeline;
+    pass.setPipeline(plPipeline);
+    bindingState.pipeline = plPipeline;
     vertexBindings.bindSingle(submission.vertexBuffer);
     pass.setIndexBuffer(submission.indexBuffer, 'uint32');
     lastIndexBuffer = submission.indexBuffer;
     lastIndexFormat = 'uint32';
     bindOffsetWord[0] = materialAddress.byteOffset;
-    pass.setBindGroup(1, pointsLinesBinding, bindOffsetWord, 0, materialAddress.dynamicOffsetCount);
+    pass.setBindGroup(1, plBinding, bindOffsetWord, 0, materialAddress.dynamicOffsetCount);
     lastMaterialGroup = undefined;
     entityMeshBinding = meshSsboBufferBinding(
       pipelineState.meshStorageBuffer,
       entityMeshSlot * MESH_PER_ENTITY_STRIDE,
       entityMeshBinding,
     );
-    const pointsLinesMeshGroup =
+    const plMeshGroup =
       pipelineState.meshStorageBuffer.pages === undefined
         ? (meshBindGroup ?? meshGroup2)
-        : meshBufferBindGroup(
-            runtime.device,
-            c.frameState,
-            pipelineState,
-            c.bindGroupCounts,
-            entityMeshBinding.buffer,
-          );
+        : resolveMeshPageGroup(entityMeshBinding.buffer);
     meshGroup2DynamicOffsets[0] = entityMeshBinding.byteOffset;
-    if (pointsLinesMeshGroup === null) return;
+    if (!plMeshGroup) return;
     stageEntityMesh(entry);
-    meshGroups.bind(pointsLinesMeshGroup, meshGroup2DynamicOffsets);
-    const pointsLinesInstancesBg = instanceBindings.identity()[0].instanceBindGroup;
-    pass.setBindGroup(3, pointsLinesInstancesBg);
+    meshGroups.bind(plMeshGroup, meshGroup2DynamicOffsets);
+    const plInstancesBg = instanceBindings.identity()[0].instanceBindGroup;
+    pass.setBindGroup(3, plInstancesBg);
     bindingState.instancesBuffer = identityInstanceBuffer;
-    bindingState.instanceBindGroup = pointsLinesInstancesBg;
+    bindingState.instanceBindGroup = plInstancesBg;
     bindingState.instanceOffsets.length = 0;
     recordPointsLinesDraw(pass, submission.plan);
     if (recordingPass !== undefined && submission.plan.drawCount !== 0) recordedDraws++;
@@ -1371,67 +1302,40 @@ function recordGeometryDrawsWithWorkspace(
     lastViewGroup = viewBindGroup;
   };
 
-  // GPU ownership is per submesh. Prepare CPU buffers only after the exact
-  // claim, material-pass and transparency filters leave a draw.
-  /** Bind an admitted draw's current vertex and index buffers. */
-  const bindEntityGeometry = (
-    entry: import('./frame-snapshot').ValidatedRenderable,
-    meshBinding: ReturnType<typeof meshSsboBufferBinding>,
-  ): boolean => {
-    meshGroup2DynamicOffsets[0] = meshBinding.byteOffset;
-    const gpuVertex = entry.source.gpuVertexSource;
-    const vertexBuffer = geometryVertexBuffer(runtime, entry);
-    if (!vertexBuffer) return false;
-    if (gpuVertex !== undefined || entry.mesh.vertexStreams === undefined)
-      vertexBindings.bindSingle(vertexBuffer);
-    // feat-20260604 M4 / w11: vertex-only meshes (indexed === false) carry no
-    // index buffer; skip setIndexBuffer entirely and dispatch via pass.draw
-    // below. Indexed meshes keep the existing setIndexBuffer path unchanged.
-    if (
-      entry.mesh.indexed &&
-      entry.mesh.indexBuffer !== null &&
-      (entry.mesh.indexBuffer.handle !== lastIndexBuffer ||
-        entry.mesh.indexFormat !== lastIndexFormat)
-    ) {
-      pass.setIndexBuffer(entry.mesh.indexBuffer.handle, entry.mesh.indexFormat);
-      lastIndexBuffer = entry.mesh.indexBuffer.handle;
-      lastIndexFormat = entry.mesh.indexFormat;
-    }
-    return true;
-  };
-
-  /**
-   * Per-submesh material bind group (group 1). Texture views resolve from the
-   * submesh's own material slot; submeshes with the same physical layout, resources
-   * and ranges share one issued group across entities.
-   */
   let hitMaterialOffset: number | undefined;
-  const bindSubmeshMaterial = (
-    entry: import('./frame-snapshot').ValidatedRenderable,
-    sourceSlot: number,
-    submeshMaterial: MaterialSnapshot,
-    selectedShaderId: string | undefined,
-    standardMaterialLayoutIndex: number,
-    selectedLayout: MaterialShaderPipelineEntry['rasterMaterialLayout'],
-  ): BindGroup => {
-    const materialSlot = entityBindingSlots?.[sourceSlot] ?? entityBindingSlots?.[0] ?? 0;
-    const binding = resolveSubmeshBinding(
-      materialSlot,
-      submeshMaterial,
-      entry.source.entityKey,
-      entry.world ?? c.world,
+  let bindSlot = 0;
+  let bindShader: string | undefined;
+  let bindLayoutIndex = 0;
+  let bindRaster: MaterialShaderPipelineEntry['rasterMaterialLayout'];
+  const runBindSubmeshMaterial = () =>
+    resolveMaterialBinding(
+      bindSlot,
+      submittedMaterial,
+      submittedEntry.source.entityKey,
+      submittedEntry.world ?? c.world,
       materialAddress,
-      selectedShaderId,
-      standardMaterialLayoutIndex,
-      selectedLayout,
+      bindShader,
+      bindLayoutIndex,
+      bindRaster,
     );
+  const bindSubmeshMaterial = (
+    sourceSlot: number,
+    selectedShaderId: string | undefined,
+    layoutIndex: number,
+    selectedLayout: MaterialShaderPipelineEntry['rasterMaterialLayout'],
+  ) => {
+    bindSlot = entityBindingSlots?.[sourceSlot] ?? entityBindingSlots?.[0] ?? 0;
+    bindShader = selectedShaderId;
+    bindLayoutIndex = layoutIndex;
+    bindRaster = selectedLayout;
+    const binding =
+      c.profilePhase === undefined
+        ? runBindSubmeshMaterial()
+        : c.profilePhase(materialPhase, runBindSubmeshMaterial);
     const offset = rasterMaterialOffset(
       materialAddress.byteOffset,
       materialAddress.dynamicOffsetCount,
     );
-    // The native recorder owns the consecutive rows and the pass state. Use
-    // the resolved physical group and dynamic offset, including no-offset
-    // layouts, rather than inferring equivalence from a material ID.
     if (prepared === undefined || lastMaterialGroup !== binding || lastMaterialOffset !== offset) {
       bindOffsetWord[0] = materialAddress.byteOffset;
       pass.setBindGroup(1, binding, bindOffsetWord, 0, materialAddress.dynamicOffsetCount);
@@ -1447,8 +1351,6 @@ function recordGeometryDrawsWithWorkspace(
     probeBlendAvailable: boolean,
     sceneDirect: boolean,
   ): readonly GeometryInstanceDraw[] | null => {
-    // Only the selected pipeline consumes instance rows. A mixed mesh can issue
-    // both a scene-direct draw and a packed fallback during the same recording.
     if (probeBlendAvailable) return instanceBindings.resolve(entry, true);
     if (sceneDirect && entitySceneDirect && sceneAddress !== undefined) {
       entityDirectDraws ??= resolveSceneDirectInstanceDraws(
@@ -1463,25 +1365,26 @@ function recordGeometryDrawsWithWorkspace(
     const draws =
       entityFold === undefined
         ? instanceBindings.resolve(entry, false)
-        : foldInstanceDraws(c, entityFold, entry.renderableIndex);
+        : (() => {
+            const foldBuffer = resolveFoldInstanceBuffer(c, entityFold, entry.renderableIndex);
+            return foldBuffer === null
+              ? null
+              : [probeBoundInstanceDraw(c, foldBuffer, undefined, entityFold.bucketSize)];
+          })();
     if (draws !== null) entityPackedDraws = draws;
     return draws;
   };
 
-  const submeshInstanceDraws = (
-    entry: ValidatedRenderable,
-    smIdx: number,
-    submeshMaterial: MaterialSnapshot,
-    resolvedInstanceDraws: readonly GeometryInstanceDraw[],
-  ): readonly GeometryInstanceDraw[] | null => {
+  const submeshInstanceDraws = (resolvedInstanceDraws: readonly GeometryInstanceDraw[]) => {
+    const entry = submittedEntry;
     const medium =
       entry.source.waterGpuMesh === undefined &&
-      submeshMaterial.surfaceModel === 'single-layer-medium' &&
+      submittedMaterial.surfaceModel === 'single-layer-medium' &&
       (passKind === 'forward' || passKind === 'temporal');
     const deferredSurface = passKind === 'deferred' && c.visibleSurface !== undefined;
-    let sourceDrawItemIndex = smIdx;
+    let sourceDrawItemIndex = submittedSubmesh;
     if (medium || deferredSurface) {
-      const compactDrawIndex = compactDrawAt(entry, smIdx);
+      const compactDrawIndex = compactDrawAt(entry, submittedSubmesh);
       const draw =
         compactDrawIndex === undefined
           ? undefined
@@ -1501,51 +1404,36 @@ function recordGeometryDrawsWithWorkspace(
       deferredSurface && submittedWaterGeometry === undefined
         ? sourceDrawItemIndex * (entry.source.instances?.instanceCount ?? 1)
         : undefined;
-    // Generated Water grids are indexed. Preserve direct non-indexed page offsets
-    // for a borrowed Water source before LOD intersects its page windows.
     return submittedWaterGeometry !== undefined && !entry.mesh.indexed
       ? instanceDraws.map((draw) => ({ ...draw, firstInstance: 0 }))
       : instanceDraws;
   };
 
-  /**
-   * The selected submesh Pass owns its group(2) contract. Rigid Passes on the
-   * same Mesh do not demand Skin or borrow another Pass's task binding.
-   */
   const selectSubmeshGroup2 = (
-    entry: import('./frame-snapshot').ValidatedRenderable,
     group2Contract: NonNullable<MaterialShaderPipelineEntry['group2Contract']>,
     meshBinding: ReturnType<typeof meshSsboBufferBinding>,
-  ): BindGroup | null => {
+  ) => {
     if (group2Contract !== 'skin' && group2Contract !== 'skin-cluster') {
       group2DynamicOffsets = meshGroup2DynamicOffsets;
       if (pipelineState.meshStorageBuffer.pages === undefined)
         return selectMaterialGroup2(meshGroup2, meshBindGroup, group2Contract);
-      if (group2Contract !== 'mesh' && group2Contract !== 'cluster') return null;
-      entityPageGroup ??= meshBufferBindGroup(
-        runtime.device,
-        c.frameState,
-        pipelineState,
-        c.bindGroupCounts,
-        meshBinding.buffer,
-      );
-      return entityPageGroup;
+      return group2Contract === 'mesh' || group2Contract === 'cluster'
+        ? resolveMeshPageGroup(meshBinding.buffer)
+        : null;
     }
-    if (entry.source.skinBinding === undefined)
-      throw new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'a Skin Binding for the selected material Skin contract',
-        hint: 'bind a complete Skin source before recording a Skin-input material',
-      });
-    entitySkinTask ??= runtime.skinTask?.(entry.source, 'main');
-    const skinTask = entitySkinTask;
-    if (skinTask === undefined) return null;
-    const selectedGroup = geometrySkinBindGroup(c, skinTask, meshBinding, group2Contract);
+    if (submittedEntry.source.skinBinding === undefined)
+      throw RhiError.invalidDescriptor(
+        'a Skin Binding for the selected material Skin contract',
+        'bind a complete Skin source before recording a Skin-input material',
+      );
+    entitySkinTask ??= runtime.skinTask?.(submittedEntry.source, 'main');
+    if (entitySkinTask === undefined) return null;
+    const selectedGroup = geometrySkinBindGroup(c, entitySkinTask, meshBinding, group2Contract);
     if (selectedGroup === null) return null;
     skinOffsets ??= [];
     group2DynamicOffsets = pbrSkinMeshDynamicOffsets(
       meshBinding.byteOffset,
-      skinTask,
+      entitySkinTask,
       runtime.device.caps.storageBuffer,
       skinOffsets,
     );
@@ -1575,26 +1463,6 @@ function recordGeometryDrawsWithWorkspace(
   let submittedWaterBaked: WaterBakedSubmission | undefined;
   let presentedFacts: RenderableDrawReceipt | undefined;
   let presentedHasPass = false;
-  const recordViewportHit = (
-    draw: GeometryInstanceDraw,
-    range: import('../device/gpu-residency').MeshGpuRange,
-    firstInstance: number,
-  ): void => {
-    if (hitDraw !== undefined && viewportHit !== undefined) {
-      if (submittedWaterGeometry !== undefined) viewportHit.reject('geometry-coverage');
-      else if ('bindings' in hitDraw) {
-        const offsets =
-          draw.dynamicOffsets?.slice() ?? (draw.probeOffset < 0 ? [] : [draw.probeOffset]);
-        viewportHit.record({
-          ...hitDraw,
-          ...range,
-          bindings: [...hitDraw.bindings, { group: draw.instanceBindGroup, offsets }],
-          instanceCount: draw.instanceCount,
-          firstInstance,
-        });
-      } else viewportHit.recordPipeline(hitDraw);
-    }
-  };
   const capturePresentedFacts = (instanceCount: number): RenderableDrawReceipt => {
     const unsupportedLineage =
       passKind !== 'forward' ||
@@ -1614,28 +1482,28 @@ function recordGeometryDrawsWithWorkspace(
       presentedHasPass !== hasPass ||
       (hasPass && !Object.is(presentedFacts.passIndex, passIndex))
     ) {
-      const facts: {
-        -readonly [K in keyof RenderableDrawReceipt]: RenderableDrawReceipt[K];
-      } = {
-        lane: 'cpu',
-        ready: true,
+      presentedFacts = Object.freeze({
+        lane: 'cpu' as const,
+        ready: true as const,
         pipeline: submittedPipeline,
         material: submittedMaterial,
         unsupportedLineage,
-      };
-      if (hasPass) facts.passIndex = passIndex;
-      if (submittedShader !== undefined) facts.programKey = submittedShader;
-      if (submittedWaterBaked !== undefined)
-        facts.waterBaked = waterBakedDrawFact(
-          submittedEntry,
-          submittedSubmesh,
-          submittedMaterial,
-          submittedShader,
-          hasPass ? passIndex : undefined,
-          submittedWaterBaked,
-          c.runtime.observationGraphGeneration ?? -1,
-        );
-      presentedFacts = Object.freeze(facts);
+        ...(hasPass ? { passIndex } : {}),
+        ...(submittedShader === undefined ? {} : { programKey: submittedShader }),
+        ...(submittedWaterBaked === undefined
+          ? {}
+          : {
+              waterBaked: waterBakedDrawFact(
+                submittedEntry,
+                submittedSubmesh,
+                submittedMaterial,
+                submittedShader,
+                hasPass ? passIndex : undefined,
+                submittedWaterBaked,
+                c.runtime.observationGraphGeneration ?? -1,
+              ),
+            }),
+      });
       presentedHasPass = hasPass;
     }
     return presentedFacts;
@@ -1644,9 +1512,9 @@ function recordGeometryDrawsWithWorkspace(
   const recordPreparedSubmesh = (
     draw: GeometryInstanceDraw,
     command: 'draw' | 'draw-indexed',
-    range: import('../device/gpu-residency').MeshGpuRange,
+    range: MeshGpuRange,
     firstInstance: number,
-  ): void => {
+  ) => {
     if (recordingPass !== undefined) recordedDraws++;
     const drawConsumer = c.onRenderableDraw;
     if (drawConsumer !== undefined) {
@@ -1657,7 +1525,20 @@ function recordGeometryDrawsWithWorkspace(
           : undefined;
       recordPresented(submittedEntry, submittedSubmesh, facts, submittedFold);
     }
-    recordViewportHit(draw, range, firstInstance);
+    if (hitDraw !== undefined && viewportHit !== undefined) {
+      if (submittedWaterGeometry !== undefined) viewportHit.reject('geometry-coverage');
+      else if ('bindings' in hitDraw) {
+        const offsets =
+          draw.dynamicOffsets?.slice() ?? (draw.probeOffset < 0 ? [] : [draw.probeOffset]);
+        viewportHit.record({
+          ...hitDraw,
+          ...range,
+          bindings: [...hitDraw.bindings, { group: draw.instanceBindGroup, offsets }],
+          instanceCount: draw.instanceCount,
+          firstInstance,
+        });
+      } else viewportHit.recordPipeline(hitDraw);
+    }
     if (surfacePass !== undefined && draw.surfaceFrameBase !== undefined) {
       c.frameState.surfaceSubmissionObservation?.record(surfacePass, {
         kind: command,
@@ -1685,7 +1566,7 @@ function recordGeometryDrawsWithWorkspace(
     viewportHit !== undefined ||
     recordingPass !== undefined ||
     (surfacePass !== undefined && c.frameState.surfaceSubmissionObservation !== undefined);
-  const submitPreparedSubmesh = (): void => {
+  const submitPreparedSubmesh = () => {
     submitSubmeshDraws(
       pass,
       bindingState,
@@ -1700,132 +1581,107 @@ function recordGeometryDrawsWithWorkspace(
   };
 
   const prepareViewportHitDraw = (
-    viewportHit: NonNullable<_InternalRenderPipelineContext['viewportHit']>,
-    entry: ValidatedRenderable,
-    submeshMaterial: MaterialSnapshot,
-    selectedPass: DispatchEntry | undefined,
-    smPipelineHandle: RenderPipeline,
-    smMaterialShaderId: string | undefined,
     drawViewGroup: BindGroup | null,
     viewOffset: number,
     perSubmeshBg: BindGroup,
     selectedGroup2: BindGroup,
     selectedGroup2Offsets: readonly number[],
     water: boolean,
-  ): void => {
+  ) => {
     hitDraw = undefined;
+    if (viewportHit === undefined) return;
     const state =
-      selectedPass === undefined ? submeshMaterial.renderState : selectedPass.renderState;
-    if (submeshMaterial.transparent !== true && state?.blend === undefined) {
-      const raster = materialRasterSource(smPipelineHandle);
-      if (
-        entityFold !== undefined ||
-        entry.source.gpuVertexSource !== undefined ||
-        water ||
-        state?.stencil !== undefined ||
-        raster?.descriptor.multisample?.alphaToCoverageEnabled ||
-        drawViewGroup === null ||
-        raster === undefined ||
-        raster.descriptor.depthStencil === undefined
-      )
-        viewportHit.reject('geometry-coverage');
-      else if (!supportsViewportHitCoverage(raster, submeshMaterial, seededDepth))
-        viewportHit.reject('material-coverage', {
-          entity: entry.source.entityKey,
-          shader: smMaterialShaderId,
-          entryPoint: raster.descriptor.fragment?.entryPoint,
-          effects: raster.fragmentEffects,
-        });
-      else if (viewportHit.warmup) hitDraw = { pipeline: smPipelineHandle, state };
-      else {
-        const mesh = entry.mesh;
-        hitDraw = {
-          entity: state?.colorWriteMask === 0 ? null : entry.source.entityKey,
-          pipeline: smPipelineHandle,
-          state,
-          vertex: mesh.vertexBuffer.handle,
-          vertexStreams: mesh.vertexStreams,
-          indices:
-            mesh.indexBuffer === null
-              ? null
-              : { buffer: mesh.indexBuffer.handle, format: mesh.indexFormat },
-          bindings: [
-            { group: drawViewGroup, offsets: [viewOffset] },
-            {
-              group: perSubmeshBg,
-              offsets: hitMaterialOffset === undefined ? [] : [hitMaterialOffset],
-            },
-            { group: selectedGroup2, offsets: [...selectedGroup2Offsets] },
-          ],
-        };
-      }
+      submittedPass === undefined ? submittedMaterial.renderState : submittedPass.renderState;
+    if (submittedMaterial.transparent === true || state?.blend !== undefined) return;
+    const raster = materialRasterSource(submittedPipeline);
+    if (
+      entityFold !== undefined ||
+      submittedEntry.source.gpuVertexSource !== undefined ||
+      water ||
+      state?.stencil !== undefined ||
+      raster?.descriptor.multisample?.alphaToCoverageEnabled ||
+      drawViewGroup === null ||
+      raster?.descriptor.depthStencil === undefined
+    )
+      viewportHit.reject('geometry-coverage');
+    else if (!supportsViewportHitCoverage(raster, submittedMaterial, seededDepth))
+      viewportHit.reject('material-coverage', {
+        entity: submittedEntry.source.entityKey,
+        shader: submittedShader,
+        entryPoint: raster.descriptor.fragment?.entryPoint,
+        effects: raster.fragmentEffects,
+      });
+    else if (viewportHit.warmup) hitDraw = { pipeline: submittedPipeline, state };
+    else {
+      const { vertexBuffer, vertexStreams, indexBuffer, indexFormat } = submittedEntry.mesh;
+      hitDraw = {
+        entity: state?.colorWriteMask === 0 ? null : submittedEntry.source.entityKey,
+        pipeline: submittedPipeline,
+        state,
+        vertex: vertexBuffer.handle,
+        vertexStreams,
+        indices: indexBuffer === null ? null : { buffer: indexBuffer.handle, format: indexFormat },
+        bindings: [
+          { group: drawViewGroup, offsets: [viewOffset] },
+          {
+            group: perSubmeshBg,
+            offsets: hitMaterialOffset === undefined ? [] : [hitMaterialOffset],
+          },
+          { group: selectedGroup2, offsets: [...selectedGroup2Offsets] },
+        ],
+      };
     }
   };
 
-  const admittedViewGroup = (
-    selection: DrawPipelineSelection | undefined,
-    pipeline: RenderPipeline,
-    shader: string | undefined,
-  ) => {
+  const admittedViewGroup = (selection: DrawPipelineSelection | undefined) => {
     if (selection?.viewGroup !== undefined) return selection.viewGroup;
     const view =
-      ordinaryMaterialViewGroup(c, pipeline, shader, materialSceneDepth) ?? viewBindGroup;
-    const group = view === null ? null : viewForPipeline(runtime.device, pipeline, view);
+      ordinaryMaterialViewGroup(c, submittedPipeline, submittedShader, materialSceneDepth) ??
+      viewBindGroup;
+    const group = view === null ? null : viewForPipeline(runtime.device, submittedPipeline, view);
     if (selection !== undefined) selection.viewGroup = group;
     return group;
   };
 
   const submitSubmeshPass = (
-    entry: import('./frame-snapshot').ValidatedRenderable,
-    smIdx: number,
-    submeshMaterial: MaterialSnapshot,
-    selectedPass: DispatchEntry | undefined,
     issuedInstances: readonly GeometryInstanceDraw[],
     perSubmeshBg: BindGroup,
     meshBinding: ReturnType<typeof meshSsboBufferBinding>,
-    smPipelineHandle: RenderPipeline,
     layoutIndex: number,
+    viewOffset: number,
     selection: DrawPipelineSelection | undefined,
-  ): void => {
-    const {
-      material: materialPipelineEntry,
-      viewOffset,
-      shader: smMaterialShaderId,
-    } = selection ?? pipelineSelection;
-    const drawViewGroup = admittedViewGroup(selection, smPipelineHandle, smMaterialShaderId);
+  ) => {
+    const drawViewGroup = admittedViewGroup(selection);
     if (viewOffset !== lastViewOffset || drawViewGroup !== lastViewGroup) {
       pass.setBindGroup(0, drawViewGroup as BindGroup, [viewOffset]);
       lastViewOffset = viewOffset;
       lastViewGroup = drawViewGroup;
     }
-    const instanceDraws = submeshInstanceDraws(entry, smIdx, submeshMaterial, issuedInstances);
-    if (instanceDraws === null) return;
-    const materialGroup2Contract = materialPipelineEntry?.group2Contract;
-    if (materialGroup2Contract === undefined) return;
-    const meshGroup2 = selectSubmeshGroup2(entry, materialGroup2Contract, meshBinding);
+    const instanceDraws = submeshInstanceDraws(issuedInstances);
+    const materialGroup2Contract = submittedMaterialPipeline?.group2Contract;
+    if (instanceDraws === null || materialGroup2Contract === undefined) return;
+    const meshGroup2 = selectSubmeshGroup2(materialGroup2Contract, meshBinding);
     if (meshGroup2 === null) return;
-    const fold = entityFold;
-    stageEntityMesh(entry);
+    stageEntityMesh(submittedEntry);
     let selectedGroup2 = primitiveForPipeline(
       runtime.device,
-      smPipelineHandle,
+      submittedPipeline,
       meshGroup2,
       materialAddress.reflection,
     );
     let selectedGroup2Offsets = group2DynamicOffsets;
-    const layout = materialPipelineEntry?.waterGroup2Layout;
+    const layout = submittedMaterialPipeline?.waterGroup2Layout;
     submittedWaterBaked = undefined;
     if (layout !== undefined) {
-      const inputs = materialPipelineEntry?.inputs;
+      const inputs = submittedMaterialPipeline?.inputs;
       if (inputs === undefined)
-        throw new RhiError({
-          code: 'rhi-not-available',
-          expected: 'the admitted Water pipeline compiled entry-point resource reads',
-          hint: 'retain the selected compiled program with its pipeline before recording Water bindings',
-        });
+        throw unavailable(
+          'the admitted Water pipeline compiled entry-point resource reads',
+          'retain the selected compiled program with its pipeline before recording Water bindings',
+        );
       const water = waterGeometryGroup2(
         c,
-        entry.source,
+        submittedEntry.source,
         meshBinding,
         layout,
         inputs,
@@ -1833,37 +1689,13 @@ function recordGeometryDrawsWithWorkspace(
       );
       selectedGroup2 = water.group;
       selectedGroup2Offsets = water.offsets;
-      if (water.readsBakedSource && passKind === 'forward')
-        submittedWaterBaked = Object.freeze({
-          sourceBodyIndices: water.sourceBodyIndices,
-          bakedSources: water.bakedSources,
-          viewIdentity: water.viewIdentity,
-          frameGeneration: water.frameGeneration,
-          deviceGeneration: water.deviceGeneration,
-          drawBinding: water.drawBinding,
-        });
+      if (water.readsBakedSource && passKind === 'forward') submittedWaterBaked = water.baked;
     }
     meshGroups.bind(selectedGroup2, selectedGroup2Offsets);
-    const range = submeshRange(entry.mesh, smIdx, rangeScratch);
-
-    submittedEntry = entry;
-    submittedSubmesh = smIdx;
-    submittedMaterial = submeshMaterial;
-    submittedPass = selectedPass;
-    submittedPipeline = smPipelineHandle;
-    submittedMaterialPipeline = materialPipelineEntry;
-    submittedShader = smMaterialShaderId;
-    submittedFold = fold;
-    submittedRange = range;
-    submittedInstances = cpuInstanceLodDraws(entry, smIdx, instanceDraws);
+    submittedRange = submeshRange(submittedEntry.mesh, submittedSubmesh, rangeScratch);
+    submittedInstances = cpuInstanceLodDraws(submittedEntry, submittedSubmesh, instanceDraws);
     if (viewportHit !== undefined)
       prepareViewportHitDraw(
-        viewportHit,
-        entry,
-        submeshMaterial,
-        selectedPass,
-        smPipelineHandle,
-        smMaterialShaderId,
         drawViewGroup,
         viewOffset,
         perSubmeshBg,
@@ -1871,63 +1703,70 @@ function recordGeometryDrawsWithWorkspace(
         selectedGroup2Offsets,
         layout !== undefined,
       );
-    profileGeometrySegment(c, passKind, 'draw-submit', submitPreparedSubmesh);
+    if (c.profilePhase === undefined) submitPreparedSubmesh();
+    else c.profilePhase(drawSubmitPhase, submitPreparedSubmesh);
     recordIblPipelineBinding(
       c,
-      submeshMaterial,
-      smPipelineHandle,
+      submittedMaterial,
+      submittedPipeline,
       perSubmeshBg,
       layoutIndex,
-      materialPipelineEntry?.rasterMaterialLayout,
+      submittedMaterialPipeline?.rasterMaterialLayout,
     );
   };
 
-  const bindSubmeshVertexStreams = (entry: ValidatedRenderable, pipeline: RenderPipeline) => {
-    if (entry.mesh.vertexStreams === undefined || entry.source.gpuVertexSource !== undefined)
-      return;
-    vertexBindings.bind(entry.mesh.vertexBuffer.handle, entry.mesh.vertexStreams, pipeline);
+  const ensureEntityGeometry = (entry: ValidatedRenderable, pipeline: RenderPipeline) => {
+    if (!entityGeometryBound || entityMeshBinding === undefined) {
+      entityMeshSlot = meshDrawSlot(entry, entityFold !== undefined);
+      entityMeshBinding = meshSsboBufferBinding(
+        pipelineState.meshStorageBuffer,
+        entityMeshSlot * MESH_PER_ENTITY_STRIDE,
+        entityMeshBinding,
+      );
+      meshGroup2DynamicOffsets[0] = entityMeshBinding.byteOffset;
+      const vertexBuffer = geometryVertexBuffer(runtime, entry);
+      if (!vertexBuffer) return false;
+      if (entry.source.gpuVertexSource !== undefined || entry.mesh.vertexStreams === undefined)
+        vertexBindings.bindSingle(vertexBuffer);
+      if (
+        entry.mesh.indexed &&
+        entry.mesh.indexBuffer !== null &&
+        (entry.mesh.indexBuffer.handle !== lastIndexBuffer ||
+          entry.mesh.indexFormat !== lastIndexFormat)
+      ) {
+        pass.setIndexBuffer(entry.mesh.indexBuffer.handle, entry.mesh.indexFormat);
+        lastIndexBuffer = entry.mesh.indexBuffer.handle;
+        lastIndexFormat = entry.mesh.indexFormat;
+      }
+      entityGeometryBound = true;
+    }
+    if (entry.mesh.vertexStreams !== undefined && entry.source.gpuVertexSource === undefined)
+      vertexBindings.bind(entry.mesh.vertexBuffer.handle, entry.mesh.vertexStreams, pipeline);
+    return true;
   };
 
-  /** Record one selected material pass of a submesh; false aborts the entity. */
   const recordSubmeshPass = (
-    entry: import('./frame-snapshot').ValidatedRenderable,
+    entry: ValidatedRenderable,
     smIdx: number,
-    sm: import('./frame-snapshot').ValidatedRenderable['mesh']['submeshes'][number],
+    sm: ValidatedRenderable['mesh']['submeshes'][number],
     submeshMaterial: MaterialSnapshot,
     selectedPass: DispatchEntry | undefined,
-  ): boolean => {
-    // Temporal keeps owner-selected entries and otherwise projects the selected
-    // material's alpha/motion contract without authored Forward entry points.
+  ) => {
     const vertexEntry = passKind === 'temporal' ? undefined : selectedPass?.vertexEntry;
-    let fragmentEntry =
-      passKind === 'temporal'
-        ? isDepthVelocityEntry(fragmentEntryPoint)
-          ? fragmentEntryPoint
-          : undefined
-        : selectStandardForwardScreenEntry(fragmentEntryPoint, selectedPass?.fragmentEntry);
     const selectedShaderId =
       selectedPass === undefined ? submeshMaterial.materialShaderId : selectedPass.materialShaderId;
     const selectedRenderState =
       selectedPass === undefined ? submeshMaterial.renderState : selectedPass.renderState;
-    // Weighted blended OIT splits one transparent set into the eligible
-    // accumulation draws and the residual sorted draws. Both passes use
-    // the same classifier as the frame's inspection facts.
-    let oitAccumulateDraw = false;
-    if (oit !== undefined) {
-      const eligibility = classifyOitDraw({
-        materialShaderId: selectedShaderId,
-        skinned: entry.source.skinBinding !== undefined,
-        renderState: selectedRenderState,
-        fragmentEntry,
-      });
-      if (eligibility.eligible !== (oit === 'accumulate')) return true;
-      if (eligibility.eligible) {
-        oitAccumulateDraw = true;
-        fragmentEntry = eligibility.premultiplied
-          ? OIT_PREMULTIPLIED_FRAGMENT_ENTRY
-          : OIT_FRAGMENT_ENTRY;
-      }
-    }
+    const entryOit = resolveOitDrawEntry(
+      passKind,
+      fragmentEntryPoint,
+      selectedPass?.fragmentEntry,
+      oit,
+      selectedShaderId,
+      entry.source.skinBinding !== undefined,
+      selectedRenderState,
+    );
+    if (entryOit === undefined) return true;
     // feat-city-glb Bug 5 (per-submesh transparency): in the LDR split, a
     // transparent submesh is drawn in the blend sub-pass (non-sRGB view),
     // NOT here in the sRGB geometry pass. Opaque submeshes of the same
@@ -1951,8 +1790,8 @@ function recordGeometryDrawsWithWorkspace(
       selectedShaderId,
       selectedRenderState,
       vertexEntry,
-      fragmentEntry,
-      oitAccumulateDraw,
+      entryOit.fragmentEntry,
+      entryOit.accumulate,
       entry.variantSet,
       entitySceneDirect,
     );
@@ -1972,16 +1811,8 @@ function recordGeometryDrawsWithWorkspace(
     // A general fallback cannot supply the requested material's group contract.
     // The resolver keeps its pending/error classification; it still draws nothing.
     if (selected.material === null) return true;
-    if (!entityGeometryBound || entityMeshBinding === undefined) {
-      entityMeshSlot = meshDrawSlot(entry, entityFold !== undefined);
-      entityMeshBinding = meshSsboBufferBinding(
-        pipelineState.meshStorageBuffer,
-        entityMeshSlot * MESH_PER_ENTITY_STRIDE,
-        entityMeshBinding,
-      );
-      if (!bindEntityGeometry(entry, entityMeshBinding)) return false;
-      entityGeometryBound = true;
-    }
+    if (!ensureEntityGeometry(entry, smPipelineHandle) || entityMeshBinding === undefined)
+      return false;
     const issuedInstances = resolveIssuedInstances(
       entry,
       selected.probeBlend,
@@ -1993,41 +1824,35 @@ function recordGeometryDrawsWithWorkspace(
     bindStencilReference(
       (selectedPass === undefined ? entry.stencilReference : selectedPass.stencilReference) ?? 0,
     );
-    bindSubmeshVertexStreams(entry, smPipelineHandle);
     // A pending PSO needs no material binding. Continue requesting later draws
     // instead of suspending their preparation behind this binding's readiness.
     const raster = selected.material.rasterMaterialLayout;
     const layoutIndex = raster?.index ?? standardPipelineMaterialLayoutIndex(smPipelineHandle);
-    const materialBinding = bindSubmeshMaterial(
-      entry,
-      sm.materialSlot,
-      submeshMaterial,
-      selectedShaderId,
-      layoutIndex,
-      raster,
-    );
+    submittedEntry = entry;
+    submittedSubmesh = smIdx;
+    submittedMaterial = submeshMaterial;
+    submittedPass = selectedPass;
+    submittedPipeline = smPipelineHandle;
+    submittedMaterialPipeline = selected.material;
+    submittedShader = selected.shader;
+    submittedFold = entityFold;
     submitSubmeshPass(
-      entry,
-      smIdx,
-      submeshMaterial,
-      selectedPass,
       issuedInstances,
-      materialBinding,
+      bindSubmeshMaterial(sm.materialSlot, selectedShaderId, layoutIndex, raster),
       entityMeshBinding,
-      smPipelineHandle,
       layoutIndex,
+      selected.viewOffset,
       resolvedPipeline === true ? undefined : resolvedPipeline,
     );
     return true;
   };
 
-  /** Record every selected material pass of one submesh; false aborts the entity. */
   const recordSubmesh = (
-    entry: import('./frame-snapshot').ValidatedRenderable,
+    entry: ValidatedRenderable,
     smIdx: number,
     matchedHandles: MaterialHandles | undefined,
     passes: MaterialPasses | undefined,
-  ): boolean => {
+  ) => {
     const sm = entry.mesh.submeshes[smIdx];
     if (sm === undefined) return true;
     const submeshMaterial = materialFromSubmittedSlots(
@@ -2049,15 +1874,13 @@ function recordGeometryDrawsWithWorkspace(
       materialHandle,
       matchedHandles !== undefined,
     );
-    if (!isMaterialDrawList(draws))
-      return recordSubmeshPass(entry, smIdx, sm, submeshMaterial, draws);
-    for (let passIndex = 0; passIndex < draws.length; passIndex++) {
+    if (!isDispatchList(draws)) return recordSubmeshPass(entry, smIdx, sm, submeshMaterial, draws);
+    for (let passIndex = 0; passIndex < draws.length; passIndex++)
       if (!recordSubmeshPass(entry, smIdx, sm, submeshMaterial, draws[passIndex])) return false;
-    }
     return true;
   };
 
-  const recordEntry = (entry: ValidatedRenderable, i: number): void => {
+  const recordEntry = (entry: ValidatedRenderable, i: number) => {
     const fold = c.foldDispatchPlan?.headBuckets.get(i);
     // The typed transparent pass uses this common draw owner. Consume the
     // same fold plan as the legacy sprite pass, including coverage/depth draws.
@@ -2083,18 +1906,18 @@ function recordGeometryDrawsWithWorkspace(
     if (
       selectedDispatch === undefined &&
       splitLdrSprite &&
-      everyMaterialSlotTransparent(c, entityBindingSlots)
+      (entityBindingSlots ?? []).every((slot) => c.materialSlots[slot]?.transparent === true)
     )
       return;
-    rowLayout = undefined;
-    entityMeshStaged = false;
+    rowLayout =
+      entityPackedDraws =
+      entitySceneDirect =
+      entityDirectDraws =
+      entityPageGroup =
+      entitySkinTask =
+        undefined;
+    entityMeshStaged = entityGeometryBound = false;
     entityFold = fold;
-    entityPackedDraws = undefined;
-    entitySceneDirect = undefined;
-    entityDirectDraws = undefined;
-    entityGeometryBound = false;
-    entityPageGroup = undefined;
-    entitySkinTask = undefined;
     if (pointsLinesSubmission !== undefined && pointsLines !== undefined) {
       entityMeshSlot = meshDrawSlot(entry, fold !== undefined);
       recordPointsLines(entry, pointsLinesSubmission, pointsLines.style);
@@ -2107,16 +1930,17 @@ function recordGeometryDrawsWithWorkspace(
     // feat-20260608 M4 / w16: per-submesh pipeline selection + draw loop.
     // Each submesh carries its own topology and material slot.
     const submeshIndices = entry.submeshIndices;
-    if (submeshIndices === undefined) {
-      for (let smIdx = 0; smIdx < entry.mesh.submeshes.length; smIdx++) {
-        if (!recordSubmesh(entry, smIdx, matchedHandles, passes)) return;
-      }
-    } else {
-      for (let ordinal = 0; ordinal < submeshIndices.length; ordinal++) {
-        if (!recordSubmesh(entry, submeshIndices[ordinal] as number, matchedHandles, passes))
-          return;
-      }
-    }
+    const count = submeshIndices?.length ?? entry.mesh.submeshes.length;
+    for (let k = 0; k < count; k++)
+      if (
+        !recordSubmesh(
+          entry,
+          submeshIndices ? (submeshIndices[k] as number) : k,
+          matchedHandles,
+          passes,
+        )
+      )
+        return;
   };
 
   // A capture may sort against a different camera. Follow its selected dispatch
@@ -2166,12 +1990,21 @@ export function requestVisibleMeshPipelines(
     const byMaterial = passes.get(entry.renderableIndex);
     const layout = drawVertexLayout(entry);
     const reflected = recordingDrawReflected(entry);
-    const requestSubmesh = (submeshIndex: number) => {
-      const section = entry.mesh.submeshes[submeshIndex];
-      if (section === undefined) return;
+    const count = entry.submeshIndices?.length ?? entry.mesh.submeshes.length;
+    for (let k = 0; k < count; k++) {
+      const section =
+        entry.mesh.submeshes[entry.submeshIndices ? (entry.submeshIndices[k] as number) : k];
+      if (!section) continue;
       const material = materialFromSubmittedSlots(c.materialSlots, slots, section.materialSlot);
       const handle = material.materialHandle ?? 0;
-      if (allowed !== undefined && !allowed.has(handle)) return;
+      if (allowed !== undefined && !allowed.has(handle)) continue;
+      const draws = submeshMaterialDraws(
+        selectedDispatch,
+        byMaterial,
+        material,
+        handle,
+        allowed !== undefined,
+      );
       const request = (draw: DispatchEntry | undefined) => {
         if (
           c.splitLdrSprite &&
@@ -2195,22 +2028,9 @@ export function requestVisibleMeshPipelines(
           reflected,
         );
       };
-      const draws = submeshMaterialDraws(
-        selectedDispatch,
-        byMaterial,
-        material,
-        handle,
-        allowed !== undefined,
-      );
-      if (isMaterialDrawList(draws)) {
+      if (isDispatchList(draws)) {
         for (const draw of draws) request(draw);
       } else request(draws);
-    };
-    if (entry.submeshIndices !== undefined) {
-      for (const ordinal of entry.submeshIndices) requestSubmesh(ordinal);
-    } else {
-      for (let ordinal = 0; ordinal < entry.mesh.submeshes.length; ordinal++)
-        requestSubmesh(ordinal);
     }
   });
 }
@@ -2221,7 +2041,7 @@ function visitGeometryDrawOrder(
   consumer: _InternalRenderPipelineContext['onRenderableDraw'],
   scratch: RecordingDrawRow,
   record: (entry: ValidatedRenderable, index: number) => void,
-): void {
+) {
   const borrowed = consumer === undefined || consumer.borrowsRows === true;
   const numeric = consumer === undefined || consumer.readsCurrentPose === false;
   if (order === undefined) {
@@ -2242,46 +2062,32 @@ function admittedGeometryMaterialPasses(
   dispatch: DispatchList | undefined,
   temporal: boolean,
 ): PreparedGeometryMaterialPasses | undefined {
-  const prepared = c.geometryMaterialPasses;
-  return prepared !== undefined &&
-    prepared.dispatch === dispatch &&
-    prepared.validatedOrdered === c.validatedOrdered &&
-    prepared.temporal === temporal
-    ? prepared
+  const p = c.geometryMaterialPasses;
+  return p !== undefined &&
+    p.dispatch === dispatch &&
+    p.validatedOrdered === c.validatedOrdered &&
+    p.temporal === temporal
+    ? p
     : undefined;
 }
 
-/** Borrowed dispatch has no immutable owner and is read on every call. */
+const isDispatchList = (
+  draws: DispatchEntry | readonly DispatchEntry[] | undefined,
+): draws is readonly DispatchEntry[] => Array.isArray(draws);
+
 export function selectedMaterialPasses(
   selectedDispatch: DispatchList | undefined,
   temporal: boolean,
 ): ReadonlyMap<number, MaterialPasses> {
   const materialPasses = new Map<number, MaterialPasses>();
   for (const dispatch of selectedDispatch ?? EMPTY_MATERIAL_DRAWS) {
-    let byMaterial = materialPasses.get(dispatch.renderableIndex);
-    if (byMaterial === undefined) {
-      byMaterial = new MaterialPasses();
-      materialPasses.set(dispatch.renderableIndex, byMaterial);
-    }
-    includeMaterialPass(byMaterial, dispatch, temporal);
+    includeMaterialPass(
+      getOrInit(materialPasses, dispatch.renderableIndex, () => new MaterialPasses()),
+      dispatch,
+      temporal,
+    );
   }
   return materialPasses;
-}
-
-function everyMaterialSlotTransparent(
-  c: Pick<_InternalRenderPipelineContext, 'materialSlots'>,
-  slots: readonly number[] | undefined,
-): boolean {
-  return (slots ?? []).every((slot) => c.materialSlots[slot]?.transparent === true);
-}
-
-function submeshDrawIndex(
-  drawIndices: readonly (number | undefined)[] | undefined,
-  smIdx: number,
-): number | undefined {
-  return drawIndices !== undefined && Object.hasOwn(drawIndices, smIdx)
-    ? drawIndices[smIdx]
-    : undefined;
 }
 
 /** A GPU-driven lane that claimed this exact submesh draw records it instead. */
@@ -2291,9 +2097,12 @@ function gpuDrivenOwnsSubmesh(
   compactDrawIndex: number | undefined,
   passKind: PassKind,
   filter: RenderPipelineGpuDrivenFilter | undefined,
-): boolean {
-  if (passKind !== 'forward' && passKind !== 'deferred' && passKind !== 'temporal') return false;
-  if (compactDrawIndex === undefined) return false;
+) {
+  if (
+    compactDrawIndex === undefined ||
+    (passKind !== 'forward' && passKind !== 'deferred' && passKind !== 'temporal')
+  )
+    return false;
   const sourceDraw = entry.source.gpuDrivenDraws?.[compactDrawIndex];
   return (
     sourceDraw !== undefined &&
@@ -2318,169 +2127,40 @@ function submeshMaterialDraws(
   const selected = byMaterial?.get(handle);
   if (
     selected === undefined &&
+    matched &&
     (material.surfaceModel === 'single-layer-medium' ||
-      material.surfaceModel === 'single-layer-water') &&
-    matched
+      material.surfaceModel === 'single-layer-water')
   )
     return undefined;
   return selected ?? EMPTY_MATERIAL_DRAWS;
 }
 
-function isMaterialDrawList(
-  draws: DispatchEntry | readonly DispatchEntry[] | undefined,
-): draws is readonly DispatchEntry[] {
-  return Array.isArray(draws);
-}
-
-/** One instanced draw of a fold bucket's head over its renderer-owned transforms. */
-function foldInstanceDraws(
-  c: _InternalRenderPipelineContext,
-  fold: FoldDraw,
-  renderableIndex: number,
-): readonly GeometryInstanceDraw[] | null {
-  const foldBuffer = resolveFoldInstanceBuffer(c, fold, renderableIndex);
-  if (foldBuffer === null) return null;
-  return [probeBoundInstanceDraw(c, foldBuffer, undefined, fold.bucketSize)];
-}
-
 type InstancePose = NonNullable<RenderableSnapshot['instances']>;
-
-function instanceUploadRows(
-  current: InstancePose,
-  previous: InstancePose | undefined,
-): InstanceOrdinalOrder | undefined {
-  if (previous === undefined) return undefined;
-  return instanceStoragePairing(
-    Math.floor(current.transforms.length / 16),
-    Math.floor(previous.transforms.length / 16),
-    current.generations,
-    previous.generations,
-  );
-}
-
-/** Each physical window reads the complete collection by ordinal and writes only its requested ranges. */
-function uploadInstanceRanges(
-  c: InstanceBufferContext,
-  inst: InstancePose,
-  buffer: Buffer,
-  ranges: readonly { readonly start: number; readonly end: number }[],
-  storageBacked: boolean,
-  sourceOffsetInstances: number,
-  previousInst?: InstancePose,
-  previousRows?: InstanceOrdinalOrder,
-): InstanceUploadResult {
-  const world = renderWorldFor(c.runtime);
-  if (!world.frameArena.isActive)
-    return world
-      .withFrameArena(() =>
-        ok(
-          uploadInstanceRanges(
-            c,
-            inst,
-            buffer,
-            ranges,
-            storageBacked,
-            sourceOffsetInstances,
-            previousInst,
-            previousRows,
-          ),
-        ),
-      )
-      .unwrap();
-  const strideBytes =
-    (storageBacked ? INSTANCE_STORAGE_STRIDE_FLOATS : 16) * Float32Array.BYTES_PER_ELEMENT;
-  const available = Math.max(
-    0,
-    Math.min(inst.instanceCount, Math.floor(inst.transforms.length / 16)) - sourceOffsetInstances,
-  );
-  const previous = previousInst?.transforms ?? inst.transforms;
-  const untagged = inst.generations === undefined && previousInst?.generations === undefined;
-  const uploadedRanges: { start: number; end: number }[] = [];
-  let uploadedBytes = 0;
-  for (const range of ranges) {
-    const start = Math.max(0, Math.min(available, range.start));
-    const end = Math.max(start, Math.min(available, range.end));
-    if (end <= start) continue;
-    const first = sourceOffsetInstances + start;
-    const count = end - start;
-    // Legacy untagged inputs can pair by ordinal when the submitted range is complete.
-    const order =
-      untagged && (first + count) * 16 <= previous.length ? SAME_INSTANCE_ORDINALS : previousRows;
-    const written = storageBacked
-      ? c.runtime.device.queue.writeBuffer(
-          buffer,
-          start * strideBytes,
-          packInstanceStorageRange(
-            world.frameArena.alloc(Float32Array, count * INSTANCE_STORAGE_STRIDE_FLOATS).unwrap(),
-            inst.transforms,
-            previous,
-            first,
-            count,
-            order,
-            inst.generations,
-          ),
-        )
-      : c.runtime.device.queue.writeBuffer(
-          buffer,
-          start * strideBytes,
-          inst.transforms,
-          first * 16,
-          count * 16,
-        );
-    if (!written.ok) {
-      c.runtime.errorRegistry.fire(written.error);
-      return { ok: false, ranges: uploadedRanges, bytes: uploadedBytes };
-    }
-    uploadedRanges.push({ start, end });
-    uploadedBytes += count * strideBytes;
-  }
-  return { ok: true, ranges: uploadedRanges, bytes: uploadedBytes };
-}
-
-function withUploadedRevision(
-  active: InstanceBufferCacheEntry,
-  uploadedRevision: number | undefined,
-  motionRows: InstanceBufferCacheEntry['uploadedMotionRows'],
-): InstanceBufferCacheEntry {
-  const { uploadedMotionRows: _stale, uploadedRevision: _revision, ...rest } = active;
-  return {
-    ...rest,
-    ...(uploadedRevision === undefined ? {} : { uploadedRevision }),
-    ...(motionRows === undefined ? {} : { uploadedMotionRows: motionRows }),
-  };
-}
 
 function reportInstanceResidency(
   c: InstanceBufferContext,
-  inst: NonNullable<RenderableSnapshot['instances']>,
+  inst: InstancePose,
   input: {
     readonly lane: Exclude<InstanceSubmissionLane, 'unresident' | 'unavailable'>;
     readonly requestedBytes: number;
     readonly supportedBytes: number | undefined;
-    readonly uploadRanges: readonly {
-      readonly start: number;
-      readonly end: number;
-    }[];
+    readonly uploadRanges: readonly { readonly start: number; readonly end: number }[];
     readonly uploadedBytes: number;
   },
-): void {
+) {
   if (inst.collectionId === undefined) return;
   c.frameState.instanceCollections?._reportResidency({
+    ...input,
     collectionId: inst.collectionId,
     frameNumber: c.frameState.frameNumber,
     residentGeneration: recordContext(c.runtime).deviceScope.generation,
-    lane: input.lane,
-    requestedBytes: input.requestedBytes,
-    supportedBytes: input.supportedBytes,
-    uploadRanges: input.uploadRanges,
-    uploadedBytes: input.uploadedBytes,
     backend: c.runtime.device.caps.backendKind,
   });
 }
 
 function reportInstanceFailure(
   c: InstanceBufferContext,
-  inst: NonNullable<RenderableSnapshot['instances']>,
+  inst: InstancePose,
   error: {
     readonly code: InstanceCollectionFailureCode;
     readonly expected: string;
@@ -2488,13 +2168,11 @@ function reportInstanceFailure(
   },
   requestedBytes: number,
   supportedBytes: number | undefined,
-): void {
+) {
   if (inst.collectionId === undefined) return;
   c.frameState.instanceCollections?._reportFailure({
     collectionId: inst.collectionId,
-    code: error.code,
-    expected: error.expected,
-    hint: error.hint,
+    ...error,
     facts: {
       requestedBytes,
       supportedBytes,
@@ -2508,188 +2186,275 @@ function reportInstanceFailure(
 
 function instanceChunksForOwner(c: InstanceBufferContext, ownerKey: InstanceBufferCacheKey) {
   const owners = c.frameState.instanceBufferChunks;
-  if (owners === undefined) return undefined;
-  let chunks = owners.get(ownerKey);
-  if (chunks === undefined) {
-    chunks = new Map<InstanceBufferChunkKey, InstanceBufferCacheEntry>();
-    owners.set(ownerKey, chunks);
-  }
-  return chunks;
+  return owners === undefined
+    ? undefined
+    : getOrInit(
+        owners,
+        ownerKey,
+        () => new Map<InstanceBufferChunkKey, InstanceBufferCacheEntry>(),
+      );
 }
 
-function clearInstanceChunksForOwner(
-  c: InstanceBufferContext,
-  ownerKey: InstanceBufferCacheKey,
-): void {
-  const owners = c.frameState.instanceBufferChunks;
-  const chunks = owners?.get(ownerKey);
-  if (chunks === undefined) return;
-  for (const [start, entry] of chunks) {
-    if (typeof start === 'string') continue;
-    if (!entry.buffer.isDestroyed) {
-      const destroyed = entry.buffer.destroy();
-      if (!destroyed.ok) c.runtime.errorRegistry.fire(destroyed.error);
-    }
-    chunks.delete(start);
-  }
-  if (chunks.size === 0) owners?.delete(ownerKey);
-}
+const UNIFORM_INSTANCE_STRIDE_BYTES = 16 * Float32Array.BYTES_PER_ELEMENT;
+const instanceStrideBytes = (storage: boolean) =>
+  (storage ? INSTANCE_STORAGE_STRIDE_FLOATS : 16) * Float32Array.BYTES_PER_ELEMENT;
 
-export function resolveStorageInstanceChunks(
+export function resolveChunkedInstanceDraws(
   c: InstanceBufferContext,
   entry: ValidatedRenderable,
-  inst: NonNullable<RenderableSnapshot['instances']>,
-  cap: number,
-  probeBuffer: Buffer | undefined,
-  probeOffset: number,
+  inst: InstancePose,
+  probeBinding: InstanceProbeBinding,
+  storageCap?: number,
 ): readonly GeometryInstanceDraw[] | null {
-  const { runtime, frameState } = c;
-  const strideBytes = INSTANCE_STORAGE_STRIDE_FLOATS * Float32Array.BYTES_PER_ELEMENT;
+  const storage = storageCap !== undefined;
+  const strideBytes = instanceStrideBytes(storage);
+  const cap = storageCap ?? MAX_UNIFORM_INSTANCES * UNIFORM_INSTANCE_STRIDE_BYTES;
   const chunkCapacity = Math.floor(cap / strideBytes);
+  const requestedBytes = inst.instanceCount * strideBytes;
   if (chunkCapacity < 1) {
-    reportInstanceFailure(
-      c,
-      inst,
-      {
-        code: 'limit-exceeded',
-        expected: `maxStorageBufferBindingSize (${cap}) >= ${strideBytes}`,
-        hint: 'use a backend with storage-buffer bindings large enough for one InstanceData record',
-      },
-      inst.instanceCount * strideBytes,
-      cap,
-    );
-    runtime.errorRegistry.fire(
+    const expected = `maxStorageBufferBindingSize (${cap}) >= ${strideBytes}`;
+    const hint =
+      'use a backend with storage-buffer bindings large enough for one InstanceData record';
+    reportInstanceFailure(c, inst, { code: 'limit-exceeded', expected, hint }, requestedBytes, cap);
+    c.runtime.errorRegistry.fire(
       new RhiError({
         code: 'limit-exceeded',
-        expected: `maxStorageBufferBindingSize (${cap}) >= ${strideBytes}`,
-        hint: 'use a backend with storage-buffer bindings large enough for one InstanceData record',
-        detail: {
-          maxStorageBufferBindingSize: cap,
-          requestedBytes: strideBytes,
-        },
+        expected,
+        hint,
+        detail: { maxStorageBufferBindingSize: cap, requestedBytes: strideBytes },
       }),
     );
     return null;
   }
-  const ownerKey = instanceCollectionCacheKey(inst);
-  const chunks = instanceChunksForOwner(c, ownerKey);
+  const chunks = instanceChunksForOwner(c, instanceCollectionCacheKey(inst));
+  const upload = new InstanceUpload(
+    c,
+    inst,
+    entry,
+    storage ? 'chunked-storage' : 'chunked-uniform',
+    requestedBytes,
+    cap,
+  );
   const draws: GeometryInstanceDraw[] = [];
-  const uploadedRanges: { start: number; end: number }[] = [];
-  let uploadedBytes = 0;
-  const previousInstances = entry.source.temporal?.previousInstances;
-  const pairing = instancePreviousPairing(inst, previousInstances);
-  const previousRows = instanceUploadRows(inst, previousInstances);
   for (let start = 0; start < inst.instanceCount; start += chunkCapacity) {
     const end = Math.min(inst.instanceCount, start + chunkCapacity);
-    const count = end - start;
-    // Keep stable-resident checks arithmetic-only; packing is deferred to the
-    // upload path below, where a new or dirty range actually needs payload.
-    const payloadBytes = count * strideBytes;
-    const previous = chunks?.get(start);
-    let active =
-      previous !== undefined &&
-      previous.uploadedArchVersion === inst.archVersion &&
-      previous.uploadedByteLength === payloadBytes
-        ? previous
-        : undefined;
-    let activeIsNew = false;
-    if (active === undefined) {
-      const created = runtime.device.createBuffer({
-        size: payloadBytes,
-        usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST,
-        mappedAtCreation: false,
-      });
-      if (!created.ok) {
-        runtime.errorRegistry.fire(created.error);
-        reportInstanceFailure(c, inst, created.error, inst.instanceCount * strideBytes, cap);
-        return null;
-      }
-      if (previous !== undefined && !previous.buffer.isDestroyed) {
-        const destroyed = previous.buffer.destroy();
-        if (!destroyed.ok) runtime.errorRegistry.fire(destroyed.error);
-      }
-      active = {
-        buffer: new GpuBuffer(runtime.device, created.value),
-        uploadedArchVersion: inst.archVersion,
-        uploadedByteLength: payloadBytes,
-      };
-      activeIsNew = true;
-      chunks?.set(start, active);
-      if (chunks === undefined) frameState.transientInstanceBuffers.push(active);
-    }
-    if (active === undefined) return null;
-    const needsUpload =
-      activeIsNew ||
-      active.uploadedRevision !== inst.revision ||
-      (pairing === 'none' && active.uploadedMotionRows?.length !== 0);
-    const plan = planInstanceUpload({
-      activeIsNew,
-      resident: active,
-      current: inst,
-      pairing,
-      window: { start, end },
-    });
-    if (needsUpload && plan.ranges.length > 0) {
-      const upload = uploadInstanceRanges(
-        c,
-        inst,
-        active.buffer.handle,
-        plan.ranges,
-        true,
-        start,
-        previousInstances,
-        previousRows,
-      );
-      for (const range of upload.ranges) {
-        uploadedRanges.push({
-          start: range.start + start,
-          end: range.end + start,
-        });
-      }
-      uploadedBytes += upload.bytes;
-      if (!upload.ok) {
-        reportInstanceFailure(
-          c,
-          inst,
-          {
-            code: 'queue-write-buffer-failed',
-            expected: 'the renderer-owned instance storage buffer accepts the dirty range',
-            hint: 'retry after the active device is healthy or recover the renderer',
-          },
-          inst.instanceCount * strideBytes,
-          cap,
-        );
-        return null;
-      }
-    }
-    if (needsUpload) {
-      const published = withUploadedRevision(active, inst.revision, plan.motionRows);
-      active = published;
-      chunks?.set(start, published);
-    }
-    const activeBuffer = active;
-    draws.push({
-      instanceBuffer: activeBuffer.buffer.handle,
-      instanceBindGroup: resolveGeometryInstancesBindGroup(
-        c,
-        activeBuffer.buffer.handle,
-        probeBuffer,
-      ),
-      ...(probeBuffer === undefined ? {} : { probeBuffer }),
-      probeOffset,
-      instanceCount: count,
-      firstInstanceOrdinal: start,
-    });
+    const payloadBytes = (end - start) * strideBytes;
+    const resident = chunks?.get(start);
+    const active =
+      resident?.uploadedArchVersion === inst.archVersion &&
+      resident.uploadedByteLength === payloadBytes
+        ? resident
+        : createInstanceBuffer(
+            c,
+            inst,
+            payloadBytes,
+            storage ? payloadBytes : INSTANCE_UBO_FULL_ARRAY_BYTES,
+            storage,
+            requestedBytes,
+            cap,
+          );
+    if (!active || !upload.publish(chunks, start, active, resident, start, end)) return null;
+    draws.push(probeBoundInstanceDraw(c, active.buffer.handle, probeBinding, end - start, start));
   }
-  retireNumericInstanceChunks(c, chunks, inst.instanceCount, chunkCapacity);
-  reportInstanceResidency(c, inst, {
-    lane: 'chunked-storage',
-    requestedBytes: inst.instanceCount * strideBytes,
-    supportedBytes: cap,
-    uploadRanges: uploadedRanges,
-    uploadedBytes,
-  });
+  retireInstanceChunks(
+    c,
+    chunks,
+    (key) =>
+      typeof key === 'number' &&
+      !(key >= 0 && key < inst.instanceCount && key % chunkCapacity === 0),
+  );
+  reportInstanceResidency(c, inst, upload);
   return draws;
+}
+
+function createInstanceBuffer(
+  c: InstanceBufferContext,
+  inst: InstancePose,
+  payloadBytes: number,
+  capacityBytes: number,
+  storage: boolean,
+  requestedBytes?: number,
+  supportedBytes?: number,
+): InstanceBufferCacheEntry | null {
+  const { device, errorRegistry } = c.runtime;
+  const created = device.createBuffer({
+    size: capacityBytes,
+    usage:
+      (storage ? GPU_BUFFER_USAGE_STORAGE : GPU_BUFFER_USAGE_UNIFORM) | GPU_BUFFER_USAGE_COPY_DST,
+    mappedAtCreation: false,
+  });
+  if (!created.ok) {
+    errorRegistry.fire(created.error);
+    if (requestedBytes !== undefined)
+      reportInstanceFailure(c, inst, created.error, requestedBytes, supportedBytes);
+    return null;
+  }
+  return {
+    buffer: new GpuBuffer(device, created.value),
+    uploadedArchVersion: inst.archVersion,
+    uploadedByteLength: payloadBytes,
+    ...(capacityBytes === payloadBytes ? {} : { capacityBytes }),
+  };
+}
+
+/** One collection upload shares temporal row pairing and diagnostics across all its physical windows. */
+class InstanceUpload {
+  readonly uploadRanges: InstanceDirtyRange[] = [];
+  uploadedBytes = 0;
+  readonly #storage: boolean;
+  readonly #previous: InstancePose | undefined;
+  readonly #pairing: InstancePreviousPairing | 'no-previous-lane';
+  #previousRows: InstanceOrdinalOrder | null | undefined;
+
+  constructor(
+    private readonly c: InstanceBufferContext,
+    private readonly inst: InstancePose,
+    entry: ValidatedRenderable,
+    readonly lane: 'chunked-storage' | 'chunked-uniform' | 'direct-storage' | 'direct-uniform',
+    readonly requestedBytes: number,
+    readonly supportedBytes: number | undefined,
+  ) {
+    this.#storage = lane === 'direct-storage' || lane === 'chunked-storage';
+    this.#previous = this.#storage ? entry.source.temporal?.previousInstances : undefined;
+    this.#pairing = this.#storage
+      ? instancePreviousPairing(inst, this.#previous)
+      : 'no-previous-lane';
+  }
+
+  publish<K extends InstanceBufferCacheKey>(
+    owner: Map<K, InstanceBufferCacheEntry> | undefined,
+    key: K,
+    active: InstanceBufferCacheEntry,
+    previous: InstanceBufferCacheEntry | undefined,
+    start: number,
+    end: number,
+  ): boolean {
+    const fresh = active !== previous;
+    if (
+      !fresh &&
+      active.uploadedRevision === this.inst.revision &&
+      (this.#pairing !== 'none' || active.uploadedMotionRows?.length === 0)
+    )
+      return true;
+    let accepted = false;
+    try {
+      const plan = planInstanceUpload({
+        activeIsNew: fresh,
+        resident: active,
+        current: this.inst,
+        pairing: this.#pairing,
+        window: { start, end },
+      });
+      if (plan.ranges.length > 0 && !this.#write(active.buffer.handle, start, plan.ranges))
+        return false;
+      active.uploadedRevision = this.inst.revision;
+      active.uploadedMotionRows = plan.motionRows;
+      if (owner === undefined) this.c.frameState.transientInstanceBuffers.push(active);
+      else if (fresh) owner.set(key, active);
+      accepted = true;
+    } finally {
+      if (!accepted) {
+        if (previous?.buffer === active.buffer) owner?.delete(key);
+        destroyInstanceBuffer(this.c, active.buffer);
+      }
+    }
+    if (previous !== undefined && previous.buffer !== active.buffer)
+      destroyInstanceBuffer(this.c, previous.buffer);
+    return true;
+  }
+
+  #write(buffer: Buffer, start: number, ranges: readonly InstanceDirtyRange[]): boolean {
+    const world = renderWorldFor(this.c.runtime);
+    const written = world.frameArena.isActive
+      ? this.#writeRanges(world, buffer, start, ranges)
+      : world.withFrameArena(() => ok(this.#writeRanges(world, buffer, start, ranges))).unwrap();
+    if (!written)
+      reportInstanceFailure(
+        this.c,
+        this.inst,
+        {
+          code: 'queue-write-buffer-failed',
+          expected:
+            this.lane === 'chunked-storage'
+              ? 'the renderer-owned instance storage buffer accepts the dirty range'
+              : this.lane === 'chunked-uniform'
+                ? 'the renderer-owned instance uniform buffer accepts the dirty range'
+                : 'the renderer-owned instance buffer accepts the dirty ranges',
+          hint: 'retry after the active device is healthy or recover the renderer',
+        },
+        this.requestedBytes,
+        this.supportedBytes,
+      );
+    return written;
+  }
+
+  #writeRanges(
+    world: ReturnType<typeof renderWorldFor>,
+    buffer: Buffer,
+    sourceOffsetInstances: number,
+    ranges: readonly InstanceDirtyRange[],
+  ): boolean {
+    const { c, inst } = this;
+    if (this.#previousRows === undefined)
+      this.#previousRows =
+        this.#previous === undefined
+          ? null
+          : (instanceStoragePairing(
+              Math.floor(inst.transforms.length / 16),
+              Math.floor(this.#previous.transforms.length / 16),
+              inst.generations,
+              this.#previous.generations,
+            ) ?? null);
+    const strideBytes = instanceStrideBytes(this.#storage);
+    const available = Math.max(
+      0,
+      Math.min(inst.instanceCount, Math.floor(inst.transforms.length / 16)) - sourceOffsetInstances,
+    );
+    const previous = this.#previous?.transforms ?? inst.transforms;
+    const untagged = inst.generations === undefined && this.#previous?.generations === undefined;
+    for (const range of ranges) {
+      const start = Math.max(0, Math.min(available, range.start));
+      const end = Math.max(start, Math.min(available, range.end));
+      if (end <= start) continue;
+      const first = sourceOffsetInstances + start;
+      const count = end - start;
+      // Legacy untagged inputs can pair by ordinal when the submitted range is complete.
+      const order =
+        untagged && (first + count) * 16 <= previous.length
+          ? SAME_INSTANCE_ORDINALS
+          : (this.#previousRows ?? undefined);
+      const written = this.#storage
+        ? c.runtime.device.queue.writeBuffer(
+            buffer,
+            start * strideBytes,
+            packInstanceStorageRange(
+              world.frameArena.alloc(Float32Array, count * INSTANCE_STORAGE_STRIDE_FLOATS).unwrap(),
+              inst.transforms,
+              previous,
+              first,
+              count,
+              order,
+              inst.generations,
+            ),
+          )
+        : c.runtime.device.queue.writeBuffer(
+            buffer,
+            start * strideBytes,
+            inst.transforms,
+            first * 16,
+            count * 16,
+          );
+      if (!written.ok) {
+        c.runtime.errorRegistry.fire(written.error);
+        return false;
+      }
+      if (inst.collectionId !== undefined) {
+        this.uploadRanges.push({ start: first, end: first + count });
+        this.uploadedBytes += count * strideBytes;
+      }
+    }
+    return true;
+  }
 }
 
 type InstanceBufferContext = Pick<
@@ -2760,19 +2525,30 @@ function resolveSceneDirectInstanceDraws(
       uploadedBytes: upload.bytes,
     });
   }
-  const textures = scene.tableTextures;
-  const instanceBuffer =
-    textures === undefined ? scene.instanceBuffer : c.pipelineState.identityInstanceBuffer;
-  const group =
-    textures === undefined
-      ? sceneDirectStorageBindGroup(
-          c,
+  const tex = scene.tableTextures;
+  const instanceBuffer = tex ? c.pipelineState.identityInstanceBuffer : scene.instanceBuffer;
+  const group = getOrCreateFromChain(
+    c.frameState.instancesBgShared ?? new WeakMap<object, unknown>(),
+    tex
+      ? [layout, tex.instance, tex.primitive, tex.transform]
+      : [layout, instanceBuffer, scene.primitiveBuffer, scene.transformBuffer],
+    tex ? 'scene-direct-texture-tables' : 'scene-direct-instances',
+    () =>
+      unwrapRhi(
+        c.runtime.device.createBindGroup({
+          label: tex ? 'pbr-scene-direct-texture-tables-bg' : 'pbr-scene-direct-instances-bg',
           layout,
-          instanceBuffer,
-          scene.primitiveBuffer,
-          scene.transformBuffer,
-        )
-      : sceneDirectTextureTablesBindGroup(c, layout, textures);
+          entries: tex
+            ? [bgView(0, tex.instance), bgView(6, tex.primitive), bgView(7, tex.transform)]
+            : [
+                bgBuf(0, instanceBuffer),
+                bgBuf(6, scene.primitiveBuffer),
+                bgBuf(9, scene.transformBuffer),
+              ],
+        }),
+      ),
+    c.bindGroupCounts,
+  );
   const draw = output[0];
   if (draw === undefined)
     output.push({
@@ -2782,72 +2558,9 @@ function resolveSceneDirectInstanceDraws(
       instanceCount,
       firstInstance,
     });
-  else {
-    draw.instanceBuffer = instanceBuffer;
-    draw.instanceBindGroup = group;
-    draw.instanceCount = instanceCount;
-    draw.firstInstance = firstInstance;
-  }
+  else
+    Object.assign(draw, { instanceBuffer, instanceBindGroup: group, instanceCount, firstInstance });
   return output;
-}
-
-function sceneDirectStorageBindGroup(
-  c: InstanceBufferContext,
-  layout: BindGroupLayout,
-  instanceBuffer: Buffer,
-  primitiveBuffer: Buffer,
-  transformBuffer: Buffer,
-): BindGroup {
-  return getOrCreateFromChain(
-    c.frameState.instancesBgShared ?? new WeakMap<object, unknown>(),
-    [layout, instanceBuffer, primitiveBuffer, transformBuffer],
-    'scene-direct-instances',
-    () => {
-      const result = c.runtime.device.createBindGroup({
-        label: 'pbr-scene-direct-instances-bg',
-        layout,
-        entries: [
-          { binding: 0, resource: { kind: 'buffer', value: { buffer: instanceBuffer } } },
-          { binding: 6, resource: { kind: 'buffer', value: { buffer: primitiveBuffer } } },
-          { binding: 9, resource: { kind: 'buffer', value: { buffer: transformBuffer } } },
-        ],
-      });
-      if (!result.ok) throw result.error;
-      return result.value;
-    },
-    c.bindGroupCounts,
-  );
-}
-
-/** Slot 3 of a texture-table scene-direct draw: instance, primitive and transform tables. */
-function sceneDirectTextureTablesBindGroup(
-  c: InstanceBufferContext,
-  layout: BindGroupLayout,
-  textures: GpuSceneTableTextures,
-): BindGroup {
-  return getOrCreateFromChain(
-    c.frameState.instancesBgShared ?? new WeakMap<object, unknown>(),
-    [layout, textures.instance, textures.primitive, textures.transform],
-    'scene-direct-texture-tables',
-    () => {
-      const table = (binding: number, view: TextureView) => ({
-        binding,
-        resource: { kind: 'textureView' as const, value: view },
-      });
-      const result = c.runtime.device.createBindGroup({
-        label: 'pbr-scene-direct-texture-tables-bg',
-        layout,
-        entries: [
-          table(0, textures.instance),
-          table(6, textures.primitive),
-          table(7, textures.transform),
-        ],
-      });
-      if (!result.ok) throw result.error;
-      return result.value;
-    },
-    c.bindGroupCounts,
-  );
 }
 
 export class PassGeometryInstances {
@@ -2904,25 +2617,35 @@ export function resolveGeometryInstanceBuffer(
   useProbeBlend: boolean,
 ): readonly GeometryInstanceDraw[] | null {
   const inst = entry.source.instances;
-  if (entry.source.spriteInstances !== undefined) return spriteInstanceDraws(c, entry);
-  const probeBinding = resolveInstanceProbeBinding(c, entry, useProbeBlend);
+  if (entry.source.spriteInstances !== undefined)
+    return resolveSpriteInstanceDraws(c, entry).map(({ buffer, count, firstInstanceOrdinal }) =>
+      probeBoundInstanceDraw(c, buffer, undefined, count, firstInstanceOrdinal),
+    );
+  const probeBinding: InstanceProbeBinding =
+    !useProbeBlend || !c.runtime.device.caps.storageBuffer
+      ? undefined
+      : entry.source.probeBlendRecord === undefined
+        ? {
+            buffer: ensureProbeBlendRecordBuffer(c.runtime.device, c.frameState, undefined),
+            offset: 0,
+          }
+        : resolveProbeBlendBuffer(c, entry.source.probeBlendRecord);
   if (inst === undefined) {
-    if (probeBinding === undefined)
-      return identityPackedDraws.length === 0 ? null : identityPackedDraws;
     const identity = identityPackedDraws[0];
     if (identity === undefined) return null;
-    return [
-      {
-        ...identity,
-        instanceBindGroup: resolveGeometryInstancesBindGroup(
-          c,
-          c.pipelineState.identityInstanceBuffer,
-          probeBinding?.buffer,
-        ),
-        ...(probeBinding?.buffer === undefined ? {} : { probeBuffer: probeBinding.buffer }),
-        probeOffset: probeBinding?.offset ?? -1,
-      },
-    ];
+    return probeBinding === undefined
+      ? identityPackedDraws
+      : [
+          {
+            ...identity,
+            ...probeBoundInstanceDraw(
+              c,
+              c.pipelineState.identityInstanceBuffer,
+              probeBinding,
+              identity.instanceCount,
+            ),
+          },
+        ];
   }
   // A present, empty Instances array means zero draws. Do not fall back to
   // the shared identity buffer, which would silently render one instance.
@@ -2945,7 +2668,7 @@ export function resolveGeometryInstanceBuffer(
   // cap (128 * 64B = 8192B < WebGL2 min 16384B UBO limit).
   // caps.storageBuffer===true -> existing storage buffer path unchanged.
   if (c.runtime.device.caps.storageBuffer === false && inst.instanceCount > MAX_UNIFORM_INSTANCES)
-    return resolveChunkedUniformInstanceDraws(c, inst, probeBinding);
+    return resolveChunkedInstanceDraws(c, entry, inst, probeBinding);
   return resolveDirectInstanceDraws(c, entry, inst, probeBinding);
 }
 
@@ -2969,56 +2692,21 @@ function probeBoundInstanceDraw(
   };
 }
 
-function spriteInstanceDraws(
-  c: InstanceBufferContext,
-  entry: ValidatedRenderable,
-): readonly GeometryInstanceDraw[] {
-  return resolveSpriteInstanceDraws(c, entry).map(({ buffer, count, firstInstanceOrdinal }) =>
-    probeBoundInstanceDraw(c, buffer, undefined, count, firstInstanceOrdinal),
-  );
-}
-
-function resolveInstanceProbeBinding(
-  c: InstanceBufferContext,
-  entry: ValidatedRenderable,
-  useProbeBlend: boolean,
-): InstanceProbeBinding {
-  if (!useProbeBlend || !c.runtime.device.caps.storageBuffer) return undefined;
-  const record = entry.source.probeBlendRecord;
-  if (record === undefined)
-    return {
-      buffer: ensureProbeBlendRecordBuffer(c.runtime.device, c.frameState, undefined),
-      offset: 0,
-    };
-  return resolveProbeBlendBuffer(c, record);
-}
-
-function uploadedRevisionMatches(
-  cached: InstanceBufferCacheEntry,
-  revision: number | undefined,
-): boolean {
-  return revision === undefined
-    ? cached.uploadedRevision === undefined
-    : cached.uploadedRevision === revision;
-}
-
-function destroyInstanceBuffer(c: InstanceBufferContext, buffer: GpuBuffer): void {
+function destroyInstanceBuffer(c: InstanceBufferContext, buffer: GpuBuffer) {
   if (buffer.isDestroyed) return;
   const destroyed = buffer.destroy();
   if (!destroyed.ok) c.runtime.errorRegistry.fire(destroyed.error);
 }
 
-const UNIFORM_INSTANCE_STRIDE_BYTES = 16 * Float32Array.BYTES_PER_ELEMENT;
-
 /** Only a proven adjacent revision can narrow uploads to dirty source ordinals. */
 function lodPermutationNeedsUpload(
   cached: InstanceBufferCacheEntry,
-  inst: NonNullable<RenderableSnapshot['instances']>,
+  inst: InstancePose,
   ordinals: readonly number[],
   isNew: boolean,
-): boolean {
+) {
   if (isNew) return true;
-  if (uploadedRevisionMatches(cached, inst.revision)) return false;
+  if (cached.uploadedRevision === inst.revision) return false;
   if (
     inst.revision === undefined ||
     cached.uploadedRevision === undefined ||
@@ -3026,65 +2714,36 @@ function lodPermutationNeedsUpload(
     inst.dirtyRanges === undefined
   )
     return true;
-  return ordinals.some((ordinal) =>
-    inst.dirtyRanges?.some((range) => ordinal >= range.start && ordinal < range.end),
-  );
+  return ordinals.some((o) => inst.dirtyRanges?.some((r) => o >= r.start && o < r.end));
 }
 
-/** Retire ordinary resident pages without touching per-view LOD permutations. */
-function retireNumericInstanceChunks(
+function retireInstanceChunks(
   c: InstanceBufferContext,
   chunks: Map<InstanceBufferChunkKey, InstanceBufferCacheEntry> | undefined,
-  count: number,
-  rowsPerChunk: number,
-): void {
-  if (chunks === undefined) return;
-  for (const [key, stale] of chunks) {
-    if (typeof key === 'string' || (key >= 0 && key < count && key % rowsPerChunk === 0)) continue;
-    destroyInstanceBuffer(c, stale.buffer);
+  shouldRetire: (key: InstanceBufferChunkKey, entry: InstanceBufferCacheEntry) => boolean,
+) {
+  if (!chunks) return;
+  for (const [key, entry] of chunks) {
+    if (!shouldRetire(key, entry)) continue;
+    destroyInstanceBuffer(c, entry.buffer);
     chunks.delete(key);
   }
-}
-
-/** Acquire an upload candidate without retiring or publishing the previous resident. */
-function acquireLodPermutation(
-  c: InstanceBufferContext,
-  inst: NonNullable<RenderableSnapshot['instances']>,
-  count: number,
-  previous: InstanceBufferCacheEntry | undefined,
-): InstanceBufferCacheEntry | null {
-  if (previous !== undefined && previous.uploadedArchVersion === inst.archVersion) return previous;
-  const created = c.runtime.device.createBuffer({
-    size: INSTANCE_UBO_FULL_ARRAY_BYTES,
-    usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-  });
-  if (!created.ok) {
-    c.runtime.errorRegistry.fire(created.error);
-    return null;
-  }
-  return {
-    buffer: new GpuBuffer(c.runtime.device, created.value),
-    uploadedByteLength: count * UNIFORM_INSTANCE_STRIDE_BYTES,
-    uploadedArchVersion: inst.archVersion,
-  };
 }
 
 /** Camera permutations share immutable source pages, never buffers with different ordinal maps. */
 function resolveUniformLodInstanceDraws(
   c: InstanceBufferContext,
   entry: ValidatedRenderable,
-  inst: NonNullable<RenderableSnapshot['instances']>,
+  inst: InstancePose,
   probeBinding: InstanceProbeBinding,
 ): readonly GeometryInstanceDraw[] | null {
   const chunks = instanceChunksForOwner(c, instanceCollectionCacheKey(inst));
   const frame = c.frameState.frameNumber;
-  // Retain every permutation used by any view this frame. The following frame
-  // can still reuse it; older unused permutations retire with ordinary buffers.
-  for (const [key, cached] of chunks ?? []) {
-    if (typeof key !== 'string' || (cached.usedFrame ?? -Infinity) >= frame - 1) continue;
-    destroyInstanceBuffer(c, cached.buffer);
-    chunks?.delete(key);
-  }
+  retireInstanceChunks(
+    c,
+    chunks,
+    (key, cached) => typeof key === 'string' && (cached.usedFrame ?? -Infinity) < frame - 1,
+  );
   const pages = [];
   for (let first = 0; first < inst.instanceCount; first += MAX_UNIFORM_INSTANCES)
     pages.push({
@@ -3099,15 +2758,23 @@ function resolveUniformLodInstanceDraws(
     if (ordinals === undefined || page.lodLevel === undefined) continue;
     const key = ordinals.join(',');
     const previous = chunks?.get(key);
-    let active = acquireLodPermutation(c, inst, ordinals.length, previous);
+    const active =
+      previous?.uploadedArchVersion === inst.archVersion
+        ? previous
+        : createInstanceBuffer(
+            c,
+            inst,
+            ordinals.length * UNIFORM_INSTANCE_STRIDE_BYTES,
+            INSTANCE_UBO_FULL_ARRAY_BYTES,
+            false,
+          );
     if (active === null) return null;
     const isNew = active !== previous;
-    const changed = lodPermutationNeedsUpload(active, inst, ordinals, isNew);
-    if (changed) {
+    if (lodPermutationNeedsUpload(active, inst, ordinals, isNew)) {
       const packed = new Float32Array(ordinals.length * 16);
-      for (let index = 0; index < ordinals.length; index++) {
-        const ordinal = ordinals[index] as number;
-        packed.set(inst.transforms.subarray(ordinal * 16, (ordinal + 1) * 16), index * 16);
+      for (let i = 0; i < ordinals.length; i++) {
+        const o = ordinals[i] as number;
+        packed.set(inst.transforms.subarray(o * 16, (o + 1) * 16), i * 16);
       }
       const written = c.runtime.device.queue.writeBuffer(active.buffer.handle, 0, packed);
       if (!written.ok) {
@@ -3119,12 +2786,10 @@ function resolveUniformLodInstanceDraws(
       for (const ordinal of ordinals) uploadRanges.push({ start: ordinal, end: ordinal + 1 });
     }
     if (isNew && previous !== undefined) destroyInstanceBuffer(c, previous.buffer);
-    active = {
-      ...withUploadedRevision(active, inst.revision, undefined),
-      usedFrame: frame,
-    };
-    chunks?.set(key, active);
+    active.uploadedRevision = inst.revision;
+    active.usedFrame = frame;
     if (chunks === undefined) c.frameState.transientInstanceBuffers.push(active);
+    else if (isNew) chunks.set(key, active);
     draws.push({
       ...probeBoundInstanceDraw(c, active.buffer.handle, probeBinding, ordinals.length),
       lodLevel: page.lodLevel,
@@ -3140,132 +2805,6 @@ function resolveUniformLodInstanceDraws(
   return draws;
 }
 
-/** Uniform-only devices split a large collection into 128-instance uniform chunks. */
-function resolveChunkedUniformInstanceDraws(
-  c: InstanceBufferContext,
-  inst: NonNullable<RenderableSnapshot['instances']>,
-  probeBinding: InstanceProbeBinding,
-): readonly GeometryInstanceDraw[] | null {
-  const chunks = instanceChunksForOwner(c, instanceCollectionCacheKey(inst));
-  const draws: GeometryInstanceDraw[] = [];
-  const uploaded: { ranges: { start: number; end: number }[]; bytes: number } = {
-    ranges: [],
-    bytes: 0,
-  };
-  for (let start = 0; start < inst.instanceCount; start += MAX_UNIFORM_INSTANCES) {
-    const count = Math.min(MAX_UNIFORM_INSTANCES, inst.instanceCount - start);
-    const active = resolveUniformInstanceChunk(c, inst, chunks, start, uploaded);
-    if (active === null) return null;
-    draws.push(probeBoundInstanceDraw(c, active.buffer.handle, probeBinding, count, start));
-  }
-  retireNumericInstanceChunks(c, chunks, inst.instanceCount, MAX_UNIFORM_INSTANCES);
-  reportInstanceResidency(c, inst, {
-    lane: 'chunked-uniform',
-    requestedBytes: inst.instanceCount * UNIFORM_INSTANCE_STRIDE_BYTES,
-    supportedBytes: MAX_UNIFORM_INSTANCES * UNIFORM_INSTANCE_STRIDE_BYTES,
-    uploadRanges: uploaded.ranges,
-    uploadedBytes: uploaded.bytes,
-  });
-  return draws;
-}
-
-/** Resident, uploaded uniform chunk starting at `start`; null after a reported failure. */
-function resolveUniformInstanceChunk(
-  c: InstanceBufferContext,
-  inst: NonNullable<RenderableSnapshot['instances']>,
-  chunks: Map<InstanceBufferChunkKey, InstanceBufferCacheEntry> | undefined,
-  start: number,
-  uploaded: { ranges: { start: number; end: number }[]; bytes: number },
-): InstanceBufferCacheEntry | null {
-  const count = Math.min(MAX_UNIFORM_INSTANCES, inst.instanceCount - start);
-  const previous = chunks?.get(start);
-  const active = acquireUniformInstanceChunk(c, inst, chunks, start, previous);
-  if (active === null) return null;
-  const activeIsNew = active !== previous;
-  const revision = inst.revision;
-  const needsUpload = activeIsNew || !uploadedRevisionMatches(active, revision);
-  const plan = planInstanceUpload({
-    activeIsNew,
-    resident: active,
-    current: inst,
-    pairing: 'no-previous-lane',
-    window: { start, end: start + count },
-  });
-  if (!needsUpload) return active;
-  if (plan.ranges.length > 0) {
-    const upload = uploadInstanceRanges(c, inst, active.buffer.handle, plan.ranges, false, start);
-    for (const range of upload.ranges) {
-      uploaded.ranges.push({
-        start: range.start + start,
-        end: range.end + start,
-      });
-    }
-    uploaded.bytes += upload.bytes;
-    if (!upload.ok) {
-      reportInstanceFailure(
-        c,
-        inst,
-        {
-          code: 'queue-write-buffer-failed',
-          expected: 'the renderer-owned instance uniform buffer accepts the dirty range',
-          hint: 'retry after the active device is healthy or recover the renderer',
-        },
-        inst.instanceCount * UNIFORM_INSTANCE_STRIDE_BYTES,
-        MAX_UNIFORM_INSTANCES * UNIFORM_INSTANCE_STRIDE_BYTES,
-      );
-      return null;
-    }
-  }
-  const published =
-    revision === undefined ? active : withUploadedRevision(active, revision, plan.motionRows);
-  chunks?.set(start, published);
-  return published;
-}
-
-/** Reuse the chunk's buffer while its layout version and size hold; else replace it. */
-function acquireUniformInstanceChunk(
-  c: InstanceBufferContext,
-  inst: NonNullable<RenderableSnapshot['instances']>,
-  chunks: Map<InstanceBufferChunkKey, InstanceBufferCacheEntry> | undefined,
-  start: number,
-  previous: InstanceBufferCacheEntry | undefined,
-): InstanceBufferCacheEntry | null {
-  const { runtime, frameState } = c;
-  const payloadBytes =
-    Math.min(MAX_UNIFORM_INSTANCES, inst.instanceCount - start) * UNIFORM_INSTANCE_STRIDE_BYTES;
-  if (
-    previous !== undefined &&
-    previous.uploadedArchVersion === inst.archVersion &&
-    previous.uploadedByteLength === payloadBytes
-  )
-    return previous;
-  const created = runtime.device.createBuffer({
-    size: INSTANCE_UBO_FULL_ARRAY_BYTES,
-    usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-    mappedAtCreation: false,
-  });
-  if (!created.ok) {
-    runtime.errorRegistry.fire(created.error);
-    reportInstanceFailure(
-      c,
-      inst,
-      created.error,
-      inst.instanceCount * UNIFORM_INSTANCE_STRIDE_BYTES,
-      MAX_UNIFORM_INSTANCES * UNIFORM_INSTANCE_STRIDE_BYTES,
-    );
-    return null;
-  }
-  if (previous !== undefined) destroyInstanceBuffer(c, previous.buffer);
-  const active: InstanceBufferCacheEntry = {
-    buffer: new GpuBuffer(runtime.device, created.value),
-    uploadedArchVersion: inst.archVersion,
-    uploadedByteLength: payloadBytes,
-  };
-  chunks?.set(start, active);
-  if (chunks === undefined) frameState.transientInstanceBuffers.push(active);
-  return active;
-}
-
 /**
  * One storage (or uniform-fallback) buffer for the whole collection. Cap-gate
  * (LimitExceededDetail single emit point — feat-20260514 M3 / w15 anchor):
@@ -3276,44 +2815,55 @@ function acquireUniformInstanceChunk(
 function resolveDirectInstanceDraws(
   c: InstanceBufferContext,
   entry: ValidatedRenderable,
-  inst: NonNullable<RenderableSnapshot['instances']>,
+  inst: InstancePose,
   probeBinding: InstanceProbeBinding,
 ): readonly GeometryInstanceDraw[] | null {
   const { runtime, frameState } = c;
   const uniformFallback = runtime.device.caps.storageBuffer === false;
-  const requestedBytes =
-    inst.instanceCount *
-    (uniformFallback ? 16 : INSTANCE_STORAGE_STRIDE_FLOATS) *
-    Float32Array.BYTES_PER_ELEMENT;
+  const requestedBytes = inst.instanceCount * instanceStrideBytes(!uniformFallback);
   const cap = runtime.device.limits.maxStorageBufferBindingSize;
   if (!uniformFallback && typeof cap === 'number' && cap > 0 && requestedBytes > cap)
-    return resolveStorageInstanceChunks(
-      c,
-      entry,
-      inst,
-      cap,
-      probeBinding?.buffer,
-      probeBinding?.offset ?? -1,
-    );
+    return resolveChunkedInstanceDraws(c, entry, inst, probeBinding, cap);
   // Cache keys tag authored collections, WaterMesh draws, and legacy owners
   // separately; worldId scopes WaterMesh and legacy source identities.
   const entityCacheKey = instanceCollectionCacheKey(inst);
   const cached = frameState.instanceBuffers.get(entityCacheKey);
-  const acquired = acquireDirectInstanceBuffer(c, inst, entityCacheKey, cached, requestedBytes);
+  const acquired = acquireDirectInstanceBuffer(c, inst, cached, requestedBytes);
   if (acquired === null) return null;
   if (acquired === undefined)
     return [probeBoundInstanceDraw(c, c.pipelineState.identityInstanceBuffer, probeBinding, 1)];
-  const active = uploadDirectInstances(
+  const upload = new InstanceUpload(
     c,
-    entry,
     inst,
-    acquired,
-    acquired !== cached,
+    entry,
+    uniformFallback ? 'direct-uniform' : 'direct-storage',
     requestedBytes,
+    uniformFallback ? MAX_UNIFORM_INSTANCES * UNIFORM_INSTANCE_STRIDE_BYTES : cap,
   );
-  if (active === null) return null;
+  if (
+    !upload.publish(
+      frameState.instanceBuffers,
+      entityCacheKey,
+      acquired,
+      cached,
+      0,
+      inst.instanceCount,
+    )
+  )
+    return null;
+  reportInstanceResidency(c, inst, upload);
+  const chunks = frameState.instanceBufferChunks?.get(entityCacheKey);
+  if (chunks !== undefined) {
+    retireInstanceChunks(c, chunks, (key) => typeof key === 'number');
+    if (chunks.size === 0) frameState.instanceBufferChunks?.delete(entityCacheKey);
+  }
   return [
-    probeBoundInstanceDraw(c, active.buffer.handle, probeBinding, Math.max(1, inst.instanceCount)),
+    probeBoundInstanceDraw(
+      c,
+      acquired.buffer.handle,
+      probeBinding,
+      Math.max(1, inst.instanceCount),
+    ),
   ];
 }
 
@@ -3324,37 +2874,28 @@ function resolveDirectInstanceDraws(
  */
 function acquireDirectInstanceBuffer(
   c: InstanceBufferContext,
-  inst: NonNullable<RenderableSnapshot['instances']>,
-  entityCacheKey: InstanceBufferCacheKey,
+  inst: InstancePose,
   cached: InstanceBufferCacheEntry | undefined,
   requestedBytes: number,
 ): InstanceBufferCacheEntry | null | undefined {
-  const { runtime, frameState } = c;
-  const sameArchetype = cached !== undefined && cached.uploadedArchVersion === inst.archVersion;
+  const sameArchetype = cached?.uploadedArchVersion === inst.archVersion;
   if (sameArchetype && cached.uploadedByteLength === requestedBytes) return cached;
   if (!(requestedBytes > 0)) return undefined;
-  const uniformFallback = runtime.device.caps.storageBuffer === false;
+  const uniformFallback = c.runtime.device.caps.storageBuffer === false;
   // A collection whose count changes (spawned and retired members) keeps its
   // buffer and bind group while the payload fits the reservation; the caller
   // treats the resized entry as new and uploads the whole payload.
   const capacity = cached?.capacityBytes ?? cached?.uploadedByteLength ?? 0;
-  const stride =
-    (uniformFallback ? 16 : INSTANCE_STORAGE_STRIDE_FLOATS) * Float32Array.BYTES_PER_ELEMENT;
+  const stride = instanceStrideBytes(!uniformFallback);
   if (
     sameArchetype &&
     requestedBytes <= capacity &&
     (uniformFallback || !shouldShrinkCapacity(requestedBytes / stride, capacity / stride))
   ) {
     const { uploadedRevision: _revision, uploadedMotionRows: _motion, ...rest } = cached;
-    const resized: InstanceBufferCacheEntry = {
-      ...rest,
-      capacityBytes: capacity,
-      uploadedByteLength: requestedBytes,
-    };
-    frameState.instanceBuffers.set(entityCacheKey, resized);
-    return resized;
+    return { ...rest, capacityBytes: capacity, uploadedByteLength: requestedBytes };
   }
-  const cap = runtime.device.limits.maxStorageBufferBindingSize;
+  const cap = c.runtime.device.limits.maxStorageBufferBindingSize;
   const reserved =
     sameArchetype && !uniformFallback
       ? Math.min(
@@ -3362,118 +2903,15 @@ function acquireDirectInstanceBuffer(
           typeof cap === 'number' && cap > 0 ? Math.floor(cap / stride) * stride : Infinity,
         )
       : requestedBytes;
-  const capacityBytes = uniformFallback ? INSTANCE_UBO_FULL_ARRAY_BYTES : reserved;
-  const created = runtime.device.createBuffer({
-    size: capacityBytes,
-    usage: uniformFallback
-      ? GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST
-      : GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST,
-    mappedAtCreation: false,
-  });
-  if (!created.ok) {
-    runtime.errorRegistry.fire(created.error);
-    reportInstanceFailure(
-      c,
-      inst,
-      created.error,
-      requestedBytes,
-      runtime.device.limits.maxStorageBufferBindingSize,
-    );
-    return null;
-  }
-  // feat-20260619 M4 / F12: destroy the old cached buffer before replacing it
-  // with the new one (D-6).
-  if (cached !== undefined) destroyInstanceBuffer(c, cached.buffer);
-  const active: InstanceBufferCacheEntry = {
-    buffer: new GpuBuffer(runtime.device, created.value),
-    uploadedArchVersion: inst.archVersion,
-    uploadedByteLength: requestedBytes,
-    capacityBytes,
-  };
-  frameState.instanceBuffers.set(entityCacheKey, active);
-  return active;
-}
-
-/** Upload the dirty rows of a direct instance buffer and publish its revision. */
-function uploadDirectInstances(
-  c: InstanceBufferContext,
-  entry: ValidatedRenderable,
-  inst: NonNullable<RenderableSnapshot['instances']>,
-  active: InstanceBufferCacheEntry,
-  activeIsNew: boolean,
-  requestedBytes: number,
-): InstanceBufferCacheEntry | null {
-  const { runtime, frameState } = c;
-  const uniformFallback = runtime.device.caps.storageBuffer === false;
-  const entityCacheKey = instanceCollectionCacheKey(inst);
-  const cap = runtime.device.limits.maxStorageBufferBindingSize;
-  const supportedBytes = uniformFallback
-    ? MAX_UNIFORM_INSTANCES * UNIFORM_INSTANCE_STRIDE_BYTES
-    : typeof cap === 'number'
-      ? cap
-      : undefined;
-  const previousInstances = entry.source.temporal?.previousInstances;
-  const pairing = uniformFallback
-    ? 'no-previous-lane'
-    : instancePreviousPairing(inst, previousInstances);
-  const needsUpload =
-    activeIsNew ||
-    !uploadedRevisionMatches(active, inst.revision) ||
-    (pairing === 'none' && active.uploadedMotionRows?.length !== 0);
-  const plan = planInstanceUpload({
-    activeIsNew,
-    resident: active,
-    current: inst,
-    pairing,
-    window: { start: 0, end: inst.instanceCount },
-  });
-  let uploadRanges: readonly {
-    readonly start: number;
-    readonly end: number;
-  }[] = [];
-  let uploadedBytes = 0;
-  if (needsUpload && plan.ranges.length > 0) {
-    const upload = uploadInstanceRanges(
-      c,
-      inst,
-      active.buffer.handle,
-      plan.ranges,
-      !uniformFallback,
-      0,
-      previousInstances,
-      uniformFallback ? undefined : instanceUploadRows(inst, previousInstances),
-    );
-    uploadRanges = upload.ranges;
-    uploadedBytes = upload.bytes;
-    if (!upload.ok) {
-      reportInstanceFailure(
-        c,
-        inst,
-        {
-          code: 'queue-write-buffer-failed',
-          expected: 'the renderer-owned instance buffer accepts the dirty ranges',
-          hint: 'retry after the active device is healthy or recover the renderer',
-        },
-        requestedBytes,
-        supportedBytes,
-      );
-      return null;
-    }
-  }
-  let published = active;
-  if (needsUpload) {
-    published = withUploadedRevision(active, inst.revision, plan.motionRows);
-    frameState.instanceBuffers.set(entityCacheKey, published);
-  }
-  reportInstanceResidency(c, inst, {
-    lane: uniformFallback ? 'direct-uniform' : 'direct-storage',
+  return createInstanceBuffer(
+    c,
+    inst,
     requestedBytes,
-    supportedBytes,
-    uploadRanges,
-    uploadedBytes,
-  });
-  clearInstanceChunksForOwner(c, entityCacheKey);
-  return published;
+    uniformFallback ? INSTANCE_UBO_FULL_ARRAY_BYTES : reserved,
+    !uniformFallback,
+    requestedBytes,
+    cap,
+  );
 }
 
 function resolveSurfaceDirectInstanceDraws(
@@ -3485,11 +2923,10 @@ function resolveSurfaceDirectInstanceDraws(
   const resolve = c.gpuDrivenStandardPbrFrameResources?.surfaceDirectInstances;
   if (resolve === undefined) {
     c.runtime.errorRegistry.fire(
-      new RhiError({
-        code: 'rhi-not-available',
-        expected: 'the prepared Surface producer publishes the direct slot-3 resource closure',
-        hint: 'prepare the retained Surface frame before recording direct medium draws',
-      }),
+      unavailable(
+        'the prepared Surface producer publishes the direct slot-3 resource closure',
+        'prepare the retained Surface frame before recording direct medium draws',
+      ),
     );
     return null;
   }
@@ -3503,11 +2940,7 @@ function resolveSurfaceDirectInstanceDraws(
       firstInstanceOrdinal: draw.firstInstanceOrdinal ?? 0,
       instanceBuffer: draw.instanceBuffer,
       ...(draw.probeBuffer === undefined ? {} : { probeBuffer: draw.probeBuffer }),
-      ...(draw.probeOffset < 0
-        ? {}
-        : {
-            probeOffset: draw.probeOffset,
-          }),
+      ...(draw.probeOffset < 0 ? {} : { probeOffset: draw.probeOffset }),
     });
     if (!direct.ok) {
       c.runtime.errorRegistry.fire(direct.error);
@@ -3526,7 +2959,7 @@ function resolveSurfaceDirectInstanceDraws(
 
 export function resolveProbeBlendBuffer(
   c: InstanceBufferContext,
-  record: import('../scene/probe-blend-record').ProbeBlendRecord | undefined,
+  record: ProbeBlendRecord | undefined,
 ): { readonly buffer: Buffer; readonly offset: number } {
   const { runtime, frameState } = c;
   if (record === undefined) throw new Error('probe blend record is required for probe allocation');
@@ -3548,46 +2981,23 @@ export function resolveGeometryInstancesBindGroup(
       ? pipelineState.instancesBindGroupLayout
       : pipelineState.probeInstancesBindGroupLayout;
   if (layout === undefined) throw new Error('probe instances bind-group layout is unavailable');
-  // A few record-only fixtures construct a minimal frame state and omit the
-  // shared bind-group cache. Production frames always provide it, but keeping
-  // this resolver total lets those fixtures exercise the same binding path
-  // without weakening the production cache contract.
-  const instancesBgShared = frameState.instancesBgShared ?? new WeakMap<object, unknown>();
-  const leaf =
-    probeBuffer === undefined
-      ? bindGroupChainLeaf2(instancesBgShared, layout, instanceBuffer)
-      : bindGroupChainLeaf3(instancesBgShared, layout, instanceBuffer, probeBuffer);
-  const variant = probeBuffer === undefined ? 'instances-no-probe' : 'instances-probe';
-  const bound = leaf.get(variant);
-  if (bound !== undefined) return bound;
-  const result = runtime.device.createBindGroup({
-    label: 'pbr-instances-bg',
-    layout,
-    entries: [
-      {
-        binding: 0,
-        resource: {
-          kind: 'buffer',
-          value: { buffer: instanceBuffer },
-        },
-      },
-      ...(probeBuffer === undefined
-        ? []
-        : [
-            {
-              binding: 1,
-              resource: {
-                kind: 'buffer' as const,
-                value: {
-                  buffer: probeBuffer,
-                  offset: 0,
-                  size: PROBE_BLEND_RECORD_BYTE_SIZE,
-                },
-              },
-            },
-          ]),
-    ],
-  });
-  if (!result.ok) throw result.error;
-  return rememberBindGroup(leaf, variant, result.value, bindGroupCounts);
+  return getOrCreateFromChain(
+    frameState.instancesBgShared ?? new WeakMap<object, unknown>(),
+    probeBuffer === undefined ? [layout, instanceBuffer] : [layout, instanceBuffer, probeBuffer],
+    probeBuffer === undefined ? 'instances-no-probe' : 'instances-probe',
+    () =>
+      unwrapRhi(
+        runtime.device.createBindGroup({
+          label: 'pbr-instances-bg',
+          layout,
+          entries: [
+            bgBuf(0, instanceBuffer),
+            ...(probeBuffer === undefined
+              ? []
+              : [bgBuf(1, probeBuffer, 0, PROBE_BLEND_RECORD_BYTE_SIZE)]),
+          ],
+        }),
+      ),
+    bindGroupCounts,
+  );
 }

@@ -41,21 +41,18 @@ function record(value: unknown): value is Record<string, unknown> {
 
 function moduleReference(value: unknown, path: string): PluginSourceError | undefined {
   if (!record(value)) return invalid(path, 'expected a module reference object');
-  if (Object.keys(value).some((key) => key !== 'specifier' && key !== 'export')) {
+  if (Object.keys(value).some((key) => key !== 'specifier' && key !== 'export'))
     return invalid(path, 'unknown module reference field');
-  }
   if (
     typeof value.specifier !== 'string' ||
     !value.specifier.trim() ||
     /[\0\r\n]/.test(value.specifier) ||
     value.specifier.startsWith('/') ||
     /^[a-zA-Z]:/.test(value.specifier)
-  ) {
+  )
     return invalid(`${path}.specifier`, 'expected a relative path or package specifier');
-  }
-  if (value.export !== undefined && (typeof value.export !== 'string' || !value.export)) {
+  if (value.export !== undefined && (typeof value.export !== 'string' || !value.export))
     return invalid(`${path}.export`, 'expected a non-empty export name');
-  }
   return undefined;
 }
 
@@ -83,9 +80,8 @@ function configTree(
         Reflect.ownKeys(value).some(
           (key) => typeof key === 'symbol' || (key !== 'length' && !/^(0|[1-9][0-9]*)$/.test(key)),
         )
-      ) {
+      )
         return err(invalid(path, 'array has non-JSON properties'));
-      }
       return ok(result);
     }
     const output: Record<string, PluginConfigValue> = {};
@@ -96,18 +92,16 @@ function configTree(
         typeof value.$asset !== 'string' ||
         !isValidAssetGuidString(value.$asset) ||
         value.$asset !== value.$asset.toLowerCase()
-      ) {
+      )
         return err(invalid(path, '$asset must be the sole field and contain a canonical UUID'));
-      }
       refs.add(value.$asset);
       return ok(value.$asset);
     }
     for (const key of keys) {
       if (typeof key !== 'string') return err(invalid(path, 'symbol property is not JSON'));
       const descriptor = Object.getOwnPropertyDescriptor(value, key);
-      if (!descriptor?.enumerable || !('value' in descriptor)) {
+      if (!descriptor?.enumerable || !('value' in descriptor))
         return err(invalid(`${path}.${key}`, 'accessors and hidden fields are not JSON'));
-      }
       const child = configTree(descriptor.value, `${path}.${key}`, refs, ancestors);
       if (!child.ok) return child;
       // Preserve JSON data keys such as __proto__ without invoking inherited setters.
@@ -140,11 +134,8 @@ export function validatePluginAssetSource(
   value: unknown,
 ): Result<PluginAssetSource, PluginSourceError> {
   if (!record(value) || value.kind !== 'plugin') return err(invalid('$', 'expected plugin source'));
-  if (
-    Object.keys(value).some((key) => !['kind', 'module', 'config', 'toolContract'].includes(key))
-  ) {
+  if (Object.keys(value).some((key) => !['kind', 'module', 'config', 'toolContract'].includes(key)))
     return err(invalid('$', 'unknown plugin source field'));
-  }
   const moduleError = moduleReference(value.module, '$.module');
   if (moduleError) return err(moduleError);
   if (value.toolContract !== undefined && !isToolCommandContract(value.toolContract)) {
@@ -193,12 +184,10 @@ export function validatePluginAsset(value: unknown): Result<PluginAsset, PluginS
     value.kind !== 'plugin' ||
     typeof value.program !== 'string' ||
     !value.program
-  ) {
+  )
     return err(invalid('$', 'expected a cooked plugin definition with a program key'));
-  }
-  if (Object.keys(value).some((key) => !['kind', 'program', 'config'].includes(key))) {
+  if (Object.keys(value).some((key) => !['kind', 'program', 'config'].includes(key)))
     return err(invalid('$', 'unknown cooked plugin field'));
-  }
   if (Object.hasOwn(value, 'config')) {
     const config = configTree(value.config, '$.config', undefined, new Set());
     if (!config.ok) return config;

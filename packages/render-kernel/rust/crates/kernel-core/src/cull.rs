@@ -45,6 +45,38 @@ pub struct CullRecord {
     pub visible_lights: Vec<VisibleLightSummary>,
 }
 
+impl CullRecord {
+    /// Encode the linear-memory ABI used by both WASM executors.
+    #[inline]
+    pub fn write_summary(&self, summary: &mut [u32; 14], lights: &mut Vec<u32>) {
+        summary[0] = self.cull_id;
+        summary[1] = self.candidate_count;
+        summary[2] = self.visible_opaque_count;
+        summary[3] = self.visible_masked_count;
+        summary[4] = self.visible_transparent_count;
+        summary[5] = self.visible_shadow_caster_count;
+        summary[6] = self.visible_bounds_min[0].to_bits();
+        summary[7] = self.visible_bounds_min[1].to_bits();
+        summary[8] = self.visible_bounds_min[2].to_bits();
+        summary[9] = self.visible_bounds_max[0].to_bits();
+        summary[10] = self.visible_bounds_max[1].to_bits();
+        summary[11] = self.visible_bounds_max[2].to_bits();
+        summary[12] = self.visible_lights.len() as u32;
+        summary[13] = self.visible_rows_len as u32;
+
+        lights.clear();
+        for l in &self.visible_lights {
+            lights.push(l.light_id);
+            lights.push(
+                (l.kind as u32)
+                    | ((u32::from(l.cast_shadow)) << 8)
+                    | ((l.cascade_count as u32) << 16),
+            );
+            lights.push(l.screen_coverage.to_bits());
+        }
+    }
+}
+
 /// Extracts 6 normalized frustum planes (Gribb-Hartmann, WebGPU depth [0, 1] or [-1, 1] safe) from column-major VP.
 #[inline]
 pub fn extract_frustum_planes(m: &[f32; 16]) -> [[f32; 4]; 6] {

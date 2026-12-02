@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { readFile, realpath } from 'node:fs/promises';
-import { createRequire } from 'node:module';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sha256 } from '@forgeax/engine-types';
 import {
@@ -34,18 +33,22 @@ const optional = (manifest: Manifest, name: string) =>
   manifest.peerDependenciesMeta?.[name]?.optional === true;
 
 async function dependencyRoot(root: string, name: string): Promise<string | undefined> {
-  const require = createRequire(join(root, 'package.json'));
-  const installed = (require.resolve.paths(`${name}/package.json`) ?? [])
-    .map((directory) => join(directory, name, 'package.json'))
-    .find(existsSync);
-  return installed ? realpath(dirname(installed)) : undefined;
+  // An install may be hoisted or symlinked. Global CLI search paths do not
+  // belong to the package and cannot restore its dependency on another host.
+  for (let directory = root; ; directory = dirname(directory)) {
+    if (basename(directory) !== 'node_modules') {
+      const candidate = join(directory, 'node_modules', name);
+      if (existsSync(join(candidate, 'package.json'))) return realpath(candidate);
+    }
+    if (dirname(directory) === directory) return undefined;
+  }
 }
-async function installedRoot(entry: string): Promise<string> {
+async function installedPackage(entry: string) {
   for (let root = dirname(entry); ; root = dirname(root)) {
     if (existsSync(join(root, 'package.json'))) {
       const manifest = await manifestAt(root);
       // A type-only package.json controls ESM parsing, not the installed package boundary.
-      if (manifest.name && manifest.version) return realpath(root);
+      if (manifest.name && manifest.version) return { root: await realpath(root), manifest };
     }
     if (dirname(root) === root)
       throw new TypeError(`external module has no package authority: ${entry}`);
@@ -55,14 +58,12 @@ async function installedRoot(entry: string): Promise<string> {
 export async function nativeModuleIdentity(url: string): Promise<string> {
   if (url.startsWith('node:')) return `node:${process.versions.node}`;
   const entry = await realpath(fileURLToPath(url));
-  const root = await installedRoot(entry);
-  const paths = [root];
+  const { root, manifest: entryManifest } = await installedPackage(entry);
   const indices = new Map([[root, 0]]);
   const graph: unknown[] = [];
-  for (let index = 0; index < paths.length; index++) {
-    const path = paths[index];
-    if (!path) throw new TypeError('missing package instance');
-    const manifest = await manifestAt(path);
+  let scratch = Buffer.allocUnsafe(4096);
+  for (const path of indices.keys()) {
+    const manifest = path === root ? entryManifest : await manifestAt(path);
     const hash = createHash('sha256');
     const visit = (directory: string): void => {
       const files = readdirSync(directory, { withFileTypes: true }).sort((a, b) =>
@@ -73,9 +74,22 @@ export async function nativeModuleIdentity(url: string): Promise<string> {
         const filename = join(directory, file.name);
         if (file.isDirectory()) visit(filename);
         else if (file.isFile()) {
-          const bytes = readFileSync(filename);
-          hash.update(JSON.stringify([relative(path, filename), bytes.byteLength]));
-          hash.update(bytes);
+          const fd = openSync(filename, 'r');
+          try {
+            const size = fstatSync(fd).size;
+            hash.update(JSON.stringify([relative(path, filename), size]));
+            if (size > scratch.length && scratch.length < 1024 * 1024)
+              scratch = Buffer.allocUnsafe(Math.min(size, 1024 * 1024));
+            let remaining = size;
+            while (remaining > 0) {
+              const count = readSync(fd, scratch, 0, Math.min(scratch.length, remaining), null);
+              if (!count) throw new TypeError(`external package file changed: ${filename}`);
+              hash.update(count === scratch.length ? scratch : scratch.subarray(0, count));
+              remaining -= count;
+            }
+          } finally {
+            closeSync(fd);
+          }
         } else throw new TypeError(`external package contains an unsupported file: ${filename}`);
       }
     };
@@ -92,9 +106,8 @@ export async function nativeModuleIdentity(url: string): Promise<string> {
       }
       let selected = indices.get(dependency);
       if (selected === undefined) {
-        selected = paths.length;
+        selected = indices.size;
         indices.set(dependency, selected);
-        paths.push(dependency);
       }
       dependencies.push([name, selected]);
     }
@@ -131,24 +144,28 @@ export async function nativeModuleKey(
     }
   }
   const entry = await realpath(fileURLToPath(url));
-  const target = await installedRoot(entry);
+  const { root: target } = await installedPackage(entry);
   const suffix = new URL(url);
   const selection =
     pathToFileURL(entry).href.slice(pathToFileURL(`${target}/`).href.length) +
     suffix.search +
     suffix.hash;
-  const queue: { root: string; chain: string[] }[] = [{ root: anchor, chain: [] }];
-  const visited = new Set([anchor]);
-  for (const item of queue) {
-    if (item.root === target) {
-      return `npm:${encodeURIComponent(JSON.stringify([filesystemPathKey(relative(project, anchor)), item.chain, selection]))}`;
+  // Map iteration visits new entries in insertion order. Keep one predecessor
+  // per installed instance and materialize only the selected shortest route.
+  const routes = new Map<string, { parent: string; name: string } | undefined>([
+    [anchor, undefined],
+  ]);
+  for (const [root, route] of routes) {
+    if (root === target) {
+      const chain: string[] = [];
+      for (let edge = route; edge !== undefined; edge = routes.get(edge.parent))
+        chain.push(edge.name);
+      return `npm:${encodeURIComponent(JSON.stringify([filesystemPathKey(relative(project, anchor)), chain.reverse(), selection]))}`;
     }
-    const manifest = await manifestAt(item.root);
-    for (const name of names(manifest, item.root === anchor)) {
-      const dependency = await dependencyRoot(item.root, name);
-      if (!dependency || visited.has(dependency)) continue;
-      visited.add(dependency);
-      queue.push({ root: dependency, chain: [...item.chain, name] });
+    const manifest = await manifestAt(root);
+    for (const name of names(manifest, root === anchor)) {
+      const dependency = await dependencyRoot(root, name);
+      if (dependency && !routes.has(dependency)) routes.set(dependency, { parent: root, name });
     }
   }
   throw new TypeError(

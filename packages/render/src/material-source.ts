@@ -74,30 +74,6 @@ export function materialSourceMatchesCurrent(
   return source.assets.every((asset) => scope.assetRevision(asset.handle) === asset.revision);
 }
 
-export function sameMaterialSource(
-  left: MaterialSourceSnapshot | undefined,
-  right: MaterialSourceSnapshot | undefined,
-): boolean {
-  return (
-    left === right ||
-    (left !== undefined &&
-      right !== undefined &&
-      left.root === right.root &&
-      left.revision === right.revision &&
-      left.assets.length === right.assets.length &&
-      left.assets.every((asset, index) => {
-        const other = right.assets[index];
-        return (
-          other !== undefined &&
-          asset.handle === other.handle &&
-          asset.revision === other.revision &&
-          asset.source?.guid === other.source?.guid &&
-          asset.source?.sourceKey === other.source?.sourceKey
-        );
-      }))
-  );
-}
-
 const scopes = new WeakMap<
   MaterialSourceSnapshot,
   WeakMap<RenderResourceScope, RenderResourceScope>

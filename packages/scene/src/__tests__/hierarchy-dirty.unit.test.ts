@@ -1,6 +1,6 @@
 import { defineSystem, FixedUpdate, World } from '@forgeax/engine-ecs';
 import { expect, it, vi } from 'vitest';
-import { ChildOf } from '../components/child-of';
+import { ChildOf } from '../components/children';
 import { GlobalTransform, Transform } from '../components/transform';
 import {
   beginTransformPropagationTrace,

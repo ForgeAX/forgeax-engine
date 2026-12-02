@@ -6,15 +6,18 @@ import type {
 import { RenderGraphError } from '@forgeax/engine-render-graph';
 import type {
   BindGroup,
+  BindGroupEntry,
   BindGroupLayout,
-  Buffer,
   RenderPipeline,
   Sampler,
+  Texture,
   TextureView,
 } from '@forgeax/engine-rhi';
 import { RhiError } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { bgBuf, bgSamp, bgView } from '../assembly/bgl-helpers';
 import { stockUtilityShaderFactory } from '../assembly/utility-shader-prewarm';
+import { tryResult } from '../gpu-resource';
 import { GPU_TEXTURE_USAGE_TEXTURE_BINDING } from '../gpu-texture-usage';
 import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_UNIFORM } from '../gpu-usage';
 import type { StandardClusterGraphBuffers } from '../pipeline/standard-lighting/graph';
@@ -66,11 +69,10 @@ interface VolumetricFogPassInputs {
   readonly cloudShadow?: GraphTextureView;
 }
 function pipelineError(stage: string): RhiError {
-  return new RhiError({
-    code: 'rhi-not-available',
-    expected: `volumetric fog ${stage} pipeline to be available`,
-    hint: 'construct the renderer through a backend pack with shader module support',
-  });
+  return RhiError.unavailable(
+    `volumetric fog ${stage} pipeline to be available`,
+    'construct the renderer through a backend pack with shader module support',
+  );
 }
 function shaderSource(
   frame: RenderPipelineFrame,
@@ -93,32 +95,44 @@ function volumeContext(frame: RenderPipelineFrame): VolumeProgramContext {
 
 export { additionalVolumeDensityBinding } from './programs';
 
-type VolumeBinding =
-  | {
-      readonly binding: number;
-      readonly resource: { readonly kind: 'textureView'; readonly value: TextureView };
-    }
-  | {
-      readonly binding: number;
-      readonly resource: { readonly kind: 'sampler'; readonly value: Sampler };
-    }
-  | {
-      readonly binding: number;
-      readonly resource: {
-        readonly kind: 'buffer';
-        readonly value: { readonly buffer: Buffer; readonly size?: number };
-      };
-    };
 function volumeBindGroup(
   frame: RenderPipelineFrame,
   layout: BindGroupLayout,
-  entries: readonly VolumeBinding[],
+  entries: readonly BindGroupEntry[],
 ): BindGroup {
   const group = frame.runtime.device.createBindGroup({ layout, entries });
   if (!group.ok) throw group.error;
   return group.value;
 }
+function importTextureView(
+  graph: RenderGraphBuilder<RenderPipelineFrame>,
+  label: string,
+  format: GPUTextureFormat,
+  size: { readonly width: number; readonly height: number; readonly depthOrArrayLayers: number },
+  dimension: '2d' | '3d',
+  resolveTexture: (frame: RenderPipelineFrame) => Texture,
+  resolveView: (frame: RenderPipelineFrame) => TextureView,
+): Result<GraphTextureView, RenderGraphError> {
+  const texture = graph.importTexture(
+    label,
+    { format, size, dimension, usage: GPU_TEXTURE_USAGE_TEXTURE_BINDING },
+    resolveTexture,
+  );
+  if (!texture.ok) return texture;
+  return graph.importView(texture.value, { label: `${label}.view`, dimension }, resolveView);
+}
+function requireVolumeContext(
+  frame: RenderPipelineFrame,
+  stage: string,
+): VolumetricFogFrameContext {
+  const context = frame.volumetricFog as VolumetricFogFrameContext | undefined;
+  if (context === undefined) throw pipelineError(stage);
+  return context;
+}
 type ImportedVolumeInputs = Omit<VolumetricFogPassInputs, 'resources'>;
+const sampledAccess = (resource: GraphTextureView | undefined) =>
+  resource === undefined ? [] : [{ resource, usage: 'sampled-read' as const }];
+
 function importVolumeInputs(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   topology: RenderPipelineTopology,
@@ -147,129 +161,96 @@ function importVolumeInputs(
       }),
     );
   }
-  const texture = graph.importTexture(
-    'volume-density',
-    {
-      format: volume.format,
-      size: {
-        width: volume.extent.width,
-        height: volume.extent.height,
-        depthOrArrayLayers: volume.extent.depth,
-      },
-      dimension: '3d',
-      usage: GPU_TEXTURE_USAGE_TEXTURE_BINDING,
-    },
-    (frame) => {
-      const context = frame.volumetricFog as VolumetricFogFrameContext | undefined;
-      if (context === undefined) throw pipelineError('density residency');
-      return context.densityTexture;
-    },
-  );
-  if (!texture.ok) return texture;
-  const density = graph.importView(
-    texture.value,
-    { label: 'volume-density.view', dimension: '3d' },
-    (frame) => {
-      const context = frame.volumetricFog as VolumetricFogFrameContext | undefined;
-      if (context === undefined) throw pipelineError('density view residency');
-      return context.densityView;
-    },
-  );
-  if (!density.ok) return density;
-  const additionalDensities: GraphTextureView[] = [];
-  for (const [index, member] of (volume.additional ?? []).entries()) {
-    const texture = graph.importTexture(
-      `volume-density-${index + 1}`,
-      {
-        format: member.format,
-        size: {
-          width: member.extent.width,
-          height: member.extent.height,
-          depthOrArrayLayers: member.extent.depth,
+  const extent3d = (e: {
+    readonly width: number;
+    readonly height: number;
+    readonly depth: number;
+  }) => ({ width: e.width, height: e.height, depthOrArrayLayers: e.depth });
+  return tryResult((u) => {
+    const density = u(
+      importTextureView(
+        graph,
+        'volume-density',
+        volume.format as GPUTextureFormat,
+        extent3d(volume.extent as { width: number; height: number; depth: number }),
+        '3d',
+        (frame) => requireVolumeContext(frame, 'density residency').densityTexture,
+        (frame) => requireVolumeContext(frame, 'density view residency').densityView,
+      ),
+    );
+    const additionalDensities = (volume.additional ?? []).map((member, index) => {
+      const readLocal = (frame: RenderPipelineFrame, stage: string) => {
+        const value = frame.volumetricFog?.additional?.[index];
+        if (value === undefined) throw pipelineError(stage);
+        return value;
+      };
+      return u(
+        importTextureView(
+          graph,
+          `volume-density-${index + 1}`,
+          member.format,
+          extent3d(member.extent),
+          '3d',
+          (frame) => readLocal(frame, 'local density residency').densityTexture,
+          (frame) => readLocal(frame, 'local density view residency').densityView,
+        ),
+      );
+    });
+    const params = u(
+      graph.importBuffer(
+        'volume-params',
+        {
+          size: VOLUMETRIC_FOG_PARAMS_BYTES,
+          usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
         },
-        dimension: '3d',
-        usage: GPU_TEXTURE_USAGE_TEXTURE_BINDING,
-      },
-      (frame) => {
-        const value = frame.volumetricFog?.additional?.[index];
-        if (value === undefined) throw pipelineError('local density residency');
-        return value.densityTexture;
-      },
+        (frame) => requireVolumeContext(frame, 'parameter residency').paramsBuffer,
+      ),
     );
-    if (!texture.ok) return texture;
-    const view = graph.importView(
-      texture.value,
-      { label: `volume-density-${index + 1}.view`, dimension: '3d' },
-      (frame) => {
-        const value = frame.volumetricFog?.additional?.[index];
-        if (value === undefined) throw pipelineError('local density view residency');
-        return value.densityView;
-      },
+    const view = u(
+      graph.importBuffer(
+        'volume-view',
+        { size: VIEW_UNIFORM_BYTES, usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST },
+        (frame) => frame.pipelineState.viewUniformBuffer,
+      ),
     );
-    if (!view.ok) return view;
-    additionalDensities.push(view.value);
-  }
-  const params = graph.importBuffer(
-    'volume-params',
-    {
-      size: VOLUMETRIC_FOG_PARAMS_BYTES,
-      usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-    },
-    (frame) => {
-      const context = frame.volumetricFog as VolumetricFogFrameContext | undefined;
-      if (context === undefined) throw pipelineError('parameter residency');
-      return context.paramsBuffer;
-    },
-  );
-  if (!params.ok) return params;
-  const view = graph.importBuffer(
-    'volume-view',
-    { size: VIEW_UNIFORM_BYTES, usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST },
-    (frame) => frame.pipelineState.viewUniformBuffer,
-  );
-  if (!view.ok) return view;
-  let projector: GraphTextureView | undefined;
-  if (volume.projector !== undefined) {
-    const projectorTexture = graph.importTexture(
-      'spot-projector',
-      {
-        format: 'rgba8unorm-srgb',
-        size: { width: 128, height: 128, depthOrArrayLayers: 1 },
-        dimension: '2d',
-        usage: GPU_TEXTURE_USAGE_TEXTURE_BINDING,
-      },
-      (frame) => {
-        const context = frame.volumetricFog as VolumetricFogFrameContext | undefined;
-        if (context?.projectorTexture === undefined) throw pipelineError('projector residency');
-        return context.projectorTexture;
-      },
-    );
-    if (!projectorTexture.ok) return projectorTexture;
-    const projectorView = graph.importView(
-      projectorTexture.value,
-      { label: 'spot-projector.view', dimension: '2d' },
-      (frame) => {
-        const context = frame.volumetricFog as VolumetricFogFrameContext | undefined;
-        if (context?.projectorView === undefined) throw pipelineError('projector view residency');
-        return context.projectorView;
-      },
-    );
-    if (!projectorView.ok) return projectorView;
-    projector = projectorView.value;
-  }
-  return ok({
-    linearHdr,
-    sceneDepth,
-    density: density.value,
-    additionalDensities,
-    params: params.value,
-    view: view.value,
-    ...(directionalShadow === undefined ? {} : { directionalShadow }),
-    spotShadow,
-    lightData: clusterBuffers.lightData,
-    clusterUniform: clusterBuffers.clusterUniform,
-    ...(projector === undefined ? {} : { projector }),
-    ...(cloudShadow === undefined ? {} : { cloudShadow }),
+    const projector =
+      volume.projector === undefined
+        ? undefined
+        : u(
+            importTextureView(
+              graph,
+              'spot-projector',
+              'rgba8unorm-srgb',
+              { width: 128, height: 128, depthOrArrayLayers: 1 },
+              '2d',
+              (frame) => {
+                const tex = (frame.volumetricFog as VolumetricFogFrameContext | undefined)
+                  ?.projectorTexture;
+                if (tex === undefined) throw pipelineError('projector residency');
+                return tex;
+              },
+              (frame) => {
+                const v = (frame.volumetricFog as VolumetricFogFrameContext | undefined)
+                  ?.projectorView;
+                if (v === undefined) throw pipelineError('projector view residency');
+                return v;
+              },
+            ),
+          );
+    return {
+      linearHdr,
+      sceneDepth,
+      density,
+      additionalDensities,
+      params,
+      view,
+      ...(directionalShadow === undefined ? {} : { directionalShadow }),
+      spotShadow,
+      lightData: clusterBuffers.lightData,
+      clusterUniform: clusterBuffers.clusterUniform,
+      ...(projector === undefined ? {} : { projector }),
+      ...(cloudShadow === undefined ? {} : { cloudShadow }),
+    };
   });
 }
 export function addAuthoredVolumetricFogPasses(
@@ -331,18 +312,12 @@ function addVolumetricFogPasses(
     accesses: [
       { resource: inputs.params, usage: 'uniform-read' },
       { resource: inputs.view, usage: 'uniform-read' },
-      ...(inputs.directionalShadow === undefined
-        ? []
-        : [{ resource: inputs.directionalShadow, usage: 'sampled-read' as const }]),
+      ...sampledAccess(inputs.directionalShadow),
       { resource: inputs.lightData, usage: 'storage-read' },
       { resource: inputs.clusterUniform, usage: 'uniform-read' },
-      ...(inputs.projector === undefined
-        ? []
-        : [{ resource: inputs.projector, usage: 'sampled-read' as const }]),
+      ...sampledAccess(inputs.projector),
       { resource: inputs.resources.froxelView, usage: 'storage-write' },
-      ...(inputs.spotShadow === undefined
-        ? []
-        : [{ resource: inputs.spotShadow, usage: 'sampled-read' as const }]),
+      ...sampledAccess(inputs.spotShadow),
     ],
     encodeDirect: (pass, frame, resources) => {
       inject ??= volumeComputeState(
@@ -361,29 +336,16 @@ function addVolumetricFogPasses(
         inputs.directionalShadow === undefined
           ? spotShadow
           : resources.textureView(inputs.directionalShadow).unwrap();
-      const params = resources.buffer(inputs.params);
-      const view = resources.buffer(inputs.view);
-      const lightData = resources.buffer(inputs.lightData);
-      const clusterUniform = resources.buffer(inputs.clusterUniform);
-      const froxel = resources.textureView(inputs.resources.froxelView);
-      if (!params.ok) throw params.error;
-      if (!view.ok) throw view.error;
-      if (!lightData.ok) throw lightData.error;
-      if (!clusterUniform.ok) throw clusterUniform.error;
-      if (!froxel.ok) throw froxel.error;
       shadowSampler ??= frame.runtime.device.createSampler({ compare: 'greater' }).unwrap();
       const bindings = volumeBindGroup(frame, inject.layout, [
-        {
-          binding: 0,
-          resource: { kind: 'buffer', value: { buffer: view.value, size: VIEW_UNIFORM_BYTES } },
-        },
-        { binding: 3, resource: { kind: 'textureView', value: shadow } },
-        { binding: 4, resource: { kind: 'sampler', value: shadowSampler } },
-        { binding: 5, resource: { kind: 'buffer', value: { buffer: params.value } } },
-        { binding: 6, resource: { kind: 'textureView', value: froxel.value as never } },
-        { binding: 7, resource: { kind: 'buffer', value: { buffer: lightData.value } } },
-        { binding: 8, resource: { kind: 'buffer', value: { buffer: clusterUniform.value } } },
-        { binding: 9, resource: { kind: 'textureView', value: spotShadow } },
+        bgBuf(0, resources.buffer(inputs.view).unwrap(), undefined, VIEW_UNIFORM_BYTES),
+        bgView(3, shadow),
+        bgSamp(4, shadowSampler),
+        bgBuf(5, resources.buffer(inputs.params).unwrap()),
+        bgView(6, resources.textureView(inputs.resources.froxelView).unwrap()),
+        bgBuf(7, resources.buffer(inputs.lightData).unwrap()),
+        bgBuf(8, resources.buffer(inputs.clusterUniform).unwrap()),
+        bgView(9, spotShadow),
       ]);
       pass.setPipeline(inject.pipeline);
       pass.setBindGroup(0, bindings);
@@ -393,9 +355,7 @@ function addVolumetricFogPasses(
   if (!injected.ok) return injected;
   const integratePass = graph.addComputePass(SkyPass.volumeIntegrate, {
     accesses: [
-      ...(inputs.atmosphereTransmittance === undefined
-        ? []
-        : [{ resource: inputs.atmosphereTransmittance, usage: 'sampled-read' as const }]),
+      ...sampledAccess(inputs.atmosphereTransmittance),
       { resource: inputs.resources.froxelView, usage: 'sampled-read' },
       { resource: inputs.sceneDepth, usage: 'sampled-read' },
       { resource: inputs.density, usage: 'sampled-read' },
@@ -410,12 +370,8 @@ function addVolumetricFogPasses(
       { resource: inputs.view, usage: 'uniform-read' },
       { resource: inputs.lightData, usage: 'storage-read' },
       { resource: inputs.clusterUniform, usage: 'uniform-read' },
-      ...(inputs.projector === undefined
-        ? []
-        : [{ resource: inputs.projector, usage: 'sampled-read' as const }]),
-      ...(inputs.cloudShadow === undefined
-        ? []
-        : [{ resource: inputs.cloudShadow, usage: 'sampled-read' as const }]),
+      ...sampledAccess(inputs.projector),
+      ...sampledAccess(inputs.cloudShadow),
     ],
     encodeDirect: (pass, frame, resources) => {
       integrate ??= volumeComputeState(
@@ -423,37 +379,8 @@ function addVolumetricFogPasses(
         shaderSource(frame, 'integrate'),
         'volume_integrate',
       );
-      const froxel = resources.textureView(inputs.resources.froxelView);
-      const depth = resources.textureView(inputs.sceneDepth);
-      const density = resources.textureView(inputs.density);
-      const resolved = resources.textureView(inputs.resources.resolvedView);
-      const historySeed = resources.textureView(inputs.resources.historyView);
-      const temporalSeed = resources.textureView(inputs.resources.temporalView);
-      const params = resources.buffer(inputs.params);
-      const view = resources.buffer(inputs.view);
-      const lightData = resources.buffer(inputs.lightData);
-      const clusterUniform = resources.buffer(inputs.clusterUniform);
-      const projector =
-        inputs.projector === undefined ? undefined : resources.textureView(inputs.projector);
-      const cloudShadow =
-        inputs.cloudShadow === undefined ? undefined : resources.textureView(inputs.cloudShadow);
-      if (!froxel.ok) throw froxel.error;
-      if (!depth.ok) throw depth.error;
-      if (!density.ok) throw density.error;
-      if (!resolved.ok) throw resolved.error;
-      if (!historySeed.ok) throw historySeed.error;
-      if (!temporalSeed.ok) throw temporalSeed.error;
-      if (!params.ok) throw params.error;
-      if (!view.ok) throw view.error;
-      if (!lightData.ok) throw lightData.error;
-      if (!clusterUniform.ok) throw clusterUniform.error;
-      if (projector !== undefined && !projector.ok) throw projector.error;
-      if (cloudShadow !== undefined && !cloudShadow.ok) throw cloudShadow.error;
       linearSampler ??= frame.runtime.device
-        .createSampler({
-          minFilter: 'linear',
-          magFilter: 'linear',
-        })
+        .createSampler({ minFilter: 'linear', magFilter: 'linear' })
         .unwrap();
       densitySampler ??= frame.runtime.device
         .createSampler({
@@ -464,72 +391,35 @@ function addVolumetricFogPasses(
           addressModeW: 'repeat',
         })
         .unwrap();
+      const whiteView = frame.pipelineState.defaultWhiteTextureView;
+      const defaultSampler = frame.pipelineState.defaultSampler;
+      const optionalView = (handle: GraphTextureView | undefined) =>
+        handle === undefined ? whiteView : resources.textureView(handle).unwrap();
       const bindings = volumeBindGroup(frame, integrate.layout, [
-        {
-          binding: 25,
-          resource: {
-            kind: 'textureView',
-            value:
-              inputs.atmosphereTransmittance === undefined
-                ? frame.pipelineState.defaultWhiteTextureView
-                : resources.textureView(inputs.atmosphereTransmittance).unwrap(),
-          },
-        },
-        { binding: 26, resource: { kind: 'sampler', value: frame.pipelineState.defaultSampler } },
-        { binding: 0, resource: { kind: 'textureView', value: froxel.value as never } },
-        { binding: 1, resource: { kind: 'textureView', value: depth.value as never } },
-        { binding: 2, resource: { kind: 'textureView', value: resolved.value as never } },
-        { binding: 3, resource: { kind: 'buffer', value: { buffer: params.value } } },
-        {
-          binding: 4,
-          resource: { kind: 'buffer', value: { buffer: view.value, size: VIEW_UNIFORM_BYTES } },
-        },
-        { binding: 5, resource: { kind: 'sampler', value: linearSampler } },
-        { binding: 6, resource: { kind: 'textureView', value: density.value as never } },
-        { binding: 7, resource: { kind: 'sampler', value: densitySampler } },
-        { binding: 8, resource: { kind: 'textureView', value: historySeed.value as never } },
-        { binding: 9, resource: { kind: 'textureView', value: temporalSeed.value as never } },
-        { binding: 10, resource: { kind: 'buffer', value: { buffer: lightData.value } } },
-        { binding: 11, resource: { kind: 'buffer', value: { buffer: clusterUniform.value } } },
-        {
-          binding: 12,
-          resource: {
-            kind: 'textureView',
-            value:
-              projector === undefined
-                ? frame.pipelineState.defaultWhiteTextureView
-                : (projector.value as never),
-          },
-        },
-        {
-          binding: 13,
-          resource: {
-            kind: 'sampler',
-            value: frame.volumetricFog?.projectorSampler ?? frame.pipelineState.defaultSampler,
-          },
-        },
-        {
-          binding: 16,
-          resource: {
-            kind: 'textureView',
-            value:
-              cloudShadow === undefined
-                ? frame.pipelineState.defaultWhiteTextureView
-                : (cloudShadow.value as never),
-          },
-        },
-        {
-          binding: 17,
-          resource: { kind: 'sampler', value: frame.pipelineState.defaultSampler },
-        },
-        ...Array.from({ length: MAX_VOLUMETRIC_FOG_OWNERS - 1 }, (_, index) => {
-          const view = resources.textureView(inputs.additionalDensities?.[index] ?? inputs.density);
-          if (!view.ok) throw view.error;
-          return {
-            binding: additionalVolumeDensityBinding(index),
-            resource: { kind: 'textureView' as const, value: view.value as never },
-          };
-        }),
+        bgView(25, optionalView(inputs.atmosphereTransmittance)),
+        bgSamp(26, defaultSampler),
+        bgView(0, resources.textureView(inputs.resources.froxelView).unwrap()),
+        bgView(1, resources.textureView(inputs.sceneDepth).unwrap()),
+        bgView(2, resources.textureView(inputs.resources.resolvedView).unwrap()),
+        bgBuf(3, resources.buffer(inputs.params).unwrap()),
+        bgBuf(4, resources.buffer(inputs.view).unwrap(), undefined, VIEW_UNIFORM_BYTES),
+        bgSamp(5, linearSampler),
+        bgView(6, resources.textureView(inputs.density).unwrap()),
+        bgSamp(7, densitySampler),
+        bgView(8, resources.textureView(inputs.resources.historyView).unwrap()),
+        bgView(9, resources.textureView(inputs.resources.temporalView).unwrap()),
+        bgBuf(10, resources.buffer(inputs.lightData).unwrap()),
+        bgBuf(11, resources.buffer(inputs.clusterUniform).unwrap()),
+        bgView(12, optionalView(inputs.projector)),
+        bgSamp(13, frame.volumetricFog?.projectorSampler ?? defaultSampler),
+        bgView(16, optionalView(inputs.cloudShadow)),
+        bgSamp(17, defaultSampler),
+        ...Array.from({ length: MAX_VOLUMETRIC_FOG_OWNERS - 1 }, (_, index) =>
+          bgView(
+            additionalVolumeDensityBinding(index),
+            resources.textureView(inputs.additionalDensities?.[index] ?? inputs.density).unwrap(),
+          ),
+        ),
       ]);
       pass.setPipeline(integrate.pipeline);
       pass.setBindGroup(0, bindings);
@@ -551,33 +441,20 @@ function addVolumetricFogPasses(
         shaderSource(frame, 'temporal'),
         'volume_temporal',
       );
-      const current = resources.textureView(inputs.resources.resolvedView);
-      const history = resources.textureView(
-        frame.volumetricFog?.historyReadSlot === 0
-          ? inputs.resources.historyView
-          : inputs.resources.temporalView,
-      );
-      const pending = resources.textureView(
-        frame.volumetricFog?.historyWriteSlot === 0
-          ? inputs.resources.historyView
-          : inputs.resources.temporalView,
-      );
-      const params = resources.buffer(inputs.params);
-      const view = resources.buffer(inputs.view);
-      if (!current.ok) throw current.error;
-      if (!history.ok) throw history.error;
-      if (!pending.ok) throw pending.error;
-      if (!params.ok) throw params.error;
-      if (!view.ok) throw view.error;
+      const historySlot = (slot: number | null | undefined) =>
+        slot === 0 ? inputs.resources.historyView : inputs.resources.temporalView;
       const bindings = volumeBindGroup(frame, temporal.layout, [
-        { binding: 0, resource: { kind: 'textureView', value: current.value as never } },
-        { binding: 1, resource: { kind: 'textureView', value: history.value as never } },
-        { binding: 2, resource: { kind: 'textureView', value: pending.value as never } },
-        { binding: 3, resource: { kind: 'buffer', value: { buffer: params.value } } },
-        {
-          binding: 4,
-          resource: { kind: 'buffer', value: { buffer: view.value, size: VIEW_UNIFORM_BYTES } },
-        },
+        bgView(0, resources.textureView(inputs.resources.resolvedView).unwrap()),
+        bgView(
+          1,
+          resources.textureView(historySlot(frame.volumetricFog?.historyReadSlot)).unwrap(),
+        ),
+        bgView(
+          2,
+          resources.textureView(historySlot(frame.volumetricFog?.historyWriteSlot)).unwrap(),
+        ),
+        bgBuf(3, resources.buffer(inputs.params).unwrap()),
+        bgBuf(4, resources.buffer(inputs.view).unwrap(), undefined, VIEW_UNIFORM_BYTES),
       ]);
       pass.setPipeline(temporal.pipeline);
       pass.setBindGroup(0, bindings);
@@ -612,16 +489,10 @@ function addVolumetricFogPasses(
         composite = state.pipeline;
         compositeLayout = state.layout;
       }
-      const resolved = resources.textureView(
+      const resolvedHandle =
         frame.volumetricFog?.historyWriteSlot === 0
           ? inputs.resources.historyView
-          : inputs.resources.temporalView,
-      );
-      const depth = resources.textureView(inputs.sceneDepth);
-      const view = resources.buffer(inputs.view);
-      if (!resolved.ok) throw resolved.error;
-      if (!depth.ok) throw depth.error;
-      if (!view.ok) throw view.error;
+          : inputs.resources.temporalView;
       compositeSampler ??= frame.runtime.device
         .createSampler({
           label: 'volume_composite.sampler',
@@ -629,21 +500,14 @@ function addVolumetricFogPasses(
           magFilter: 'linear',
         })
         .unwrap();
-      const bindings = frame.runtime.device.createBindGroup({
-        layout: compositeLayout as BindGroupLayout,
-        entries: [
-          { binding: 0, resource: { kind: 'textureView', value: resolved.value as never } },
-          { binding: 1, resource: { kind: 'sampler', value: compositeSampler } },
-          { binding: 2, resource: { kind: 'textureView', value: depth.value as never } },
-          {
-            binding: 3,
-            resource: { kind: 'buffer', value: { buffer: view.value, size: VIEW_UNIFORM_BYTES } },
-          },
-        ],
-      });
-      if (!bindings.ok) throw bindings.error;
+      const bindings = volumeBindGroup(frame, compositeLayout as BindGroupLayout, [
+        bgView(0, resources.textureView(resolvedHandle).unwrap()),
+        bgSamp(1, compositeSampler),
+        bgView(2, resources.textureView(inputs.sceneDepth).unwrap()),
+        bgBuf(3, resources.buffer(inputs.view).unwrap(), undefined, VIEW_UNIFORM_BYTES),
+      ]);
       pass.setPipeline(composite);
-      pass.setBindGroup(0, bindings.value);
+      pass.setBindGroup(0, bindings);
       let scissor: readonly [number, number, number, number] | undefined;
       let scissorExtent: { readonly width: number; readonly height: number } | undefined;
       if (

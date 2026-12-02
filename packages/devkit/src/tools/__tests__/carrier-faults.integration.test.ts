@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { createCarrierStateMachine } from '../../../../tool-runtime/src/carrier.js';
-import { createAuthenticatedCarrierTransport } from '../../../../tool-runtime/src/transport.js';
+import {
+  createAuthenticatedCarrierTransport,
+  createCarrierStateMachine,
+} from '../../../../tool-runtime/src/carrier.js';
 import { createCarrierProviderService } from '../carrier-provider.js';
 
 const descriptorDigest = 'sha256:fault-descriptor';

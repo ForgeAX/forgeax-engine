@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::error::KernelError;
 use crate::mesh::geom::{
-    add, cross, dot, face_normal, length, newell, normalize, scale, sub, Vec3,
+    add, cross, dot, face_centroid, face_normal, length, newell, normalize, scale, sub, Vec3,
 };
 use crate::mesh::{edge_key, CornerChannelKind, EditMesh, CHANNEL_COUNT, NONE};
 use crate::ops::primitives::{mark_role, set_edge_flags_between};
@@ -420,6 +420,122 @@ pub fn extrude(
         side_count += walls.len();
     }
     Ok((top_count, side_count))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExtrudeReport {
+    pub top: usize,
+    pub side: usize,
+    pub displaced_groups: Vec<(usize, f64)>,
+    pub volume_warn: bool,
+    pub volume_change: f64,
+}
+
+fn is_mesh_closed(mesh: &EditMesh) -> bool {
+    let edges = mesh.edges();
+    !edges.is_empty() && edges.into_iter().all(|e| !mesh.is_boundary_edge(e))
+}
+
+fn volume_about(mesh: &EditMesh, pivot: Vec3) -> f64 {
+    let mut vol = 0.0;
+    for f in mesh.faces() {
+        let p: Vec<Vec3> = mesh
+            .face_vertices(f)
+            .into_iter()
+            .map(|v| sub(mesh.position(v), pivot))
+            .collect();
+        for i in 1..p.len().saturating_sub(1) {
+            vol += dot(p[0], cross(p[i], p[i + 1])) / 6.0;
+        }
+    }
+    vol
+}
+
+fn mean_centroid(mesh: &EditMesh, faces: &[i32]) -> Vec3 {
+    let mut sum = [0.0; 3];
+    for &f in faces {
+        sum = add(sum, face_centroid(mesh, f));
+    }
+    scale(sum, 1.0 / (faces.len().max(1) as f64))
+}
+
+/// Extrude `faces` along their region normal and compute effect-assertion diagnostics.
+pub fn extrude_report(
+    mesh: &mut EditMesh,
+    faces: &[i32],
+    distance: f64,
+    mode: RegionMode,
+    label: i32,
+    tolerance: f64,
+) -> Result<ExtrudeReport, KernelError> {
+    if !distance.is_finite() || distance == 0.0 {
+        return Err(KernelError::invalid_value(
+            "distance",
+            "must be finite and non-zero",
+        ));
+    }
+    let closed = is_mesh_closed(mesh);
+    let pivot = if let Some(&f0) = faces.first() {
+        face_centroid(mesh, f0)
+    } else {
+        [0.0; 3]
+    };
+    let volume_before = if closed {
+        volume_about(mesh, pivot)
+    } else {
+        0.0
+    };
+    let mut area = 0.0;
+    for &f in faces {
+        let pts: Vec<Vec3> = mesh
+            .face_vertices(f)
+            .into_iter()
+            .map(|v| mesh.position(v))
+            .collect();
+        area += length(newell(&pts)) * 0.5;
+    }
+
+    let mut top_count = 0usize;
+    let mut side_count = 0usize;
+    let mut displaced_groups: Vec<(usize, f64)> = Vec::new();
+
+    for group in region_groups(mesh, faces, mode) {
+        let normal = region_normal(mesh, &group);
+        if length(normal) == 0.0 {
+            return Err(KernelError::degenerate(
+                "extrude",
+                "the extruded region has no defined normal",
+            ));
+        }
+        let before = mean_centroid(mesh, &group);
+        let offset = scale(normal, distance);
+        let (moved, walls) = extrude_region(mesh, &group, |_v, orig| add(orig, offset))?;
+        let disp = dot(sub(mean_centroid(mesh, &moved), before), normal);
+        if (disp - distance).abs() > tolerance {
+            displaced_groups.push((group.len(), disp));
+        }
+        mark_role(mesh, &moved, label, "top");
+        mark_role(mesh, &walls, label, "side");
+        top_count += moved.len();
+        side_count += walls.len();
+    }
+
+    let mut volume_warn = false;
+    let mut volume_change = 0.0;
+    if closed {
+        volume_change = volume_about(mesh, pivot) - volume_before;
+        if volume_change * distance.signum() < -tolerance * area {
+            volume_warn = true;
+        }
+    }
+
+    Ok(ExtrudeReport {
+        top: top_count,
+        side: side_count,
+        displaced_groups,
+        volume_warn,
+        volume_change,
+    })
 }
 
 fn inset_targets(

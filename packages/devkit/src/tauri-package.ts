@@ -101,23 +101,21 @@ async function planTauriPackage(
     !TAURI_PLATFORMS.includes(platform) ||
     (options.prepareOnly !== undefined && typeof options.prepareOnly !== 'boolean') ||
     options.compress !== undefined
-  ) {
+  )
     return failCommand(
       'tauri-package-options-invalid',
       'a supported Tauri platform and optional boolean prepareOnly',
       'Use --format tauri --platform windows|macos|linux|android|ios [--prepare-only]. Web compression belongs to web-zip.',
       {},
     );
-  }
   const status = options.prepareOnly ? 'prepared' : 'built';
-  if (status === 'built' && !canBuildTauriPlatform(platform)) {
+  if (status === 'built' && !canBuildTauriPlatform(platform))
     return failCommand(
       'tauri-build-host-unsupported',
       `${platform} native packaging prerequisites on a supported host`,
       'Use --prepare-only to export the project, then run its build script on the target desktop OS (iOS requires macOS).',
       { platform, host: process.platform },
     );
-  }
   const slug = facts.id.toLowerCase().replace(/[^a-z0-9-]/g, '-') || 'game';
   const output = resolve(facts.root, options.output ?? `release/${slug}-tauri-${platform}`);
   if (await exists(output))

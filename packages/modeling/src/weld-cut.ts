@@ -1,9 +1,19 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { minOf, pushAll } from './arrays';
 import { atan2, cos, sin } from './dmath';
-import { type ModelingError, modelingError } from './errors';
-import { add, cross, dot, newell, normalize, scale, sub, type Tuple3 } from './geom';
-import { type EditMesh, NONE } from './mesh';
+import { failedPrecondition, type ModelingError } from './errors';
+import {
+  add,
+  cross,
+  dot,
+  firstFaceVertex,
+  newell,
+  normalize,
+  scale,
+  sub,
+  type Tuple3,
+} from './geom';
+import { type EditMesh, NONE, takeMeshState } from './mesh';
 import { axisFrame, type BallCylinder } from './weld-ball';
 
 const TAU = 6.283185307179586;
@@ -47,13 +57,10 @@ function wrap(a: number): number {
 }
 
 function fail(why: string, detail: Record<string, unknown> = {}): Result<never, ModelingError> {
-  return err(
-    modelingError(
-      'model-precondition',
-      'the contact polyline cuts the tube faces into one band',
-      { reason: 'weld-cut', why, ...detail },
-      'the analytic cut did not fit; the caller falls back to the bevel fillet',
-    ),
+  return failedPrecondition(
+    'the contact polyline cuts the tube faces into one band',
+    { reason: 'weld-cut', why, ...detail },
+    'the analytic cut did not fit; the caller falls back to the bevel fillet',
   );
 }
 
@@ -527,7 +534,7 @@ function attempt(
   }
   for (const f of faces) {
     if (touched.has(f) || !work.isFaceAlive(f)) continue;
-    (sign(work.faceVertices(f)[0] as number) ? band : rest).push(f);
+    (sign(firstFaceVertex(work, f)) ? band : rest).push(f);
   }
 
   const cycle = walkLoop(chords);
@@ -590,7 +597,7 @@ export function cutAlongField(
   for (let round = 0; round < 8; round++) {
     const tried = attempt(mesh, faces, field, shift, maxDeviation, margin);
     if (tried.ok) {
-      mesh.assign(tried.work);
+      takeMeshState(mesh, tried.work);
       return ok(tried.cut);
     }
     if (

@@ -52,11 +52,10 @@ export function ensureStandardOutputParameters(
     return ok(state.standardOutputParameters.buffer);
   if (state.standardOutputParameters !== undefined)
     return err(
-      new RhiError({
-        code: 'webgpu-runtime-error',
-        expected: 'native output parameters belong to the current view device',
-        hint: 'reset the view output resources before adopting another device',
-      }),
+      RhiError.runtimeFailure(
+        'native output parameters belong to the current view device',
+        'reset the view output resources before adopting another device',
+      ),
     );
   const created = device.createBuffer({
     label: 'standard-output-parameters',
@@ -69,6 +68,17 @@ export function ensureStandardOutputParameters(
   return created;
 }
 
+function clearAutoExposureGpu(state: RenderFrameState): void {
+  if (state.pendingAutoExposureGpuResources !== undefined) {
+    retireAutoExposureGpuResources(state.pendingAutoExposureGpuResources);
+    state.pendingAutoExposureGpuResources = undefined;
+  }
+  if (state.autoExposureGpuResources !== undefined) {
+    retireAutoExposureGpuResources(state.autoExposureGpuResources);
+    state.autoExposureGpuResources = undefined;
+  }
+}
+
 /** Ordinary frames and detached recovery graphs prepare the same output resources. */
 export function prepareStandardOutputResources(
   state: RenderFrameState,
@@ -77,8 +87,6 @@ export function prepareStandardOutputResources(
   world: RenderResourceScope,
 ): Result<void, RhiError> {
   const output = camera?.output;
-  // The authored fallback remains the scalar Camera exposure when metering is
-  // unavailable. Do not build a compute graph or fault a downlevel renderer.
   if (
     output?.exposure.kind === 'auto' &&
     autoExposureCapabilityFailure(internals.device.caps, state.graphGeneration) === undefined
@@ -93,27 +101,18 @@ export function prepareStandardOutputResources(
       state.pendingAutoExposureGpuResources?.device !== internals.device
     ) {
       const resources = createAutoExposureGpuResources(internals.device, state.graphGeneration);
-      if (!resources.ok) {
+      if (!resources.ok)
         return err(
-          new RhiError({
-            code: 'webgpu-runtime-error',
-            expected: 'auto-exposure GPU resources are prepared before graph build',
-            hint: 'inspect the device capability and retry the current camera generation',
-            detail: {
-              error: { code: 'auto-exposure-prepare-failed', message: String(resources.error) },
-            },
-          }),
+          RhiError.runtimeFailure(
+            'auto-exposure GPU resources are prepared before graph build',
+            'inspect the device capability and retry the current camera generation',
+            { error: { code: 'auto-exposure-prepare-failed', message: String(resources.error) } },
+          ),
         );
-      }
       state.pendingAutoExposureGpuResources = resources.value;
     }
   } else {
-    if (state.pendingAutoExposureGpuResources !== undefined)
-      retireAutoExposureGpuResources(state.pendingAutoExposureGpuResources);
-    if (state.autoExposureGpuResources !== undefined)
-      retireAutoExposureGpuResources(state.autoExposureGpuResources);
-    state.pendingAutoExposureGpuResources = undefined;
-    state.autoExposureGpuResources = undefined;
+    clearAutoExposureGpu(state);
   }
   if (output !== undefined && output.colorLut > 0 && output.colorLutStrength > 0) {
     const lut = prepareStandardLutGpu({
@@ -129,17 +128,16 @@ export function prepareStandardOutputResources(
       state.standardLutState = recordStandardLutFailure(state.standardLutState, lut.error);
       state.pendingStandardLutGpuResources = undefined;
       return err(
-        new RhiError({
-          code: 'webgpu-runtime-error',
-          expected: 'the authored LUT resolves, is resident, and binds on the live device',
-          hint: 'inspect the LUT asset GUID and live capability before retrying',
-          detail: {
+        RhiError.runtimeFailure(
+          'the authored LUT resolves, is resident, and binds on the live device',
+          'inspect the LUT asset GUID and live capability before retrying',
+          {
             error: {
               code: lut.error.code,
               message: `${lut.error.expected}; ${lut.error.hint}; ${JSON.stringify(lut.error.detail)}`,
             },
           },
-        }),
+        ),
       );
     }
     const accepted = state.standardLutGpuResources;
@@ -396,10 +394,7 @@ export function disposeStandardOutput(state: RenderFrameState): void {
   if (parameters !== undefined) parameters.device.destroyBuffer(parameters.buffer);
   state.standardOutputParameters = undefined;
   retirePendingStandardOutputGpu(state);
-  if (state.autoExposureGpuResources !== undefined) {
-    retireAutoExposureGpuResources(state.autoExposureGpuResources);
-    state.autoExposureGpuResources = undefined;
-  }
+  clearAutoExposureGpu(state);
   state.autoExposureState = undefined;
   discardStandardOutputStates(state);
   state.standardLutGpuResources = undefined;

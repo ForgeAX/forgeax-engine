@@ -84,16 +84,25 @@ interface ExternalTextureHost extends ExternalTextureBinder {
   dispose(): void;
 }
 
-function invalid(
+const invalid = (
   operation: 'import' | 'replace' | 'native-device',
   kind: ExternalTextureKind,
   reason: ExternalTextureInvalidReason,
   actual: string,
   expected: string,
   hint: string,
-): ExternalTextureInvalidError {
-  return new ExternalTextureInvalidError({ operation, kind, reason, actual }, expected, hint);
-}
+) => new ExternalTextureInvalidError({ operation, kind, reason, actual }, expected, hint);
+
+const failInvalid = (...args: Parameters<typeof invalid>) => ({
+  ok: false as const,
+  error: invalid(...args),
+});
+
+const stateInvalid = (
+  operation: 'bind' | 'replace' | 'release',
+  reason: ExternalTextureStateInvalidReason,
+  generation: number,
+) => new ExternalTextureStateInvalidError({ operation, reason, generation });
 
 function isVideoFrame(source: unknown): source is VideoFrame {
   return typeof VideoFrame !== 'undefined' && source instanceof VideoFrame;
@@ -188,22 +197,13 @@ export function createExternalTextureHost(
     entry: Entry,
     operation: 'bind' | 'replace' | 'release',
   ): ExternalTextureStateInvalidError | undefined => {
-    if (entry.released) {
-      return new ExternalTextureStateInvalidError({
-        operation,
-        reason: 'released',
-        generation: entry.generation,
-      });
-    }
-    if (operation === 'bind' && entry.input.kind === 'gpu-texture') {
-      if (entry.generation !== options.getGeneration() || entry.imported === undefined) {
-        return new ExternalTextureStateInvalidError({
-          operation,
-          reason: 'stale-generation',
-          generation: entry.generation,
-        });
-      }
-    }
+    if (entry.released) return stateInvalid(operation, 'released', entry.generation);
+    if (
+      operation === 'bind' &&
+      entry.input.kind === 'gpu-texture' &&
+      (entry.generation !== options.getGeneration() || entry.imported === undefined)
+    )
+      return stateInvalid(operation, 'stale-generation', entry.generation);
     return undefined;
   };
 
@@ -212,39 +212,31 @@ export function createExternalTextureHost(
     input: ExternalTextureInput,
   ): Promise<RenderResult<ImportedGpuTexture | undefined, RenderError>> => {
     if (input.kind === 'video') {
-      if (!isVideoSource(input.source)) {
-        return {
-          ok: false,
-          error: invalid(
-            operation,
-            'video',
-            'source-unsupported',
-            Object.prototype.toString.call(input.source),
-            'an HTMLVideoElement or VideoFrame',
-            'pass a media element or a VideoFrame; canvases use CanvasTexture',
-          ),
-        };
-      }
+      if (!isVideoSource(input.source))
+        return failInvalid(
+          operation,
+          'video',
+          'source-unsupported',
+          Object.prototype.toString.call(input.source),
+          'an HTMLVideoElement or VideoFrame',
+          'pass a media element or a VideoFrame; canvases use CanvasTexture',
+        );
       return { ok: true, value: undefined };
     }
     const device = options.getDevice();
-    if (!device.caps.textureImport) {
-      return {
-        ok: false,
-        error: invalid(
-          operation,
-          'gpu-texture',
-          'capability-absent',
-          `backend=${device.caps.backendKind}`,
-          'caps.textureImport === true',
-          'GPUTexture import needs the WebGPU backend; upload pixels through a TextureAsset instead',
-        ),
-      };
-    }
+    if (!device.caps.textureImport)
+      return failInvalid(
+        operation,
+        'gpu-texture',
+        'capability-absent',
+        `backend=${device.caps.backendKind}`,
+        'caps.textureImport === true',
+        'GPUTexture import needs the WebGPU backend; upload pixels through a TextureAsset instead',
+      );
     const shape = validateGpuTextureShape(operation, input.texture);
     if (shape !== undefined) return { ok: false, error: shape };
     const lost = () =>
-      invalid(
+      failInvalid(
         operation,
         'gpu-texture',
         'device-lost',
@@ -252,53 +244,43 @@ export function createExternalTextureHost(
         'the importing device is alive',
         'recover the renderer and import a texture created on its new device',
       );
-    if (options.isDeviceLost()) return { ok: false, error: lost() };
+    if (options.isDeviceLost()) return lost();
     const imported = await device.importTexture(input.texture);
-    if (!imported.ok) {
-      return {
-        ok: false,
-        error: invalid(
-          operation,
-          'gpu-texture',
-          rhiImportReason(imported.error),
-          imported.error.code,
-          imported.error.expected ?? 'an importable texture',
-          imported.error.hint ?? 'create the texture on renderer.nativeDevice()',
-        ),
-      };
-    }
+    if (!imported.ok)
+      return failInvalid(
+        operation,
+        'gpu-texture',
+        rhiImportReason(imported.error),
+        imported.error.code,
+        imported.error.expected ?? 'an importable texture',
+        imported.error.hint ?? 'create the texture on renderer.nativeDevice()',
+      );
     if (options.isDeviceLost()) {
       device.destroyTexture(imported.value);
-      return { ok: false, error: lost() };
+      return lost();
     }
     if (options.getDevice() !== device) {
       device.destroyTexture(imported.value);
-      return {
-        ok: false,
-        error: invalid(
-          operation,
-          'gpu-texture',
-          'device-lost',
-          'device replaced during import',
-          'the importing device stays current',
-          'create the texture on the recovered renderer.nativeDevice() and import again',
-        ),
-      };
+      return failInvalid(
+        operation,
+        'gpu-texture',
+        'device-lost',
+        'device replaced during import',
+        'the importing device stays current',
+        'create the texture on the recovered renderer.nativeDevice() and import again',
+      );
     }
     const view = device.createTextureView(imported.value, { dimension: '2d' });
     if (!view.ok) {
       device.destroyTexture(imported.value);
-      return {
-        ok: false,
-        error: invalid(
-          operation,
-          'gpu-texture',
-          'usage',
-          view.error.code,
-          'a 2d view of the imported texture',
-          view.error.hint ?? 'recreate the texture with TEXTURE_BINDING',
-        ),
-      };
+      return failInvalid(
+        operation,
+        'gpu-texture',
+        'usage',
+        view.error.code,
+        'a 2d view of the imported texture',
+        view.error.hint ?? 'recreate the texture with TEXTURE_BINDING',
+      );
     }
     return { ok: true, value: { texture: imported.value, view: view.value, device } };
   };
@@ -316,14 +298,7 @@ export function createExternalTextureHost(
       if (entry.released) {
         if (admitted.value !== undefined)
           admitted.value.device.destroyTexture(admitted.value.texture);
-        return {
-          ok: false,
-          error: new ExternalTextureStateInvalidError({
-            operation: 'replace',
-            reason: 'released',
-            generation: entry.generation,
-          }),
-        };
+        return { ok: false, error: stateInvalid('replace', 'released', entry.generation) };
       }
       dropImported(entry);
       if (
@@ -416,18 +391,16 @@ export function createExternalTextureHost(
     },
     nativeDevice() {
       const native = options.getDevice().nativeDevice();
-      if (native.ok) return native;
-      return {
-        ok: false,
-        error: invalid(
-          'native-device',
-          'gpu-texture',
-          'capability-absent',
-          native.error.code,
-          'a WebGPU-backed renderer',
-          'the active backend exposes no GPUDevice; check caps.textureImport before sharing textures',
-        ),
-      };
+      return native.ok
+        ? native
+        : failInvalid(
+            'native-device',
+            'gpu-texture',
+            'capability-absent',
+            native.error.code,
+            'a WebGPU-backed renderer',
+            'the active backend exposes no GPUDevice; check caps.textureImport before sharing textures',
+          );
     },
     resolve(source, slotExternal) {
       const entry = source.owner === sourceOwner ? entries.get(source.id) : undefined;
@@ -436,14 +409,13 @@ export function createExternalTextureHost(
         if (!foreignReported.has(key)) {
           foreignReported.add(key);
           options.onError(
-            new ExternalTextureStateInvalidError({
-              operation: 'bind',
-              reason:
-                source.owner === sourceOwner && source.id > 0 && source.id < nextSourceId
-                  ? 'released'
-                  : 'foreign-renderer',
-              generation: options.getGeneration(),
-            }),
+            stateInvalid(
+              'bind',
+              source.owner === sourceOwner && source.id > 0 && source.id < nextSourceId
+                ? 'released'
+                : 'foreign-renderer',
+              options.getGeneration(),
+            ),
           );
         }
         return undefined;
@@ -471,13 +443,7 @@ export function createExternalTextureHost(
         if (imported !== undefined) {
           if (entry.reported !== 'source-expired') {
             entry.reported = 'source-expired';
-            options.onError(
-              new ExternalTextureStateInvalidError({
-                operation: 'bind',
-                reason: 'source-expired',
-                generation: entry.generation,
-              }),
-            );
+            options.onError(stateInvalid('bind', 'source-expired', entry.generation));
           }
           return undefined;
         }

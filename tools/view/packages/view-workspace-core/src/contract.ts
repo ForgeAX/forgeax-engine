@@ -207,6 +207,8 @@ export const VIEW_WORKSPACE_DOMAIN_OPERATION_EFFECTS = Object.freeze({
   'preview.texture.set': 'command',
   'preview.display.get': 'query',
   'preview.display.set': 'command',
+  'preview.lighting.get': 'query',
+  'preview.lighting.set': 'command',
   'viewport.output.get': 'query',
   'viewport.output.set': 'command',
   'camera.get': 'query',

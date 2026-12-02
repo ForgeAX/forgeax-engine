@@ -1,4 +1,5 @@
 import { getModelingKernelWasm } from '@forgeax/modeling-kernel-wasm';
+import { stageReadOnlyChannels } from './wasm-io';
 
 export interface GpuBakeBvhInput {
   readonly positions: Float32Array;
@@ -28,80 +29,31 @@ export function buildGpuBakeBvhGroups(input: GpuBakeBvhInput): GpuBakeBvhBuffers
   const wasm = getModelingKernelWasm();
   if (wasm === undefined) return undefined;
 
-  const posBytes = input.positions.byteLength;
-  const normBytes = input.normals.byteLength;
-  const idxBytes = input.indices.byteLength;
-  const slotsBytes = input.slots.byteLength;
-  const floaterBytes = input.floater.byteLength;
-  const strayBytes = input.stray.byteLength;
-  const groupTrisBytes = input.groupTris.byteLength;
-  const groupRangesBytes = input.groupRanges.byteLength;
-
-  const align4 = (n: number) => (n + 3) & ~3;
-  let offset = 0;
-  const posOff = offset;
-  offset += align4(posBytes);
-  const normOff = offset;
-  offset += align4(normBytes);
-  const idxOff = offset;
-  offset += align4(idxBytes);
-  const slotsOff = offset;
-  offset += align4(slotsBytes);
-  const groupTrisOff = offset;
-  offset += align4(groupTrisBytes);
-  const groupRangesOff = offset;
-  offset += align4(groupRangesBytes);
-  const floaterOff = offset;
-  offset += align4(floaterBytes);
-  const strayOff = offset;
-  offset += align4(strayBytes);
-
-  const base = wasm.mk_scratch_ensure(Math.max(32, offset));
-  const mem = wasm.memory.buffer;
-  new Float32Array(mem, base + posOff, input.positions.length).set(input.positions);
-  new Float32Array(mem, base + normOff, input.normals.length).set(input.normals);
-  new Uint32Array(mem, base + idxOff, input.indices.length).set(input.indices);
-  new Int32Array(mem, base + slotsOff, input.slots.length).set(input.slots);
-  new Uint32Array(mem, base + groupTrisOff, input.groupTris.length).set(input.groupTris);
-  new Uint32Array(mem, base + groupRangesOff, input.groupRanges.length).set(input.groupRanges);
-  new Uint8Array(mem, base + floaterOff, input.floater.length).set(input.floater);
-  new Uint8Array(mem, base + strayOff, input.stray.length).set(input.stray);
-
+  const { positions, normals, indices, slots, floater, stray, groupTris, groupRanges } = input;
+  const { span, tail: metaPtr } = stageReadOnlyChannels(
+    wasm,
+    [positions, normals, indices, slots, floater, stray, groupTris, groupRanges],
+    32,
+  );
   const rc = wasm.mk_bake_build_bvh_groups(
-    base + posOff,
-    input.positions.length,
-    base + normOff,
-    input.normals.length,
-    base + idxOff,
-    input.indices.length,
-    base + slotsOff,
-    input.slots.length,
-    base + floaterOff,
-    input.floater.length,
-    base + strayOff,
-    input.stray.length,
-    base + groupTrisOff,
-    input.groupTris.length,
-    base + groupRangesOff,
-    input.groupRanges.length,
+    ...span(positions),
+    ...span(normals),
+    ...span(indices),
+    ...span(slots),
+    ...span(floater),
+    ...span(stray),
+    ...span(groupTris),
+    ...span(groupRanges),
   );
   if (rc !== 0) return undefined;
 
-  const metaPtr = wasm.mk_scratch_ensure(32);
   if (wasm.mk_bake_bvh_meta(metaPtr) !== 0) {
     wasm.mk_bake_bvh_clear();
     return undefined;
   }
   const freshMem = wasm.memory.buffer;
   const meta = new Uint32Array(freshMem, metaPtr, 8);
-  const nodesPtr = meta[0] ?? 0;
-  const nodesLen = meta[1] ?? 0;
-  const trisPtr = meta[2] ?? 0;
-  const trisLen = meta[3] ?? 0;
-  const triNormPtr = meta[4] ?? 0;
-  const triNormLen = meta[5] ?? 0;
-  const rootsPtr = meta[6] ?? 0;
-  const rootsLen = meta[7] ?? 0;
+  const [nodesPtr, nodesLen, trisPtr, trisLen, triNormPtr, triNormLen, rootsPtr, rootsLen] = meta;
 
   return {
     nodesU32: new Uint32Array(freshMem, nodesPtr, nodesLen),

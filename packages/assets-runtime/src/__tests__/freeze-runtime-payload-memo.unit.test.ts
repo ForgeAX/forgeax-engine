@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { freezeRuntimePayload } from '../internal/immutable-payload.js';
+import { freezeRuntimePayload } from '../internal/asset-data.js';
 
 function payload(depth: number, branching: number): { value: unknown; nodes: number } {
   if (depth === 0) return { value: { size: 64, kind: 'uniform' }, nodes: 1 };

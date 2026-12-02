@@ -14,8 +14,12 @@ import type {
 } from './advanced-simulation';
 import type { WaterBakedQueryGrid } from './contracts';
 import { validateWaterAsset } from './validate';
+import { safeInt } from './validation-schema.js';
 
 type BakedRecipe = WaterAdvancedSimulationSource & { readonly kind: 'water-simulation-recipe' };
+type BakeMetadata = NonNullable<NonNullable<BakedRecipe['riverBakeConfig']>['bakedGrid']>;
+type NormalFormat = 'rgba16float' | 'rgba32float';
+
 /** One loaded Pack texture snapshot and its Runtime owner identity/revision. */
 export type WaterRiverBakeLoadedTexture = Readonly<{
   readonly kind: 'loaded-texture-asset';
@@ -49,81 +53,70 @@ function matchesLoadedTextureRevision(
 ): value is WaterRiverBakeLoadedTexture {
   if (
     value?.kind !== 'loaded-texture-asset' ||
-    Number.isSafeInteger(value.handle) === false ||
-    value.handle <= 0 ||
+    !safeInt(1)(value.handle) ||
     typeof value.guid !== 'string' ||
-    Number.isSafeInteger(value.revision) === false ||
-    value.revision < 0
+    !safeInt()(value.revision)
   )
     return false;
-  const loadedGuid = AssetGuid.parse(value.guid);
-  const expectedGuid = AssetGuid.parse(textureGuid);
-  return loadedGuid.ok && expectedGuid.ok && AssetGuid.equals(loadedGuid.value, expectedGuid.value);
+  const loaded = AssetGuid.parse(value.guid),
+    expected = AssetGuid.parse(textureGuid);
+  return loaded.ok && expected.ok && AssetGuid.equals(loaded.value, expected.value);
 }
 
-function validGridTextureAsset(
+function validBakeTextureHeader(
   texture: TextureAsset,
-  metadata: NonNullable<BakedRecipe['riverBakeConfig']>['bakedGrid'],
+  metadata: BakeMetadata | undefined,
+  format: NormalFormat,
 ): boolean {
-  if (
-    !metadata ||
-    texture.kind !== 'texture' ||
-    texture.shape.viewDimension !== '2d' ||
-    texture.format !== 'rgba16float' ||
-    texture.encoding !== undefined ||
-    texture.mips.kind !== 'none' ||
-    texture.colorSpace !== 'linear' ||
-    texture.shape.extent.width !== metadata.width ||
-    texture.shape.extent.height !== metadata.height ||
-    texture.data.byteLength !== metadata.width * metadata.height * 8
-  )
-    return false;
+  const bpp = format === 'rgba16float' ? 8 : 16;
+  return Boolean(
+    metadata &&
+      texture.kind === 'texture' &&
+      texture.shape.viewDimension === '2d' &&
+      texture.format === format &&
+      texture.encoding === undefined &&
+      texture.mips.kind === 'none' &&
+      texture.colorSpace === 'linear' &&
+      texture.shape.extent.width === metadata.width &&
+      texture.shape.extent.height === metadata.height &&
+      texture.data.byteLength === metadata.width * metadata.height * bpp,
+  );
+}
+
+function decodeGridTextureSamples(
+  texture: TextureAsset,
+  metadata: BakeMetadata | undefined,
+): Float32Array | undefined {
+  if (!validBakeTextureHeader(texture, metadata, 'rgba16float')) return undefined;
   const bytes = new Uint8Array(texture.data);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const samples = Float32Array.from({ length: bytes.byteLength / 2 }, (_, index) =>
-    halfFloat.f16ToF32(view.getUint16(index * 2, true)),
+  const samples = Float32Array.from({ length: bytes.byteLength / 2 }, (_, i) =>
+    halfFloat.f16ToF32(view.getUint16(i * 2, true)),
   );
-  return (
-    samples.every(Number.isFinite) && !samples.some((value, index) => index % 4 === 1 && value < 0)
-  );
+  return samples.every(Number.isFinite) && !samples.some((v, i) => i % 4 === 1 && v < 0)
+    ? samples
+    : undefined;
 }
 
 function validNormalTextureAsset(
   texture: TextureAsset,
-  metadata: NonNullable<BakedRecipe['riverBakeConfig']>['bakedGrid'],
-  expectedFormat: 'rgba16float' | 'rgba32float',
+  metadata: BakeMetadata | undefined,
+  format: NormalFormat,
 ): boolean {
-  if (
-    !metadata ||
-    texture.kind !== 'texture' ||
-    texture.shape.viewDimension !== '2d' ||
-    texture.format !== expectedFormat ||
-    texture.encoding !== undefined ||
-    texture.mips.kind !== 'none' ||
-    texture.colorSpace !== 'linear' ||
-    texture.shape.extent.width !== metadata.width ||
-    texture.shape.extent.height !== metadata.height
-  )
-    return false;
-  const bytesPerPixel = expectedFormat === 'rgba16float' ? 8 : 16;
-  if (texture.data.byteLength !== metadata.width * metadata.height * bytesPerPixel) return false;
+  if (!validBakeTextureHeader(texture, metadata, format) || !metadata) return false;
   const bytes = new Uint8Array(texture.data);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const read = (index: number) =>
-    expectedFormat === 'rgba16float'
-      ? halfFloat.f16ToF32(view.getUint16(index * 2, true))
-      : view.getFloat32(index * 4, true);
-  const normalTolerance = expectedFormat === 'rgba16float' ? 0.002 : 0.00001;
+  const f16 = format === 'rgba16float';
+  const read = (i: number) =>
+    f16 ? halfFloat.f16ToF32(view.getUint16(i * 2, true)) : view.getFloat32(i * 4, true);
+  const tol = f16 ? 0.002 : 0.00001;
   for (let pixel = 0; pixel < metadata.width * metadata.height; pixel++) {
-    const offset = pixel * 4;
-    const x = read(offset);
-    const y = read(offset + 1);
-    const z = read(offset + 2);
-    const alpha = read(offset + 3);
-    if (
-      ![x, y, z, alpha].every(Number.isFinite) ||
-      Math.abs(Math.hypot(x, y, z) - 1) > normalTolerance
-    )
+    const o = pixel * 4;
+    const x = read(o),
+      y = read(o + 1),
+      z = read(o + 2),
+      a = read(o + 3);
+    if (![x, y, z, a].every(Number.isFinite) || Math.abs(Math.hypot(x, y, z) - 1) > tol)
       return false;
   }
   return true;
@@ -138,14 +131,8 @@ function decodeGrid(
   const loadedGrid = loadedTextures.grid;
   if (!metadata || !shallow || !matchesLoadedTextureRevision(loadedGrid, metadata.textureGuid))
     return undefined;
-  if (!validGridTextureAsset(loadedGrid.asset, metadata)) return undefined;
-  const texture = loadedGrid.asset;
-  const bytes = new Uint8Array(texture.data);
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const samples = Float32Array.from({ length: bytes.byteLength / 2 }, (_, index) =>
-    halfFloat.f16ToF32(view.getUint16(index * 2, true)),
-  );
-  const acceptedTextureRevision = loadedGrid.revision;
+  const samples = decodeGridTextureSamples(loadedGrid.asset, metadata);
+  if (!samples) return undefined;
   const decoded = {
     width: metadata.width,
     height: metadata.height,
@@ -156,7 +143,7 @@ function decodeGrid(
   };
   const commonLineage = {
     textureGuid: metadata.textureGuid,
-    textureRevision: acceptedTextureRevision,
+    textureRevision: loadedGrid.revision,
     sourceRecipeGuid: metadata.sourceRecipeGuid,
     sourceRecipeVersion: metadata.sourceRecipeVersion,
     sourceBodyGuid: metadata.sourceBodyGuid,
@@ -182,7 +169,7 @@ function decodeGrid(
         version: metadata.version,
         normalTextureGuid: metadata.normalTextureGuid,
         normalTextureRevision: loadedTextures.normal.revision,
-        normalTextureFormat: loadedTextures.normal.asset.format as 'rgba16float' | 'rgba32float',
+        normalTextureFormat: loadedTextures.normal.asset.format as NormalFormat,
         normalBasis: metadata.normalBasis,
         sourceWorldMatrixM: Object.freeze([...metadata.sourceWorldMatrixM]),
         sourceGeometryProjectionHash: metadata.sourceGeometryProjectionHash,
@@ -190,65 +177,123 @@ function decodeGrid(
       }),
     };
   }
-  if (loadedTextures.version !== 'water-river-bake/1') return undefined;
-  return {
-    ...decoded,
-    lineage: Object.freeze({ ...commonLineage, version: metadata.version }),
-  };
+  return loadedTextures.version === 'water-river-bake/1'
+    ? { ...decoded, lineage: Object.freeze({ ...commonLineage, version: metadata.version }) }
+    : undefined;
 }
 
 function validBakePixelLayout(
   pixels: WaterAdvancedTextureReadback,
   resolution: readonly [number, number],
-  expectedFormat: 'rgba16float' | 'rgba32float',
+  format: NormalFormat,
 ): boolean {
-  const bytesPerPixel = expectedFormat === 'rgba16float' ? 8 : 16;
+  const bpp = format === 'rgba16float' ? 8 : 16;
   return (
     pixels.width === resolution[0] &&
     pixels.height === resolution[1] &&
-    pixels.format === expectedFormat &&
+    pixels.format === format &&
     pixels.width >= 3 &&
     pixels.height >= 3 &&
     Number.isSafeInteger(pixels.bytesPerRow) &&
-    pixels.bytesPerRow >= pixels.width * bytesPerPixel &&
+    pixels.bytesPerRow >= pixels.width * bpp &&
     pixels.bytes.length >= pixels.bytesPerRow * pixels.height
   );
 }
 
-function sameCompletion(
-  left: WaterAdvancedTextureReadback['completion'],
-  right: WaterAdvancedTextureReadback['completion'],
-): boolean {
-  return (
-    left.frameId === right.frameId &&
-    left.deviceGeneration === right.deviceGeneration &&
-    left.graphGeneration === right.graphGeneration
-  );
-}
+const sameCompletion = (
+  a: WaterAdvancedTextureReadback['completion'],
+  b: WaterAdvancedTextureReadback['completion'],
+) =>
+  a.frameId === b.frameId &&
+  a.deviceGeneration === b.deviceGeneration &&
+  a.graphGeneration === b.graphGeneration;
 
-function sameSourceFrame(
-  left: NonNullable<WaterAdvancedTextureReadback['sourceFrame']>,
-  right: NonNullable<WaterAdvancedTextureReadback['sourceFrame']>,
-): boolean {
-  return (
-    left.generation === right.generation &&
-    left.sequence === right.sequence &&
-    left.step === right.step &&
-    left.timeSeconds === right.timeSeconds
-  );
-}
+const sameSourceFrame = (
+  a: NonNullable<WaterAdvancedTextureReadback['sourceFrame']>,
+  b: NonNullable<WaterAdvancedTextureReadback['sourceFrame']>,
+) =>
+  a.generation === b.generation &&
+  a.sequence === b.sequence &&
+  a.step === b.step &&
+  a.timeSeconds === b.timeSeconds;
 
-function packTextureRows(pixels: WaterAdvancedTextureReadback, bytesPerPixel: number): Uint8Array {
-  const data = new Uint8Array(pixels.width * pixels.height * bytesPerPixel);
+function packBakeTexture(pixels: WaterAdvancedTextureReadback, format: NormalFormat): TextureAsset {
+  const bpp = format === 'rgba16float' ? 8 : 16;
+  const data = new Uint8Array(pixels.width * pixels.height * bpp);
   for (let row = 0; row < pixels.height; row++)
     data.set(
       pixels.bytes.subarray(
         row * pixels.bytesPerRow,
-        row * pixels.bytesPerRow + pixels.width * bytesPerPixel,
+        row * pixels.bytesPerRow + pixels.width * bpp,
       ),
-      row * pixels.width * bytesPerPixel,
+      row * pixels.width * bpp,
     );
-  return data;
+  return {
+    kind: 'texture',
+    shape: { viewDimension: '2d', extent: { width: pixels.width, height: pixels.height } },
+    format,
+    data,
+    colorSpace: 'linear',
+    mips: { kind: 'none' },
+  };
+}
+
+type BakeReadback = NonNullable<ReturnType<WaterAdvancedSimulation['bakeReadback']>>;
+
+function validBakeLattice(
+  capture: BakeReadback,
+  config: NonNullable<BakeReadback['frame']['recipe']['asset']['riverBakeConfig']>,
+  shallow: NonNullable<BakeReadback['frame']['recipe']['asset']['shallowStageConfig']>,
+  bc: NonNullable<BakeReadback['frame']['bakeCapture']>,
+  sf: NonNullable<BakeReadback['gridPixels']['sourceFrame']>,
+  nsf: NonNullable<BakeReadback['normalPixels']['sourceFrame']>,
+): boolean {
+  const { frame, gridPixels, normalPixels, completion: bakeCompletion } = capture;
+  const res: readonly [number, number] = [bc.lattice.width, bc.lattice.height];
+  return (
+    sameCompletion(gridPixels.completion, bakeCompletion) &&
+    sameCompletion(normalPixels.completion, bakeCompletion) &&
+    sameSourceFrame(bc.sourceFrame, {
+      generation: frame.generation,
+      sequence: frame.sequence,
+      step: frame.step,
+      timeSeconds: frame.timeSeconds,
+    }) &&
+    sameSourceFrame(sf, bc.sourceFrame) &&
+    sameSourceFrame(sf, nsf) &&
+    validBakePixelLayout(gridPixels, res, 'rgba16float') &&
+    validBakePixelLayout(normalPixels, res, shallow.normalRtFormat) &&
+    frame.transform.yawRadians === 0 &&
+    config.bakeExtentM.every((v, i) => v === frame.transform.extentM[i]) &&
+    shallow.gridResolution[0] === bc.lattice.width &&
+    shallow.gridResolution[1] === bc.lattice.height &&
+    bc.lattice.spacingXZ[0] === config.bakeExtentM[0] / bc.lattice.width &&
+    bc.lattice.spacingXZ[1] === config.bakeExtentM[1] / bc.lattice.height
+  );
+}
+
+function resolveValidBakeCapture(simulation: WaterAdvancedSimulation, capture: BakeReadback) {
+  const { frame, gridPixels, normalPixels } = capture;
+  const state = simulation.inspect();
+  const config = frame.recipe.asset.riverBakeConfig;
+  const shallow = frame.recipe.asset.shallowStageConfig;
+  const bc = frame.bakeCapture;
+  const sf = gridPixels.sourceFrame;
+  const nsf = normalPixels.sourceFrame;
+  if (!config || !shallow || !state.completion || !bc || !sf || !nsf) return undefined;
+  const matches =
+    config.sourceBodyGuid === frame.body.sourceAssetGuid &&
+    state.generation === frame.generation &&
+    frame.body.guid === simulation.body.guid &&
+    frame.body.generation === simulation.body.generation &&
+    state.completedSequence >= frame.sequence &&
+    state.bake.status === 'captured' &&
+    state.bake.request === frame.bakeRequest &&
+    bc.sourceBodyGuid.toLowerCase() === frame.body.sourceAssetGuid.toLowerCase() &&
+    bc.sourceBodyGeneration === frame.body.generation;
+  return matches && validBakeLattice(capture, config, shallow, bc, sf, nsf)
+    ? { config, shallow, bakeCapture: bc }
+    : undefined;
 }
 
 /** Create ordinary Pack outputs only from a current, completed GPU capture. */
@@ -264,102 +309,17 @@ export function prepareWaterRiverBake(
       ),
     );
   const capture = simulation.bakeReadback();
-  if (!capture) return invalid();
+  const valid = capture ? resolveValidBakeCapture(simulation, capture) : undefined;
+  if (!capture || !valid) return invalid();
   const { frame, gridPixels, normalPixels, completion: bakeCompletion } = capture;
-  const state = simulation.inspect();
-  const config = frame.recipe.asset.riverBakeConfig;
-  const shallow = frame.recipe.asset.shallowStageConfig;
-  const completion = state.completion;
-  const bakeCapture = frame.bakeCapture;
-  const sourceFrame = gridPixels.sourceFrame;
-  const normalSourceFrame = normalPixels.sourceFrame;
-  const matchesCapturedSourceFrame = (): boolean =>
-    Boolean(
-      bakeCapture &&
-        sourceFrame &&
-        normalSourceFrame &&
-        shallow &&
-        !(
-          sourceFrame.generation !== bakeCapture.sourceFrame.generation ||
-          sourceFrame.sequence !== bakeCapture.sourceFrame.sequence ||
-          sourceFrame.step !== bakeCapture.sourceFrame.step ||
-          sourceFrame.timeSeconds !== bakeCapture.sourceFrame.timeSeconds ||
-          !sameSourceFrame(sourceFrame, normalSourceFrame) ||
-          !validBakePixelLayout(
-            gridPixels,
-            [bakeCapture.lattice.width, bakeCapture.lattice.height],
-            'rgba16float',
-          ) ||
-          !validBakePixelLayout(
-            normalPixels,
-            [bakeCapture.lattice.width, bakeCapture.lattice.height],
-            shallow.normalRtFormat,
-          )
-        ),
-    );
-  const matchesBakeCaptureOwner = (): boolean =>
-    Boolean(
-      bakeCapture &&
-        !(
-          bakeCapture.sourceBodyGuid.toLowerCase() !== frame.body.sourceAssetGuid.toLowerCase() ||
-          bakeCapture.sourceBodyGeneration !== frame.body.generation ||
-          bakeCapture.sourceFrame.generation !== frame.generation ||
-          bakeCapture.sourceFrame.sequence !== frame.sequence ||
-          bakeCapture.sourceFrame.step !== frame.step ||
-          bakeCapture.sourceFrame.timeSeconds !== frame.timeSeconds
-        ),
-    );
-  const matchesBakeOwnerState = (): boolean =>
-    Boolean(
-      config &&
-        !(
-          config.sourceBodyGuid !== frame.body.sourceAssetGuid ||
-          state.generation !== frame.generation ||
-          frame.body.guid !== simulation.body.guid ||
-          frame.body.generation !== simulation.body.generation ||
-          state.completedSequence < frame.sequence ||
-          state.bake.status !== 'captured' ||
-          state.bake.request !== frame.bakeRequest
-        ),
-    );
-  if (
-    !config ||
-    !shallow ||
-    !matchesBakeOwnerState() ||
-    !completion ||
-    !sameCompletion(gridPixels.completion, bakeCompletion) ||
-    !sameCompletion(normalPixels.completion, bakeCompletion) ||
-    !sameCompletion(gridPixels.completion, normalPixels.completion) ||
-    !bakeCapture ||
-    !sourceFrame ||
-    !normalSourceFrame ||
-    !matchesBakeCaptureOwner() ||
-    !matchesCapturedSourceFrame()
-  )
-    return invalid();
-  const invalidCaptureLattice = (): boolean =>
-    frame.transform.yawRadians !== 0 ||
-    config.bakeExtentM.some((value, index) => value !== frame.transform.extentM[index]) ||
-    shallow.gridResolution[0] !== bakeCapture.lattice.width ||
-    shallow.gridResolution[1] !== bakeCapture.lattice.height ||
-    bakeCapture.lattice.spacingXZ[0] !== config.bakeExtentM[0] / bakeCapture.lattice.width ||
-    bakeCapture.lattice.spacingXZ[1] !== config.bakeExtentM[1] / bakeCapture.lattice.height;
-  if (invalidCaptureLattice()) return invalid();
+  const { config, shallow, bakeCapture } = valid;
   const gridTextureSourceKey = `${config.outputSourceKey}/grid`;
   const normalTextureSourceKey = `${config.outputSourceKey}/normal`;
   const textureGuid = AssetGuid.format(AssetGuid.derive(packageId, gridTextureSourceKey));
   const normalTextureGuid = AssetGuid.format(AssetGuid.derive(packageId, normalTextureSourceKey));
-  const gridData = packTextureRows(gridPixels, 8);
-  const normalBytesPerPixel = shallow.normalRtFormat === 'rgba16float' ? 8 : 16;
-  const normalData = packTextureRows(normalPixels, normalBytesPerPixel);
-  const includeBakeTextures = () => {
-    const textureGuids = [...frame.recipe.asset.textureGuids];
-    for (const guid of [textureGuid, normalTextureGuid])
-      if (!textureGuids.some((value) => value.toLowerCase() === guid.toLowerCase()))
-        textureGuids.push(guid);
-    return textureGuids;
-  };
-  const textureGuids = includeBakeTextures();
+  const textureGuids = [...frame.recipe.asset.textureGuids];
+  for (const g of [textureGuid, normalTextureGuid])
+    if (!textureGuids.some((v) => v.toLowerCase() === g.toLowerCase())) textureGuids.push(g);
   const recipe: BakedRecipe = {
     ...structuredClone(frame.recipe.asset),
     textureGuids,
@@ -388,33 +348,12 @@ export function prepareWaterRiverBake(
       },
     },
   };
-  const gridTexture: TextureAsset = {
-    kind: 'texture',
-    shape: {
-      viewDimension: '2d',
-      extent: { width: gridPixels.width, height: gridPixels.height },
-    },
-    format: 'rgba16float',
-    data: gridData,
-    colorSpace: 'linear',
-    mips: { kind: 'none' },
-  };
-  const normalTexture: TextureAsset = {
-    kind: 'texture',
-    shape: {
-      viewDimension: '2d',
-      extent: { width: normalPixels.width, height: normalPixels.height },
-    },
-    format: shallow.normalRtFormat,
-    data: normalData,
-    colorSpace: 'linear',
-    mips: { kind: 'none' },
-  };
-  const validation = validateWaterAsset(recipe);
+  const gridTexture = packBakeTexture(gridPixels, 'rgba16float');
+  const normalTexture = packBakeTexture(normalPixels, shallow.normalRtFormat);
   const metadata = recipe.riverBakeConfig?.bakedGrid;
   if (
-    !validation.ok ||
-    !validGridTextureAsset(gridTexture, metadata) ||
+    !validateWaterAsset(recipe).ok ||
+    !decodeGridTextureSamples(gridTexture, metadata) ||
     !validNormalTextureAsset(normalTexture, metadata, shallow.normalRtFormat)
   )
     return invalid();

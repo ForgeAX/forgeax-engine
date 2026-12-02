@@ -1,24 +1,57 @@
-import type {
-  Asset,
-  AssetDecoderContribution,
-  AssetKind,
-  WaterAdvancedSimulationSource,
-} from '@forgeax/engine-types';
+import type { Asset, AssetDecoderContribution, AssetKind } from '@forgeax/engine-types';
 import { AssetError, err, ok } from '@forgeax/engine-types';
+import { waterBodyReferences } from './asset-payload.js';
 import { validateWaterRuntimeAsset } from './validate.js';
 
 type WaterKind = Extract<Asset['kind'], `water-${string}`>;
 type WaterPayload<K extends WaterKind> = Extract<Asset, { readonly kind: K }>;
 
-function oceanPatchReferences(
-  config: NonNullable<WaterAdvancedSimulationSource['oceanPatchConfig']>,
-): readonly (readonly [string, string])[] {
-  switch (config.algorithm) {
-    case 'ocean-spectrum-fft/2':
-      return [[config.noiseTextureGuid, 'texture']];
-    case 'mode-projected-gravity/1':
-      return [];
+function waterReferences(
+  asset: WaterPayload<WaterKind>,
+): readonly { guid: string; kind: string }[] {
+  if (asset.kind === 'water-body') return waterBodyReferences(asset, 'registry');
+  const refs: { guid: string; kind: string }[] = [];
+  const append = (guids: readonly string[], kind: string) => {
+    for (const guid of guids) refs.push({ guid, kind });
+  };
+  switch (asset.kind) {
+    case 'water-zone':
+      if (asset.farMaterialGuid) refs.push({ guid: asset.farMaterialGuid, kind: 'material' });
+      break;
+    case 'water-brush-recipe':
+      refs.push({ guid: asset.baseTerrainGuid, kind: 'terrain' });
+      append(asset.sourceBodyGuids, 'water-body');
+      append(asset.curves, 'texture');
+      append(asset.textures, 'texture');
+      break;
+    case 'water-simulation-recipe': {
+      const advanced = asset.system === 'water-advanced' ? asset : undefined;
+      append(asset.materialGuids, 'material');
+      if (advanced?.shallowStageConfig)
+        append(advanced.shallowStageConfig.materialGuids, 'material');
+      append(asset.textureGuids, 'texture');
+      if (advanced?.riverBakeConfig)
+        refs.push({ guid: advanced.riverBakeConfig.sourceBodyGuid, kind: 'water-body' });
+      const ocean = advanced?.oceanPatchConfig;
+      if (ocean) {
+        switch (ocean.algorithm) {
+          case 'ocean-spectrum-fft/2':
+            refs.push({ guid: ocean.noiseTextureGuid, kind: 'texture' });
+            break;
+          case 'mode-projected-gravity/1':
+            break;
+          default:
+            ocean satisfies never;
+        }
+      }
+      break;
+    }
+    case 'water-wave-set':
+      break;
+    default:
+      asset satisfies never;
   }
+  return refs;
 }
 
 function contribution<K extends WaterKind>(kind: K): AssetDecoderContribution<WaterPayload<K>, K> {
@@ -43,83 +76,8 @@ function contribution<K extends WaterKind>(kind: K): AssetDecoderContribution<Wa
           );
         const admittedAsset = value.value;
         const reference = (guid: string, targetKind: string) => context.reference(guid, targetKind);
-        const captureReferences = (): readonly (readonly [string, string])[] => {
-          const references: readonly (readonly [string, string])[] =
-            admittedAsset.kind === 'water-body'
-              ? [
-                  [admittedAsset.surfaceMaterialGuid, 'material'],
-                  ...(admittedAsset.zoneGuid
-                    ? [[admittedAsset.zoneGuid, 'water-zone'] as const]
-                    : []),
-                  ...(admittedAsset.waveSetGuid
-                    ? [[admittedAsset.waveSetGuid, 'water-wave-set'] as const]
-                    : []),
-                  ...(admittedAsset.customMeshOverrideGuid
-                    ? [[admittedAsset.customMeshOverrideGuid, 'mesh'] as const]
-                    : []),
-                  ...(admittedAsset.collision.meshGuid
-                    ? [[admittedAsset.collision.meshGuid, 'mesh'] as const]
-                    : []),
-                  ...[
-                    admittedAsset.visibleMeshGuid,
-                    admittedAsset.waterInfoMeshGuid,
-                    admittedAsset.dilatedWaterInfoMeshGuid,
-                    admittedAsset.brushShapeMeshGuid,
-                    admittedAsset.collisionMeshGuid,
-                  ]
-                    .filter((guid): guid is string => !!guid)
-                    .map((guid) => [guid, 'mesh'] as const),
-                  ...(admittedAsset.riverSegmentMeshGuids ?? []).map(
-                    (guid) => [guid, 'mesh'] as const,
-                  ),
-                  ...[
-                    admittedAsset.riverToLakeTransitionMaterialGuid,
-                    admittedAsset.riverToOceanTransitionMaterialGuid,
-                    admittedAsset.waterInfoMaterialGuid,
-                    admittedAsset.lodMaterialGuid,
-                    admittedAsset.underwaterPostProcessMaterialGuid,
-                  ]
-                    .filter((guid): guid is string => !!guid)
-                    .map((guid) => [guid, 'material'] as const),
-                ]
-              : admittedAsset.kind === 'water-zone'
-                ? [
-                    ...(admittedAsset.farMaterialGuid
-                      ? [[admittedAsset.farMaterialGuid, 'material'] as const]
-                      : []),
-                  ]
-                : admittedAsset.kind === 'water-brush-recipe'
-                  ? [
-                      [admittedAsset.baseTerrainGuid, 'terrain'],
-                      ...admittedAsset.sourceBodyGuids.map((guid) => [guid, 'water-body'] as const),
-                      ...admittedAsset.curves.map((guid) => [guid, 'texture'] as const),
-                      ...admittedAsset.textures.map((guid) => [guid, 'texture'] as const),
-                    ]
-                  : admittedAsset.kind === 'water-simulation-recipe'
-                    ? [
-                        ...admittedAsset.materialGuids.map((guid) => [guid, 'material'] as const),
-                        ...(admittedAsset.system === 'water-advanced' &&
-                        admittedAsset.shallowStageConfig
-                          ? admittedAsset.shallowStageConfig.materialGuids.map(
-                              (guid) => [guid, 'material'] as const,
-                            )
-                          : []),
-                        ...admittedAsset.textureGuids.map((guid) => [guid, 'texture'] as const),
-                        ...(admittedAsset.system === 'water-advanced' &&
-                        admittedAsset.riverBakeConfig
-                          ? [[admittedAsset.riverBakeConfig.sourceBodyGuid, 'water-body'] as const]
-                          : []),
-                        ...(admittedAsset.system === 'water-advanced' &&
-                        admittedAsset.oceanPatchConfig
-                          ? oceanPatchReferences(admittedAsset.oceanPatchConfig)
-                          : []),
-                      ]
-                    : [];
-          return references;
-        };
-        const references = captureReferences();
-        for (const [guid, targetKind] of references) {
-          const resolved = reference(guid, targetKind);
+        for (const { guid, kind } of waterReferences(admittedAsset)) {
+          const resolved = reference(guid, kind);
           if (!resolved.ok) return resolved;
         }
         if (

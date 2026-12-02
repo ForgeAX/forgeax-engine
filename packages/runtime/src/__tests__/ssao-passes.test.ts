@@ -170,21 +170,27 @@ function makeDispatchSpyCtx(
 
   const pipelineState = {
     perPassResources: {
-      ssaoCalcPipeline:
-        'ssaoCalcPipeline' in opts ? opts.ssaoCalcPipeline : { __label: 'ssao-calc-pipeline' },
-      ssaoBlurPipeline:
-        'ssaoBlurPipeline' in opts ? opts.ssaoBlurPipeline : { __label: 'ssao-blur-pipeline' },
-      ssaoBgl: 'ssaoBgl' in opts ? opts.ssaoBgl : { __label: 'ssao-bgl' },
+      getLegacySsaoResources: () => ({
+        normal: {
+          calc:
+            'ssaoCalcPipeline' in opts ? opts.ssaoCalcPipeline : { __label: 'ssao-calc-pipeline' },
+          blur:
+            'ssaoBlurPipeline' in opts ? opts.ssaoBlurPipeline : { __label: 'ssao-blur-pipeline' },
+          layout: 'ssaoBgl' in opts ? opts.ssaoBgl : { __label: 'ssao-bgl' },
+        },
+      }),
       ssaoFilteringSampler: null,
       ssaoDepthSampler: null,
       ssaoFallbackRawView: null,
       // FXAA is part of the same Standard post chain. Keep the fixture's
       // fullscreen resources complete so recordAll exercises the real FXAA
       // bind-group path instead of returning early at its capability gate.
-      fxaaPipeline: 'fxaaPipeline' in opts ? opts.fxaaPipeline : { __label: 'fxaa-pipeline' },
-      fxaaBindGroupLayout:
-        'fxaaBindGroupLayout' in opts ? opts.fxaaBindGroupLayout : { __label: 'fxaa-bgl' },
-      fxaaSampler: 'fxaaSampler' in opts ? opts.fxaaSampler : { __label: 'fxaa-sampler' },
+      getFxaaResources: () => ({
+        fxaaPipeline: 'fxaaPipeline' in opts ? opts.fxaaPipeline : { __label: 'fxaa-pipeline' },
+        fxaaBindGroupLayout:
+          'fxaaBindGroupLayout' in opts ? opts.fxaaBindGroupLayout : { __label: 'fxaa-bgl' },
+        fxaaSampler: 'fxaaSampler' in opts ? opts.fxaaSampler : { __label: 'fxaa-sampler' },
+      }),
     },
   };
 
@@ -255,27 +261,12 @@ function makeDispatchSpyCtx(
   return { ctx, spy };
 }
 
-interface PassDescriptor {
-  reads: readonly string[];
-  writes: readonly string[];
-  execute?: (c: RenderPipelineContext, r?: { resolve(name: string): unknown }) => void;
-}
-
-function findPassExecute(
-  graph: RenderGraph<RenderPipelineContext>,
-  passName: string,
-): PassDescriptor['execute'] | undefined {
-  // Mirrors dispatch-fullscreen-pass-custom-reads.dawn.test.ts — reach into
-  // the package-private pass registry. listPasses surfaces only name/reads/
-  // writes; execute lives on the descriptor.
-  const inner = graph as unknown as {
-    passes: { list(): readonly { name: string; descriptor: PassDescriptor }[] };
-  };
-  const passes = inner.passes.list();
-  return passes.find((p) => p.name === passName)?.descriptor.execute;
+function findPassExecute(graph: RenderGraph<RenderPipelineContext>, passName: string) {
+  return vi.mocked(graph.addPass).mock.calls.find(([name]) => name === passName)?.[1].execute;
 }
 
 function setupGraphForDispatch(graph: RenderGraph<RenderPipelineContext>): void {
+  vi.spyOn(graph, 'addPass');
   graph.addColorTarget('gbuf0', {
     format: 'rgba16float',
     size: 'swapchain',
@@ -760,14 +751,18 @@ function makePostProcessRecordCtx(): {
       colorAttachmentFormat: 'bgra8unorm-srgb',
       viewUniformBuffer: { label: 'view-uniform' },
       perPassResources: {
-        skyboxPipeline: { label: 'skybox-pipeline' },
-        skyboxPipelineMsaa: null,
-        skyboxBindGroupLayout: { label: 'skybox-bgl' },
-        skyboxSampler: sampler,
-        skyboxRotationBuffer: { label: 'skybox-rotation' },
-        fxaaPipeline: { label: 'fxaa-pipeline' },
-        fxaaBindGroupLayout: { label: 'fxaa-bgl' },
-        fxaaSampler: sampler,
+        getSkyboxResources: () => ({
+          skyboxPipeline: { label: 'skybox-pipeline' },
+          skyboxPipelineMsaa: null,
+          skyboxBindGroupLayout: { label: 'skybox-bgl' },
+          skyboxSampler: sampler,
+          skyboxRotationBuffer: { label: 'skybox-rotation' },
+        }),
+        getFxaaResources: () => ({
+          fxaaPipeline: { label: 'fxaa-pipeline' },
+          fxaaBindGroupLayout: { label: 'fxaa-bgl' },
+          fxaaSampler: sampler,
+        }),
       },
     },
     bloomResources,

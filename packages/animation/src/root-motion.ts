@@ -64,6 +64,10 @@ function power(value: RigidPose, exponent: number): RigidPose {
   return result;
 }
 
+function failRootMotion(targetId: string, reason: string): never {
+  throw new AnimationPlaybackError('animation-root-motion-invalid', { reason, targetId });
+}
+
 interface RootCurve {
   readonly sample: (time: number) => RigidPose;
   readonly reference: RigidPose;
@@ -83,12 +87,8 @@ function rootCurve(clip: AnimationClip, targetId: string): RootCurve {
   if (
     channels.filter((c) => c.property === 'translation').length > 1 ||
     channels.filter((c) => c.property === 'rotation').length > 1
-  ) {
-    throw new AnimationPlaybackError('animation-root-motion-invalid', {
-      reason: 'one root curve per rigid property required',
-      targetId,
-    });
-  }
+  )
+    failRootMotion(targetId, 'one root curve per rigid property required');
   const sample = (time: number): RigidPose => {
     let p = [0, 0, 0],
       q = [0, 0, 0, 1];
@@ -100,12 +100,8 @@ function rootCurve(clip: AnimationClip, targetId: string): RootCurve {
         values.some((v) => !Number.isFinite(v)) ||
         values.length !== (channel.property === 'translation' ? 3 : 4) ||
         (channel.property === 'rotation' && Math.abs(Math.hypot(...values) - 1) > 1e-4)
-      ) {
-        throw new AnimationPlaybackError('animation-root-motion-invalid', {
-          reason: 'finite vec3/unit-quaternion root curves required',
-          targetId,
-        });
-      }
+      )
+        failRootMotion(targetId, 'finite vec3/unit-quaternion root curves required');
       if (channel.property === 'translation') p = values;
       else q = values;
     }
@@ -176,22 +172,14 @@ export function prepareRootMotion(
   const root = world.get(player, AnimationRootMotion);
   if (!root.ok) return;
   const { targetId } = root.value;
-  if (!isAnimationTargetId(targetId))
-    throw new AnimationPlaybackError('animation-root-motion-invalid', {
-      reason: 'canonical target ID required',
-      targetId,
-    });
+  if (!isAnimationTargetId(targetId)) failRootMotion(targetId, 'canonical target ID required');
   if (
     Array.from(root.value.accumulatedPosition).some((v) => !Number.isFinite(v)) ||
     Array.from(root.value.accumulatedRotation).some((v) => !Number.isFinite(v)) ||
     Math.abs(Math.hypot(...root.value.accumulatedRotation) - 1) > 1e-4 ||
     slots.some((slot) => !Number.isFinite(slot.weight))
-  ) {
-    throw new AnimationPlaybackError('animation-root-motion-invalid', {
-      reason: 'finite weights and accumulated rigid pose required',
-      targetId,
-    });
-  }
+  )
+    failRootMotion(targetId, 'finite weights and accumulated rigid pose required');
   let p = [0, 0, 0],
     q = [0, 0, 0, 0],
     sum = 0;
@@ -212,12 +200,8 @@ export function prepareRootMotion(
     delta,
   );
   for (const values of [delta.p, delta.q, accumulated.p, accumulated.q]) {
-    if (values.some((value) => !Number.isFinite(Math.fround(value)))) {
-      throw new AnimationPlaybackError('animation-root-motion-invalid', {
-        reason: 'derived rigid motion must fit finite f32 component values',
-        targetId,
-      });
-    }
+    if (values.some((value) => !Number.isFinite(Math.fround(value))))
+      failRootMotion(targetId, 'derived rigid motion must fit finite f32 component values');
   }
   return () => {
     world

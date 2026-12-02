@@ -231,8 +231,9 @@ export class GpuDrawSelection {
         !gpuTemporalEligible(
           batch.prepared?.identity.material,
           batch.prepared?.identity.deformation,
-          batch.lod?.coverages.length ?? 0,
+          batch.lod?.screenSizes.length ?? 0,
           filter,
+          batch.prepared?.stockTemporal,
         )
       )
         continue;
@@ -265,8 +266,9 @@ export class GpuDrawSelection {
           gpuTemporalEligible(
             batch.prepared?.identity.material,
             batch.prepared?.identity.deformation,
-            batch.lod?.coverages.length ?? 0,
+            batch.lod?.screenSizes.length ?? 0,
             filter,
+            batch.prepared?.stockTemporal,
           ))
       )
         return true;

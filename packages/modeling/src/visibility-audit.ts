@@ -1,20 +1,11 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { TriangleBvh } from './compute/bvh';
 import { cos, sin } from './dmath';
-import { type ModelingError, modelingError } from './errors';
-import {
-  dot,
-  faceArea,
-  faceCentroid,
-  faceNormal,
-  length,
-  normalize,
-  sub,
-  type Tuple3,
-  triangulateLoop,
-} from './geom';
-import { vertexComponents } from './lowpoly';
+import { invalidArgument as fail, type ModelingError } from './errors';
+import { occlusionFaces } from './face-triangles';
+import { dot, faceCentroid, faceNewell, length, normalize, sub, type Tuple3 } from './geom';
 import { type EditMesh, PART_ROLES, type PartRole, partRole } from './mesh';
+import { vertexComponents } from './mesh-topology';
 
 export interface VisibilityOptions {
   /** Viewpoints on a Fibonacci sphere around the bounding box (default 96). */
@@ -63,32 +54,85 @@ export const MAX_VIEWS = 4096;
 const MAX_FACES = 32;
 /** A viewpoint counts as facing a face when it is this far (cosine) above the face plane. */
 export const FACING = 0.15;
-export const RANGE = 2;
+const RANGE = 2;
 
-const fail = (message: string, detail: Record<string, unknown>) =>
-  err(modelingError('model-invalid-argument', message, detail));
+export function visibilityScene(mesh: EditMesh, blocking: readonly PartRole[], views: number) {
+  const { positions, indices, triangleFace, lo, hi } = occlusionFaces(mesh, mesh.faces(), blocking);
+  const diagonal = Math.max(1e-9, length(sub(hi, lo)));
+  const center: Tuple3 = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2];
+  const bvh = indices.length === 0 ? undefined : new TriangleBvh(positions, indices);
 
-export function fibonacci(n: number): Tuple3[] {
   const golden = Math.PI * (3 - Math.sqrt(5));
-  return Array.from({ length: n }, (_, i): Tuple3 => {
-    const y = 1 - (2 * (i + 0.5)) / n;
+  const eyes = Array.from({ length: views }, (_, i): Tuple3 => {
+    const y = 1 - (2 * (i + 0.5)) / views;
     const r = Math.sqrt(Math.max(0, 1 - y * y));
-    return [cos(golden * i) * r, y, sin(golden * i) * r];
+    return [
+      center[0] + cos(golden * i) * r * RANGE * diagonal,
+      center[1] + y * RANGE * diagonal,
+      center[2] + sin(golden * i) * r * RANGE * diagonal,
+    ];
   });
+  const direction: Tuple3 = [0, 0, 0];
+  const scratch = { inverse: [0, 0, 0], stack: [] as number[] };
+  let excluded = -1,
+    otherExcluded = -1;
+  const accept = (triangle: number) => {
+    const source = triangleFace[triangle];
+    return source !== excluded && source !== otherExcluded;
+  };
+
+  /** Accumulate viewpoints for this sample. The scene owns the synchronous ray traversal scratch. */
+  return (
+    point: Tuple3,
+    face: number,
+    normal: Tuple3,
+    exposure: { facing: number; seen: number },
+    seenViews?: Uint8Array,
+    otherFace = -1,
+    otherNormal?: Tuple3,
+  ) => {
+    excluded = face;
+    otherExcluded = otherFace;
+    for (let v = 0; v < eyes.length; v++) {
+      const eye = eyes[v] as Tuple3;
+      direction[0] = eye[0] - point[0];
+      direction[1] = eye[1] - point[1];
+      direction[2] = eye[2] - point[2];
+      const distance = length(direction);
+      if (distance > 0) {
+        direction[0] /= distance;
+        direction[1] /= distance;
+        direction[2] /= distance;
+      } else direction.fill(0);
+      if (dot(direction, normal) < FACING && (!otherNormal || dot(direction, otherNormal) < FACING))
+        continue;
+      exposure.facing++;
+      if (bvh?.raycast(point, direction, distance, true, accept, undefined, scratch) !== undefined)
+        continue;
+      exposure.seen++;
+      if (seenViews) seenViews[v] = 1;
+    }
+  };
 }
 
 function samplePoints(mesh: EditMesh, f: number, count: 1 | 4): Tuple3[] {
   const c = faceCentroid(mesh, f);
   if (count === 1) return [c];
-  const ring = mesh.faceVertices(f).map((v) => mesh.position(v));
-  const pick = [0, Math.floor(ring.length / 3), Math.floor((2 * ring.length) / 3)];
-  return [
-    c,
-    ...pick.map((i): Tuple3 => {
-      const p = ring[i] as Tuple3;
-      return [(c[0] + p[0]) / 2, (c[1] + p[1]) / 2, (c[2] + p[2]) / 2];
-    }),
-  ];
+  const points = [c];
+  const n = mesh.fLen[f] as number;
+  let half = mesh.fHalf[f] as number;
+  for (let i = 0; i < n; i++) {
+    if (i === 0 || i === Math.floor(n / 3) || i === Math.floor((2 * n) / 3)) {
+      const at = 3 * (mesh.hVert[half] as number);
+      points.push([
+        (c[0] + (mesh.pos[at] as number)) / 2,
+        (c[1] + (mesh.pos[at + 1] as number)) / 2,
+        (c[2] + (mesh.pos[at + 2] as number)) / 2,
+      ]);
+    }
+    half = mesh.hNext[half] as number;
+  }
+  return points;
 }
 
 /**
@@ -112,58 +156,25 @@ export function auditVisibility(
   const blocking = options.occluders ?? ['form', 'detail'];
   const unknown = blocking.filter((r) => !PART_ROLES.includes(r));
   if (unknown.length > 0)
-    return fail("occluders are 'form', 'detail' or 'tool'", { code: 'occluders', unknown });
+    return fail("occluders are 'form', 'detail' or 'tool'", {
+      code: 'occluders',
+      unknown,
+    });
 
-  const positions: number[] = [];
-  const indices: number[] = [];
-  const triangleFace: number[] = [];
-  const lo: Tuple3 = [Infinity, Infinity, Infinity];
-  const hi: Tuple3 = [-Infinity, -Infinity, -Infinity];
-  for (const f of mesh.faces()) {
-    const points = mesh.faceVertices(f).map((v) => mesh.position(v));
-    for (const p of points)
-      for (let c = 0; c < 3; c++) {
-        lo[c] = Math.min(lo[c] as number, p[c] as number);
-        hi[c] = Math.max(hi[c] as number, p[c] as number);
-      }
-    if (!blocking.includes(partRole(mesh, f))) continue;
-    const tri = triangulateLoop(points);
-    if (tri === undefined) continue;
-    const base = positions.length / 3;
-    for (const p of points) positions.push(p[0], p[1], p[2]);
-    for (const i of tri) indices.push(base + i);
-    for (let t = 0; t < tri.length; t += 3) triangleFace.push(f);
-  }
-  const empty = {
-    form: { parts: 0, area: 0, visibleArea: 0 },
-    detail: { parts: 0, area: 0, visibleArea: 0 },
-    tool: { parts: 0, area: 0, visibleArea: 0 },
-  };
-  if (faces.length === 0) return ok({ views, parts: [], findings: [], byRole: empty });
-  const diagonal = Math.max(1e-9, length(sub(hi, lo)));
-  const center: Tuple3 = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2];
-  const bvh = indices.length === 0 ? undefined : new TriangleBvh(positions, indices);
-  const eye = fibonacci(views).map(
-    (d): Tuple3 => [
-      center[0] + d[0] * RANGE * diagonal,
-      center[1] + d[1] * RANGE * diagonal,
-      center[2] + d[2] * RANGE * diagonal,
-    ],
-  );
-
-  const parts: PartVisibility[] = [];
-  const findings: VisibilityFinding[] = [];
   const byRole = {
     form: { parts: 0, area: 0, visibleArea: 0 },
     detail: { parts: 0, area: 0, visibleArea: 0 },
     tool: { parts: 0, area: 0, visibleArea: 0 },
   };
-  const components = PART_ROLES.flatMap((r) =>
-    vertexComponents(
-      mesh,
-      faces.filter((f) => partRole(mesh, f) === r),
-    ),
-  ).sort((a, b) => (a[0] as number) - (b[0] as number));
+  if (faces.length === 0) return ok({ views, parts: [], findings: [], byRole });
+  const parts: PartVisibility[] = [];
+  const findings: VisibilityFinding[] = [];
+  const sample = visibilityScene(mesh, blocking, views);
+  const byPartRole: Record<PartRole, number[]> = { form: [], detail: [], tool: [] };
+  for (const f of faces) byPartRole[partRole(mesh, f)].push(f);
+  const components = PART_ROLES.flatMap((role) => vertexComponents(mesh, byPartRole[role])).sort(
+    (a, b) => (a[0] as number) - (b[0] as number),
+  );
   components.forEach((component, part) => {
     const role = partRole(mesh, component[0] as number);
     let area = 0;
@@ -173,29 +184,14 @@ export function auditVisibility(
     for (const f of component) {
       for (let t = 0; t < mesh.tagNames.length; t++)
         if (mesh.hasTag(f, t)) tags.add(mesh.tagNames[t] as string);
-      const a = faceArea(mesh, f);
-      const n = faceNormal(mesh, f);
+      const newell = faceNewell(mesh, f);
+      const a = length(newell) / 2;
+      const n = normalize(newell);
       const points = samplePoints(mesh, f, samples);
-      let facing = 0;
-      let hit = 0;
-      for (const p of points) {
-        eye.forEach((e, v) => {
-          const d = sub(e, p);
-          const dist = length(d);
-          const u = normalize(d);
-          if (dot(u, n) < FACING) return;
-          facing++;
-          if (
-            bvh !== undefined &&
-            bvh.raycast(p, u, dist, true, (t) => triangleFace[t] !== f) !== undefined
-          )
-            return;
-          hit++;
-          seen[v] = 1;
-        });
-      }
+      const exposure = { facing: 0, seen: 0 };
+      for (const p of points) sample(p, f, n, exposure, seen);
       area += a;
-      if (facing > 0) exposed += (a * hit) / facing;
+      if (exposure.facing > 0) exposed += (a * exposure.seen) / exposure.facing;
     }
     const visible = area === 0 ? 0 : exposed / area;
     const seenViews = seen.reduce((s, x) => s + x, 0);

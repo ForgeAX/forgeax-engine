@@ -27,15 +27,16 @@ interface ShadowViewport {
 }
 
 vi.mock('../record/shadow-pass', () => ({
-  encodeDirectionalShadowPass: (
+  encodeShadowPass: (
     _frame: unknown,
     pass: RhiRenderPassEncoder,
-    cascade: number,
+    view: { kind: 'directional' | 'spot' | 'point'; index: number },
     viewport: ShadowViewport,
-  ) => raster.draw?.(pass, `directional:${cascade}`, viewport),
-  encodeSpotShadowPass: (_frame: unknown, pass: RhiRenderPassEncoder, spot: number) =>
-    raster.draw?.(pass, `spot:${spot}`, raster.spotViewport?.(spot)),
-  encodePointShadowPass: () => undefined,
+  ) => {
+    if (view.kind === 'directional') raster.draw?.(pass, `directional:${view.index}`, viewport);
+    if (view.kind === 'spot')
+      raster.draw?.(pass, `spot:${view.index}`, raster.spotViewport?.(view.index));
+  },
 }));
 
 const GPU_MAP_MODE_READ = 0x0001;

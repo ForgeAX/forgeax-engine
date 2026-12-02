@@ -119,34 +119,22 @@ function compile(script: string): FunctionConstructor['prototype'] {
 export async function executeScript(script: string, ctx: ExecuteContext): Promise<ExecuteResult> {
   try {
     const fn = compile(script);
-    // AsyncFunction always returns a Promise; await resolves the value and
-    // surfaces any runtime throw into this catch.
     const value: unknown = await fn(
       ...evalRootNames.map((name) => ctx[name]),
       ctx.importModule ?? _import,
     );
-
     return { ok: true, value };
   } catch (e) {
-    // 1. RemoteError re-thrown from within the script surfaces verbatim.
-    if (e instanceof RemoteError) {
-      return { ok: false, error: e };
-    }
-
-    // 2. SyntaxError: both compile() attempts failed to parse the script.
-    if (e instanceof SyntaxError) {
-      const msg = e.message;
+    if (e instanceof RemoteError) return { ok: false, error: e };
+    if (e instanceof SyntaxError)
       return {
         ok: false,
         error: new RemoteError({
           code: 'script-syntax-error',
           expected: 'script body is valid JavaScript',
-          hint: `check syntax near: ${msg}; fix and resubmit`,
+          hint: `check syntax near: ${e.message}; fix and resubmit`,
         }),
       };
-    }
-
-    // 3. Runtime error (throws during function execution).
     const rawMessage = e instanceof Error ? e.message : String(e);
     return {
       ok: false,

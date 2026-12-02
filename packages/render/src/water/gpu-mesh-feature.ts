@@ -15,11 +15,11 @@ import type {
   RenderFeatureSubmission,
 } from '../features/types';
 import { GPU_TEXTURE_USAGE_TEXTURE_BINDING } from '../gpu-texture-usage';
-import { waterGpuOcclusionWgsl } from './gpu-mesh-occlusion';
 import {
   waterGpuCountWgsl,
   waterGpuMergeWgsl,
   waterGpuMipWgsl,
+  waterGpuOcclusionWgsl,
   waterGpuPrefixWgsl,
   waterGpuScatterWgsl,
   waterGpuTraverseWgsl,
@@ -218,46 +218,20 @@ function makeWork(
         base,
       );
       viewData.set(vp, base + 4);
-      const planes = [
-        [
-          requireWaterValue(vp[3]) + requireWaterValue(vp[0]),
-          requireWaterValue(vp[7]) + requireWaterValue(vp[4]),
-          requireWaterValue(vp[11]) + requireWaterValue(vp[8]),
-          requireWaterValue(vp[15]) + requireWaterValue(vp[12]),
-        ],
-        [
-          requireWaterValue(vp[3]) - requireWaterValue(vp[0]),
-          requireWaterValue(vp[7]) - requireWaterValue(vp[4]),
-          requireWaterValue(vp[11]) - requireWaterValue(vp[8]),
-          requireWaterValue(vp[15]) - requireWaterValue(vp[12]),
-        ],
-        [
-          requireWaterValue(vp[3]) + requireWaterValue(vp[1]),
-          requireWaterValue(vp[7]) + requireWaterValue(vp[5]),
-          requireWaterValue(vp[11]) + requireWaterValue(vp[9]),
-          requireWaterValue(vp[15]) + requireWaterValue(vp[13]),
-        ],
-        [
-          requireWaterValue(vp[3]) - requireWaterValue(vp[1]),
-          requireWaterValue(vp[7]) - requireWaterValue(vp[5]),
-          requireWaterValue(vp[11]) - requireWaterValue(vp[9]),
-          requireWaterValue(vp[15]) - requireWaterValue(vp[13]),
-        ],
-        [
-          requireWaterValue(vp[2]),
-          requireWaterValue(vp[6]),
-          requireWaterValue(vp[10]),
-          requireWaterValue(vp[14]),
-        ],
-        [
-          requireWaterValue(vp[3]) - requireWaterValue(vp[2]),
-          requireWaterValue(vp[7]) - requireWaterValue(vp[6]),
-          requireWaterValue(vp[11]) - requireWaterValue(vp[10]),
-          requireWaterValue(vp[15]) - requireWaterValue(vp[14]),
-        ],
+      const planeSpec: readonly (readonly [number, number])[] = [
+        [0, 1],
+        [0, -1],
+        [1, 1],
+        [1, -1],
+        [2, 0],
+        [2, -1],
       ];
-      planes.forEach((plane, index) => {
-        viewData.set(plane, base + 20 + index * 4);
+      planeSpec.forEach(([row, sign], index) => {
+        for (let col = 0; col < 4; col++) {
+          const w = sign === 0 ? 0 : requireWaterValue(vp[col * 4 + 3]);
+          viewData[base + 20 + index * 4 + col] =
+            w + (sign === 0 ? 1 : sign) * requireWaterValue(vp[col * 4 + row]);
+        }
       });
       const inverse = mat4.create();
       mat4.invert(inverse, vp as never);
@@ -327,6 +301,40 @@ function makeWork(
   buffer('nodes', source.nodeCount * 16);
   buffer('candidates', candidateBytes);
   buffer('visibility', source.nodeCount * viewCount * 4);
+  const addComputeProgram = (
+    kind: string,
+    wgsl: string,
+    entries: readonly BindGroupLayoutEntry[],
+    bindings: readonly string[],
+    entryPoints: readonly string[],
+  ) => {
+    const program = name(`${kind}-program`),
+      binding = name(`${kind}-bindings`);
+    resources.push(compute(program, wgsl, entries, entryPoints), {
+      kind: 'compute-bindings',
+      name: binding,
+      program,
+      entries: bindings.map((resource, index) => ({ binding: index, resource: name(resource) })),
+    });
+    return { program, binding };
+  };
+  const pushComputePass = (
+    passKind: string,
+    program: string,
+    bindings: string,
+    dispatches: readonly (readonly [string, readonly [number, number?, number?]])[],
+  ) =>
+    passes.push({
+      kind: 'compute',
+      name: name(passKind),
+      program,
+      bindings,
+      dispatches: dispatches.map(([entryPoint, workgroups]) => ({
+        kind: 'direct',
+        entryPoint,
+        workgroups,
+      })),
+    });
   const addCompute = (
     kind: string,
     wgsl: string,
@@ -335,21 +343,8 @@ function makeWork(
     entry: string,
     workgroups: readonly [number, number?, number?],
   ) => {
-    const program = name(`${kind}-program`),
-      binding = name(`${kind}-bindings`);
-    resources.push(compute(program, wgsl, entries, [entry]), {
-      kind: 'compute-bindings',
-      name: binding,
-      program,
-      entries: bindings.map((resource, index) => ({ binding: index, resource: name(resource) })),
-    });
-    passes.push({
-      kind: 'compute',
-      name: name(kind),
-      program,
-      bindings: binding,
-      dispatches: [{ kind: 'direct', entryPoint: entry, workgroups }],
-    });
+    const { program, binding } = addComputeProgram(kind, wgsl, entries, bindings, [entry]);
+    pushComputePass(kind, program, binding, [[entry, workgroups]]);
   };
   const addRebuiltGpuRaster = () => {
     if (frame.rebuild) {
@@ -501,33 +496,17 @@ function makeWork(
   };
   addRebuiltGpuRaster();
   const groups = Math.ceil((source.nodeCount * viewCount) / 64);
-  resources.push(
-    compute(
-      name('traverse-program'),
-      waterGpuTraverseWgsl(),
-      [storage(0), storage(1), storage(2), storage(3, false), storage(4, false)],
-      ['viewLod', 'traverse'],
-    ),
-    {
-      kind: 'compute-bindings',
-      name: name('traverse-bindings'),
-      program: name('traverse-program'),
-      entries: ['params', 'bodies', 'nodes', 'views', 'candidates'].map((resource, binding) => ({
-        binding,
-        resource: name(resource),
-      })),
-    },
+  const traverse = addComputeProgram(
+    'traverse',
+    waterGpuTraverseWgsl(),
+    [storage(0), storage(1), storage(2), storage(3, false), storage(4, false)],
+    ['params', 'bodies', 'nodes', 'views', 'candidates'],
+    ['viewLod', 'traverse'],
   );
-  passes.push({
-    kind: 'compute',
-    name: name('traverse'),
-    program: name('traverse-program'),
-    bindings: name('traverse-bindings'),
-    dispatches: [
-      { kind: 'direct', entryPoint: 'viewLod', workgroups: [Math.ceil(viewCount / 64)] },
-      { kind: 'direct', entryPoint: 'traverse', workgroups: [groups] },
-    ],
-  });
+  pushComputePass('traverse', traverse.program, traverse.binding, [
+    ['viewLod', [Math.ceil(viewCount / 64)]],
+    ['traverse', [groups]],
+  ]);
   const work: RenderFeatureWork[] = [{ scope: 'frame', placement: 'scene', resources, passes }];
   for (let viewIndex = 0; viewIndex < viewCount; viewIndex++) {
     const view = requireWaterValue(frame.views[viewIndex]).view;
@@ -593,92 +572,56 @@ function makeWork(
           logicalTarget: logicalDepth.name,
           resource: { kind: 'texture-view', value: undefined },
         });
-        const program = name(`${suffix}-program`),
-          binding = name(`${suffix}-bindings`);
-        resources.push(
-          compute(
-            program,
-            waterGpuOcclusionWgsl(descriptors.length, depthMsaa),
-            [
-              storage(0),
-              storage(1),
-              storage(2),
-              storage(3, false),
-              {
-                binding: 4,
-                visibility: 4,
-                texture: { sampleType: 'depth', viewDimension: '2d', multisampled: depthMsaa },
-              },
-              storage(5, false),
-              storage(6),
-              storage(7, false),
-            ],
-            [
-              'depthBase',
-              ...descriptors.slice(1).map((_, index) => `depthMip${index + 1}`),
-              'occlude',
-              'applyVisibility',
-            ],
-          ),
-          {
-            kind: 'compute-bindings',
-            name: binding,
-            program,
-            entries: [
-              'params',
-              'nodes',
-              'views',
-              'candidates',
-              `${suffix}-depth`,
-              `${suffix}-hzb`,
-              `${suffix}-params`,
-              'visibility',
-            ].map((resource, index) => ({ binding: index, resource: name(resource) })),
-          },
+        const { program, binding } = addComputeProgram(
+          suffix,
+          waterGpuOcclusionWgsl(descriptors.length, depthMsaa),
+          [
+            storage(0),
+            storage(1),
+            storage(2),
+            storage(3, false),
+            {
+              binding: 4,
+              visibility: 4,
+              texture: { sampleType: 'depth', viewDimension: '2d', multisampled: depthMsaa },
+            },
+            storage(5, false),
+            storage(6),
+            storage(7, false),
+          ],
+          [
+            'params',
+            'nodes',
+            'views',
+            'candidates',
+            `${suffix}-depth`,
+            `${suffix}-hzb`,
+            `${suffix}-params`,
+            'visibility',
+          ],
+          [
+            'depthBase',
+            ...descriptors.slice(1).map((_, index) => `depthMip${index + 1}`),
+            'occlude',
+            'applyVisibility',
+          ],
         );
         if (saved.occlusion !== 'precise') {
-          passes.push({
-            kind: 'compute',
-            name: name(`${suffix}-base`),
-            program,
-            bindings: binding,
-            dispatches: [
-              {
-                kind: 'direct',
-                entryPoint: 'depthBase',
-                workgroups: [Math.ceil(width / 8), Math.ceil(height / 8)],
-              },
-            ],
-          });
+          pushComputePass(`${suffix}-base`, program, binding, [
+            ['depthBase', [Math.ceil(width / 8), Math.ceil(height / 8)]],
+          ]);
           descriptors.slice(1).forEach((descriptor, mip) => {
-            passes.push({
-              kind: 'compute',
-              name: name(`${suffix}-mip-${mip + 1}`),
-              program,
-              bindings: binding,
-              dispatches: [
-                {
-                  kind: 'direct',
-                  entryPoint: `depthMip${mip + 1}`,
-                  workgroups: [Math.ceil(descriptor.width / 8), Math.ceil(descriptor.height / 8)],
-                },
+            pushComputePass(`${suffix}-mip-${mip + 1}`, program, binding, [
+              [
+                `depthMip${mip + 1}`,
+                [Math.ceil(descriptor.width / 8), Math.ceil(descriptor.height / 8)],
               ],
-            });
+            ]);
           });
         }
-        passes.push({
-          kind: 'compute',
-          name: name(`${suffix}-visibility`),
-          program,
-          bindings: binding,
-          dispatches: [
-            {
-              kind: 'direct',
-              entryPoint: 'occlude',
-              workgroups: [Math.ceil(source.nodeCount / 64)],
-            },
-          ],
-        });
+        pushComputePass(`${suffix}-visibility`, program, binding, [
+          ['occlude', [Math.ceil(source.nodeCount / 64)]],
+        ]);
         if (saved.occlusion !== 'hzb') {
           const cubeIndices = [
             0, 2, 3, 0, 3, 1, 4, 5, 7, 4, 7, 6, 0, 1, 5, 0, 5, 4, 2, 6, 7, 2, 7, 3, 0, 4, 6, 0, 6,
@@ -767,19 +710,9 @@ function makeWork(
               },
             ],
           });
-          passes.push({
-            kind: 'compute',
-            name: name(`${suffix}-apply`),
-            program,
-            bindings: binding,
-            dispatches: [
-              {
-                kind: 'direct',
-                entryPoint: 'applyVisibility',
-                workgroups: [Math.ceil(source.nodeCount / 64)],
-              },
-            ],
-          });
+          pushComputePass(`${suffix}-apply`, program, binding, [
+            ['applyVisibility', [Math.ceil(source.nodeCount / 64)]],
+          ]);
         }
       }
       addCompute(
@@ -802,42 +735,25 @@ function makeWork(
       'count',
       [Math.ceil(source.nodeCount / 64)],
     );
-    const prefixProgram = name('prefix-program'),
-      prefixBindings = name('prefix-bindings');
-    resources.push(
-      compute(
-        prefixProgram,
-        waterGpuPrefixWgsl(),
-        [
-          storage(0),
-          storage(1),
-          storage(2, false),
-          storage(3, false),
-          storage(4, false),
-          storage(5, false),
-        ],
-        ['prefixLocal', 'prefixBlocks', 'prefixFinalize'],
-      ),
-      {
-        kind: 'compute-bindings',
-        name: prefixBindings,
-        program: prefixProgram,
-        entries: ['view-params', 'counts', 'offsets', 'blocks', 'tiles', 'args'].map(
-          (resource, binding) => ({ binding, resource: name(resource) }),
-        ),
-      },
-    );
-    passes.push({
-      kind: 'compute',
-      name: name('prefix'),
-      program: prefixProgram,
-      bindings: prefixBindings,
-      dispatches: [
-        { kind: 'direct', entryPoint: 'prefixLocal', workgroups: [Math.ceil(rows / 256)] },
-        { kind: 'direct', entryPoint: 'prefixBlocks', workgroups: [1] },
-        { kind: 'direct', entryPoint: 'prefixFinalize', workgroups: [Math.ceil(rows / 64)] },
+    const prefix = addComputeProgram(
+      'prefix',
+      waterGpuPrefixWgsl(),
+      [
+        storage(0),
+        storage(1),
+        storage(2, false),
+        storage(3, false),
+        storage(4, false),
+        storage(5, false),
       ],
-    });
+      ['view-params', 'counts', 'offsets', 'blocks', 'tiles', 'args'],
+      ['prefixLocal', 'prefixBlocks', 'prefixFinalize'],
+    );
+    pushComputePass('prefix', prefix.program, prefix.binding, [
+      ['prefixLocal', [Math.ceil(rows / 256)]],
+      ['prefixBlocks', [1]],
+      ['prefixFinalize', [Math.ceil(rows / 64)]],
+    ]);
     addCompute(
       'scatter',
       waterGpuScatterWgsl(),
@@ -868,6 +784,31 @@ export function createWaterGpuMeshFeature(waterInfo: object): RenderFeature<GpuM
   const committed = new Map<string, Readonly<{ digest: string; device: number }>>();
   const activeFrames = new WeakSet<GpuMeshFrame>();
   const plannedFrames = new WeakMap<GpuMeshFrame, GpuMeshFrame>();
+  const collectPublicationZones = (
+    view: RenderFeatureExtractView,
+    frameNumber: number,
+    deviceGeneration: number,
+    zones: ZoneFrame[],
+  ) => {
+    const publication = waterInfoFramePublicationForRenderer(
+      waterInfo,
+      view.identity,
+      frameNumber,
+      deviceGeneration,
+    );
+    if (publication?.frameGeneration !== frameNumber) return;
+    for (const source of publication.gpuMeshes ?? []) {
+      const digest = staticDigest(source),
+        previous = committed.get(source.key);
+      zones.push({
+        source,
+        worldIdentity: source.worldIdentity,
+        staticDigest: digest,
+        rebuild: previous?.digest !== digest || previous.device !== deviceGeneration,
+        views: [{ view, publication }],
+      });
+    }
+  };
   return {
     identity: WATER_GPU_MESH_FEATURE,
     inactiveSourceData,
@@ -878,25 +819,7 @@ export function createWaterGpuMeshFeature(waterInfo: object): RenderFeature<GpuM
       const zones: ZoneFrame[] = [];
       for (const view of context.views) {
         if (!view.render || !view.selectedView || !view.frame?.view) continue;
-        const publication = waterInfoFramePublicationForRenderer(
-          waterInfo,
-          view.identity,
-          context.frameNumber,
-          view.frame.view.deviceGeneration,
-        );
-        if (publication?.frameGeneration !== context.frameNumber) continue;
-        for (const source of publication.gpuMeshes ?? []) {
-          const digest = staticDigest(source),
-            previous = committed.get(source.key);
-          zones.push({
-            source,
-            staticDigest: digest,
-            rebuild:
-              previous?.digest !== digest || previous.device !== view.frame.view.deviceGeneration,
-            worldIdentity: source.worldIdentity,
-            views: [{ view, publication }],
-          });
-        }
+        collectPublicationZones(view, context.frameNumber, view.frame.view.deviceGeneration, zones);
       }
       if (
         zones.length === 0 &&
@@ -923,59 +846,39 @@ export function createWaterGpuMeshFeature(waterInfo: object): RenderFeature<GpuM
     requiresPreparation: (data) => data.zones.length !== 0,
     plan(data, context) {
       const sourceData = data;
-      const captureSourceViewZones = () => {
-        if (data.zones.length === 0 && data.sourceViews !== undefined) {
-          const zones: ZoneFrame[] = [];
-          for (const view of context.views) {
-            if (!view.render || !view.selectedView || !data.sourceViews.includes(view.identity))
-              continue;
-            const deviceGeneration = view.sceneData.deviceGeneration;
-            const publication = waterInfoFramePublicationForRenderer(
-              waterInfo,
-              view.identity,
-              context.frame.frameNumber,
-              deviceGeneration,
-            );
-            if (publication?.frameGeneration !== context.frame.frameNumber) continue;
-            for (const source of publication.gpuMeshes ?? []) {
-              const digest = staticDigest(source);
-              const previous = committed.get(source.key);
-              zones.push({
-                source,
-                worldIdentity: source.worldIdentity,
-                staticDigest: digest,
-                rebuild: previous?.digest !== digest || previous.device !== deviceGeneration,
-                views: [
-                  {
-                    publication,
-                    view: {
-                      identity: view.identity,
-                      render: true,
-                      selectedView: view.selectedView,
-                      frame: {
-                        view: {
-                          identity: view.identity,
-                          width: view.frame.width ?? 1,
-                          height: view.frame.height ?? 1,
-                          cameraRevision: 0,
-                          deviceGeneration,
-                          cameraPosition: [
-                            view.selectedView.position[0] ?? 0,
-                            view.selectedView.position[1] ?? 0,
-                            view.selectedView.position[2] ?? 0,
-                          ],
-                        },
-                      },
-                    },
-                  },
-                ],
-              });
-            }
-          }
-          data = { zones, inspection: data.inspection };
+      if (data.zones.length === 0 && data.sourceViews !== undefined) {
+        const zones: ZoneFrame[] = [];
+        for (const view of context.views) {
+          if (!view.render || !view.selectedView || !data.sourceViews.includes(view.identity))
+            continue;
+          const deviceGeneration = view.sceneData.deviceGeneration;
+          collectPublicationZones(
+            {
+              identity: view.identity,
+              render: true,
+              selectedView: view.selectedView,
+              frame: {
+                view: {
+                  identity: view.identity,
+                  width: view.frame.width ?? 1,
+                  height: view.frame.height ?? 1,
+                  cameraRevision: 0,
+                  deviceGeneration,
+                  cameraPosition: [
+                    view.selectedView.position[0] ?? 0,
+                    view.selectedView.position[1] ?? 0,
+                    view.selectedView.position[2] ?? 0,
+                  ],
+                },
+              },
+            },
+            context.frame.frameNumber,
+            deviceGeneration,
+            zones,
+          );
         }
-      };
-      captureSourceViewZones();
+        data = { zones, inspection: data.inspection };
+      }
       plannedFrames.set(sourceData, data);
       activeFrames.add(sourceData);
       let pendingSource: RenderFeaturePlan['pendingSource'];

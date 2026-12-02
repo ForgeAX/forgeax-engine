@@ -718,56 +718,9 @@ fn evalDirectionalVolumeShadowFactor(
   return mix(current, next, blend);
 }
 
-// `evalDirectional` evaluates the GGX direct-lighting term for the single
-// directional light carried in `view.lightDir / view.lightColor`. CSM
-// pathway: pick cascade layer from viewZ + splitPlanes, sample that layer
-// via the matching lightViewProj, optionally blend with the next
-// cascade across a `cascadeBlend`-wide boundary band.
-//
-// feat-20260624 M1' / w3 (D-1): body now delegates the brdf math to
-// `evalDirectionalNoShadow` and multiplies the cascade shadow factor at
-// the call site (mirrors `evalPoint` / `evalSpot` shape). Output is
-// mathematically equivalent to the pre-refactor inline form — mesh PBR
-// pixel-parity bench is the regression guard (w8).
 // Preserve the coordinate-free public helper for custom receivers. Built-in
 // raster receivers supply framebuffer coordinates to the shared pixel path.
 fn evalDirectionalShadowFactor(normal: vec3<f32>, worldPos: vec3<f32>,
   viewZ: f32, layerBase: u32) -> f32 {
   return evalDirectionalShadowFactorAtPixel(normal, worldPos, viewZ, layerBase, worldPos.xy);
-}
-
-fn evalDirectional(
-  normal     : vec3<f32>,
-  viewDir    : vec3<f32>,
-  baseColor  : vec3<f32>,
-  metallic   : f32,
-  alphaSq    : f32,
-  F0         : vec3<f32>,
-  worldPos   : vec3<f32>,
-  viewZ      : f32,
-  useDirectDfgLut: bool,
-#ifdef DIRECT_DFG_LUT_AVAILABLE
-  directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
-#endif
-) -> vec3<f32> {
-  // No-shadow brdf body (factored out — same expression as the prior
-  // inline form, multiplied by shadow factor below). Reuse keeps the
-  // mesh PBR output byte-equivalent and gives sprite-lit a shared
-  // shadow-free entry point.
-  let lit = evalDirectionalNoShadow(normal, viewDir, baseColor, metallic, alphaSq, F0, vec3<f32>(0.0),
-    useDirectDfgLut,
-#ifdef DIRECT_DFG_LUT_AVAILABLE
-    directDfgLut, directDfgSampler,
-#endif
-  );
-
-  // Cascade selection + layer sampling (AC-03 / AC-05 / AC-06 / AC-10).
-  // feat-20260613-csm-cascaded-shadow-maps M5 / w18: uses inline 9-tap PCF
-  // inside `_sampleShadowForCascade` rather than the shared sample_shadow_2d
-  // (forgeax_pbr::shadow_pcf used by point-light) — the cascade dispatch
-  // wraps the kernel per-tile so the shared core's `(uv, currentDepth)`
-  // entry shape doesn't fit (it expects pre-projected light-space coords;
-  // CSM derives them per-cascade after dispatch). F-J-1 future-tracks the
-  // dedup once `forgeax_view::cascade` lands as its own module (post-#387).
-  return lit * evalDirectionalShadowFactor(normal, worldPos, viewZ, 0u);
 }

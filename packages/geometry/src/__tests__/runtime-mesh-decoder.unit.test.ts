@@ -250,7 +250,7 @@ describe('Geometry runtime decoder', () => {
     const mesh: MeshAsset = {
       ...source,
       collision: buildMeshCollision(source).unwrap(),
-      lods: [{ mesh: lod.value, screenCoverage: 0.5 }],
+      lods: [{ mesh: lod.value, screenSize: 0.5 }],
       lodHysteresis: 0.2,
     };
     const binary = packMeshBin(mesh, 'mesh', [lodGuid]).unwrap();
@@ -263,7 +263,7 @@ describe('Geometry runtime decoder', () => {
     expect(meshAttributeChannels(loaded)).toEqual(mesh.attributes);
     expect((await decode({}, meshBody(binary), [])).ok).toBe(false);
     const json = JSON.parse(
-      JSON.stringify({ ...mesh, lods: [{ mesh: lodGuid, screenCoverage: 0.5 }] }, (_key, value) =>
+      JSON.stringify({ ...mesh, lods: [{ mesh: lodGuid, screenSize: 0.5 }] }, (_key, value) =>
         ArrayBuffer.isView(value) ? Array.from(value as Uint8Array) : value,
       ),
     );
@@ -314,7 +314,7 @@ describe('Geometry runtime decoder', () => {
       { indices: false },
       { attributes: { ...source.attributes, skinIndex: false } },
       { morphTargets: [{ unsupported: [1, 2, 3] }] },
-      { lods: [{ mesh: 'invalid', screenCoverage: 0.5 }] },
+      { lods: [{ mesh: 'invalid', screenSize: 0.5 }] },
       { lodHysteresis: 1 },
     ])
       expect((await decode({ ...source, ...patch })).ok, JSON.stringify(patch)).toBe(false);

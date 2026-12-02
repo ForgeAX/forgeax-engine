@@ -46,7 +46,7 @@ function fixtureBytes(): Uint8Array {
         { firstIndex: 36, indexCount: 18, baseVertex: 0 },
         { firstIndex: 54, indexCount: 6, baseVertex: 0 },
       ],
-      coverages: [1, 0.5, 0.2],
+      screenSizes: [1, 0.5, 0.2],
       ready: [true, true, true],
     }),
   );

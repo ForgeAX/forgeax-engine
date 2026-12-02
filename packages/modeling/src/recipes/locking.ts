@@ -1,11 +1,13 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { acos } from '../brep/dmath-acos';
+import { ok, type Result } from '@forgeax/engine-types';
+import { acos } from '../brep/vec';
 import { atan2, cos, hypot2, sin } from '../dmath';
-import { type ModelingError, modelingError } from '../errors';
+import { invalidArgument, type ModelingError } from '../errors';
 import { type Model, model } from '../model';
 import type { Point2 } from '../primitives';
 import { sel } from '../selectors';
-import { checkAll, circle, degrees, inRange, type Range, type RecipeNaming } from './common';
+import { checkRanges, circle, degrees, type Range, type RecipeNaming, scaled } from './common';
+
+export { scaled };
 
 /** Nose clearance from the root corner along the stop face (m): 0.02 mm. */
 const NOSE_CLEARANCE = 2e-5;
@@ -63,10 +65,6 @@ export interface LockingOptions extends RecipeNaming {
   readonly direction?: 'ccw' | 'cw';
 }
 
-export function scaled(unit: number, [min, max]: Range): Range {
-  return [min * unit, max * unit];
-}
-
 /** Wheel outline; tooth 0's stop face lies on ray 0 and the free turn is ccw (before mirroring). */
 export interface Outline {
   readonly name: string;
@@ -117,23 +115,20 @@ export function wheelOutline(
   const bore = options.bore ?? 0;
   const direction = options.direction ?? 'ccw';
   const land = options.toothLand ?? 0.05;
-  const checked = checkAll([
-    () => inRange('teeth', teeth, LOCKING_RANGES.teeth, true),
-    () => inRange('tipRadius', tip, [0.002, 0.5]),
-    () => inRange('toothDepth', depth, scaled(tip, LOCKING_RANGES.toothDepthTips)),
-    () => inRange('width', width, scaled(tip, LOCKING_RANGES.widthTips)),
-    () => inRange('toothLand', land, LOCKING_RANGES.toothLandPitches),
-    () => inRange('bore', bore, scaled(tip - depth, LOCKING_RANGES.boreRootDiameters)),
+  const checked = checkRanges([
+    ['teeth', teeth, LOCKING_RANGES.teeth, true],
+    ['tipRadius', tip, [0.002, 0.5]],
+    ['toothDepth', depth, scaled(tip, LOCKING_RANGES.toothDepthTips)],
+    ['width', width, scaled(tip, LOCKING_RANGES.widthTips)],
+    ['toothLand', land, LOCKING_RANGES.toothLandPitches],
+    ['bore', bore, scaled(tip - depth, LOCKING_RANGES.boreRootDiameters)],
   ]);
   if (!checked.ok) return checked;
   if (direction !== 'ccw' && direction !== 'cw') {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        "direction is 'ccw' or 'cw'",
-        { direction },
-        'choose the free drive direction',
-      ),
+    return invalidArgument(
+      "direction is 'ccw' or 'cw'",
+      { direction },
+      'choose the free drive direction',
     );
   }
   const sign: 1 | -1 = direction === 'ccw' ? 1 : -1;
@@ -162,13 +157,10 @@ export function wheelOutline(
   const noseRadius = Math.max(root + NOSE_CLEARANCE, reach + FLANK_CLEARANCE_TIPS * tip);
   const bearing = tip - noseRadius;
   if (bearing < BEARING_SHARE * depth) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'the previous tooth leaves the pawl too little of the stop face to bear on',
-        { teeth, toothDepth: depth, bearing, required: BEARING_SHARE * depth },
-        'use fewer teeth or a shallower tooth',
-      ),
+    return invalidArgument(
+      'the previous tooth leaves the pawl too little of the stop face to bear on',
+      { teeth, toothDepth: depth, bearing, required: BEARING_SHARE * depth },
+      'use fewer teeth or a shallower tooth',
     );
   }
   return ok({
@@ -338,28 +330,22 @@ export function restingAngle(l: Locking, wheelAngle: number): number | undefined
 export function checkSeat(l: Locking, options: LockingOptions): Result<void, ModelingError> {
   const seat = restingAngle(l, 0);
   if (seat === undefined || Math.abs(seat) > SEAT_ANGLE_TOLERANCE) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'the pawl does not rest flush on the stop face at wheel angle 0',
-        { teeth: options.teeth, toothDepth: options.toothDepth, restingAngle: seat },
-        'use fewer teeth, a shallower tooth or a smaller land',
-      ),
+    return invalidArgument(
+      'the pawl does not rest flush on the stop face at wheel angle 0',
+      { teeth: options.teeth, toothDepth: options.toothDepth, restingAngle: seat },
+      'use fewer teeth, a shallower tooth or a smaller land',
     );
   }
   for (let k = 1; k * GRID_STEP < l.pitch; k++) {
     if (restingAngle(l, k * GRID_STEP) === undefined) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'the pawl finds no resting contact on the wheel across one pitch',
-          {
-            teeth: options.teeth,
-            toothDepth: options.toothDepth,
-            wheelAngle: degrees(k * GRID_STEP),
-          },
-          'use fewer teeth, a shallower tooth or a smaller land',
-        ),
+      return invalidArgument(
+        'the pawl finds no resting contact on the wheel across one pitch',
+        {
+          teeth: options.teeth,
+          toothDepth: options.toothDepth,
+          wheelAngle: degrees(k * GRID_STEP),
+        },
+        'use fewer teeth, a shallower tooth or a smaller land',
       );
     }
   }

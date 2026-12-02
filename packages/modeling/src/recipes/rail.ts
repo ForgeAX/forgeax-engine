@@ -4,10 +4,9 @@ import { model } from '../model';
 import type { Point2 } from '../primitives';
 import { sel } from '../selectors';
 import {
-  checkAll,
+  checkRanges,
   circle,
   finishPart,
-  inRange,
   type Range,
   type RecipeNaming,
   type RecipePart,
@@ -52,13 +51,13 @@ export function slideRail(options: SlideRailOptions): Result<RecipePart, Modelin
   const carriage = options.carriage ?? 2 * width;
   const position = options.position ?? 0.5;
   const holePitch = options.holePitch ?? 3 * width;
-  const checked = checkAll([
-    () => inRange('width', width, SLIDE_RAIL_RANGES.width),
-    () => inRange('length', length, [width * 4, width * 200]),
-    () => inRange('height', height, [width * 0.6, width * 1.2]),
-    () => inRange('carriage', carriage, [width * 1.2, Math.min(width * 4, length * 0.8)]),
-    () => inRange('position', position, SLIDE_RAIL_RANGES.position),
-    () => inRange('holePitch', holePitch, [width * 2, width * 10]),
+  const checked = checkRanges([
+    ['width', width, SLIDE_RAIL_RANGES.width],
+    ['length', length, [width * 4, width * 200]],
+    ['height', height, [width * 0.6, width * 1.2]],
+    ['carriage', carriage, [width * 1.2, Math.min(width * 4, length * 0.8)]],
+    ['position', position, SLIDE_RAIL_RANGES.position],
+    ['holePitch', holePitch, [width * 2, width * 10]],
   ]);
   if (!checked.ok) return checked;
   const rail = `${name}-rail`;

@@ -1,14 +1,13 @@
+import type { RhiComputePassEncoder, RhiDevice, ShaderModule } from '@forgeax/engine-rhi';
+import { ok } from '@forgeax/engine-types';
 import {
-  type RhiComputePassEncoder,
-  type RhiDevice,
-  RhiError,
-  type ShaderModule,
-} from '@forgeax/engine-rhi';
-import { err, ok } from '@forgeax/engine-types';
+  prepareRayBufferKernel,
+  recordRayBufferPass,
+  validateRayBufferRanges,
+} from './buffer-range';
 import { CARD_LOOKUP_STRIDE, CardLookupStatus } from './card-lookup';
 import { GLOBAL_CARD_CANDIDATE_STRIDE } from './global-card-lookup';
 import { type GlobalSdfQueryInputs, GlobalSdfQueryStatus } from './global-sdf-query';
-import { prepareComputePipeline } from './prepare-pipeline';
 import { RAY_REFERENCE_LIMIT } from './scene';
 
 /** State/query-status/candidate-flags/mapped-mask, then hit-t/TMin/TMax/first-distance.
@@ -50,51 +49,30 @@ struct Support { state: vec4u, interval: vec4f }
 }
 `;
 const BINDINGS = [
-  ['rays', 48],
-  ['hits', 64],
-  ['candidates', GLOBAL_CARD_CANDIDATE_STRIDE],
-  ['samples', 4 * CARD_LOOKUP_STRIDE],
-  ['output', PROBE_CARD_SUPPORT_STRIDE],
+  ['rays', 48, 'read-only-storage'],
+  ['hits', 64, 'read-only-storage'],
+  ['candidates', GLOBAL_CARD_CANDIDATE_STRIDE, 'read-only-storage'],
+  ['samples', 4 * CARD_LOOKUP_STRIDE, 'read-only-storage'],
+  ['output', PROBE_CARD_SUPPORT_STRIDE, 'storage'],
 ] as const;
+
 export type ProbeCardSupportInputs = Readonly<
   Record<(typeof BINDINGS)[number][0], GlobalSdfQueryInputs['rays']>
 >;
 
 /** Borrowed caller-state diagnostic. Query and sample bytes remain untouched. */
 export async function createProbeCardSupportRecorder(device: RhiDevice, module: ShaderModule) {
-  const failure = (expected: string) =>
-    err(
-      new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected,
-        hint: 'Supply matching original Global rays/hits and all four Card sample records from this frame.',
-      }),
-    );
-  if (
-    !device.caps.compute ||
-    !device.caps.storageBuffer ||
-    device.limits.maxStorageBuffersPerShaderStage < 5 ||
-    device.limits.maxBindingsPerBindGroup < 5 ||
-    device.limits.maxComputeWorkgroupSizeX < 64 ||
-    device.limits.maxComputeInvocationsPerWorkgroup < 64
-  )
-    return failure('five storage buffers and a 64-lane compute workgroup for Card support');
-  const layout = device.createBindGroupLayout({
-    entries: BINDINGS.map(([, minBindingSize], binding) => ({
-      binding,
-      visibility: 4,
-      buffer: { type: binding === 4 ? 'storage' : 'read-only-storage', minBindingSize },
-    })),
-  });
-  if (!layout.ok) return layout;
-  const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout.value] });
-  if (!pipelineLayout.ok) return pipelineLayout;
-  const pipeline = await prepareComputePipeline(device, {
-    label: 'probe-global.card-support',
-    layout: pipelineLayout.value,
-    compute: { module, entryPoint: 'main' },
-  });
-  if (!pipeline.ok) return pipeline;
+  const prepared = await prepareRayBufferKernel(
+    device,
+    module,
+    BINDINGS,
+    'probe-global.card-support',
+    'main',
+    'Card support',
+    'Supply matching original Global rays/hits and all four Card sample records from this frame.',
+  );
+  if (!prepared.ok) return prepared;
+  const { layout, pipeline, fail } = prepared.value;
   return ok({
     record(pass: RhiComputePassEncoder, input: ProbeCardSupportInputs, rayCount: number) {
       if (
@@ -103,33 +81,28 @@ export async function createProbeCardSupportRecorder(device: RhiDevice, module: 
         rayCount > RAY_REFERENCE_LIMIT ||
         Math.ceil(rayCount / 64) > device.limits.maxComputeWorkgroupsPerDimension
       )
-        return failure('bounded complete Card query count');
+        return fail('bounded complete Card query count');
       for (const [name, stride] of BINDINGS) {
-        const range = input[name],
-          offset = range.offset ?? 0;
-        if (
-          !Number.isSafeInteger(offset) ||
-          offset < 0 ||
-          offset % device.limits.minStorageBufferOffsetAlignment !== 0 ||
-          range.size !== rayCount * stride ||
-          range.size > device.limits.maxStorageBufferBindingSize ||
-          offset + range.size > device.limits.maxBufferSize ||
-          (name !== 'output' && range.buffer === input.output.buffer)
-        )
-          return failure(`exact non-aliasing ${name} Card support range`);
+        if (input[name].size !== rayCount * stride)
+          return fail(`exact non-aliasing ${name} Card support range`);
       }
-      const group = device.createBindGroup({
-        layout: layout.value,
-        entries: BINDINGS.map(([name], binding) => ({
-          binding,
-          resource: { kind: 'buffer', value: input[name] },
-        })),
-      });
-      if (!group.ok) return group;
-      pass.setPipeline(pipeline.value);
-      pass.setBindGroup(0, group.value);
-      pass.dispatchWorkgroups(Math.ceil(rayCount / 64));
-      return ok(undefined);
+      const valid = validateRayBufferRanges(
+        device.limits,
+        BINDINGS,
+        input,
+        fail,
+        'exact non-aliasing output Card support range',
+      );
+      if (!valid.ok) return valid;
+      return recordRayBufferPass(
+        device,
+        layout,
+        pipeline,
+        pass,
+        BINDINGS,
+        input,
+        Math.ceil(rayCount / 64),
+      );
     },
   });
 }

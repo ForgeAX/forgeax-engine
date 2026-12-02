@@ -45,7 +45,6 @@ export type ControllerPlatform = (typeof CONTROLLER_PLATFORMS)[number];
 
 /** Parse one `key:source` mapping token into a MappingToken. */
 function parseMappingToken(source: string): MappingToken | undefined {
-  // Half-axis prefix: +aN / -aN.
   let half: '+' | '-' | undefined;
   let body = source;
   if (body.startsWith('+') || body.startsWith('-')) {
@@ -53,17 +52,16 @@ function parseMappingToken(source: string): MappingToken | undefined {
     body = body.slice(1);
   }
   const prefix = body[0];
-  if (prefix === 'b') {
-    const index = Number.parseInt(body.slice(1), 10);
-    return Number.isNaN(index) ? undefined : { kind: 'button', index };
-  }
-  if (prefix === 'a') {
+  if (prefix === 'b' || prefix === 'a') {
     const index = Number.parseInt(body.slice(1), 10);
     if (Number.isNaN(index)) return undefined;
-    return half ? { kind: 'axis', index, half } : { kind: 'axis', index };
+    return prefix === 'b'
+      ? { kind: 'button', index }
+      : half
+        ? { kind: 'axis', index, half }
+        : { kind: 'axis', index };
   }
   if (prefix === 'h') {
-    // hN.M -- hat N, direction mask M.
     const dot = body.indexOf('.');
     if (dot < 0) return undefined;
     const index = Number.parseInt(body.slice(1, dot), 10);
@@ -131,88 +129,52 @@ function le16Hex(value: number): string {
  * '030000005e0400008e02000000000000' (Xbox 360).
  */
 export function buildGuidFromVidPid(vid: number, pid: number, bus = 0x03): string {
-  return (
-    le16Hex(bus) + // bytes 0-1: bus type
-    '0000' + // bytes 2-3: CRC = 0
-    le16Hex(vid) + // bytes 4-5: VID (LE)
-    '0000' + // bytes 6-7: fill
-    le16Hex(pid) + // bytes 8-9: PID (LE)
-    '0000' + // bytes 10-11: fill
-    '0000' + // bytes 12-13: version = 0
-    '0000' // bytes 14-15: driver signature + data = 0
-  );
+  return `${le16Hex(bus)}0000${le16Hex(vid)}0000${le16Hex(pid)}000000000000`;
 }
 
 const CHROME_VENDOR_RE = /Vendor:\s*([0-9a-f]{1,4})/i;
 const CHROME_PRODUCT_RE = /Product:\s*([0-9a-f]{1,4})/i;
+const HEX4_RE = /^[0-9a-f]{1,4}$/i;
 
-/**
- * Extract an SDL GUID from a browser `Gamepad.id` string. Handles the
- * Chrome/Edge (`Vendor: XXXX Product: YYYY`) and Firefox (`VID-PID-Name`,
- * leading-zero tolerant) formats. Returns undefined when VID/PID cannot be
- * extracted (Safari name-only strings, XInput devices) so the caller keeps
- * the Feat1 empty-signal (graceful degradation, R-3).
- */
+function guidFromHexPair(
+  vidHex: string | undefined,
+  pidHex: string | undefined,
+): string | undefined {
+  if (!vidHex || !pidHex || !HEX4_RE.test(vidHex) || !HEX4_RE.test(pidHex)) return undefined;
+  const vid = Number.parseInt(vidHex, 16);
+  const pid = Number.parseInt(pidHex, 16);
+  return Number.isNaN(vid) || Number.isNaN(pid) ? undefined : buildGuidFromVidPid(vid, pid);
+}
+
 export function extractGuidFromGamepadId(id: string): string | undefined {
-  // XInput devices expose no VID/PID in either Chrome or Firefox.
   if (id.toLowerCase().includes('xinput')) return undefined;
-
-  // Chrome / Edge: "... (STANDARD GAMEPAD Vendor: 054c Product: 09cc)".
-  const vendorMatch = id.match(CHROME_VENDOR_RE);
-  const productMatch = id.match(CHROME_PRODUCT_RE);
-  if (vendorMatch?.[1] && productMatch?.[1]) {
-    const vid = Number.parseInt(vendorMatch[1], 16);
-    const pid = Number.parseInt(productMatch[1], 16);
-    if (!Number.isNaN(vid) && !Number.isNaN(pid)) return buildGuidFromVidPid(vid, pid);
-  }
-
-  // Firefox: "046d-c216-Logitech Dual Action" (VID-PID-Name). The first two
-  // dash segments must be pure hex; a name-only Safari string fails this.
+  const chromeGuid = guidFromHexPair(
+    id.match(CHROME_VENDOR_RE)?.[1],
+    id.match(CHROME_PRODUCT_RE)?.[1],
+  );
+  if (chromeGuid) return chromeGuid;
   const parts = id.split('-');
-  if (parts.length >= 3 && parts[0] && parts[1]) {
-    const vidHex = parts[0];
-    const pidHex = parts[1];
-    if (/^[0-9a-f]{1,4}$/i.test(vidHex) && /^[0-9a-f]{1,4}$/i.test(pidHex)) {
-      const vid = Number.parseInt(vidHex, 16);
-      const pid = Number.parseInt(pidHex, 16);
-      if (!Number.isNaN(vid) && !Number.isNaN(pid)) return buildGuidFromVidPid(vid, pid);
-    }
-  }
-
-  return undefined;
+  return parts.length >= 3 ? guidFromHexPair(parts[0], parts[1]) : undefined;
 }
 
-/**
- * Map a `navigator.userAgent` string to a gamecontrollerdb.txt platform
- * section label (D-13). Returns undefined when the UA is unrecognised, in
- * which case the caller falls back to any-platform entry selection.
- */
+const UA_PLATFORMS: readonly (readonly [RegExp, ControllerPlatform])[] = [
+  [/iPhone|iPad|iPod/, CONTROLLER_PLATFORMS[4]],
+  [/Android/, CONTROLLER_PLATFORMS[3]],
+  [/Windows/, CONTROLLER_PLATFORMS[0]],
+  [/Mac OS X|Macintosh/, CONTROLLER_PLATFORMS[1]],
+  [/Linux/, CONTROLLER_PLATFORMS[2]],
+];
+
 export function platformFromUserAgent(ua: string): ControllerPlatform | undefined {
-  // Order matters: iOS + Android both contain substrings that overlap with
-  // the desktop checks, so test the mobile/specific cases first.
-  if (/iPhone|iPad|iPod/.test(ua)) return CONTROLLER_PLATFORMS[4];
-  if (/Android/.test(ua)) return CONTROLLER_PLATFORMS[3];
-  if (/Windows/.test(ua)) return CONTROLLER_PLATFORMS[0];
-  if (/Mac OS X|Macintosh/.test(ua)) return CONTROLLER_PLATFORMS[1];
-  if (/Linux/.test(ua)) return CONTROLLER_PLATFORMS[2];
-  return undefined;
+  return UA_PLATFORMS.find(([re]) => re.test(ua))?.[1];
 }
 
-/**
- * Select the best mapping entry for a GUID: prefer the entry whose platform
- * section matches `platform`, else fall back to the first available entry
- * (any platform). Returns undefined when the GUID is absent from the DB.
- */
 export function selectBestMappingEntry(
   db: ControllerDb,
   guid: string,
   platform: string | undefined,
 ): ControllerDbEntry | undefined {
   const entries = db[guid];
-  if (!entries || entries.length === 0) return undefined;
-  if (platform) {
-    const match = entries.find((e) => e.platform === platform);
-    if (match) return match;
-  }
-  return entries[0];
+  if (!entries?.length) return undefined;
+  return (platform ? entries.find((e) => e.platform === platform) : undefined) ?? entries[0];
 }

@@ -3,7 +3,7 @@ import { bytesToHex } from '@noble/hashes/utils.js';
 import { describe, expect, it } from 'vitest';
 import { digestBytes } from '../protocol/codec';
 import type { BootstrapResource, RhiCallEvent, Tape } from '../protocol/types';
-import { retainedReplayHandles } from '../replay/retention';
+import { retainedReplayHandles } from '../replay/session';
 
 function resource(
   handleId: string,

@@ -1853,8 +1853,10 @@ current step, including while waiting for the lock; `--progress false` silences 
 A harness that returns before the command ends should wait at least 30 s between
 polls; a shorter poll returns nothing new. A typical play takes 1-3 minutes. Each
 phase has a deadline: opening (catalog, navigation, first frame) and open input each
-up to the startup budget, the script `--timeout-ms`, and verification about a minute
-(15 s per gated frame). At defaults (120 s startup, 300 s script) one play is bounded
+up to the startup budget, and the script `--timeout-ms`. Final and additional
+viewport captures each get 15 seconds by default. An explicit numeric
+`package.json#forgeax.frameTimeoutMs` above 15 seconds extends that budget to at
+most 120 seconds. At defaults (120 s startup, 300 s script) one play is bounded
 by about 14 min and a queued one by about 21 min, so set a harness timeout of at
 least that, or lower `--timeout-ms` and `package.json#forgeax.startupTimeoutMs`;
 otherwise run it in the background and poll at least 30 s apart. The

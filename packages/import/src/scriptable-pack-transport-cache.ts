@@ -9,6 +9,8 @@ import type { ScriptablePackBuildProduct } from './scriptable-pack-build-core.js
 import type { ScriptablePackInput } from './scriptable-pack-host.js';
 import {
   createPackCacheCodec,
+  logPackCacheTiming,
+  memoizedSha256Hex,
   packCacheRoots,
   writePackCacheEntry,
 } from './scriptable-pack-product-cache.js';
@@ -24,7 +26,6 @@ type StoredTransport = Omit<Transport, 'artifacts'> & {
 const SCHEMA = 'scriptable-pack-transport/1';
 const BODY = 'transport.v8.br';
 let ownerIdentity: Promise<string | undefined> | undefined;
-const hash = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
 
 /** Cache the projection, never a second copy of the producer's binary artifacts. */
 export async function createScriptablePackTransportCache(options: {
@@ -51,6 +52,7 @@ export async function createScriptablePackTransportCache(options: {
     )
       return undefined;
     const guid = PackageId.format(source.subjectPackageId ?? source.definition.packageId);
+    const enc = new TextEncoder();
     const key = semanticDdcKey({
       schemaVersion: SCHEMA,
       importer: 'scriptable-pack-transport',
@@ -62,8 +64,8 @@ export async function createScriptablePackTransportCache(options: {
         generation: source.publicationGeneration,
       },
       sourceBytes: [
-        new TextEncoder().encode(product.inputFingerprint),
-        new TextEncoder().encode(
+        enc.encode(product.inputFingerprint),
+        enc.encode(
           roots[0] === undefined
             ? source.sourcePath
             : relative(roots[0], source.sourcePath).replaceAll('\\', '/'),
@@ -75,17 +77,8 @@ export async function createScriptablePackTransportCache(options: {
     });
     return { key, guid };
   };
-  const timing = (state: string, source: ScriptablePackInput, started: number) => {
-    if (process.env.FORGEAX_WORKSPACE_TIMING === '1')
-      console.error(
-        '[forgeax.pack-transport.timing]',
-        JSON.stringify({
-          state,
-          sourcePath: source.sourcePath,
-          elapsedMs: Math.round(performance.now() - started),
-        }),
-      );
-  };
+  const timing = (state: string, source: ScriptablePackInput, started: number) =>
+    logPackCacheTiming('[forgeax.pack-transport.timing]', state, source.sourcePath, started);
   return {
     async read(
       source: ScriptablePackInput,
@@ -95,8 +88,8 @@ export async function createScriptablePackTransportCache(options: {
       try {
         const id = await identity(source, product);
         if (id === undefined) return undefined;
-        const entry = await store.read(id.key),
-          body = entry?.artifacts[BODY]?.bytes;
+        const entry = await store.read(id.key);
+        const body = entry?.artifacts[BODY]?.bytes;
         if (entry?.guid !== id.guid || body === undefined) {
           timing('miss', source, started);
           return undefined;
@@ -113,13 +106,12 @@ export async function createScriptablePackTransportCache(options: {
         const artifacts: Transport['artifacts'] = [];
         for (const { byteLength, digest, ...artifact } of data.artifacts) {
           const bytes = assets.get(artifact.guid)?.artifacts[artifact.localKey]?.bytes;
-          if (bytes === undefined || bytes.byteLength !== byteLength) return undefined;
-          let actual = digests.get(bytes);
-          if (actual === undefined) {
-            actual = hash(bytes);
-            digests.set(bytes, actual);
-          }
-          if (actual !== digest) return undefined;
+          if (
+            !bytes ||
+            bytes.byteLength !== byteLength ||
+            memoizedSha256Hex(digests, bytes) !== digest
+          )
+            return undefined;
           artifacts.push({ ...artifact, bytes });
         }
         timing('hit', source, started);
@@ -138,14 +130,11 @@ export async function createScriptablePackTransportCache(options: {
         const id = await identity(source, product);
         if (id === undefined) return;
         const digests = new WeakMap<Uint8Array, string>();
-        const artifacts = transport.artifacts.map(({ bytes, ...artifact }) => {
-          let digest = digests.get(bytes);
-          if (digest === undefined) {
-            digest = hash(bytes);
-            digests.set(bytes, digest);
-          }
-          return { ...artifact, byteLength: bytes.byteLength, digest };
-        });
+        const artifacts = transport.artifacts.map(({ bytes, ...artifact }) => ({
+          ...artifact,
+          byteLength: bytes.byteLength,
+          digest: memoizedSha256Hex(digests, bytes),
+        }));
         const body = await codec.encode({ ...transport, artifacts });
         if (body === undefined) return;
         await writePackCacheEntry(
@@ -153,10 +142,7 @@ export async function createScriptablePackTransportCache(options: {
           id,
           SCHEMA,
           { schemaVersion: SCHEMA },
-          {
-            name: BODY,
-            bytes: body.compressed,
-          },
+          { name: BODY, bytes: body.compressed },
           product.inputFingerprint,
         );
         timing('write', source, started);

@@ -9,6 +9,7 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
+      "node": "./node.mjs",
       "import": "./dist/index.mjs"
     },
     "./wasm": "./dist/modeling_kernel.wasm",
@@ -18,6 +19,7 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
+    "node.mjs",
     "pkg/modeling_kernel.wasm",
     "pkg/provenance.json",
     "scripts",

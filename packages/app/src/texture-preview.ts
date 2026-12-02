@@ -197,9 +197,8 @@ export function createTextureWorkspacePreview(
           material = previous;
           throw cause;
         }
-      } else if (options.mip !== info.options.mip || options.layer !== info.options.layer) {
+      } else if (options.mip !== info.options.mip || options.layer !== info.options.layer)
         assets.update(materialHandle, { values: values(options) }).unwrap();
-      }
       info = { ...next, options };
     };
     const texture: TextureViewControl = {

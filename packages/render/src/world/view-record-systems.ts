@@ -1,4 +1,4 @@
-import { defineSystem, type EntityHandle, type QueryRow, type World } from '@forgeax/engine-ecs';
+import type { EntityHandle, QueryRow, World } from '@forgeax/engine-ecs';
 import { markDerivedComponentChanged } from '@forgeax/engine-ecs/projection';
 import { AssetError } from '@forgeax/engine-types';
 import { MotionBlurValidationError } from '../features/motion-blur/motion-blur-params';
@@ -38,7 +38,6 @@ import {
 } from '../system-order';
 import { sharedFeatureGraphStaged, stageSharedFeatureGraph } from './feature-graph-systems';
 import { frameSubmitOutcome } from './frame-submit-systems';
-import { FrameViewList } from './frame-view-list';
 
 import { stagePreparedViewGraph } from './graph-seal-systems';
 import { viewPhaseQueue } from './queue-systems';
@@ -52,12 +51,12 @@ import {
   renderSubmission,
   renderWorldFor,
 } from './render-world';
-import { requireViewField } from './view-field';
+import { addSimpleSystem, FrameViewList, requireViewField, requireViewState } from './view-field';
 import { ViewFrame, type ViewFrameState, viewFrameScopes } from './view-frame-systems';
 import { viewComposition } from './view-output-systems';
 import { ViewRecordAttempt, type ViewRecordAttemptState } from './view-record-attempt';
 import { recordContext } from './view-record-context';
-import { ownerOf, type ViewSettlementOwner } from './view-settlement';
+import { requireViewOwner, type ViewSettlementOwner } from './view-settlement';
 
 export const RENDER_VIEW_RECORD_START_SYSTEM = 'render-view-record-start';
 export const RENDER_VIEW_GRAPH_PREPARE_SYSTEM = 'render-view-graph-prepare';
@@ -350,14 +349,8 @@ export function registerViewRecordSystems(world: World): void {
   const collect = (entity: EntityHandle): void => {
     markDerivedComponentChanged(world, entity, ViewRecordAttempt).unwrap();
     entities.push(entity);
-    owners.push(ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state')));
-    attempts.push(
-      world
-        .resolveUniqueRef<ViewRecordAttemptState>(
-          requireViewField(world, entity, ViewRecordAttempt, 'state'),
-        )
-        .unwrap(),
-    );
+    owners.push(requireViewOwner(world, entity));
+    attempts.push(requireViewState<ViewRecordAttemptState>(world, entity, ViewRecordAttempt));
   };
   const collectGraph = ({ entity }: ViewRow): void => {
     order.add(entity, entities.length);
@@ -391,31 +384,39 @@ export function registerViewRecordSystems(world: World): void {
       clear();
     }
   };
-  const systemToken1 = defineSystem({
-    commands: 'none',
+  const runOrdered = (
+    w: World,
+    rows: Rows,
+    collectRow: (row: ViewRow) => void,
+    run: (i: number) => void,
+  ) => {
+    if (!w.hasResource(RenderRecordInput)) return;
+    try {
+      rows.forEach(collectRow);
+      for (const i of order.inOrder(viewComposition(w).recorded)) run(i);
+    } finally {
+      clear();
+    }
+  };
+  const viewRecordQuery = [
+    { read: [ViewRecorder, ViewFrame], write: [ViewRecordAttempt] },
+  ] as const;
+  addSimpleSystem(world, RenderQueue, {
     name: RENDER_VIEW_RECORD_START_SYSTEM,
     before: [RenderPhaseSortOrder, RenderFeaturePlanOrder],
-    queries: [{ read: [ViewRecorder, ViewFrame], write: [ViewRecordAttempt] }],
-    fn: (world, [rows]) => {
-      if (!world.hasResource(RenderRecordInput)) return;
-      try {
-        rows.forEach(collectStart);
-        for (const i of order.inOrder(viewComposition(world).recorded))
-          startAttempt(
-            world,
-            owners[i] as ViewSettlementOwner,
-            staged[i] as ViewFrameState,
-            attempts[i] as ViewRecordAttemptState,
-          );
-      } finally {
-        clear();
-      }
-    },
+    queries: viewRecordQuery,
+    fn: (w, [rows]) =>
+      runOrdered(w, rows, collectStart, (i) =>
+        startAttempt(
+          w,
+          owners[i] as ViewSettlementOwner,
+          staged[i] as ViewFrameState,
+          attempts[i] as ViewRecordAttemptState,
+        ),
+      ),
   });
-  world.addSystem(RenderQueue, systemToken1).unwrap();
-  const systemToken2 = defineSystem({
-    sets: [RenderViewGraphPrepareOrder],
-    commands: 'none',
+  addSimpleSystem(world, RenderQueue, {
+    set: RenderViewGraphPrepareOrder,
     name: RENDER_VIEW_GRAPH_PREPARE_SYSTEM,
     after: [
       RenderPhaseSortOrder,
@@ -425,74 +426,49 @@ export function registerViewRecordSystems(world: World): void {
       RenderTransparentPlanOrder,
       RenderTransmissionPlanOrder,
     ],
-    queries: [{ read: [ViewRecorder, ViewFrame], write: [ViewRecordAttempt] }],
-    fn: (world, [rows]) => {
-      if (!world.hasResource(RenderRecordInput)) return;
-      try {
-        rows.forEach(collectGraph);
-        for (const i of order.inOrder(viewComposition(world).recorded))
-          prepareGraph(
-            world,
-            entities[i] as EntityHandle,
-            owners[i] as ViewSettlementOwner,
-            attempts[i] as ViewRecordAttemptState,
-          );
-      } finally {
-        clear();
-      }
-    },
+    queries: viewRecordQuery,
+    fn: (w, [rows]) =>
+      runOrdered(w, rows, collectGraph, (i) =>
+        prepareGraph(
+          w,
+          entities[i] as EntityHandle,
+          owners[i] as ViewSettlementOwner,
+          attempts[i] as ViewRecordAttemptState,
+        ),
+      ),
   });
-  world.addSystem(RenderQueue, systemToken2).unwrap();
-  const systemToken3 = defineSystem({
-    sets: [RenderViewRecordSettleOrder],
-    commands: 'none',
+  const settleQuery = [
+    {
+      read: [ViewRecorder, ViewFrame],
+      write: [ViewRecordAttempt, ViewSubmission],
+      optional: [ViewRecordHistory],
+    },
+  ] as const;
+  addSimpleSystem(world, RenderRecord, {
+    set: RenderViewRecordSettleOrder,
     name: RENDER_VIEW_RECORD_SETTLE_SYSTEM,
     after: [RenderFrameSubmitOrder],
-    queries: [
-      {
-        read: [ViewRecorder, ViewFrame],
-        write: [ViewRecordAttempt, ViewSubmission],
-        optional: [ViewRecordHistory],
-      },
-    ],
-    fn: (_world, [rows]) => {
-      settleRows(rows);
-    },
+    queries: settleQuery,
+    fn: (_w, [rows]) => settleRows(rows),
   });
-  world.addSystem(RenderRecord, systemToken3).unwrap();
-  const systemToken4 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderCleanup, {
     name: 'render-view-record-abandon',
     before: [RenderCleanup],
-    queries: [
-      {
-        read: [ViewRecorder, ViewFrame],
-        write: [ViewRecordAttempt, ViewSubmission],
-        optional: [ViewRecordHistory],
-      },
-    ],
-    fn: (world, [rows]) => {
-      if (frameSubmitOutcome(world).recordStarted) return;
-      settleRows(rows);
+    queries: settleQuery,
+    fn: (w, [rows]) => {
+      if (!frameSubmitOutcome(w).recordStarted) settleRows(rows);
     },
   });
-  world.addSystem(RenderCleanup, systemToken4).unwrap();
-  const systemToken5 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderCleanup, {
     name: RENDER_VIEW_RECORD_RELEASE_SYSTEM,
     after: [RenderRecordRetireOrder],
     queries: [{ read: [ViewRecorder], write: [ViewRecordAttempt] }],
-    fn: (world, [rows]) => {
+    fn: (w, [rows]) => {
       rows.forEach((row) => {
         const entity = row.entity;
-
-        markDerivedComponentChanged(world, entity, ViewRecordAttempt).unwrap();
-        const state = world
-          .resolveUniqueRef<ViewRecordAttemptState>(
-            requireViewField(world, entity, ViewRecordAttempt, 'state'),
-          )
-          .unwrap();
-        const owner = ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state'));
+        markDerivedComponentChanged(w, entity, ViewRecordAttempt).unwrap();
+        const state = requireViewState<ViewRecordAttemptState>(w, entity, ViewRecordAttempt);
+        const owner = requireViewOwner(w, entity);
         try {
           if (state.recording !== undefined)
             releaseFrameRecordingAttempt(
@@ -512,5 +488,4 @@ export function registerViewRecordSystems(world: World): void {
       });
     },
   });
-  world.addSystem(RenderCleanup, systemToken5).unwrap();
 }

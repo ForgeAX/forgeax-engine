@@ -1,6 +1,6 @@
 import { interleavedMesh, meshAssetDecoder, prepareMeshData } from '@forgeax/engine-geometry';
 import { validateArtifactPath } from '@forgeax/engine-pack/artifact-path';
-import type { RuntimePackEnvelope } from '@forgeax/engine-pack/runtime';
+import { findPublicationSibling, type RuntimePackEnvelope } from '@forgeax/engine-pack/runtime';
 import type {
   ArtifactDescriptor,
   Asset,
@@ -22,21 +22,20 @@ import type {
 } from '@forgeax/engine-types';
 import { err, isValidAssetGuidString, ok } from '@forgeax/engine-types';
 import type { CatalogSource } from '../catalog-source.js';
-import type { MeshGeometry } from '../mesh-geometry.js';
 import { validateAssetReferences } from '../prepare-payload.js';
 import {
   type ArtifactReadRequest,
+  artifactUrl,
   type BundledArtifactRead,
   prefetchArtifactBundle,
   readArtifact,
   readBundledArtifact,
 } from '../registry/artifact-io.js';
 import { CatalogReplica } from '../registry/catalog-state.js';
-import { copyAssetData } from './asset-data.js';
+import { copyAssetData, freezeRuntimePayload } from './asset-data.js';
 import { AssetGraph, type AssetGraphSnapshot } from './asset-graph.js';
 import { BundleStore } from './bundle-store.js';
 import type { DecoderRegistry } from './decoder-registry.js';
-import { freezeRuntimePayload } from './immutable-payload.js';
 import { PackReader, type VerifiedPack } from './pack-reader.js';
 import { bytesOf, readPackage } from './package-read.js';
 import {
@@ -47,6 +46,12 @@ import { type RetentionBudget, realmRetention } from './retention-budget.js';
 import type { RuntimeCatalogRow } from './validate-runtime-row.js';
 import { validateRuntimeRow } from './validate-runtime-row.js';
 import { assetLoadCancelled, waitForAsset } from './wait-for-asset.js';
+
+/** Published base geometry for CPU processing, not a render Asset or Ready receipt. */
+export type MeshGeometry = Pick<
+  MeshAsset,
+  'vertices' | 'attributes' | 'attributeStorage' | 'indices' | 'submeshes' | 'aabb'
+>;
 
 export interface AssetSourceOptions {
   readonly scopeId?: string;
@@ -354,7 +359,7 @@ export function createAssetSource(options: AssetSourceOptions): AssetSource {
     if (!path.ok) return err(artifactError(request.guid, path.error.code));
     // Concurrent reads share one transport request; each decode validates
     // its own descriptor.
-    const url = resolveArtifactUrl(request.packageUrl, path.value);
+    const url = artifactUrl(request.packageUrl, path.value);
     const range = descriptor.byteRange;
     const decodeError = (error: { readonly expected: string; readonly hint: string }) => ({
       ...artifactError(request.guid, request.artifactKey),
@@ -460,7 +465,7 @@ export function createAssetSource(options: AssetSourceOptions): AssetSource {
       artifactKey: 'body',
     });
     if (!path.ok) return;
-    const url = resolveArtifactUrl(row.packageUrl, path.value);
+    const url = artifactUrl(row.packageUrl, path.value);
     const key = `${url}\0${descriptor.byteRange.bundleDigest}`;
     const limit = Math.min(EARLY_SCENE_BUNDLE_LIMIT, options.maxConcurrentReads ?? Infinity);
     if (started.size >= limit || started.has(key)) return;
@@ -542,7 +547,7 @@ export function createAssetSource(options: AssetSourceOptions): AssetSource {
           guid,
           artifactKey: descriptor.path,
         });
-        return path.ok ? resolveArtifactUrl(row.packageUrl, path.value) : undefined;
+        return path.ok ? artifactUrl(row.packageUrl, path.value) : undefined;
       },
       program: (descriptor) => {
         const integrity = descriptor.integrity;
@@ -744,11 +749,13 @@ export function createAssetSource(options: AssetSourceOptions): AssetSource {
       if (pack.scopeId !== session.scopeId)
         throw new TypeError('prepared publication must belong to the configured Catalog scope');
       const prepared = new Map<string, SourceEntry>();
+      let ordinal = -1;
       for (const row of rows) {
+        ordinal++;
         // The immutable artifact is already prepared and remains available
         // to a first consumer. Keep no decoded cache for unconsumed meshes.
         if (standaloneMeshes.has(row.guid)) continue;
-        const envelope = pack.assets.find((asset) => asset.guid === row.guid);
+        const envelope = findPublicationSibling(pack.assets, row.guid, ordinal);
         const output = row.publication?.outputs.find((output) => output.guid === row.guid);
         const value = values.get(row.guid);
         if (!envelope || !output || !value || !row.publication)
@@ -1051,16 +1058,6 @@ function copyCpuMeshGeometry(guid: string, payload: unknown): Result<MeshGeometr
     ...details,
     vertices: mesh.vertices === decodedMesh.vertices ? copyAssetData(mesh.vertices) : mesh.vertices,
   });
-}
-
-function resolveArtifactUrl(packageUrl: string, path: string): string {
-  const separator = packageUrl.lastIndexOf('/');
-  const packageDirectory = separator < 0 ? '' : packageUrl.slice(0, separator + 1);
-  try {
-    return new URL(path, new URL(packageDirectory, globalThis.location?.href)).toString();
-  } catch {
-    return `${packageDirectory}${path.replace(/^\//, '')}`;
-  }
 }
 
 function sourceFailure(guid: string, reason: string): AssetLoadError {

@@ -326,31 +326,6 @@ export function attributeKey(mesh: EditMesh, f: number): string {
   return `${mesh.fMaterial[f]}|${mesh.fLabel[f]}|${mesh.fRole[f]}|${mesh.fFlags[f]}|${tags}`;
 }
 
-/**
- * `cleanup.planar` (design 8): merge coplanar adjacent faces with identical
- * attributes back into n-gons and remove collinear vertices. Effect assertion: at
- * least one merge or vertex removal.
- */
-export function cleanupPlanar(
-  mesh: EditMesh,
-  faces: readonly number[],
-  tolerance: number,
-): Result<RoleCounts, ModelingError> {
-  const done = mergePlanar(mesh, faces, (f) => attributeKey(mesh, f), tolerance * 10);
-  if (!done.ok) return done;
-  if (done.value.merged === 0 && done.value.removedVertices === 0) {
-    return err(
-      modelingError(
-        'model-op-no-effect',
-        'cleanup.planar merges coplanar faces or removes a collinear vertex',
-        { faces: faces.length },
-        'the faces are already maximal n-gons; faces with different tags, slots or origins never merge',
-      ),
-    );
-  }
-  return ok({ mergedGroups: done.value.merged, removedVertices: done.value.removedVertices });
-}
-
 /** Cosine of the widest quad corner, 170 degrees. */
 const STRAIGHT_CORNER = -0.9848;
 

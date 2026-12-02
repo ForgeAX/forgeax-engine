@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { createNativeCookCache } from '@forgeax/engine-ddc';
 import { ImporterRegistry } from '@forgeax/engine-import';
@@ -14,6 +15,11 @@ import {
 import type { ToolRun, ToolRunOptions } from '@forgeax/engine-tool-runtime';
 import type { ImportContext, ImportProduct } from '@forgeax/engine-types';
 import { err, ok, type PluginAssetDefinition } from '@forgeax/engine-types';
+import {
+  getModelingKernelWasm,
+  initModelingKernelWasmSync,
+  modelingKernelWasmUrl,
+} from '@forgeax/modeling-kernel';
 
 import type { DevKitDeliveryOptions } from '../plugin-build.js';
 import { decodeBuildMessage, encodeBuildMessage } from './build-process-wire.js';
@@ -176,11 +182,21 @@ function requireActiveBuildRoot(): void {
   if (!root || root.state !== 2) throw new Error('build root is not active');
 }
 
+function ensureModelingKernelWasm(): void {
+  if (getModelingKernelWasm() !== undefined) return;
+  try {
+    initModelingKernelWasmSync(readFileSync(modelingKernelWasmUrl()));
+  } catch {
+    // Fall back to the TypeScript modeling backend when the optional WASM payload is absent.
+  }
+}
+
 const buildHandlers = {
   async start(request) {
     if (started) throw new Error('build process already started');
     started = true;
     buildCacheRoot = request.buildCacheRoot;
+    ensureModelingKernelWasm();
     const source = new Map(request.definitions.map((definition) => [definition.guid, definition]));
     const module = await import(pathToFileURL(request.entry).href);
     const programs: PluginPrograms = module.createPrograms(request.sessionId, 'build', 1);

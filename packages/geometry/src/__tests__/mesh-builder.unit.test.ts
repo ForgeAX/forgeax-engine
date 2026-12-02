@@ -146,6 +146,22 @@ describe('createMeshBuilder', () => {
     expect(mesh.attributes.normal).toEqual(normal);
   });
 
+  it('gives a drawn vertex a face normal when its authored normal is zero', () => {
+    // A parametric surface has a zero normal at its pole; a shader turns it into NaN.
+    const position = new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]);
+    const normal = new Float32Array([0, 0, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+    const mesh = createMeshBuilder({
+      attributes: { position, normal, uv: new Float32Array(8) },
+      indices: [0, 1, 2, 0, 2, 3],
+    })
+      .build()
+      .unwrap();
+    // Usable authored values stay verbatim; only the two zero normals are replaced.
+    expect(Array.from(mesh.attributes.normal as Float32Array)).toEqual([
+      0, 0, 2, 0, 0, 1, 0, 0, 1, 0, 0, 1,
+    ]);
+  });
+
   it('normalizes authored normals before deriving the tangent frame', () => {
     const position = new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0]);
     const normal = new Float32Array([0, 0, 5, 0, 0, 5, 0, 0, 5]);

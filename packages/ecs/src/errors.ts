@@ -168,44 +168,45 @@ export class StaleEntityError extends Error {
  * `.code = 'component-already-present'`
  * `.hint` — suggests using `set()` to update values instead.
  */
-export class ComponentAlreadyPresentError extends Error {
-  override readonly name = 'ComponentAlreadyPresentError';
-  readonly code = 'component-already-present' as const;
-  readonly hint: string;
-
-  constructor(entityId: number, componentName: string) {
-    const hint = 'Entity already has this component. Use set() to update values.';
+class ComponentPresenceError extends Error {
+  constructor(
+    entityId: number,
+    componentName: string,
+    verb: string,
+    readonly hint: string,
+  ) {
     super(
-      `Entity ${entityId} already has component "${componentName}".\n` +
+      `Entity ${entityId} ${verb} component "${componentName}".\n` +
         `  entity: ${entityId}\n` +
         `  component: ${componentName}\n` +
         `  hint: ${hint}`,
     );
-    this.hint = hint;
   }
 }
 
-/**
- * Returned via the `Result` err branch (`r.ok === false`, `r.error`) when
- * removeComponent / set is called for a component the entity does not possess.
- *
- * `.code = 'component-not-present'`
- * `.hint` — suggests checking with query or inspect().
- */
-export class ComponentNotPresentError extends Error {
+export class ComponentAlreadyPresentError extends ComponentPresenceError {
+  override readonly name = 'ComponentAlreadyPresentError';
+  readonly code = 'component-already-present' as const;
+  constructor(entityId: number, componentName: string) {
+    super(
+      entityId,
+      componentName,
+      'already has',
+      'Entity already has this component. Use set() to update values.',
+    );
+  }
+}
+
+export class ComponentNotPresentError extends ComponentPresenceError {
   override readonly name = 'ComponentNotPresentError';
   readonly code = 'component-not-present' as const;
-  readonly hint: string;
-
   constructor(entityId: number, componentName: string) {
-    const hint = 'Entity does not have this component. Check with query or inspect().';
     super(
-      `Entity ${entityId} does not have component "${componentName}".\n` +
-        `  entity: ${entityId}\n` +
-        `  component: ${componentName}\n` +
-        `  hint: ${hint}`,
+      entityId,
+      componentName,
+      'does not have',
+      'Entity does not have this component. Check with query or inspect().',
     );
-    this.hint = hint;
   }
 }
 
@@ -256,12 +257,7 @@ export type SystemSetNotRegisteredError = ReturnType<typeof createSystemSetNotRe
  * Factory for {@link SystemSetNotRegisteredError}. Consumed by
  * {@link validateSystemSetTokens} (w4) and the two mutation entry points.
  */
-export function systemSetNotRegistered(
-  name: string,
-  registered: readonly string[],
-): SystemSetNotRegisteredError {
-  return createSystemSetNotRegisteredError(name, registered);
-}
+export const systemSetNotRegistered = createSystemSetNotRegisteredError;
 
 /** Closed schedule-mutation failures. */
 export type ScheduleMutationErrorCode = 'system-before-unknown';
@@ -496,43 +492,54 @@ export function createSharedRefPayloadInvalidError(target: string, actual: 'null
 }
 export type SharedRefPayloadInvalidError = ReturnType<typeof createSharedRefPayloadInvalidError>;
 
-/** Generation mismatch in SharedRefStore; the slot may now belong to another payload. */
-export class SharedRefStaleError extends DetailError<{
+class RefStaleError extends DetailError<{
   readonly slot: number;
   readonly expectedGeneration: number;
   readonly actualGeneration: number;
 }> {
+  constructor(
+    store: string,
+    reacquire: string,
+    slot: number,
+    expectedGeneration: number,
+    actualGeneration: number,
+  ) {
+    super(
+      `${store}: stale handle.`,
+      `Handle for slot ${slot} is stale: expected generation ${expectedGeneration}, but the store has generation ${actualGeneration} (slot was released and re-allocated). ${reacquire}`,
+      `generation === ${actualGeneration} (current store generation)`,
+      { slot, expectedGeneration, actualGeneration },
+    );
+  }
+}
+
+/** Generation mismatch in SharedRefStore; the slot may now belong to another payload. */
+export class SharedRefStaleError extends RefStaleError {
   override readonly name = 'SharedRefStaleError';
   readonly code = 'shared-ref-stale' as const;
-
   constructor(slot: number, expectedGeneration: number, actualGeneration: number) {
-    const hint = `Handle for slot ${slot} is stale: expected generation ${expectedGeneration}, but the store has generation ${actualGeneration} (slot was released and re-allocated). Re-acquire the handle from AssetRegistry.`;
-    const expected = `generation === ${actualGeneration} (current store generation)`;
-    super('SharedRefStore: stale handle.', hint, expected, {
+    super(
+      'SharedRefStore',
+      'Re-acquire the handle from AssetRegistry.',
       slot,
       expectedGeneration,
       actualGeneration,
-    });
+    );
   }
 }
 
 /** Generation mismatch in UniqueRefStore; the slot may now belong to another payload. */
-export class UniqueRefStaleError extends DetailError<{
-  readonly slot: number;
-  readonly expectedGeneration: number;
-  readonly actualGeneration: number;
-}> {
+export class UniqueRefStaleError extends RefStaleError {
   override readonly name = 'UniqueRefStaleError';
   readonly code = 'unique-ref-stale' as const;
-
   constructor(slot: number, expectedGeneration: number, actualGeneration: number) {
-    const hint = `Handle for slot ${slot} is stale: expected generation ${expectedGeneration}, but the store has generation ${actualGeneration} (slot was released and re-allocated). Re-acquire the handle via the producing system or re-spawn the asset.`;
-    const expected = `generation === ${actualGeneration} (current store generation)`;
-    super('UniqueRefStore: stale handle.', hint, expected, {
+    super(
+      'UniqueRefStore',
+      'Re-acquire the handle via the producing system or re-spawn the asset.',
       slot,
       expectedGeneration,
       actualGeneration,
-    });
+    );
   }
 }
 

@@ -10,7 +10,7 @@ import {
 import { meshAssetOutputProducer, normaliseForPack } from '@forgeax/engine-import';
 import { createRuntimePackPublication } from '@forgeax/engine-pack/runtime';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createWechatPackageFetcher, type WechatPackageSource } from '../package-fetch.js';
+import { createWechatPackageFetcher, type WechatPackageSource } from '../remote-fetch.js';
 
 const baseUrl = 'https://published.invalid/game/';
 const guid = '01900000-0000-7000-8000-000000000041';

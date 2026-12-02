@@ -15,16 +15,7 @@ export type {
 
 import type { UiWasmHost } from './wasm-host.js';
 
-export {
-  createNativeCanvas,
-  NATIVE_CANVAS_HANDLE,
-  type NativeCanvas2DConstructor,
-  type NativeCanvas2DHandle,
-  NativeCanvasGradient,
-  NativeCanvasRenderingContext2D,
-  type NativeImageData,
-  type NativeOffscreenCanvas,
-} from './canvas2d.js';
+export * from './canvas2d.js';
 export { UiDomError, UiElement, UiNode } from './dom.js';
 export { gpuShaders } from './gpu-shaders.js';
 export { UiResourceError, type UiResources } from './resources.js';

@@ -18,6 +18,26 @@ export interface RayPathInitialRay {
   /** Rejected sampling directions remain explicit zero-contribution samples. */
   readonly active: boolean;
 }
+/** Five vec4 lanes: origin/cone, direction/spread, throughput, radiance/error, activity/depth/RNG. */
+export const RAY_PATH_STRIDE = 80;
+
+export function packInitialPathRays(rays: readonly RayPathInitialRay[], seed: number): Uint8Array {
+  const bytes = new Uint8Array(rays.length * RAY_PATH_STRIDE);
+  const floats = new Float32Array(bytes.buffer);
+  const words = new Uint32Array(bytes.buffer);
+  rays.forEach((ray, index) => {
+    const base = index * (RAY_PATH_STRIDE / Float32Array.BYTES_PER_ELEMENT);
+    floats.set(ray.origin, base);
+    floats[base + 3] = ray.coneWidth;
+    floats.set(ray.direction, base + 4);
+    floats[base + 7] = ray.coneSpread;
+    floats.fill(1, base + 8, base + 11);
+    words[base + 16] = Number(ray.active);
+    words[base + 18] = seed;
+  });
+  return bytes;
+}
+
 export type RayPathSettings = {
   readonly width: number;
   readonly height: number;

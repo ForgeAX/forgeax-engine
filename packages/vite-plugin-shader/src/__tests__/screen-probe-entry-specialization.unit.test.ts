@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { compileShader } from '@forgeax/engine-shader-compiler';
-import ts from 'typescript';
 import { expect, it } from 'vitest';
+import { engineManifestFiles, visitViteEngineShaders } from '../engine-inputs/engine-shader-roster';
 import { loadEngineShaderEntries } from '../engine-inputs/load-engine-shader-entries';
 
 it('publishes one cached Generate closure beside the ordinary cache-free Screen program', async () => {
@@ -54,26 +54,34 @@ it('publishes one cached Generate closure beside the ordinary cache-free Screen 
 });
 
 it('routes the private recipe through both maintained Engine publication paths', async () => {
-  const text = await readFile(new URL('../index.ts', import.meta.url), 'utf8');
-  const source = ts.createSourceFile('index.ts', text, ts.ScriptTarget.Latest, true);
-  const recipes: ts.PropertyAccessExpression[] = [];
-  const visit = (node: ts.Node) => {
-    if (
-      ts.isPropertyAccessExpression(node) &&
-      node.expression.getText(source) === 'eng' &&
-      node.name.text === 'rayScreenProbeGenerate'
-    )
-      recipes.push(node);
-    ts.forEachChild(node, visit);
-  };
-  visit(source);
-  expect(recipes).toHaveLength(2);
-  expect(recipes.some((node) => ts.isArrayLiteralExpression(node.parent))).toBe(true);
-  expect(
-    recipes.some(
-      (node) =>
-        ts.isCallExpression(node.parent) &&
-        node.parent.expression.getText(source) === 'compileEngineEntry',
-    ),
-  ).toBe(true);
+  const inputs = await loadEngineShaderEntries();
+  const standalone = engineManifestFiles(inputs, []);
+  for (const hdrpSsao of [false, true]) {
+    for (const pointShadows of [false, true]) {
+      const vite: typeof standalone = [];
+      const shadowPrograms: typeof standalone = [];
+      await visitViteEngineShaders(inputs, [], pointShadows, hdrpSsao, async (file, shadows) => {
+        vite.push(file);
+        if (shadows) shadowPrograms.push(file);
+      });
+      expect(vite.filter((file) => file === inputs.rayScreenProbeGenerate)).toHaveLength(1);
+      expect(standalone.filter((file) => file === inputs.rayScreenProbeGenerate)).toHaveLength(1);
+      expect(vite.map((file) => file.id).sort()).toEqual(
+        standalone
+          .filter((file) => hdrpSsao || file !== inputs.hdrpSsao)
+          .map((file) => file.id)
+          .sort(),
+      );
+      expect(shadowPrograms).toEqual(
+        pointShadows
+          ? [
+              inputs.defaultStandardPbr,
+              inputs.defaultStandardPbrSkin,
+              ...inputs.terrain,
+              inputs.standardDeferred,
+            ]
+          : [],
+      );
+    }
+  }
 });

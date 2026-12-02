@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { gzip } from 'node:zlib';
 
 export interface HttpArtifact {
@@ -246,5 +247,37 @@ export class HttpArtifactCompression {
     if (encoded !== undefined) response.setHeader('Content-Encoding', 'gzip');
     response.setHeader('Content-Length', String(bytes.byteLength));
     response.end(request.method === 'HEAD' ? '' : bytes);
+  }
+}
+
+/** Share only immutable bodies admitted to this still-private publication. */
+export function shareArtifactBodies(artifacts: Map<string, HttpArtifact>): void {
+  const hashes = new WeakMap<Uint8Array, string>();
+  const groups = new Map<string, { bytes: Uint8Array }[]>();
+  const memberships = new WeakMap<HttpArtifact, { bytes: Uint8Array }>();
+  for (const artifact of artifacts.values()) {
+    if (memberships.has(artifact)) continue;
+    const { bytes } = artifact;
+    let hash = hashes.get(bytes);
+    if (hash === undefined) {
+      hash = createHash('sha256').update(bytes).digest('hex');
+      hashes.set(bytes, hash);
+    }
+    const key = `${artifact.mimeType}:${bytes.byteLength}:${hash}`;
+    const matches = groups.get(key);
+    let group = matches?.find((candidate) => Buffer.compare(candidate.bytes, bytes) === 0);
+    if (group === undefined) {
+      group = { bytes };
+      if (matches === undefined) groups.set(key, [group]);
+      else matches.push(group);
+    } else if (bytes.buffer.byteLength < group.bytes.buffer.byteLength) {
+      group.bytes = bytes;
+    }
+    memberships.set(artifact, group);
+  }
+  for (const [path, artifact] of artifacts) {
+    const group = memberships.get(artifact);
+    if (group !== undefined && group.bytes !== artifact.bytes)
+      artifacts.set(path, { ...artifact, bytes: group.bytes });
   }
 }

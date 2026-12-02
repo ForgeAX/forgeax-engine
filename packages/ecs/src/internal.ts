@@ -17,13 +17,13 @@ export {
   parseManagedArraySchema,
 } from './component';
 
-import type { Result } from '@forgeax/engine-types';
+import { err, type Handle, type Result } from '@forgeax/engine-types';
 import { type Component, componentId as componentIdOf } from './component';
 import type { EntityHandle } from './entity-handle';
-import type { QuerySpanUnavailableError } from './errors';
+import { type QuerySpanUnavailableError, worldPoisonedError } from './errors';
 import type { DerivedRangeWriter } from './query/derived-range-writer';
 import type { Query } from './query/query';
-import type { World } from './world';
+import type { EcsError, World } from './world';
 import { worldInternal } from './world-internal';
 
 /** Capture one fixed Scene roster for ordinary table-tag transitions. */
@@ -91,7 +91,20 @@ export function markComponentChanged(
   return world[worldInternal].markComponentChanged(entity, componentIdOf(component));
 }
 
-export { releaseUnadoptedUniqueRef } from './producer-refs';
+/**
+ * Producer-only cancellation after an allocation was never adopted by a component.
+ * The caller proves no successful component write owns the handle; a read borrow
+ * never grants this capability. Ordinary adopted release remains component-owned.
+ */
+export function releaseUnadoptedUniqueRef(
+  world: World,
+  handle: Handle<string, 'unique'>,
+): Result<void, EcsError> {
+  const poisoned = worldPoisonedError(world.execution);
+  return poisoned === undefined
+    ? world[worldInternal].releaseUnadoptedUniqueRef(handle)
+    : err(poisoned);
+}
 export type {
   DerivedColumnBinding,
   DerivedRangeCursor,

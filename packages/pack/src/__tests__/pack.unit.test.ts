@@ -317,12 +317,39 @@ describe('scanner rejects conflicting or invalid authored sources', () => {
     };
     const ref = (id: string) => AssetGuid.format(AssetGuid.derive(parsePackage(id), 'mesh/main'));
     await Promise.all([pack('a', A, [ref(B)]), pack('b', B, [ref(A)])]);
-    const result = await scan([root]);
-    if (result.ok || result.error.code !== 'pack-cyclic-reference')
-      throw new Error('expected a Pack reference cycle');
-    const { cycle } = result.error.detail;
-    expect(cycle).toHaveLength(3);
-    expect(cycle[0]).toBe(cycle[2]);
+    expect(await scan([root])).toMatchObject({
+      ok: false,
+      error: { code: 'pack-cyclic-reference', detail: { cycle: [ref(A), ref(B), ref(A)] } },
+    });
+  });
+
+  it('reports the first back edge after walking a deep direct Pack', async () => {
+    const parsed = PackageId.parse(A);
+    if (!parsed.ok) throw parsed.error;
+    const keys = Array.from({ length: 8192 }, (_, i) => `asset/${String(i).padStart(5, '0')}`);
+    const guids = keys.map((key) => AssetGuid.format(AssetGuid.derive(parsed.value, key)));
+    const assets = Object.fromEntries(
+      keys.map((key, i) => [
+        key,
+        { kind: 'sampler', payload: {}, refs: guids.slice(i + 1, i + 2) },
+      ]),
+    );
+    const path = join(root, 'chain.pack.json');
+    const write = () =>
+      writeFile(path, JSON.stringify({ schemaVersion: '3.0.0', packageId: A, assets }));
+    await write();
+    expect((await scan([root])).ok).toBe(true);
+    const last = Object.values(assets).at(-1);
+    const tail = guids.slice(-3);
+    const [back] = tail;
+    const [first] = guids;
+    if (!last || !back || !first) throw new Error('expected the complete Pack chain');
+    last.refs.push(back, first);
+    await write();
+    expect(await scan([root])).toMatchObject({
+      ok: false,
+      error: { code: 'pack-cyclic-reference', detail: { cycle: [...tail, tail[0]] } },
+    });
   });
 
   it('reports invalid subasset evidence before checking the source', async () => {

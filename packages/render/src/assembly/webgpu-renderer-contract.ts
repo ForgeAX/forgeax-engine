@@ -76,6 +76,8 @@ export interface WebGPURendererInternals {
   gpuPassTimingBeginReason?: GpuPassTimingError | undefined;
   observationCaptureOwner?: RenderPipelineObservationCaptureOwner;
   observationCaptureDomains?: readonly FrameObservationDomain[] | undefined;
+  lodSelectionReadbackDemanded?: boolean | undefined;
+  linearObservationDemanded?: boolean | undefined;
   observationFrameId?: number | undefined;
   observationGraphGeneration?: number | undefined;
   renderPassCpuIdentityCapture?: RenderPassCpuIdentityCapture | undefined;

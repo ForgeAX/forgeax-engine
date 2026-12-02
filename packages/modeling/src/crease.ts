@@ -1,7 +1,4 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { type ModelingError, modelingError } from './errors';
 import { EDGE_SHARP, type EditMesh } from './mesh';
-import type { OpDiagnostic } from './ops';
 
 /**
  * Half-sharp crease strength lives in the edge flag byte next to the intent bits: bit 0 is
@@ -68,44 +65,4 @@ export function creaseWeights(sharpness: readonly number[]): { crease: number; c
   const sorted = sharpness.filter((s) => s > 0).sort((a, b) => b - a);
   const clamp = (s: number | undefined) => Math.min(1, Math.max(0, s ?? 0));
   return { crease: clamp(sorted[1]), corner: clamp(sorted[2]) };
-}
-
-/**
- * Set the crease strength of edges: a positive finite value is a half-sharp crease (stored
- * in steps of 1/4, below 10), `Infinity` or 10 and more an infinitely sharp one, 0 clears the
- * crease. Other intent flags stay.
- */
-export function markCrease(
-  mesh: EditMesh,
-  edges: readonly number[],
-  sharpness: number,
-  diagnostics: OpDiagnostic[],
-): Result<{ edges: number }, ModelingError> {
-  if (typeof sharpness !== 'number' || Number.isNaN(sharpness) || sharpness < 0) {
-    return err(
-      modelingError('model-invalid-argument', 'sharpness is 0 or greater (Infinity is allowed)', {
-        sharpness,
-      }),
-    );
-  }
-  for (const e of edges) mesh.eFlags[e] = withCrease(mesh.eFlags[e] as number, sharpness);
-  if (sharpness > 0 && sharpness < CREASE_INFINITE) {
-    const open = edges.filter((e) => mesh.isBoundaryEdge(e)).length;
-    if (open > 0) {
-      diagnostics.push({
-        severity: 'warn',
-        message: `${open} open-boundary edges are always infinitely sharp; sharpness ${sharpness} has no effect on them`,
-        detail: { sharpness, boundaryEdges: open },
-      });
-    }
-  }
-  const stored = flagSharpness(withCrease(0, sharpness));
-  if (sharpness > 0 && sharpness < CREASE_INFINITE && stored !== sharpness) {
-    diagnostics.push({
-      severity: 'warn',
-      message: `sharpness ${sharpness} is stored as ${stored} (steps of 1/${CREASE_STEPS})`,
-      detail: { sharpness, stored },
-    });
-  }
-  return ok({ edges: edges.length });
 }

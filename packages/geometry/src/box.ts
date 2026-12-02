@@ -16,7 +16,7 @@
 //          research Finding 4 (Three.js r184 BufferGeometry mental migration).
 
 import { AssetError, err, type MeshAsset, type Result } from '@forgeax/engine-types';
-import { createPrimitiveAttributes, finishPrimitiveMesh } from './primitive-attributes';
+import { createPrimitiveAttributes, finishPrimitiveMesh, set2, set3 } from './primitive-attributes';
 
 /**
  * Floats per vertex accepted by the public interleaved input adapter
@@ -86,21 +86,26 @@ export function meshFromInterleaved(
   // Slice positions / normals / uvs out of the 8-floats interleaved
   // buffer for the tangent computation. The helper requires them in
   // tight-packed Float32Array form per attribute.
-  const positions = new Float32Array(vertexCount * 3);
-  const normals = new Float32Array(vertexCount * 3);
-  const uvs = new Float32Array(vertexCount * 2);
+  const attrs = createPrimitiveAttributes(vertexCount);
   for (let i = 0; i < vertexCount; i++) {
     const base = i * FACTORY_FLOATS_PER_VERTEX;
-    positions[i * 3 + 0] = vertices[base + 0] as number;
-    positions[i * 3 + 1] = vertices[base + 1] as number;
-    positions[i * 3 + 2] = vertices[base + 2] as number;
-    normals[i * 3 + 0] = vertices[base + 3] as number;
-    normals[i * 3 + 1] = vertices[base + 4] as number;
-    normals[i * 3 + 2] = vertices[base + 5] as number;
-    uvs[i * 2 + 0] = vertices[base + 6] as number;
-    uvs[i * 2 + 1] = vertices[base + 7] as number;
+    set3(
+      attrs.position,
+      i,
+      vertices[base] as number,
+      vertices[base + 1] as number,
+      vertices[base + 2] as number,
+    );
+    set3(
+      attrs.normal,
+      i,
+      vertices[base + 3] as number,
+      vertices[base + 4] as number,
+      vertices[base + 5] as number,
+    );
+    set2(attrs.uv, i, vertices[base + 6] as number, vertices[base + 7] as number);
   }
-  return finishPrimitiveMesh({ position: positions, normal: normals, uv: uvs }, indices);
+  return finishPrimitiveMesh(attrs, indices);
 }
 
 /** Shared helper: AssetError for degenerate geometry parameters. */
@@ -140,116 +145,26 @@ export function createBoxGeometry(
     return err(degenerate(`widthSegments=${ws}, heightSegments=${hs}, depthSegments=${ds}`));
   }
 
-  type FaceSpec = {
-    readonly uAxis: 0 | 1 | 2;
-    readonly vAxis: 0 | 1 | 2;
-    readonly wAxis: 0 | 1 | 2;
-    readonly uSign: 1 | -1;
-    readonly vSign: 1 | -1;
-    readonly wSign: 1 | -1;
-    readonly uSegs: number;
-    readonly vSegs: number;
-    readonly uSize: number;
-    readonly vSize: number;
-    readonly wSize: number;
-  };
-
-  const hw = width / 2;
-  const hh = height / 2;
-  const hd = depth / 2;
-
-  const faces: readonly FaceSpec[] = [
-    // +X face
-    {
-      uAxis: 2,
-      vAxis: 1,
-      wAxis: 0,
-      uSign: -1,
-      vSign: 1,
-      wSign: 1,
-      uSegs: ds,
-      vSegs: hs,
-      uSize: depth,
-      vSize: height,
-      wSize: width,
-    },
-    // -X face
-    {
-      uAxis: 2,
-      vAxis: 1,
-      wAxis: 0,
-      uSign: 1,
-      vSign: 1,
-      wSign: -1,
-      uSegs: ds,
-      vSegs: hs,
-      uSize: depth,
-      vSize: height,
-      wSize: width,
-    },
-    // +Y face
-    {
-      uAxis: 0,
-      vAxis: 2,
-      wAxis: 1,
-      uSign: 1,
-      vSign: 1,
-      wSign: 1,
-      uSegs: ws,
-      vSegs: ds,
-      uSize: width,
-      vSize: depth,
-      wSize: height,
-    },
-    // -Y face
-    {
-      uAxis: 0,
-      vAxis: 2,
-      wAxis: 1,
-      uSign: 1,
-      vSign: -1,
-      wSign: -1,
-      uSegs: ws,
-      vSegs: ds,
-      uSize: width,
-      vSize: depth,
-      wSize: height,
-    },
-    // +Z face
-    {
-      uAxis: 0,
-      vAxis: 1,
-      wAxis: 2,
-      uSign: 1,
-      vSign: 1,
-      wSign: 1,
-      uSegs: ws,
-      vSegs: hs,
-      uSize: width,
-      vSize: height,
-      wSize: depth,
-    },
-    // -Z face
-    {
-      uAxis: 0,
-      vAxis: 1,
-      wAxis: 2,
-      uSign: -1,
-      vSign: 1,
-      wSign: -1,
-      uSegs: ws,
-      vSegs: hs,
-      uSize: width,
-      vSize: height,
-      wSize: depth,
-    },
-  ];
+  // [uAxis, vAxis, wAxis, uSign, vSign, wSign]
+  const faceSpecs: readonly (readonly [0 | 1 | 2, 0 | 1 | 2, 0 | 1 | 2, 1 | -1, 1 | -1, 1 | -1])[] =
+    [
+      [2, 1, 0, -1, 1, 1], // +X
+      [2, 1, 0, 1, 1, -1], // -X
+      [0, 2, 1, 1, 1, 1], // +Y
+      [0, 2, 1, 1, -1, -1], // -Y
+      [0, 1, 2, 1, 1, 1], // +Z
+      [0, 1, 2, -1, 1, -1], // -Z
+    ];
+  const segs: readonly [number, number, number] = [ws, hs, ds];
+  const sizes: readonly [number, number, number] = [width, height, depth];
 
   let vertexCount = 0;
   let indexCount = 0;
-  for (const f of faces) {
-    vertexCount += (f.uSegs + 1) * (f.vSegs + 1);
-    indexCount += f.uSegs * f.vSegs * 6;
+  for (const [uAxis, vAxis] of faceSpecs) {
+    const uSegs = segs[uAxis];
+    const vSegs = segs[vAxis];
+    vertexCount += (uSegs + 1) * (vSegs + 1);
+    indexCount += uSegs * vSegs * 6;
   }
 
   const attributes = createPrimitiveAttributes(vertexCount);
@@ -257,75 +172,43 @@ export function createBoxGeometry(
   let vIdx = 0;
   let iIdx = 0;
 
-  const halves: readonly [number, number, number] = [hw, hh, hd];
-
-  for (const f of faces) {
+  for (const [uAxis, vAxis, wAxis, uSign, vSign, wSign] of faceSpecs) {
     const vStart = vIdx;
-    const halfU = halves[f.uAxis] as number;
-    const halfV = halves[f.vAxis] as number;
-    const halfW = halves[f.wAxis] as number;
-    for (let j = 0; j <= f.vSegs; j++) {
-      for (let i = 0; i <= f.uSegs; i++) {
-        const uCoord = ((i / f.uSegs) * f.uSize - f.uSize / 2) * f.uSign;
-        const vCoord = ((j / f.vSegs) * f.vSize - f.vSize / 2) * f.vSign;
-        const pos: [number, number, number] = [0, 0, 0];
-        pos[f.uAxis] = (uCoord / f.uSize) * halfU * 2;
-        pos[f.vAxis] = (vCoord / f.vSize) * halfV * 2;
-        pos[f.wAxis] = halfW * f.wSign;
-        const normal: [number, number, number] = [0, 0, 0];
-        normal[f.wAxis] = f.wSign;
-        attributes.position[vIdx * 3 + 0] = pos[0];
-        attributes.position[vIdx * 3 + 1] = pos[1];
-        attributes.position[vIdx * 3 + 2] = pos[2];
-        attributes.normal[vIdx * 3 + 0] = normal[0];
-        attributes.normal[vIdx * 3 + 1] = normal[1];
-        attributes.normal[vIdx * 3 + 2] = normal[2];
-        attributes.uv[vIdx * 2 + 0] = i / f.uSegs;
+    const uSegs = segs[uAxis];
+    const vSegs = segs[vAxis];
+    const uSize = sizes[uAxis];
+    const vSize = sizes[vAxis];
+    const halfW = sizes[wAxis] * 0.5 * wSign;
+    for (let j = 0; j <= vSegs; j++) {
+      const vCoord = ((j / vSegs) * vSize - vSize * 0.5) * vSign;
+      const vFrac = j / vSegs;
+      for (let i = 0; i <= uSegs; i++) {
+        const pOff = vIdx * 3;
+        attributes.position[pOff + uAxis] = ((i / uSegs) * uSize - uSize * 0.5) * uSign;
+        attributes.position[pOff + vAxis] = vCoord;
+        attributes.position[pOff + wAxis] = halfW;
+        attributes.normal[pOff + wAxis] = wSign;
+        attributes.uv[vIdx * 2] = i / uSegs;
         // UV.v uses the WebGPU top-left convention (V=0 = image top).
-        attributes.uv[vIdx * 2 + 1] = j / f.vSegs;
+        attributes.uv[vIdx * 2 + 1] = vFrac;
         vIdx++;
       }
     }
-    // bug-20260519: per-face winding correction.
-    //
-    // The natural quad `(a, b, d) + (a, d, c)` (with a/b/c/d at quad corners
-    // bottom-left / bottom-right / top-left / top-right of the (u, v) grid)
-    // winds CCW around the direction `(uHat x vHat) * uSign * vSign`. We
-    // want CCW around the outward normal `wSign * wHat`. The two agree iff
-    //   `(uHat x vHat) . wHat * uSign * vSign * wSign == +1`.
-    // The first factor is the Levi-Civita symbol of (uAxis, vAxis, wAxis):
-    // +1 for cyclic permutations of (0, 1, 2), -1 for anti-cyclic. The
-    // 6-face spec at the top of this function lands as:
-    //   +X / -X: (Z, Y, X) anti-cyclic -> levi = -1
-    //   +Y / -Y: (X, Z, Y) anti-cyclic -> levi = -1
-    //   +Z / -Z: (X, Y, Z) cyclic      -> levi = +1
-    // Combined with the per-face signs the product comes out to +1 for
-    // ±X, ±Z (no swap needed) and -1 for ±Y (swap). The swap branch is
-    // the diagonally mirrored CCW pair `(a, d, b) + (a, c, d)`.
-    const isCyclic = (f.vAxis - f.uAxis + 3) % 3 === 1 && (f.wAxis - f.vAxis + 3) % 3 === 1;
-    const levi = isCyclic ? 1 : -1;
-    const ccwOutward = levi * f.uSign * f.vSign * f.wSign > 0;
-    for (let j = 0; j < f.vSegs; j++) {
-      for (let i = 0; i < f.uSegs; i++) {
-        const a = vStart + j * (f.uSegs + 1) + i;
-        const b = vStart + j * (f.uSegs + 1) + i + 1;
-        const c = vStart + (j + 1) * (f.uSegs + 1) + i;
-        const d = vStart + (j + 1) * (f.uSegs + 1) + i + 1;
-        if (ccwOutward) {
-          indices[iIdx++] = a;
-          indices[iIdx++] = b;
-          indices[iIdx++] = d;
-          indices[iIdx++] = a;
-          indices[iIdx++] = d;
-          indices[iIdx++] = c;
-        } else {
-          indices[iIdx++] = a;
-          indices[iIdx++] = d;
-          indices[iIdx++] = b;
-          indices[iIdx++] = a;
-          indices[iIdx++] = c;
-          indices[iIdx++] = d;
-        }
+    const isCyclic = (vAxis - uAxis + 3) % 3 === 1 && (wAxis - vAxis + 3) % 3 === 1;
+    const ccwOutward = (isCyclic ? 1 : -1) * uSign * vSign * wSign > 0;
+    const rowStride = uSegs + 1;
+    for (let j = 0; j < vSegs; j++) {
+      for (let i = 0; i < uSegs; i++) {
+        const a = vStart + j * rowStride + i;
+        const b = a + 1;
+        const c = a + rowStride;
+        const d = c + 1;
+        indices[iIdx++] = a;
+        indices[iIdx++] = ccwOutward ? b : d;
+        indices[iIdx++] = ccwOutward ? d : b;
+        indices[iIdx++] = a;
+        indices[iIdx++] = ccwOutward ? d : c;
+        indices[iIdx++] = ccwOutward ? c : d;
       }
     }
   }

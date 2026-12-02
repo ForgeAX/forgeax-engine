@@ -1,4 +1,5 @@
-﻿import { err, ok, type Result } from '../result.js';
+﻿import { alignUp as alignTo, isPosInt as validPositiveInteger } from '../_guards.js';
+import { err, ok, type Result } from '../result.js';
 import { WGSL_NUMERIC_LAYOUT } from '../wgsl-numeric-layout.js';
 import {
   isMaterialDeformationDeclaration,
@@ -105,10 +106,6 @@ const FIELD_FACTS = {
   'vec4<f32>': WGSL_NUMERIC_LAYOUT['vec4<f32>'],
 };
 
-function alignTo(value: number, alignment: number): number {
-  return Math.ceil(value / alignment) * alignment;
-}
-
 function layoutError(
   code: MaterialDynamicInputLayoutErrorCode,
   expected: string,
@@ -123,10 +120,6 @@ function layoutError(
     ...(field === undefined ? {} : { field }),
     ...(actual === undefined ? {} : { actual }),
   });
-}
-
-function validPositiveInteger(value: number): boolean {
-  return Number.isSafeInteger(value) && value > 0;
 }
 
 /**

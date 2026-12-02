@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { freezeSnapshot } from '../frozen.js';
+import { freezeCompilerValue, freezeSnapshot } from '../frozen.js';
 
 function snapshot<T>(value: T) {
   const result = freezeSnapshot(value);
@@ -20,6 +20,29 @@ describe('compiler-owned snapshots', () => {
     expect(second.bytes).toBe(
       snapshot({ ...source, bindings: [{ name: 'buffer' }], deps: ['module'] }).bytes,
     );
+  });
+
+  it('owns repeated compiler outputs once and charges their retained containers once', () => {
+    const binding = { name: 'buffer' };
+    const result = snapshot({ direct: binding, scene: binding });
+    expect(result.value.direct).toBe(result.value.scene);
+    expect(result.value.direct).not.toBe(binding);
+    expect(result.bytes).toBe(snapshot({ direct: binding }).bytes);
+    const resaved = snapshot([result.value, result.value]);
+    expect(resaved.value[0]).toBe(result.value);
+    expect(resaved.bytes).toBe(snapshot([result.value]).bytes);
+  });
+
+  it('retains plain dictionary keys and prototypes under both cache policies', () => {
+    const dictionary = Object.assign(Object.create(null), { name: 'source' });
+    const source = { ['__proto__']: dictionary };
+    for (const result of [snapshot(source).value, freezeCompilerValue(source)]) {
+      expect(Object.getPrototypeOf(result)).toBe(Object.prototype);
+      expect(Object.hasOwn(result ?? {}, '__proto__')).toBe(true);
+      expect(Object.getPrototypeOf(result?.__proto__)).toBeNull();
+      expect(result?.__proto__).not.toBe(dictionary);
+      expect(result?.__proto__.name).toBe('source');
+    }
   });
 
   it('does not trust a caller-frozen container or invoke accessors', () => {

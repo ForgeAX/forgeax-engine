@@ -4,8 +4,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { quadrangulate } from '../../src/brep/quad.ts';
-import { g1RowContinuity } from '../../src/brep/quad-g1-metric.ts';
-import { thinWallEdges } from '../../src/brep/quad-thin.ts';
+import { g1RowContinuity } from '../../src/brep/__tests__/quad-g1-metric-support.ts';
+import { thinWallEdges } from '../../src/brep/quad-counts.ts';
 import { toPng } from '../brep-kit/image.ts';
 import { renderShape } from '../brep-kit/render.ts';
 import { caption } from '../gallery/common.ts';

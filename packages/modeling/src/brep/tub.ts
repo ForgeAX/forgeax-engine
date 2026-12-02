@@ -2,8 +2,8 @@ import { err, type Result } from '@forgeax/engine-types';
 import type { ModelingError } from '../errors';
 import { type LoopEdge, ShapeAssembler } from './assembler';
 import type { ToleranceOptions } from './tolerance';
-import { brepError, type Frame, type Shape } from './types';
-import { cross3, dist3, type P2, type P3, sub3, unit3 } from './vec';
+import { brepFail, type Shape } from './types';
+import { cross3, type P3, sub3 } from './vec';
 
 export interface TubOptions extends ToleranceOptions {
   /** Outer rectangle as [xmin, ymin, xmax, ymax] in the world xy plane. */
@@ -27,7 +27,7 @@ export interface TubOptions extends ToleranceOptions {
  */
 export function tub(options: TubOptions): Result<Shape, ModelingError> {
   const bad = (why: string, ids?: Record<string, unknown>) =>
-    err(brepError('brep-bad-argument', why, ids));
+    brepFail('brep-bad-argument', why, ids);
   const { outer, height: H, walls, floor: f } = options;
   if (!(Number.isFinite(H) && H > 0)) return bad('height is a finite number greater than 0');
   if (!(Number.isFinite(f) && f > 0 && f < H)) return bad('floor in (0, height)');
@@ -54,47 +54,13 @@ export function tub(options: TubOptions): Result<Shape, ModelingError> {
   const asm = made.value;
   const label = options.label ?? 'tub';
 
-  const lines = new Map<string, number>();
-  const line = (a: P3, b: P3): LoopEdge => {
-    const va = asm.vertex(a);
-    const vb = asm.vertex(b);
-    const key = va < vb ? `${va}:${vb}` : `${vb}:${va}`;
-    let found = lines.get(key);
-    if (found === undefined) {
-      found = asm.edge(asm.curve({ kind: 'line', o: a, d: unit3(sub3(b, a)) }), 0, dist3(a, b));
-      lines.set(key, found);
-    }
-    return { edge: found };
-  };
-
   // A planar face with a given outward normal; its loop is reordered CCW about that normal.
   const faces: number[] = [];
   const failures: (ModelingError | undefined)[] = [];
   const planar = (pts: P3[], normal: P3, name: string): void => {
-    const o = pts[0] as P3;
-    const x = unit3(sub3(pts[1] as P3, o));
-    const z = unit3(normal);
-    const y = cross3(z, x);
-    const coords = pts.map((p): P2 => {
-      const v = sub3(p, o);
-      return [v[0] * x[0] + v[1] * x[1] + v[2] * x[2], v[0] * y[0] + v[1] * y[1] + v[2] * y[2]];
-    });
-    let area = 0;
-    for (let i = 0; i < coords.length; i++) {
-      const p = coords[i] as P2;
-      const q = coords[(i + 1) % coords.length] as P2;
-      area += p[0] * q[1] - q[0] * p[1];
-    }
-    const loopPts = area > 0 ? pts : [...pts].reverse();
-    const frame: Frame = { o, x, y, z };
-    const surface = asm.surface({ kind: 'plane', frame });
-    const loop = loopPts.map((p, k) => line(p, loopPts[(k + 1) % loopPts.length] as P3));
-    const l = asm.loop(surface, loop, true);
-    if (!l.ok) {
-      failures.push(l.error);
-      return;
-    }
-    faces.push(asm.face(surface, [l.value], false, name));
+    const face = asm.planarFace(pts, normal, name);
+    if (face.ok) faces.push(face.value);
+    else failures.push(face.error);
   };
 
   const z0 = 0;
@@ -195,8 +161,8 @@ export function tub(options: TubOptions): Result<Shape, ModelingError> {
     [ix0, iy1, z1],
   ];
   for (let i = 0; i < 4; i++) {
-    topOuter.push(line(oc[i] as P3, oc[(i + 1) % 4] as P3));
-    topInner.push(line(ic[(i + 3) % 4] as P3, ic[i] as P3));
+    topOuter.push(asm.line(oc[i] as P3, oc[(i + 1) % 4] as P3));
+    topInner.push(asm.line(ic[(i + 3) % 4] as P3, ic[i] as P3));
   }
   const rimSurface = asm.surface({
     kind: 'plane',

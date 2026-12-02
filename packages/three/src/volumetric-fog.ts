@@ -1,20 +1,13 @@
 import type { EntityHandle } from '@forgeax/engine-ecs';
-import {
-  MAX_VOLUMETRIC_FOG_OWNERS,
-  VolumetricFog,
-  type VolumetricFogAuthoring,
-  VolumetricFogSamplingValue,
-  validateVolumetricFog,
-} from '@forgeax/engine-render';
-import type { DirectionalLight, PointLight, Scene, SpotLight } from 'three/src/Three.Core.js';
-import { invalid } from './errors';
+import { VolumetricFog, VolumetricFogSamplingValue } from '@forgeax/engine-render';
+import type { Scene } from 'three/src/Three.Core.js';
 import type { SceneProjection } from './scene';
+import {
+  copyAndValidateThreeVolumetricFog,
+  type ThreeVolumetricFogOptions,
+} from './volumetric-fog-validate';
 
-/** A world-space native uniform medium lit by one source Three light. */
-export interface ThreeVolumetricFogOptions
-  extends Omit<VolumetricFogAuthoring, 'light' | 'spotLight' | 'density' | 'sampling'> {
-  readonly light: DirectionalLight | PointLight | SpotLight;
-}
+export { copyAndValidateThreeVolumetricFog, type ThreeVolumetricFogOptions };
 
 export class ThreeVolumetricFogProjection {
   private readonly settings = new WeakMap<Scene, readonly ThreeVolumetricFogOptions[]>();
@@ -31,23 +24,7 @@ export class ThreeVolumetricFogProjection {
   constructor(private readonly projection: SceneProjection) {}
 
   configure(scene: Scene, settings: readonly ThreeVolumetricFogOptions[]): void {
-    if (settings.length > MAX_VOLUMETRIC_FOG_OWNERS)
-      invalid(`Volumetric fog supports up to ${MAX_VOLUMETRIC_FOG_OWNERS} owners`).unwrap();
-    const copied = settings.map(
-      (settings): ThreeVolumetricFogOptions => ({
-        ...settings,
-        bounds: { min: [...settings.bounds.min], max: [...settings.bounds.max] },
-        extinction: [...settings.extinction],
-        albedo: [...settings.albedo],
-        emission: [...settings.emission],
-      }),
-    );
-    for (const settings of copied)
-      validateVolumetricFog({
-        ...settings,
-        light: 0 as EntityHandle,
-        sampling: 'uniform',
-      }).unwrap();
+    const copied = copyAndValidateThreeVolumetricFog(settings);
     if (this.scene === scene) this.clear();
     if (copied.length === 0) this.settings.delete(scene);
     else this.settings.set(scene, copied);

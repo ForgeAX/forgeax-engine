@@ -1,13 +1,3 @@
-/**
- * First-class Three.js-compatible `KTX2Loader` plugin powered by `@forgeax/engine-codec`.
- *
- * Keeps `@forgeax/engine-codec` as the sole transcoding authority across all targets:
- * - Native V8 hosts (macOS / Windows / iOS `--jitless` / Android): automatically routes
- *   to the Zero-WASM multi-threaded native Basis Universal transcoder running on libuv's
- *   OS worker threadpool (zero browser WebWorkers, zero `/basis/*.wasm`, zero main-thread stall).
- * - Web / WeChat hosts: routes seamlessly to `@forgeax/engine-codec`'s slim WASM transcoder.
- */
-
 import {
   ktx2ChannelLanes,
   ktx2ColorSpace,
@@ -55,9 +45,7 @@ export interface KTX2WorkerConfig {
 interface KTX2RendererLike {
   readonly isWebGPURenderer?: boolean;
   hasFeature?: (name: string) => boolean;
-  readonly extensions?: {
-    has?: (name: string) => boolean;
-  };
+  readonly extensions?: { has?: (name: string) => boolean };
 }
 
 interface KTX2WorkerPoolShim {
@@ -76,41 +64,29 @@ interface KTX2Mipmap {
   height: number;
 }
 
-/** Maps a WebGPU `GPUTextureFormat` to the matching Three.js format constant + compression flag. */
-function mapGpuFormatToThree(format: GPUTextureFormat): {
-  readonly threeFormat: number;
-  readonly compressed: boolean;
-  readonly type: number;
-} {
-  switch (format) {
-    case 'bc7-rgba-unorm':
-    case 'bc7-rgba-unorm-srgb':
-      return { threeFormat: RGBA_BPTC_Format, compressed: true, type: UnsignedByteType };
-    case 'bc5-rg-unorm':
-      return { threeFormat: RED_GREEN_RGTC2_Format, compressed: true, type: UnsignedByteType };
-    case 'bc4-r-unorm':
-      return { threeFormat: RED_RGTC1_Format, compressed: true, type: UnsignedByteType };
-    case 'bc6h-rgb-ufloat':
-      return { threeFormat: RGB_BPTC_UNSIGNED_Format, compressed: true, type: HalfFloatType };
-    case 'astc-4x4-unorm':
-    case 'astc-4x4-unorm-srgb':
-      return { threeFormat: RGBA_ASTC_4x4_Format, compressed: true, type: UnsignedByteType };
-    case 'etc2-rgba8unorm':
-    case 'etc2-rgba8unorm-srgb':
-      return { threeFormat: RGBA_ETC2_EAC_Format, compressed: true, type: UnsignedByteType };
-    case 'rgba16float':
-      return { threeFormat: RGBAFormat, compressed: false, type: HalfFloatType };
-    case 'rg8unorm':
-      return { threeFormat: RGFormat, compressed: false, type: UnsignedByteType };
-    case 'r8unorm':
-      return { threeFormat: RedFormat, compressed: false, type: UnsignedByteType };
-    default:
-      return { threeFormat: RGBAFormat, compressed: false, type: UnsignedByteType };
-  }
-}
+type ThreeFormatInfo = readonly [threeFormat: number, compressed: boolean, type: number];
 
-function isSrgbGpuFormat(format: GPUTextureFormat): boolean {
-  return format.endsWith('-srgb');
+const GPU_FORMAT_MAP: Readonly<Record<string, ThreeFormatInfo>> = {
+  'bc7-rgba-unorm': [RGBA_BPTC_Format, true, UnsignedByteType],
+  'bc7-rgba-unorm-srgb': [RGBA_BPTC_Format, true, UnsignedByteType],
+  'bc5-rg-unorm': [RED_GREEN_RGTC2_Format, true, UnsignedByteType],
+  'bc4-r-unorm': [RED_RGTC1_Format, true, UnsignedByteType],
+  'bc6h-rgb-ufloat': [RGB_BPTC_UNSIGNED_Format, true, HalfFloatType],
+  'astc-4x4-unorm': [RGBA_ASTC_4x4_Format, true, UnsignedByteType],
+  'astc-4x4-unorm-srgb': [RGBA_ASTC_4x4_Format, true, UnsignedByteType],
+  'etc2-rgba8unorm': [RGBA_ETC2_EAC_Format, true, UnsignedByteType],
+  'etc2-rgba8unorm-srgb': [RGBA_ETC2_EAC_Format, true, UnsignedByteType],
+  rgba16float: [RGBAFormat, false, HalfFloatType],
+  rg8unorm: [RGFormat, false, UnsignedByteType],
+  r8unorm: [RedFormat, false, UnsignedByteType],
+};
+
+function probeBool(fn: (() => unknown) | undefined): boolean {
+  try {
+    return Boolean(fn?.());
+  } catch {
+    return false;
+  }
 }
 
 export class KTX2Loader extends Loader {
@@ -123,8 +99,6 @@ export class KTX2Loader extends Loader {
 
   constructor(manager?: LoadingManager) {
     super(manager);
-    // Lightweight pool facade so Three.js host hooks (e.g., idle-dispose trackers) remain
-    // 100% API-compatible while real concurrency runs on the OS worker threadpool via codec.
     this.workerPool = {
       workers: [],
       workersResolve: [],
@@ -159,39 +133,16 @@ export class KTX2Loader extends Loader {
   }
 
   detectSupport(renderer: KTX2RendererLike): this {
-    const hasGpuFeature = (feature: string): boolean => {
-      try {
-        return typeof renderer.hasFeature === 'function'
-          ? Boolean(renderer.hasFeature(feature))
-          : false;
-      } catch {
-        return false;
-      }
-    };
-    const hasGlExt = (ext: string): boolean => {
-      try {
-        return typeof renderer.extensions?.has === 'function'
-          ? Boolean(renderer.extensions.has(ext))
-          : false;
-      } catch {
-        return false;
-      }
-    };
-
-    const bptc =
-      hasGpuFeature('texture-compression-bc') || hasGlExt('EXT_texture_compression_bptc');
-    const astc =
-      hasGpuFeature('texture-compression-astc') || hasGlExt('WEBGL_compressed_texture_astc');
-    const etc2 =
-      hasGpuFeature('texture-compression-etc2') || hasGlExt('WEBGL_compressed_texture_etc');
-
+    const has = (gpu: string, gl: string) =>
+      probeBool(() => renderer.hasFeature?.(gpu)) ||
+      probeBool(() => renderer.extensions?.has?.(gl));
     this.workerConfig = {
-      astcSupported: astc,
+      astcSupported: has('texture-compression-astc', 'WEBGL_compressed_texture_astc'),
       astcHDRSupported: false,
       etc1Supported: false,
-      etc2Supported: etc2,
+      etc2Supported: has('texture-compression-etc2', 'WEBGL_compressed_texture_etc'),
       dxtSupported: false,
-      bptcSupported: bptc,
+      bptcSupported: has('texture-compression-bc', 'EXT_texture_compression_bptc'),
       pvrtcSupported: false,
     };
     return this;
@@ -225,19 +176,17 @@ export class KTX2Loader extends Loader {
           onError?.(new Error(`KTX2Loader: expected ArrayBuffer for ${url}`));
           return;
         }
-        this.transcodeBuffer(buffer)
-          .then((decoded) => {
+        this.transcodeBuffer(buffer).then(
+          (decoded) => {
             this.copyIntoTexture(texture, decoded);
             onLoad?.(texture);
-          })
-          .catch((err) => {
-            onError?.(err);
-          });
+          },
+          (err) => onError?.(err),
+        );
       },
       onProgress,
       onError,
     );
-
     return texture;
   }
 
@@ -256,11 +205,8 @@ export class KTX2Loader extends Loader {
     onError?: (err: unknown) => void,
   ): Promise<void> {
     return this.transcodeBuffer(buffer).then(onLoad, (err) => {
-      if (onError) {
-        onError(err);
-      } else {
-        throw err;
-      }
+      if (onError) onError(err);
+      else throw err;
     });
   }
 
@@ -279,42 +225,35 @@ export class KTX2Loader extends Loader {
   }
 
   private async transcodeBuffer(buffer: ArrayBuffer): Promise<CompressedTexture> {
-    const bytes = new Uint8Array(buffer);
-    const parsedRes = parseKtx2(bytes);
-    if (!parsedRes.ok) {
-      throw new Error(`KTX2Loader: parse failed (${parsedRes.error.code})`);
-    }
+    const parsedRes = parseKtx2(new Uint8Array(buffer));
+    if (!parsedRes.ok) throw new Error(`KTX2Loader: parse failed (${parsedRes.error.code})`);
     const parsed = parsedRes.value;
 
-    // 1. Pre-compressed native GPU KTX2 (no Basis supercompression).
     if (ktx2IsNative(parsed)) {
       const nativeRes = await ktx2NativeTexture(parsed);
       if (!nativeRes.ok) {
         throw new Error(`KTX2Loader: native KTX2 unpack failed (${nativeRes.error.code})`);
       }
-      const tex = nativeRes.value;
-      const mips: KTX2Mipmap[] = tex.mips.map((m) => ({
-        data: m.data,
-        width: m.width,
-        height: m.height,
-      }));
-      return this.buildTexture(tex.format, tex.width, tex.height, mips);
+      const { format, width, height, mips } = nativeRes.value;
+      return this.buildTexture(
+        format,
+        width,
+        height,
+        mips.map(({ data, width: w, height: h }) => ({ data, width: w, height: h })),
+      );
     }
 
-    // 2. Basis Universal KTX2 (ETC1S / UASTC-LDR / UASTC-HDR) -> @forgeax/engine-codec.
     const colorModel = parsed.dfd?.colorModel;
     const model: TranscodeModel =
-      colorModel === 163
-        ? 'etc1s'
-        : colorModel === 166
-          ? 'uastc-ldr'
-          : colorModel === 167
-            ? 'uastc-hdr'
-            : 'uastc-ldr';
-    const srgb = ktx2ColorSpace(parsed) === 'srgb';
-    const { channels } = ktx2ChannelLanes(parsed);
-    const targetFormat = selectTranscodeTarget({ model, srgb, channels }, this.caps());
-
+      colorModel === 163 ? 'etc1s' : colorModel === 167 ? 'uastc-hdr' : 'uastc-ldr';
+    const targetFormat = selectTranscodeTarget(
+      {
+        model,
+        srgb: ktx2ColorSpace(parsed) === 'srgb',
+        channels: ktx2ChannelLanes(parsed).channels,
+      },
+      this.caps(),
+    );
     const transcodedRes = await transcodeKtx2Packed(parsed, targetFormat);
     if (!transcodedRes.ok) {
       throw new Error(
@@ -341,70 +280,47 @@ export class KTX2Loader extends Loader {
     height: number,
     mipmaps: KTX2Mipmap[],
   ): CompressedTexture {
-    const mapped = mapGpuFormatToThree(gpuFormat);
-    const colorSpace = isSrgbGpuFormat(gpuFormat) ? SRGBColorSpace : NoColorSpace;
-    const minFilter = mipmaps.length > 1 ? LinearMipmapLinearFilter : LinearFilter;
-
-    if (!mapped.compressed) {
-      const baseData = mipmaps[0]?.data ?? new Uint8Array(width * height * 4);
-      const dataTex = new DataTexture(
-        baseData,
-        width,
-        height,
-        mapped.threeFormat as never,
-        mapped.type as never,
-      );
-      dataTex.mipmaps = mipmaps as never;
-      dataTex.colorSpace = colorSpace;
-      dataTex.minFilter = minFilter;
-      dataTex.magFilter = LinearFilter;
-      dataTex.generateMipmaps = false;
-      dataTex.flipY = false;
-      dataTex.needsUpdate = true;
-      return dataTex as unknown as CompressedTexture;
-    }
-
-    const compressedTex = new CompressedTexture(
-      mipmaps as never,
-      width,
-      height,
-      mapped.threeFormat as never,
-      mapped.type as never,
-    );
-    compressedTex.colorSpace = colorSpace;
-    compressedTex.minFilter = minFilter;
-    compressedTex.magFilter = LinearFilter;
-    compressedTex.generateMipmaps = false;
-    compressedTex.flipY = false;
-    compressedTex.needsUpdate = true;
-    return compressedTex;
+    const [threeFormat, compressed, type] = GPU_FORMAT_MAP[gpuFormat] ?? [
+      RGBAFormat,
+      false,
+      UnsignedByteType,
+    ];
+    const tex = compressed
+      ? new CompressedTexture(mipmaps as never, width, height, threeFormat as never, type as never)
+      : new DataTexture(
+          mipmaps[0]?.data ?? new Uint8Array(width * height * 4),
+          width,
+          height,
+          threeFormat as never,
+          type as never,
+        );
+    if (!compressed) tex.mipmaps = mipmaps as never;
+    tex.colorSpace = gpuFormat.endsWith('-srgb') ? SRGBColorSpace : NoColorSpace;
+    tex.minFilter = mipmaps.length > 1 ? LinearMipmapLinearFilter : LinearFilter;
+    tex.magFilter = LinearFilter;
+    tex.generateMipmaps = false;
+    tex.flipY = false;
+    tex.needsUpdate = true;
+    return tex as unknown as CompressedTexture;
   }
 
   private copyIntoTexture(dst: CompressedTexture, src: CompressedTexture): void {
-    const dstAny = dst as unknown as {
-      isCompressedTexture: boolean;
-      image: unknown;
-      mipmaps: unknown[];
-      format: number;
-      type: number;
-      colorSpace: string;
-      minFilter: number;
-      magFilter: number;
-      generateMipmaps: boolean;
-      flipY: boolean;
-      needsUpdate: boolean;
-    };
-    const srcAny = src as unknown as typeof dstAny;
-    dstAny.isCompressedTexture = srcAny.isCompressedTexture;
-    dstAny.image = srcAny.image;
-    dstAny.mipmaps = srcAny.mipmaps;
-    dstAny.format = srcAny.format;
-    dstAny.type = srcAny.type;
-    dstAny.colorSpace = srcAny.colorSpace;
-    dstAny.minFilter = srcAny.minFilter;
-    dstAny.magFilter = srcAny.magFilter;
-    dstAny.generateMipmaps = srcAny.generateMipmaps;
-    dstAny.flipY = srcAny.flipY;
-    dstAny.needsUpdate = true;
+    const s = src as unknown as Record<string, unknown>;
+    const d = dst as unknown as Record<string, unknown>;
+    for (const key of [
+      'isCompressedTexture',
+      'image',
+      'mipmaps',
+      'format',
+      'type',
+      'colorSpace',
+      'minFilter',
+      'magFilter',
+      'generateMipmaps',
+      'flipY',
+    ]) {
+      d[key] = s[key];
+    }
+    dst.needsUpdate = true;
   }
 }

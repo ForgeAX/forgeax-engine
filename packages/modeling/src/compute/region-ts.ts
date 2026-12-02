@@ -1,6 +1,7 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { atan2, cos, sin } from '../dmath';
-import { type ModelingError, modelingError } from '../errors';
+import { degenerateGeometry, invalidArgument, type ModelingError } from '../errors';
+import { signedArea } from '../polygon2d';
 import { orient2d } from '../predicates';
 import type { Point2 } from '../primitives';
 import type {
@@ -49,11 +50,9 @@ export function encodeRegion(region: Region2): Uint8Array {
 
 export function decodeRegion(bytes: Uint8Array): Result<Region2, ModelingError> {
   const bad = () =>
-    err(
-      modelingError('model-invalid-argument', 'region bytes come from encodeRegion', {
-        bytes: bytes.length,
-      }),
-    );
+    invalidArgument('region bytes come from encodeRegion', {
+      bytes: bytes.length,
+    });
   if (bytes.length % 8 !== 0) return bad();
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const count = bytes.length / 8;
@@ -87,16 +86,6 @@ export function decodeRegion(bytes: Uint8Array): Result<Region2, ModelingError> 
   }
   if (at !== count) return bad();
   return ok(region);
-}
-
-function signedArea(ring: readonly Point2[]): number {
-  let area = 0;
-  for (let i = 0; i < ring.length; i++) {
-    const a = ring[i] as Point2;
-    const b = ring[(i + 1) % ring.length] as Point2;
-    area += a[0] * b[1] - b[0] * a[1];
-  }
-  return area / 2;
 }
 
 /** Drop repeated and closing points; orient counter-clockwise when `ccw`, else clockwise. */
@@ -514,11 +503,9 @@ function assemble(
     ];
     const owner = outers.findIndex((o) => ringContains(o.points, probe));
     if (owner < 0) {
-      return err(
-        modelingError('model-degenerate', 'every hole of the result lies inside an outline', {
-          hole: [a, b],
-        }),
-      );
+      return degenerateGeometry('every hole of the result lies inside an outline', {
+        hole: [a, b],
+      });
     }
     (members[owner] as TracedRing[]).push(hole);
   }
@@ -690,35 +677,29 @@ function polylines(region: Region2): Point2[][] {
 
 function requireRegionParams(params: RegionJobParams): Result<void, ModelingError> {
   if (!Number.isFinite(params.tolerance) || params.tolerance <= 0) {
-    return err(
-      modelingError('model-invalid-argument', 'tolerance is a finite length > 0', {
-        tolerance: params.tolerance,
-      }),
-    );
+    return invalidArgument('tolerance is a finite length > 0', {
+      tolerance: params.tolerance,
+    });
   }
   if (params.operation === 'offset' || params.operation === 'stroke') {
     const delta = params.delta;
     if (delta === undefined || !Number.isFinite(delta)) {
-      return err(modelingError('model-invalid-argument', 'delta is a finite length', { delta }));
+      return invalidArgument('delta is a finite length', { delta });
     }
     if (params.operation === 'stroke' && delta <= 0) {
-      return err(modelingError('model-invalid-argument', 'a stroke half-width is > 0', { delta }));
+      return invalidArgument('a stroke half-width is > 0', { delta });
     }
     const chord = params.arcTolerance;
     if (chord !== undefined && (!Number.isFinite(chord) || chord <= 0)) {
-      return err(
-        modelingError('model-invalid-argument', 'arcTolerance is a finite length > 0', {
-          arcTolerance: chord,
-        }),
-      );
+      return invalidArgument('arcTolerance is a finite length > 0', {
+        arcTolerance: chord,
+      });
     }
     const limit = params.miterLimit;
     if (limit !== undefined && (!Number.isFinite(limit) || limit < 1)) {
-      return err(
-        modelingError('model-invalid-argument', 'miterLimit is a finite ratio >= 1', {
-          miterLimit: limit,
-        }),
-      );
+      return invalidArgument('miterLimit is a finite ratio >= 1', {
+        miterLimit: limit,
+      });
     }
   }
   return ok(undefined);
@@ -733,13 +714,9 @@ export function runRegion(
   if (!checked.ok) return checked;
   const binary = params.operation !== 'offset' && params.operation !== 'stroke';
   if (request.inputs.length !== (binary ? 2 : 1)) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        `the ${params.operation} job has ${binary ? 2 : 1} input region(s)`,
-        { inputs: request.inputs.length },
-      ),
-    );
+    return invalidArgument(`the ${params.operation} job has ${binary ? 2 : 1} input region(s)`, {
+      inputs: request.inputs.length,
+    });
   }
   const regions: Region2[] = [];
   for (const bytes of request.inputs) {
@@ -749,9 +726,9 @@ export function runRegion(
       for (const ring of [shape.outer, ...(shape.holes ?? [])]) {
         for (const p of ring) {
           if (!Number.isFinite(p[0]) || !Number.isFinite(p[1])) {
-            return err(
-              modelingError('model-invalid-argument', 'region points are finite', { point: p }),
-            );
+            return invalidArgument('region points are finite', {
+              point: p,
+            });
           }
         }
       }

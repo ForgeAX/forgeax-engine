@@ -268,15 +268,78 @@ pub struct BaseTriData {
     pub tagged: Vec<u8>,
 }
 
+fn point(positions: &[f64], vertex: u32) -> Vec3 {
+    let i = vertex as usize * 3;
+    [positions[i], positions[i + 1], positions[i + 2]]
+}
+
+fn tri_vertices(indices: &[u32], t: usize) -> [u32; 3] {
+    [indices[t * 3], indices[t * 3 + 1], indices[t * 3 + 2]]
+}
+
+fn tri_points_at(positions: &[f64], indices: &[u32], t: usize) -> [Vec3; 3] {
+    tri_vertices(indices, t).map(|vertex| point(positions, vertex))
+}
+
+fn tri_normal([a, b, c]: [Vec3; 3]) -> Vec3 {
+    cross(sub(b, a), sub(c, a))
+}
+
+fn interpolate([a, b, c]: [Vec3; 3], w: [f64; 3]) -> Vec3 {
+    std::array::from_fn(|i| a[i] * w[0] + b[i] * w[1] + c[i] * w[2])
+}
+
 impl BaseTriData {
     #[inline]
     pub fn corner(&self, t: usize, k: usize) -> Vec3 {
-        let vi = (self.indices[t * 3 + k] as usize) * 3;
-        [
-            self.positions[vi],
-            self.positions[vi + 1],
-            self.positions[vi + 2],
-        ]
+        point(&self.positions, self.indices[t * 3 + k])
+    }
+
+    pub(super) fn prepare(
+        positions: Vec<f64>,
+        indices: Vec<u32>,
+        group: Vec<i32>,
+        tagged: Vec<u8>,
+        normals: &[f64],
+        directions: impl IntoIterator<Item = BakeDirection>,
+    ) -> Self {
+        let mut average = false;
+        let mut shade = false;
+        for direction in directions {
+            match direction {
+                BakeDirection::Averaged
+                | BakeDirection::Blend { .. }
+                | BakeDirection::FaceTag { .. } => average = true,
+                BakeDirection::Shading => shade = true,
+                BakeDirection::Face => {}
+            }
+        }
+        let nt = indices.len() / 3;
+        let averaged = if average {
+            build_base_averaged_normals(&positions, &indices, &group)
+        } else {
+            Vec::new()
+        };
+        let mut face = Vec::with_capacity(nt * 3);
+        let mut shading = Vec::with_capacity(if shade { nt * 9 } else { 0 });
+        for t in 0..nt {
+            let normal = normalize(tri_normal(tri_points_at(&positions, &indices, t)));
+            face.extend_from_slice(&normal);
+            if shade {
+                for v in tri_vertices(&indices, t) {
+                    shading.extend_from_slice(&point(normals, v));
+                }
+            }
+        }
+        Self {
+            positions,
+            indices,
+            group,
+            tagged,
+            averaged,
+            shading,
+            face,
+        }
     }
 
     #[inline]
@@ -336,21 +399,8 @@ pub fn build_base_averaged_normals(
     let mut sums: HashMap<PosKey, Vec3> = HashMap::with_capacity(indices.len());
     for t in 0..tri_count {
         let g = tri_group[t];
-        let ps = [
-            {
-                let i = (indices[t * 3] as usize) * 3;
-                [positions[i], positions[i + 1], positions[i + 2]]
-            },
-            {
-                let i = (indices[t * 3 + 1] as usize) * 3;
-                [positions[i], positions[i + 1], positions[i + 2]]
-            },
-            {
-                let i = (indices[t * 3 + 2] as usize) * 3;
-                [positions[i], positions[i + 1], positions[i + 2]]
-            },
-        ];
-        let n = normalize(cross(sub(ps[1], ps[0]), sub(ps[2], ps[0])));
+        let ps = tri_points_at(positions, indices, t);
+        let n = normalize(tri_normal(ps));
         for i in 0..3 {
             let p = ps[i];
             let a = sub(ps[(i + 2) % 3], p);
@@ -399,6 +449,68 @@ fn tri_points(a: Vec3, b: Vec3, c: Vec3, spacing: f64, mut visit: impl FnMut(Vec
     }
 }
 
+/// Resolve one whole-mesh cage from packed vertex channels, as used by the C ABI.
+pub fn resolve_indexed_cage(
+    cage: CageSpec,
+    positions: &[f64],
+    normals: &[f64],
+    indices: &[u32],
+    detail_pos: &[f64],
+    detail_indices: &[u32],
+    direction: BakeDirection,
+) -> Result<ResolvedCage, KernelError> {
+    let nt = indices.len() / 3;
+    let tags = if matches!(direction, BakeDirection::FaceTag { .. }) {
+        vec![0; nt]
+    } else {
+        Vec::new()
+    };
+    let base = BaseTriData::prepare(
+        positions.to_vec(),
+        indices.to_vec(),
+        vec![0; nt],
+        tags,
+        normals,
+        [direction],
+    );
+    resolve_cage_group(
+        cage,
+        "group",
+        &base,
+        &(0..nt).collect::<Vec<_>>(),
+        detail_pos,
+        detail_indices,
+        &(0..detail_indices.len() / 3).collect::<Vec<_>>(),
+        direction,
+        None,
+    )
+}
+
+enum DetailNormals {
+    All(Vec<Vec3>),
+    Subset(HashMap<usize, Vec3>),
+}
+
+impl DetailNormals {
+    fn for_triangles(positions: &[f64], indices: &[u32], subset: &[usize]) -> Self {
+        let normal = |t| normalize(tri_normal(tri_points_at(positions, indices, t)));
+        if subset.len() == indices.len() / 3 && subset.iter().copied().eq(0..subset.len()) {
+            // A full soup can address its selected normals directly by source triangle.
+            Self::All((0..subset.len()).map(normal).collect())
+        } else {
+            Self::Subset(subset.iter().map(|&t| (t, normal(t))).collect())
+        }
+    }
+
+    #[inline]
+    fn at(&self, t: usize) -> Vec3 {
+        match self {
+            Self::All(normals) => normals[t],
+            Self::Subset(normals) => normals[&t],
+        }
+    }
+}
+
 /// Resolve cage `(offset, max_ray, diagonal, steep_fraction)` for a single bake group.
 pub fn resolve_cage_group(
     cage: CageSpec,
@@ -435,21 +547,11 @@ pub fn resolve_cage_group(
     let diagonal = length(sub(hi, lo));
 
     let base_bvh = TriSoupBvh::build(&base.positions, &base.indices, Some(base_tris));
-    let detail_bvh = TriSoupBvh::build(detail_pos, detail_indices, Some(detail_tris));
-    let mut detail_normal: HashMap<usize, Vec3> = HashMap::with_capacity(detail_tris.len());
-    for &t in detail_tris {
-        let i0 = (detail_indices[t * 3] as usize) * 3;
-        let i1 = (detail_indices[t * 3 + 1] as usize) * 3;
-        let i2 = (detail_indices[t * 3 + 2] as usize) * 3;
-        let a = [detail_pos[i0], detail_pos[i0 + 1], detail_pos[i0 + 2]];
-        let b = [detail_pos[i1], detail_pos[i1 + 1], detail_pos[i1 + 2]];
-        let c = [detail_pos[i2], detail_pos[i2 + 1], detail_pos[i2 + 2]];
-        detail_normal.insert(t, normalize(cross(sub(b, a), sub(c, a))));
-    }
-
     let (offset, max_ray) = if let (Some(off), Some(mr)) = (cage.offset, cage.max_ray) {
         (off, mr)
     } else {
+        let detail_bvh = TriSoupBvh::build(detail_pos, detail_indices, Some(detail_tris));
+        let detail_normal = DetailNormals::for_triangles(detail_pos, detail_indices, detail_tris);
         let spacing = diagonal / (CAGE_SAMPLES as f64);
         let mut outward = 0.0f64;
         let mut inward = 0.0f64;
@@ -470,29 +572,17 @@ pub fn resolve_cage_group(
         };
 
         let base_at = |bt: usize, w: [f64; 3]| -> (Vec3, Vec3) {
-            let a = base.corner(bt, 0);
-            let b = base.corner(bt, 1);
-            let c = base.corner(bt, 2);
-            let p = [
-                a[0] * w[0] + b[0] * w[1] + c[0] * w[2],
-                a[1] * w[0] + b[1] * w[1] + c[1] * w[2],
-                a[2] * w[0] + b[2] * w[1] + c[2] * w[2],
-            ];
+            let p = interpolate(tri_points_at(&base.positions, &base.indices, bt), w);
             let dir = base.ray_direction(bt, w, direction, p, hard);
             (p, dir)
         };
 
         for &dt in detail_tris {
-            let n = detail_normal[&dt];
+            let n = detail_normal.at(dt);
             if !(length(n) > 0.0) {
                 continue;
             }
-            let i0 = (detail_indices[dt * 3] as usize) * 3;
-            let i1 = (detail_indices[dt * 3 + 1] as usize) * 3;
-            let i2 = (detail_indices[dt * 3 + 2] as usize) * 3;
-            let da = [detail_pos[i0], detail_pos[i0 + 1], detail_pos[i0 + 2]];
-            let db = [detail_pos[i1], detail_pos[i1 + 1], detail_pos[i1 + 2]];
-            let dc = [detail_pos[i2], detail_pos[i2 + 1], detail_pos[i2 + 2]];
+            let [da, db, dc] = tri_points_at(detail_pos, detail_indices, dt);
             tri_points(da, db, dc, spacing, |q, _| {
                 if let Some(near) = base_bvh.nearest_filtered(q, f64::INFINITY, |_| true) {
                     let (p, c) = base_at(near.triangle, [1.0 - near.u - near.v, near.u, near.v]);
@@ -508,23 +598,14 @@ pub fn resolve_cage_group(
             tri_points(ba, bb, bc, spacing, |_, w| {
                 let (p, c) = base_at(bt, w);
                 if let Some(near) = detail_bvh.nearest_filtered(p, f64::INFINITY, |dt| {
-                    dot(detail_normal[&dt], c) > FACING_MIN
+                    dot(detail_normal.at(dt), c) > FACING_MIN
                 }) {
                     let dt = near.triangle;
-                    let i0 = (detail_indices[dt * 3] as usize) * 3;
-                    let i1 = (detail_indices[dt * 3 + 1] as usize) * 3;
-                    let i2 = (detail_indices[dt * 3 + 2] as usize) * 3;
-                    let w0 = 1.0 - near.u - near.v;
-                    let q = [
-                        w0 * detail_pos[i0] + near.u * detail_pos[i1] + near.v * detail_pos[i2],
-                        w0 * detail_pos[i0 + 1]
-                            + near.u * detail_pos[i1 + 1]
-                            + near.v * detail_pos[i2 + 1],
-                        w0 * detail_pos[i0 + 2]
-                            + near.u * detail_pos[i1 + 2]
-                            + near.v * detail_pos[i2 + 2],
-                    ];
-                    measure(p, c, q, detail_normal[&dt]);
+                    let q = interpolate(
+                        tri_points_at(detail_pos, detail_indices, dt),
+                        [1.0 - near.u - near.v, near.u, near.v],
+                    );
+                    measure(p, c, q, detail_normal.at(dt));
                 }
             });
         }
@@ -555,13 +636,8 @@ pub fn resolve_cage_group(
         let mut steep_area = 0.0f64;
         let mut total_area = 0.0f64;
         for &dt in detail_tris {
-            let i0 = (detail_indices[dt * 3] as usize) * 3;
-            let i1 = (detail_indices[dt * 3 + 1] as usize) * 3;
-            let i2 = (detail_indices[dt * 3 + 2] as usize) * 3;
-            let a = [detail_pos[i0], detail_pos[i0 + 1], detail_pos[i0 + 2]];
-            let b = [detail_pos[i1], detail_pos[i1 + 1], detail_pos[i1 + 2]];
-            let c = [detail_pos[i2], detail_pos[i2 + 1], detail_pos[i2 + 2]];
-            let n_raw = cross(sub(b, a), sub(c, a));
+            let pts @ [a, b, c] = tri_points_at(detail_pos, detail_indices, dt);
+            let n_raw = tri_normal(pts);
             let n_len = length(n_raw);
             let area = n_len * 0.5;
             if !(area > 0.0) {
@@ -575,14 +651,10 @@ pub fn resolve_cage_group(
             ];
             if let Some(near) = base_bvh.nearest_filtered(centroid, f64::INFINITY, |_| true) {
                 let w = [1.0 - near.u - near.v, near.u, near.v];
-                let pa = base.corner(near.triangle, 0);
-                let pb = base.corner(near.triangle, 1);
-                let pc = base.corner(near.triangle, 2);
-                let p = [
-                    pa[0] * w[0] + pb[0] * w[1] + pc[0] * w[2],
-                    pa[1] * w[0] + pb[1] * w[1] + pc[1] * w[2],
-                    pa[2] * w[0] + pb[2] * w[1] + pc[2] * w[2],
-                ];
+                let p = interpolate(
+                    tri_points_at(&base.positions, &base.indices, near.triangle),
+                    w,
+                );
                 let ray = base.ray_direction(near.triangle, w, direction, p, hard);
                 let cos_a = (dot(n_raw, ray) / n_len).abs();
                 if cos_a < STEEP_COS {

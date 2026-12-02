@@ -1,7 +1,3 @@
-import { decodedFromTexture, writePackedTextureLevels } from './texture-upload';
-
-export { writePackedTextureLevels } from './texture-upload';
-
 import {
   type AssetChange,
   copyStaticMeshRange,
@@ -77,7 +73,6 @@ import {
 import { halfFloat } from '@forgeax/engine-math';
 import {
   type Buffer,
-  type BufferDescriptor,
   type CommandBuffer,
   err,
   ok,
@@ -96,11 +91,9 @@ import {
   ASSET_ERROR_HINTS,
   AssetError,
   countExtraUvSets,
-  type DecodedImage,
   deriveTextureLayout,
   type EquirectAsset,
   type ImageError,
-  type ImageErrorDetailFor,
   imageError,
   isDeepFrozenJson,
   isGpuTextureAsset,
@@ -113,7 +106,7 @@ import {
   textureFormatBlock,
   validateTextureShape,
 } from '@forgeax/engine-types';
-import { GpuBuffer, GpuTexture } from '../gpu-resource';
+import { GpuBuffer, GpuTexture, tryResult } from '../gpu-resource';
 import {
   GPU_TEXTURE_USAGE_COPY_DST,
   GPU_TEXTURE_USAGE_TEXTURE_BINDING,
@@ -156,30 +149,73 @@ export type FaceUniformsDevice = Pick<RhiDevice, 'createBuffer'> & {
 };
 
 function invalidUniformInput(expected: string, hint: string): Result<never, RhiError> {
-  return err(new RhiError({ code: 'webgpu-runtime-error', expected, hint }));
+  return err(RhiError.runtimeFailure(expected, hint));
+}
+
+function rhiUnavailable(expected: string, hint: string): Result<never, RhiError> {
+  return err(RhiError.unavailable(expected, hint));
+}
+
+function assetFail(
+  code: AssetError['code'],
+  expected: string,
+  hint: string,
+): Result<never, AssetError> {
+  return err(new AssetError({ code, expected, hint }));
+}
+
+export function writePackedTextureLevels(
+  device: Pick<RhiDevice, 'queue'>,
+  texture: Texture,
+  tex: TextureAsset,
+  format: GPUTextureFormat,
+  bytes: Uint8Array,
+): Result<void, AssetError | RhiError> {
+  const layout = deriveTextureLayout({ shape: tex.shape, format, mips: tex.mips });
+  if (!layout.ok)
+    return assetFail('invalid-source-format', layout.error.expected, layout.error.hint);
+  for (const level of layout.value.levels) {
+    for (let image = 0; image < level.imagesPerMip; image++) {
+      const imageBytes = level.bytesPerRow * level.rowsPerImage;
+      const offset = level.byteOffset + image * imageBytes;
+      const writeRes = device.queue.writeTexture(
+        { texture, mipLevel: level.level, origin: { x: 0, y: 0, z: image } },
+        bytes.subarray(offset, offset + imageBytes),
+        { offset: 0, bytesPerRow: level.bytesPerRow, rowsPerImage: level.rowsPerImage },
+        { width: level.physicalWidth, height: level.physicalHeight, depthOrArrayLayers: 1 },
+      );
+      if (!writeRes.ok) return writeRes;
+    }
+  }
+  return ok(undefined);
+}
+
+function createIblUniformBuffer(
+  device: FaceUniformsDevice,
+  label: string,
+  slots: number,
+): Result<Buffer, RhiError> {
+  return device.createBuffer({
+    label,
+    size: slots * IBL_UNIFORM_SLOT_STRIDE,
+    usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
+    mappedAtCreation: false,
+  });
 }
 
 export function createFaceUniformsBuffer(device: FaceUniformsDevice): Result<Buffer, RhiError> {
-  const descriptor: BufferDescriptor = {
-    label: 'ibl-face-uniforms',
-    size: FACE_COUNT * IBL_UNIFORM_SLOT_STRIDE,
-    usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-    mappedAtCreation: false,
-  };
-  return device.createBuffer(descriptor);
+  return createIblUniformBuffer(device, 'ibl-face-uniforms', FACE_COUNT);
 }
 
 export function createPrefilterUniformsBuffer(
   device: FaceUniformsDevice,
   size = PREFILTER_SIZE,
 ): Result<Buffer, RhiError> {
-  const descriptor: BufferDescriptor = {
-    label: 'ibl-prefilter-uniforms',
-    size: pmremLevelCount(size) * FACE_COUNT * IBL_UNIFORM_SLOT_STRIDE,
-    usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-    mappedAtCreation: false,
-  };
-  return device.createBuffer(descriptor);
+  return createIblUniformBuffer(
+    device,
+    'ibl-prefilter-uniforms',
+    pmremLevelCount(size) * FACE_COUNT,
+  );
 }
 
 export function writeFaceUniforms(
@@ -221,6 +257,7 @@ export function writeAllPrefilterUniforms(
   buffer: Buffer,
   size = PREFILTER_SIZE,
   sourceSpace: 'image' | 'camera' = 'image',
+  baseBlurSigma = 0,
 ): Result<void, RhiError> {
   if (size < 16 || !Number.isInteger(Math.log2(size))) {
     return invalidUniformInput(
@@ -228,12 +265,13 @@ export function writeAllPrefilterUniforms(
       `writeAllPrefilterUniforms received size=${size}`,
     );
   }
+  const sigma = Number.isFinite(baseBlurSigma) && baseBlurSigma > 0 ? baseBlurSigma : 0;
   for (let level = 0; level < pmremLevelCount(size); level++) {
     for (let face = 0; face < FACE_COUNT; face++) {
       const written = device.queue.writeBuffer(
         buffer,
         prefilterSubpassIndex(level, face) * IBL_UNIFORM_SLOT_STRIDE,
-        new Float32Array([level, face, Number(sourceSpace === 'camera'), 0]),
+        new Float32Array([level, face, Number(sourceSpace === 'camera'), level === 0 ? sigma : 0]),
       );
       if (!written.ok) return written;
     }
@@ -264,6 +302,36 @@ export interface TextureResidencyReceipt {
   readonly deviceEpoch: number;
   /** Accepted source bytes represented by this physical allocation, when owner-backed. */
   readonly sourceRevision?: number;
+}
+
+function needsGeneratedMips(texture: TextureAsset, data: TextureRenderData): boolean {
+  return !data.compressed && texture.mips.kind === 'generate' && data.mipLevelCount > 1;
+}
+
+function textureMipmaps(
+  texture: TextureAsset,
+  data: TextureRenderData,
+): MipmapTextureDescriptor | undefined {
+  if (!needsGeneratedMips(texture, data)) return undefined;
+  return {
+    format: data.format,
+    width: data.width,
+    height: data.height,
+    arrayLayerCount: data.depthOrArrayLayers,
+    levels: data.mipLevelCount,
+  };
+}
+
+function textureView(
+  device: RhiDevice,
+  key: string | number,
+  texture: Texture,
+  data: TextureRenderData,
+) {
+  return device.createTextureView(texture, {
+    label: `texture-view-${key}`,
+    dimension: data.shape.viewDimension,
+  });
 }
 
 const EMPTY_LOD_MESHES: readonly (TypesMeshAsset | undefined)[] = Object.freeze([]);
@@ -471,11 +539,10 @@ function writeStaticVertexRows(
     patch.ranges.length !== destination.length
   ) {
     return err(
-      new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'a non-empty vertex edit in the resident static mesh layout',
-        hint: 'rebuild the mesh after a vertex layout or size change',
-      }),
+      RhiError.invalidDescriptor(
+        'a non-empty vertex edit in the resident static mesh layout',
+        'rebuild the mesh after a vertex layout or size change',
+      ),
     );
   }
   const originalOffset = range.byteOffset % layout.arrayStride;
@@ -627,11 +694,7 @@ export class GpuResidencyCache {
   private readonly textureDerivations: TextureDerivations;
   private readonly textureGenerators = new TextureGenerators((guid, error) => {
     this.errorRegistry?.fire(
-      new RhiError({
-        code: 'webgpu-runtime-error',
-        expected: `GPU texture generator ${guid}: ${error.expected}`,
-        hint: error.hint,
-      }),
+      RhiError.runtimeFailure(`GPU texture generator ${guid}: ${error.expected}`, error.hint),
     );
   });
   inspectTextureGenerators() {
@@ -676,12 +739,10 @@ export class GpuResidencyCache {
     world: RenderResourceScope | undefined,
   ): Result<TextureGpuEntry, AssetError | RhiError | ImageError> {
     if (world === undefined)
-      return err(
-        new AssetError({
-          code: 'asset-invalid-value',
-          expected: 'a render resource scope for generated texture dependencies',
-          hint: 'consume GPU-generated textures through the Renderer asset scope',
-        }),
+      return assetFail(
+        'asset-invalid-value',
+        'a render resource scope for generated texture dependencies',
+        'consume GPU-generated textures through the Renderer asset scope',
       );
     const namespace = this.sourceNamespace(world);
     const result = this.textureGenerators.ensure(
@@ -693,12 +754,10 @@ export class GpuResidencyCache {
         const asset = world.lookupAsset<Asset>(guid);
         const inputHandle = world.handleForGuid(guid);
         if (asset === undefined || inputHandle === undefined)
-          return err(
-            new AssetError({
-              code: 'asset-not-ready',
-              expected: 'loaded generator inputs',
-              hint: 'load the complete generator dependency closure',
-            }),
+          return assetFail(
+            'asset-not-ready',
+            'loaded generator inputs',
+            'load the complete generator dependency closure',
           );
         if (asset.kind === 'sampler') {
           const resident = this.ensureSamplerResident(
@@ -708,24 +767,16 @@ export class GpuResidencyCache {
           );
           return resident.ok
             ? ok({ kind: 'sampler', sampler: resident.value })
-            : err(
-                new AssetError({
-                  code: 'asset-invalid-value',
-                  expected: resident.error.expected,
-                  hint: resident.error.hint,
-                }),
-              );
+            : assetFail('asset-invalid-value', resident.error.expected, resident.error.hint);
         }
         if (
           (asset.kind !== 'texture' && asset.kind !== 'gpu-texture') ||
           asset.shape.viewDimension === '3d'
         )
-          return err(
-            new AssetError({
-              code: 'asset-invalid-value',
-              expected: '2D texture or sampler generator inputs',
-              hint: 'use supported generator input kinds',
-            }),
+          return assetFail(
+            'asset-invalid-value',
+            '2D texture or sampler generator inputs',
+            'use supported generator input kinds',
           );
         const resident = this.ensureResident(
           inputHandle as AssetHandle<'texture' | 'gpu-texture'>,
@@ -733,23 +784,16 @@ export class GpuResidencyCache {
           world,
         );
         if (!resident.ok)
-          return err(
-            new AssetError({
-              code:
-                resident.error.code === 'asset-not-ready'
-                  ? 'asset-not-ready'
-                  : 'asset-invalid-value',
-              expected: resident.error.expected,
-              hint: resident.error.hint,
-            }),
+          return assetFail(
+            resident.error.code === 'asset-not-ready' ? 'asset-not-ready' : 'asset-invalid-value',
+            resident.error.expected,
+            resident.error.hint,
           );
         if (isGpuTextureAsset(asset) && !this.textureGenerators.isCurrent(inputHandle, namespace))
-          return err(
-            new AssetError({
-              code: 'asset-not-ready',
-              expected: 'the current generator input version',
-              hint: 'wait for its current candidate before preparing the dependent generator',
-            }),
+          return assetFail(
+            'asset-not-ready',
+            'the current generator input version',
+            'wait for its current candidate before preparing the dependent generator',
           );
         const entry = resident.value;
         // A mip skip leaves a shorter chain resident than the asset authors.
@@ -1044,8 +1088,6 @@ export class GpuResidencyCache {
     readonly result: Result<Sampler, never>;
   }>();
   private readonly cubemapGpuHandles = new ScopedGpuResources<CubemapGpuEntry>();
-  // Completed projections retain the source asset identity within its resource scope.
-  private readonly cubemapIdempotentMap = new ScopedGpuResources<AssetHandle<'equirect'>>();
   private readonly meshGpuHandles = new ScopedGpuResources<MeshGpuHandles>();
   /**
    * Lower-detail POD identities packed into each resident mesh entry. The
@@ -1294,6 +1336,17 @@ export class GpuResidencyCache {
    * pre-extraction AssetRegistry.configureGpuDevice, this performs NO replay:
    * the pull model builds resources lazily at first `ensureResident` access.
    */
+  private clearTextureCaches(destroyTex: (gpuTex: GpuTexture) => void): void {
+    for (const entry of [...this.textureGpuHandles.values(), ...this.retiredTextures])
+      destroyTex(entry.texture);
+    this.textureGpuHandles.clear();
+    this.pendingTextureMips.clear();
+    for (const pending of this.textureUploads.values()) pending.dispose();
+    this.textureUploads.clear();
+    this.retiredTextures.clear();
+    this.materialScopeLifetimes.clear();
+  }
+
   configureGpuDevice(
     device: RhiDevice,
     asyncCreateShaderModule: MipmapShaderModuleFactory | undefined,
@@ -1301,18 +1354,11 @@ export class GpuResidencyCache {
   ): void {
     this.meshChanges.assertIdle();
     this.textureGenerators.reset();
-    for (const entry of [...this.textureGpuHandles.values(), ...this.retiredTextures]) {
-      if (!entry.texture.isDestroyed) entry.texture.destroy();
-    }
-    this.textureGpuHandles.clear();
-    this.pendingTextureMips.clear();
-    for (const pending of this.textureUploads.values()) pending.dispose();
-    this.textureUploads.clear();
-    this.retiredTextures.clear();
-    this.materialScopeLifetimes.clear();
+    this.clearTextureCaches((tex) => {
+      if (!tex.isDestroyed) tex.destroy();
+    });
     for (const entry of this.cubemapGpuHandles.values()) this.retireCubemap(entry);
     this.cubemapGpuHandles.clear();
-    this.cubemapIdempotentMap.clear();
     this.deviceEpoch += 1;
     this.meshSubmissions = new Set();
     this.meshChanges.reset();
@@ -1358,21 +1404,19 @@ export class GpuResidencyCache {
    * helper trusts the caller; an unwired call is a programmer error and
    * surfaces as a non-null assertion rather than a structured error.
    */
+  private requireGpuDevice(caller: string): RhiDevice {
+    if (this.gpuDevice === undefined)
+      throw new Error(`GpuResidencyCache.${caller} called before configureGpuDevice`);
+    return this.gpuDevice;
+  }
+
   private wrapBuf(rawHandle: Buffer): GpuBuffer {
-    const device = this.gpuDevice;
-    if (device === undefined) {
-      throw new Error('GpuResidencyCache.wrapBuf called before configureGpuDevice');
-    }
-    return new GpuBuffer(device, rawHandle, this.deviceScope);
+    return new GpuBuffer(this.requireGpuDevice('wrapBuf'), rawHandle, this.deviceScope);
   }
 
   /** Wrap a raw RHI Texture handle into a GpuTexture (mirror of wrapBuf). */
   private wrapTex(rawHandle: Texture): GpuTexture {
-    const device = this.gpuDevice;
-    if (device === undefined) {
-      throw new Error('GpuResidencyCache.wrapTex called before configureGpuDevice');
-    }
-    return new GpuTexture(device, rawHandle, this.deviceScope);
+    return new GpuTexture(this.requireGpuDevice('wrapTex'), rawHandle, this.deviceScope);
   }
 
   /**
@@ -1412,22 +1456,13 @@ export class GpuResidencyCache {
       if (!scopeOwnsResources && !gpuBuf.isDestroyed) gpuBuf.destroy();
     };
 
-    for (const entry of [...this.textureGpuHandles.values(), ...this.retiredTextures]) {
-      destroyTex(entry.texture);
-    }
-    this.textureGpuHandles.clear();
-    this.pendingTextureMips.clear();
-    for (const pending of this.textureUploads.values()) pending.dispose();
-    this.textureUploads.clear();
-    this.retiredTextures.clear();
-    this.materialScopeLifetimes.clear();
+    this.clearTextureCaches(destroyTex);
     this.samplerGpuHandles.clear();
 
     for (const entry of this.cubemapGpuHandles.values()) {
       if (entry.texture !== null) destroyTex(entry.texture);
     }
     this.cubemapGpuHandles.clear();
-    this.cubemapIdempotentMap.clear();
 
     for (const entry of [
       ...this.meshGpuHandles.values(),
@@ -1467,6 +1502,15 @@ export class GpuResidencyCache {
    * can consume the aggregate result (D-3). Key not present -> no-op
    * returning {freed:0, errors:[]}.
    */
+  private destroyTextureDirect(texture: GpuTexture, errors: RhiError[]): number {
+    if (texture.isDestroyed) return 0;
+    const r = texture.destroy();
+    if (r.ok) return 1;
+    errors.push(r.error);
+    this.errorRegistry?.fire(r.error);
+    return 0;
+  }
+
   evictTexture(
     handle: AssetHandle<'texture' | 'gpu-texture'>,
     source: RenderResourceScope | undefined = undefined,
@@ -1480,24 +1524,12 @@ export class GpuResidencyCache {
     }
     if (this.textureLifetimes.get(entry)?.inUse) return { freed: 0, errors: [] };
     this.textureGenerators.release(id, namespace);
-
-    let freed = 0;
-    const errors: RhiError[] = [];
-
     if (this.generatedAllocations.has(entry.texture)) {
       this.retireTextureEntry(id, entry, namespace);
       return { freed: Number(entry.texture.isDestroyed), errors: [] };
     }
-    if (!entry.texture.isDestroyed) {
-      const r = entry.texture.destroy();
-      if (r.ok) {
-        freed = 1;
-      } else {
-        errors.push(r.error);
-        if (this.errorRegistry) this.errorRegistry.fire(r.error);
-      }
-    }
-
+    const errors: RhiError[] = [];
+    const freed = this.destroyTextureDirect(entry.texture, errors);
     this.textureGpuHandles.delete(id, namespace);
     return { freed, errors };
   }
@@ -1555,7 +1587,6 @@ export class GpuResidencyCache {
     const entry = this.cubemapGpuHandles.get(id, namespace);
     if (entry === undefined) return { freed: 0, errors: [] };
     this.cubemapGpuHandles.delete(id, namespace);
-    this.cubemapIdempotentMap.delete(id, namespace);
     this.retireCubemap(entry);
     return { freed: Number(entry.texture?.isDestroyed ?? false), errors: [] };
   }
@@ -1594,15 +1625,7 @@ export class GpuResidencyCache {
               freed += Number(wasAlive && entry.texture.isDestroyed);
               continue;
             }
-            if (!entry.texture.isDestroyed) {
-              const r = entry.texture.destroy();
-              if (r.ok) {
-                freed += 1;
-              } else {
-                errors.push(r.error);
-                if (this.errorRegistry) this.errorRegistry.fire(r.error);
-              }
-            }
+            freed += this.destroyTextureDirect(entry.texture, errors);
             this.textureGpuHandles.delete(key, namespace);
           }
         }
@@ -1628,7 +1651,6 @@ export class GpuResidencyCache {
       for (const [key, entry] of resources) {
         if (typeof key === 'number' && liveSet.has(key)) continue;
         this.cubemapGpuHandles.delete(key, namespace);
-        this.cubemapIdempotentMap.delete(key, namespace);
         this.retireCubemap(entry);
         freed += Number(entry.texture?.isDestroyed ?? false);
       }
@@ -1663,26 +1685,18 @@ export class GpuResidencyCache {
     formats: readonly TextureFormat[],
   ): Promise<Result<void, RhiError>> {
     const factory = this.asyncCreateShaderModule;
-    if (factory === undefined) {
-      return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: 'asyncCreateShaderModule wired by configureGpuDevice before prewarm',
-          hint: 'call gpuStore.configureGpuDevice(device, packShaderFactory, caps) before prewarmMipmapPipeline',
-        }),
+    if (factory === undefined)
+      return rhiUnavailable(
+        'asyncCreateShaderModule wired by configureGpuDevice before prewarm',
+        'call gpuStore.configureGpuDevice(device, packShaderFactory, caps) before prewarmMipmapPipeline',
       );
-    }
     for (const format of formats) {
       const res = await getOrCreateMipmapPipeline(device, format, factory);
-      if (!res.ok) {
-        return err(
-          new RhiError({
-            code: 'rhi-not-available',
-            expected: `mipmap pipeline for format ${format} builds during prewarm`,
-            hint: `prewarmMipmapPipeline failed building the mipmap pipeline for ${format}; the format may be unsupported by the device`,
-          }),
+      if (!res.ok)
+        return rhiUnavailable(
+          `mipmap pipeline for format ${format} builds during prewarm`,
+          `prewarmMipmapPipeline failed building the mipmap pipeline for ${format}; the format may be unsupported by the device`,
         );
-      }
     }
     return ok(undefined);
   }
@@ -1726,25 +1740,14 @@ export class GpuResidencyCache {
       return this.textureLifetime(resident).result;
     if (!Number.isSafeInteger(sourceRevision) || sourceRevision < 0)
       return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'a non-negative exact texture source revision',
-          hint: 'resolve the revision from the accepted Render asset snapshot',
-        }),
+        RhiError.invalidDescriptor(
+          'a non-negative exact texture source revision',
+          'resolve the revision from the accepted Render asset snapshot',
+        ),
       );
     const projected = deriveRenderDataTexture(pod);
     if (!projected.ok) return projected;
-    const uploaded = this.uploadTextureSync(
-      handle,
-      pod,
-      decodedFromTexture(pod),
-      projected.value,
-      worldId,
-      sourceRevision,
-      key,
-    );
-    if (!uploaded.ok) return uploaded;
-    return uploaded;
+    return this.uploadTextureSync(handle, pod, projected.value, worldId, sourceRevision, key);
   }
 
   retainTextureRevisionResidency(
@@ -1776,15 +1779,11 @@ export class GpuResidencyCache {
     const revision = source === undefined ? undefined : renderAssetRevision(source, handle);
     if (existing?.source === pod && existing.revision === revision) return existing.result;
     const device = this.gpuDevice;
-    if (device === undefined) {
-      return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: 'GPU device configured before SamplerAsset residency',
-          hint: 'call gpuStore.configureGpuDevice before drawing a material with a sampler',
-        }),
+    if (device === undefined)
+      return rhiUnavailable(
+        'GPU device configured before SamplerAsset residency',
+        'call gpuStore.configureGpuDevice before drawing a material with a sampler',
       );
-    }
     const { kind: _kind, ...descriptor } = pod;
     const created = device.createSampler(descriptor);
     if (!created.ok) return created;
@@ -1808,55 +1807,50 @@ export class GpuResidencyCache {
    * `device.createTextureView` arguments) read `.handle` on the wrapper;
    * `.destroy()` routes through the destroy chain (M-3 / w11).
    */
+  private cubemapEntry(
+    handle: number,
+    source: RenderResourceScope | undefined,
+  ): CubemapGpuEntry | undefined {
+    return this.cubemapGpuHandles.get(Number(handle), this.sourceNamespace(source));
+  }
+
   getCubemapGpuTexture(
     handle: AssetHandle<'equirect'>,
     source: RenderResourceScope | undefined = undefined,
   ): GpuTexture | undefined {
-    // A 'failed' entry has texture:null; normalise to undefined (not resident).
-    return (
-      this.cubemapGpuHandles.get(Number(handle), this.sourceNamespace(source))?.texture ?? undefined
-    );
+    return this.cubemapEntry(handle, source)?.texture ?? undefined;
   }
 
-  /** Return the full-cube texture view, or `undefined` if not uploaded yet. */
   getCubemapGpuView(
     handle: AssetHandle<'equirect'>,
     source: RenderResourceScope | undefined = undefined,
   ): TextureView | undefined {
-    return this.cubemapGpuHandles.get(Number(handle), this.sourceNamespace(source))?.view;
+    return this.cubemapEntry(handle, source)?.view;
   }
 
-  /** Return per-face 2D views (6 faces), or `undefined` if not uploaded yet. */
   getCubemapFaceViews(
     handle: AssetHandle<'equirect'>,
     source: RenderResourceScope | undefined = undefined,
   ): readonly TextureView[] | undefined {
-    return this.cubemapGpuHandles.get(Number(handle), this.sourceNamespace(source))?.faceViews;
+    return this.cubemapEntry(handle, source)?.faceViews;
   }
 
-  /**
-   * Query the projection status for an equirect source handle (D-3 SSOT: the
-   * store's CubemapGpuEntry is the single authority). Returns `undefined` when
-   * no projection has been launched for this source yet (the record arm reads
-   * this to decide whether to fire the lazy projection; feat-20260630 M3 / w18):
-   *   - undefined -> no entry: caller may launch projection (fire-and-forget)
-   *   - 'pending' -> projection launched, not complete: bind white-cube fallback
-   *   - 'ready'   -> projected cube + IBL views live: bind real IBL
-   *   - 'failed'  -> projection errored: bind white fallback, do NOT retry (R-2)
-   */
   getCubemapStatus(
     handle: AssetHandle<'equirect'>,
     source: RenderResourceScope | undefined = undefined,
   ): 'pending' | 'ready' | 'failed' | undefined {
-    return this.cubemapGpuHandles.get(Number(handle), this.sourceNamespace(source))?.status;
+    return this.cubemapEntry(handle, source)?.status;
   }
 
   /** Borrow actual in-flight environment derivations, not another status poll. */
   pendingCubemapCompletion(): Promise<Result<void, AssetError | RhiError>> | undefined {
-    const pending = [...this.cubemapGpuHandles.values()].flatMap((entry) =>
-      entry.status === 'pending' && entry.projection !== undefined ? [entry.projection] : [],
-    );
-    return pending.length === 0
+    let pending: NonNullable<CubemapGpuEntry['projection']>[] | undefined;
+    for (const entry of this.cubemapGpuHandles.values()) {
+      if (entry.status !== 'pending' || entry.projection === undefined) continue;
+      pending ??= [];
+      pending.push(entry.projection);
+    }
+    return pending === undefined
       ? undefined
       : Promise.all(pending).then((results) => {
           const failed = results.find((result) => !result.ok);
@@ -2174,6 +2168,17 @@ export class GpuResidencyCache {
     }
   }
 
+  private retireMeshAndOk(
+    key: number,
+    entry: MeshGpuHandles,
+    namespace: GpuResourceNamespace,
+    countRetired = true,
+  ): Result<void, RhiError> {
+    if (countRetired) this.meshChangeCounters.retired++;
+    this.retireMeshEntry(key, entry, namespace);
+    return ok(undefined);
+  }
+
   /** Adopt only this asset's explicit ranges; no mesh users participate in invalidation. */
   adoptMeshChange(
     change: AssetChange,
@@ -2197,11 +2202,8 @@ export class GpuResidencyCache {
           field !== 'distanceField' &&
           field !== 'cardLayout',
       )
-    ) {
-      if (!change.removed) this.meshChangeCounters.retired++;
-      this.retireMeshEntry(key, entry, namespace);
-      return ok(undefined);
-    }
+    )
+      return this.retireMeshAndOk(key, entry, namespace, !change.removed);
     const ranges = change.ranges.filter(
       (range) =>
         range.path.length === 1 && (range.path[0] === 'vertices' || range.path[0] === 'indices'),
@@ -2215,11 +2217,8 @@ export class GpuResidencyCache {
       device === undefined ||
       (entry.lodRanges?.length ?? 0) > 1 ||
       entry.vboBytes !== mesh.vertices.byteLength
-    ) {
-      this.meshChangeCounters.retired++;
-      this.retireMeshEntry(key, entry, namespace);
-      return ok(undefined);
-    }
+    )
+      return this.retireMeshAndOk(key, entry, namespace);
     // An unsubmitted lease still reads the previous bytes. Mirror material
     // versions: fork a private allocation for the new content and let the old
     // generation retire with its lease, instead of a later full re-preparation.
@@ -2237,11 +2236,8 @@ export class GpuResidencyCache {
         source === undefined ||
         allocation === undefined ||
         allocation.owners !== 1
-      ) {
-        this.meshChangeCounters.retired++;
-        this.retireMeshEntry(key, entry, namespace);
-        return ok(undefined);
-      }
+      )
+        return this.retireMeshAndOk(key, entry, namespace);
       writes.push({ range, buffer, source });
     }
     this.meshChanges.preflight();
@@ -2293,11 +2289,8 @@ export class GpuResidencyCache {
       (indices === undefined) !== (entry.indexBuffer === null) ||
       (indices !== undefined &&
         (indices.BYTES_PER_ELEMENT !== indexWidth || indexBytes !== entry.iboBytes))
-    ) {
-      this.meshChangeCounters.retired++;
-      this.retireMeshEntry(key, entry, namespace);
-      return ok(undefined);
-    }
+    )
+      return this.retireMeshAndOk(key, entry, namespace);
     const vertices =
       entry.vertexStreams === undefined
         ? mesh.attributeStorage === 'static-streams'
@@ -2309,48 +2302,52 @@ export class GpuResidencyCache {
               mesh.vertices,
               deriveVertexLayoutProjectionFromMask(entry.layoutProjection.mask).unwrap(),
             )?.pack();
-    if (vertices === undefined) {
-      this.meshChangeCounters.retired++;
-      this.retireMeshEntry(key, entry, namespace);
-      return ok(undefined);
-    }
+    if (vertices === undefined) return this.retireMeshAndOk(key, entry, namespace);
     this.meshChanges.preflight();
     const created: Buffer[] = [];
-    const fail = (error: RhiError): Result<void, RhiError> => {
+    const uploaded = tryResult<{ readonly vbo: Buffer; readonly ibo: Buffer | null }, RhiError>(
+      (u) => {
+        const allocAndWrite = (
+          label: string,
+          size: number,
+          usage: number,
+          data: ArrayBufferView | ArrayBuffer,
+        ): Buffer => {
+          const buffer = u(device.createBuffer({ label, size, usage, mappedAtCreation: false }));
+          created.push(buffer);
+          u(device.queue.writeBuffer(buffer, 0, data as BufferSource));
+          return buffer;
+        };
+        const vbo = allocAndWrite(
+          `mesh-${key}-vbo`,
+          entry.vboBytes,
+          GPU_BUFFER_USAGE_VERTEX | GPU_BUFFER_USAGE_COPY_DST,
+          vertices,
+        );
+        let ibo: Buffer | null = null;
+        if (indices !== undefined) {
+          let bytes = new Uint8Array(indices.buffer, indices.byteOffset, indices.byteLength);
+          if (bytes.byteLength !== indexBytes) {
+            const padded = new Uint8Array(indexBytes);
+            padded.set(bytes);
+            bytes = padded;
+          }
+          ibo = allocAndWrite(
+            `mesh-${key}-ibo`,
+            indexBytes,
+            GPU_BUFFER_USAGE_INDEX | GPU_BUFFER_USAGE_COPY_DST,
+            bytes,
+          );
+        }
+        return { vbo, ibo };
+      },
+    );
+    if (!uploaded.ok) {
       for (const buffer of created) device.destroyBuffer(buffer);
       this.retireMeshEntry(key, entry, namespace);
-      return err(error);
-    };
-    const vbo = device.createBuffer({
-      label: `mesh-${key}-vbo`,
-      size: entry.vboBytes,
-      usage: GPU_BUFFER_USAGE_VERTEX | GPU_BUFFER_USAGE_COPY_DST,
-      mappedAtCreation: false,
-    });
-    if (!vbo.ok) return fail(vbo.error);
-    created.push(vbo.value);
-    const vertexWrite = device.queue.writeBuffer(vbo.value, 0, vertices);
-    if (!vertexWrite.ok) return fail(vertexWrite.error);
-    let ibo: Buffer | null = null;
-    if (indices !== undefined) {
-      const indexResult = device.createBuffer({
-        label: `mesh-${key}-ibo`,
-        size: indexBytes,
-        usage: GPU_BUFFER_USAGE_INDEX | GPU_BUFFER_USAGE_COPY_DST,
-        mappedAtCreation: false,
-      });
-      if (!indexResult.ok) return fail(indexResult.error);
-      ibo = indexResult.value;
-      created.push(ibo);
-      let bytes = new Uint8Array(indices.buffer, indices.byteOffset, indices.byteLength);
-      if (bytes.byteLength !== indexBytes) {
-        const padded = new Uint8Array(indexBytes);
-        padded.set(bytes);
-        bytes = padded;
-      }
-      const indexWrite = device.queue.writeBuffer(ibo, 0, bytes);
-      if (!indexWrite.ok) return fail(indexWrite.error);
+      return uploaded;
     }
+    const { vbo, ibo } = uploaded.value;
     // Forked buffers are mutable, so they never join immutable byte sharing.
     const own = (raw: Buffer): GpuBuffer => {
       const buffer = this.wrapBuf(raw);
@@ -2362,7 +2359,7 @@ export class GpuResidencyCache {
       });
       return buffer;
     };
-    const vertexBuffer = own(vbo.value);
+    const vertexBuffer = own(vbo);
     const indexBuffer = ibo === null ? null : own(ibo);
     const changeToken = this.meshChanges.create();
     const forked: MeshGpuHandles = {
@@ -2395,13 +2392,7 @@ export class GpuResidencyCache {
     const layout = deriveTextureLayout(texture);
     if (!layout.ok) {
       this.retireTextureEntry(key, entry, namespace);
-      return err(
-        new RhiError({
-          code: 'webgpu-runtime-error',
-          expected: layout.error.expected,
-          hint: layout.error.hint,
-        }),
-      );
+      return err(RhiError.runtimeFailure(layout.error.expected, layout.error.hint));
     }
     const block = textureFormatBlock(texture.format);
     for (const range of change.ranges) {
@@ -2546,6 +2537,52 @@ export class GpuResidencyCache {
     if (entry !== undefined) this.retireTextureEntry(key, entry, namespace);
   }
 
+  private stagePreparedTextureUpload(
+    handle: AssetHandle<'texture' | 'gpu-texture'>,
+    pod: TextureAsset,
+    source: RenderResourceScope | undefined,
+    fixedRevision?: number,
+  ): Result<
+    {
+      readonly pod: TextureAsset;
+      readonly projected: TextureRenderData;
+      readonly raw: Texture;
+      readonly sourceRevision: number | undefined;
+    },
+    RhiError | AssetError | ImageError
+  > {
+    return tryResult((u: <V>(r: Result<V, RhiError | AssetError | ImageError>) => V) => {
+      const sourceRevision = fixedRevision ?? this.textureSourceRevision(handle, pod, source);
+      const native = u(this.prepareTextureData(Number(handle), pod, source));
+      const projected = u(deriveRenderDataTexture(native));
+      const raw = u(this.prepareTextureUpload(handle, native, projected));
+      if (raw === undefined) throw new Error('configured texture upload lost its device');
+      return { pod: native, projected, raw, sourceRevision };
+    });
+  }
+
+  private buildUploadedTextureEntry(
+    device: RhiDevice,
+    key: number | string,
+    raw: Texture,
+    pod: TextureAsset,
+    projected: TextureRenderData,
+    sourceRevision: number | undefined,
+    onFailure?: () => void,
+  ): Result<TextureGpuEntry, RhiError> {
+    const view = textureView(device, key, raw, projected);
+    if (!view.ok) {
+      onFailure?.();
+      device.destroyTexture(raw);
+      return view;
+    }
+    return ok({
+      texture: this.wrapTex(raw),
+      view: view.value,
+      receipt: this.textureReceipt(pod, projected, sourceRevision),
+    });
+  }
+
   /** Upload source levels only. The graph owner records generated mips, tracks
    * submission, rechecks all source fences, then commits the unique preparation
    * for each scope/handle. Releasing an unpublished candidate cancels it. */
@@ -2563,21 +2600,16 @@ export class GpuResidencyCache {
       fixedRevision !== undefined &&
       (source === undefined || source.assetRevision(handle) !== fixedRevision)
     )
-      return err(
-        new AssetError({
-          code: 'asset-write-conflict',
-          expected: 'the fixed texture revision in its existing resource scope',
-          hint: 'restart Source preparation after its fixed content becomes stale',
-        }),
+      return assetFail(
+        'asset-write-conflict',
+        'the fixed texture revision in its existing resource scope',
+        'restart Source preparation after its fixed content becomes stale',
       );
     const device = this.gpuDevice;
     if (device === undefined)
-      return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: 'a configured device for graph texture residency',
-          hint: 'Configure the Renderer residency store before preparing graph textures.',
-        }),
+      return rhiUnavailable(
+        'a configured device for graph texture residency',
+        'Configure the Renderer residency store before preparing graph textures.',
       );
     if (pod.kind === 'gpu-texture') {
       const prepared = this.ensureGeneratedTexture(handle, pod, source);
@@ -2604,36 +2636,19 @@ export class GpuResidencyCache {
     let entry = existing;
     let needsMipmaps = false;
     if (entry === undefined) {
-      const sourceRevision = fixedRevision ?? this.textureSourceRevision(handle, pod, source);
-      const native = this.prepareTextureData(Number(handle), pod, source);
-      if (!native.ok) return native;
-      pod = native.value;
-      const projected = deriveRenderDataTexture(pod);
-      if (!projected.ok) return projected;
-      const uploaded = this.prepareTextureUpload(
-        handle,
-        pod,
-        decodedFromTexture(pod),
-        projected.value,
+      const staged = this.stagePreparedTextureUpload(handle, pod, source, fixedRevision);
+      if (!staged.ok) return staged;
+      const built = this.buildUploadedTextureEntry(
+        device,
+        key,
+        staged.value.raw,
+        staged.value.pod,
+        staged.value.projected,
+        staged.value.sourceRevision,
       );
-      if (!uploaded.ok) return uploaded;
-      const raw = uploaded.value.gpuTexture;
-      if (raw === undefined) throw new Error('configured graph texture upload lost its device');
-      const view = device.createTextureView(raw, {
-        label: `texture-view-${key}`,
-        dimension: projected.value.shape.viewDimension,
-      });
-      if (!view.ok) {
-        device.destroyTexture(raw);
-        return view;
-      }
-      entry = {
-        texture: this.wrapTex(raw),
-        view: view.value,
-        receipt: this.textureReceipt(pod, projected.value, sourceRevision),
-      };
-      needsMipmaps =
-        !projected.value.compressed && pod.mips.kind === 'generate' && uploaded.value.levels > 1;
+      if (!built.ok) return built;
+      entry = built.value;
+      needsMipmaps = needsGeneratedMips(staged.value.pod, staged.value.projected);
     }
     return this.captureGraphTexture(
       key,
@@ -2757,30 +2772,6 @@ export class GpuResidencyCache {
             );
           if (sameLodChain) return this.meshLifetime(existing).result;
           lodMeshes = lodMeshes.map((asset, index) => asset ?? previousLodAssets?.[index]);
-
-          const projected = runRecordProfilePhase(
-            profilePhase,
-            'record/validation/residency/project',
-            () => deriveRenderDataMesh(pod),
-          );
-          if (!projected.ok) return projected;
-          const upgraded = this.uploadMeshById(
-            key,
-            pod,
-            projected.value,
-            lodMeshes,
-            profilePhase,
-            namespace,
-            true,
-          );
-          if (!upgraded.ok) return upgraded;
-          const rootRevision = this.meshSourceRevisions.get(existing);
-          if (rootRevision !== undefined)
-            this.meshSourceRevisions.set(upgraded.value, rootRevision);
-          // uploadMeshById publishes the new entry before this call so the
-          // old allocation stays available to any already-recorded frame.
-          this.retireMeshEntry(key, existing, namespace);
-          return upgraded;
         }
         const projected = runRecordProfilePhase(
           profilePhase,
@@ -2788,7 +2779,7 @@ export class GpuResidencyCache {
           () => deriveRenderDataMesh(pod),
         );
         if (!projected.ok) return projected;
-        return this.uploadMeshById(
+        const uploaded = this.uploadMeshById(
           key,
           pod,
           projected.value,
@@ -2797,6 +2788,12 @@ export class GpuResidencyCache {
           namespace,
           true,
         );
+        if (uploaded.ok && existing !== undefined) {
+          const revision = this.meshSourceRevisions.get(existing);
+          if (revision !== undefined) this.meshSourceRevisions.set(uploaded.value, revision);
+          this.retireMeshEntry(key, existing, namespace);
+        }
+        return uploaded;
       }
       case 'gpu-texture':
         return this.ensureGeneratedTexture(handle as AssetHandle<'gpu-texture'>, pod, source);
@@ -2811,11 +2808,9 @@ export class GpuResidencyCache {
         const texture = native.value;
         const projected = deriveRenderDataTexture(texture);
         if (!projected.ok) return projected;
-        const decoded: DecodedImage = decodedFromTexture(texture);
         return this.uploadTextureSync(
           handle as AssetHandle<'texture' | 'gpu-texture'>,
           texture,
-          decoded,
           projected.value,
           source,
           sourceRevision,
@@ -2881,67 +2876,40 @@ export class GpuResidencyCache {
     const cacheKey = id;
     const namespace = this.sourceNamespace(source);
     if (this.textureGpuHandles.has(cacheKey, namespace)) return ok({});
-    const sourceRevision = this.textureSourceRevision(handle, pod, source);
-    const native = this.prepareTextureData(Number(handle), pod, source);
-    if (!native.ok) return native;
-    pod = native.value;
-    const projected = deriveRenderDataTexture(pod);
-    if (!projected.ok) return projected;
-    const decoded = decodedFromTexture(pod);
-    const prepared = this.prepareTextureUpload(
+    const device = this.gpuDevice;
+    if (device === undefined)
+      return rhiUnavailable(
+        'GpuResidencyCache.configureGpuDevice wired before recovery residency',
+        'configure the candidate store before preparing recovery resources',
+      );
+    const staged = this.stagePreparedTextureUpload(
       handle as AssetHandle<'texture' | 'gpu-texture'>,
       pod,
-      decoded,
-      projected.value,
+      source,
     );
-    if (!prepared.ok) return prepared;
-    const device = this.gpuDevice;
-    const gpuTexture = prepared.value.gpuTexture;
-    if (device === undefined || gpuTexture === undefined) {
-      return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: 'GpuResidencyCache.configureGpuDevice wired before recovery residency',
-          hint: 'configure the candidate store before preparing recovery resources',
-        }),
-      );
-    }
-
+    if (!staged.ok) return staged;
+    const { pod: nativePod, projected, raw: gpuTexture, sourceRevision } = staged.value;
     let mipmapWork: MipmapEncoderWork | undefined;
-    if (!projected.value.compressed && pod.mips.kind === 'generate' && prepared.value.levels > 1) {
-      const preparedMipmaps = prepareMipmaps(device, gpuTexture, {
-        format: projected.value.format,
-        width: pod.shape.extent.width,
-        height: pod.shape.extent.height,
-        arrayLayerCount: projected.value.depthOrArrayLayers,
-        levels: prepared.value.levels,
-      });
+    const mipmaps = textureMipmaps(nativePod, projected);
+    if (mipmaps !== undefined) {
+      const preparedMipmaps = prepareMipmaps(device, gpuTexture, mipmaps);
       if (!preparedMipmaps.ok) {
         new GpuTexture(device, gpuTexture).destroy();
         return preparedMipmaps;
       }
       mipmapWork = preparedMipmaps.value;
     }
-    const viewRes = device.createTextureView(gpuTexture, {
-      label: `texture-view-${cacheKey}`,
-      dimension: projected.value.shape.viewDimension,
-    });
-    if (!viewRes.ok) {
-      mipmapWork?.discard();
-      new GpuTexture(device, gpuTexture).destroy();
-      return viewRes;
-    }
-    const previous = this.textureGpuHandles.get(cacheKey, namespace);
-    const entry: TextureGpuEntry = {
-      texture: this.wrapTex(gpuTexture),
-      view: viewRes.value,
-      receipt: this.textureReceipt(pod, projected.value, sourceRevision),
-    };
-    this.cancelTextureUpload(cacheKey, namespace);
-    this.textureGpuHandles.set(cacheKey, entry, namespace);
-    this.textureDerivations.release(cacheKey, namespace);
-    if (previous !== undefined && previous.texture !== entry.texture)
-      this.retireTextureEntry(cacheKey, previous, namespace);
+    const built = this.buildUploadedTextureEntry(
+      device,
+      cacheKey,
+      gpuTexture,
+      nativePod,
+      projected,
+      sourceRevision,
+      () => mipmapWork?.discard(),
+    );
+    if (!built.ok) return built;
+    this.replaceTextureEntry(cacheKey, namespace, built.value);
     return ok(mipmapWork === undefined ? {} : { mipmapWork });
   }
 
@@ -2984,12 +2952,9 @@ export class GpuResidencyCache {
   ): Promise<Result<void, AssetError | ImageError | RhiError>> {
     const device = this.gpuDevice;
     if (device === undefined)
-      return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: 'a configured texture upload device',
-          hint: 'configure the Renderer before preparing textures',
-        }),
+      return rhiUnavailable(
+        'a configured texture upload device',
+        'configure the Renderer before preparing textures',
       );
     if (isGpuTextureAsset(pod)) return this.prepareGeneratedUpload(handle, pod, source);
     const sourceRevision = this.textureSourceRevision(handle, pod, source);
@@ -3007,26 +2972,16 @@ export class GpuResidencyCache {
     source: RenderResourceScope | undefined,
     sourceRevision: number | undefined,
   ): Promise<Result<void, AssetError | ImageError | RhiError>> {
-    const decoded = decodedFromTexture(pod);
     const projected = deriveRenderDataTexture(pod);
     if (!projected.ok) return projected;
-    const prepared = this.prepareTextureUpload(handle, pod, decoded, projected.value);
+    const prepared = this.prepareTextureUpload(handle, pod, projected.value);
     if (!prepared.ok) return prepared;
-    const { levels, gpuTexture } = prepared.value;
+    const gpuTexture = prepared.value;
     if (gpuTexture === undefined) throw new Error('configured texture upload lost its device');
     const cacheKey = Number(handle);
     const namespace = this.sourceNamespace(source);
     const receipt = this.textureReceipt(pod, projected.value, sourceRevision);
-    const mipmaps =
-      !projected.value.compressed && pod.mips.kind === 'generate' && levels > 1
-        ? {
-            format: projected.value.format,
-            width: pod.shape.extent.width,
-            height: pod.shape.extent.height,
-            arrayLayerCount: projected.value.depthOrArrayLayers,
-            levels,
-          }
-        : undefined;
+    const mipmaps = textureMipmaps(pod, projected.value);
     let disposed = false;
     const token = {
       dispose: () => {
@@ -3046,49 +3001,36 @@ export class GpuResidencyCache {
       if (mipmaps !== undefined) {
         const factory = this.asyncCreateShaderModule;
         if (factory === undefined)
-          return err(
-            new RhiError({
-              code: 'rhi-not-available',
-              expected: 'a mipmap shader-module factory',
-              hint: 'configure the Renderer mipmap factory before preparing generated mips',
-            }),
+          return rhiUnavailable(
+            'a mipmap shader-module factory',
+            'configure the Renderer mipmap factory before preparing generated mips',
           );
         const pipeline = await getOrCreateMipmapPipeline(device, mipmaps.format, factory);
         if (current() && !pipeline.ok)
-          return err(
-            pipeline.error instanceof RhiError
-              ? pipeline.error
-              : new RhiError({
-                  code: 'rhi-not-available',
-                  expected: `mipmap pipeline for ${mipmaps.format} builds`,
-                  hint: 'repair the reported shader pipeline failure before retrying texture preparation',
-                }),
-          );
+          return pipeline.error instanceof RhiError
+            ? err(pipeline.error)
+            : rhiUnavailable(
+                `mipmap pipeline for ${mipmaps.format} builds`,
+                'repair the reported shader pipeline failure before retrying texture preparation',
+              );
       }
       if (!current())
-        return err(
-          new AssetError({
-            code: 'asset-invalidated',
-            expected: 'the same texture preparation and device remain current',
-            hint: 'discard this superseded upload and use the current asset revision',
-          }),
+        return assetFail(
+          'asset-invalidated',
+          'the same texture preparation and device remain current',
+          'discard this superseded upload and use the current asset revision',
         );
-      const view = device.createTextureView(gpuTexture, {
-        label: `texture-view-${cacheKey}`,
-        dimension: projected.value.shape.viewDimension,
-      });
+      const view = textureView(device, cacheKey, gpuTexture, projected.value);
       if (!view.ok) return view;
-      const previous = this.textureGpuHandles.get(cacheKey, namespace);
       const next: TextureGpuEntry = {
         texture: this.wrapTex(gpuTexture),
         view: view.value,
         receipt,
       };
       if (mipmaps !== undefined) this.pendingTextureMips.set(gpuTexture, mipmaps);
-      this.textureGpuHandles.set(cacheKey, next, namespace);
-      this.textureDerivations.release(cacheKey, namespace);
       published = true;
-      if (previous !== undefined) this.retireTextureEntry(cacheKey, previous, namespace);
+      this.textureUploads.delete(cacheKey, namespace);
+      this.replaceTextureEntry(cacheKey, namespace, next);
       return ok(undefined);
     } finally {
       if (this.textureUploads.get(cacheKey, namespace) === token)
@@ -3105,59 +3047,48 @@ export class GpuResidencyCache {
   private uploadTextureSync(
     handle: AssetHandle<'texture' | 'gpu-texture'>,
     pod: TextureAsset,
-    decoded: DecodedImage,
     renderData: TextureRenderData,
     source: RenderResourceScope | undefined = undefined,
     sourceRevision?: number,
     storageKey?: string | number,
   ): Result<TextureGpuEntry, AssetError | ImageError | RhiError> {
     const device = this.gpuDevice;
-    const prepared = this.prepareTextureUpload(handle, pod, decoded, renderData);
+    const prepared = this.prepareTextureUpload(handle, pod, renderData);
     if (!prepared.ok) return prepared;
-    if (device === undefined || prepared.value.gpuTexture === undefined) {
-      return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: 'GpuResidencyCache.configureGpuDevice wired before ensureResident',
-          hint: 'a texture ensureResident ran before the GPU device was wired; call gpuStore.configureGpuDevice in createRenderer',
-        }),
+    if (device === undefined || prepared.value === undefined)
+      return rhiUnavailable(
+        'GpuResidencyCache.configureGpuDevice wired before ensureResident',
+        'a texture ensureResident ran before the GPU device was wired; call gpuStore.configureGpuDevice in createRenderer',
       );
-    }
-    const { tex, levels, gpuTexture } = prepared.value;
+    const gpuTexture = prepared.value;
     const cacheKey = storageKey ?? Number(handle);
     const namespace = this.sourceNamespace(source);
+    const built = this.buildUploadedTextureEntry(
+      device,
+      cacheKey,
+      gpuTexture,
+      pod,
+      renderData,
+      sourceRevision,
+    );
+    if (!built.ok) return built;
+    const mipmaps = textureMipmaps(pod, renderData);
+    if (mipmaps !== undefined) this.pendingTextureMips.set(gpuTexture, mipmaps);
+    this.replaceTextureEntry(cacheKey, namespace, built.value);
+    return this.textureLifetime(built.value).result;
+  }
 
-    if (!renderData.compressed && tex.mips.kind === 'generate' && levels > 1) {
-      this.pendingTextureMips.set(gpuTexture, {
-        format: tex.format,
-        width: tex.shape.extent.width,
-        height: tex.shape.extent.height,
-        arrayLayerCount: renderData.depthOrArrayLayers,
-        levels,
-      });
-    }
-
-    const viewRes = device.createTextureView(gpuTexture, {
-      label: `texture-view-${cacheKey}`,
-      dimension: renderData.shape.viewDimension,
-    });
-    if (!viewRes.ok) {
-      this.pendingTextureMips.delete(gpuTexture);
-      device.destroyTexture(gpuTexture);
-      return viewRes;
-    }
-    const entry: TextureGpuEntry = {
-      texture: this.wrapTex(gpuTexture),
-      view: viewRes.value,
-      receipt: this.textureReceipt(pod, renderData, sourceRevision),
-    };
-    const previous = this.textureGpuHandles.get(cacheKey, namespace);
-    this.cancelTextureUpload(cacheKey, namespace);
-    this.textureGpuHandles.set(cacheKey, entry, namespace);
-    this.textureDerivations.release(cacheKey, namespace);
+  private replaceTextureEntry(
+    key: number | string,
+    namespace: GpuResourceNamespace,
+    entry: TextureGpuEntry,
+  ): void {
+    const previous = this.textureGpuHandles.get(key, namespace);
+    this.cancelTextureUpload(key, namespace);
+    this.textureGpuHandles.set(key, entry, namespace);
+    this.textureDerivations.release(key, namespace);
     if (previous !== undefined && previous.texture !== entry.texture)
-      this.retireTextureEntry(cacheKey, previous, namespace);
-    return this.textureLifetime(entry).result;
+      this.retireTextureEntry(key, previous, namespace);
   }
 
   /** Explicit eager upload shares draw-time residency, source versions and retirement. */
@@ -3225,49 +3156,19 @@ export class GpuResidencyCache {
   }
 
   /**
-   * Shared texture-upload prelude: format / colorSpace consistency assertion,
-   * GPU texture allocation + writeTexture. Returns `gpuTexture: undefined`
-   * (with ok) when no device is wired (deferred path).
+   * Uploads the admitted texture bytes using their projected layout. A missing
+   * device defers allocation to the caller.
    */
   private prepareTextureUpload(
     handle: AssetHandle<'texture' | 'gpu-texture'>,
-    pod: TextureAsset,
-    decoded: DecodedImage,
+    tex: TextureAsset,
     renderData: TextureRenderData,
-  ): Result<
-    { id: number; tex: TextureAsset; levels: number; gpuTexture: Texture | undefined },
-    AssetError | ImageError | RhiError
-  > {
+  ): Result<Texture | undefined, AssetError | ImageError | RhiError> {
     const id = Number(handle);
-    // The store does not hold the registry (D-2); the caller-provided POD is
-    // the GPU-format SSOT and `renderData` is its projection (format / usage /
-    // mipLevelCount). `decoded` supplies the pixel bytes + colorSpace; the
-    // assertion below guards the actual upload-source colorSpace against the
-    // projected format (the projection already checked the POD's own colorSpace).
-    const tex = pod;
     const levels = renderData.mipLevelCount;
-
-    const formatExpected: 'srgb' | 'linear' = renderData.format.endsWith('-srgb')
-      ? 'srgb'
-      : 'linear';
-    if (decoded.colorSpace !== formatExpected) {
-      const detail: ImageErrorDetailFor<'image-format-unsupported'> = {
-        code: 'image-format-unsupported',
-        actualMime: decoded.mime,
-        formatColorSpaceConflict: {
-          format: renderData.format,
-          colorSpace: decoded.colorSpace,
-          expected: formatExpected,
-        },
-      };
-      return err(
-        imageError(detail, "format ends in '-srgb' iff colorSpace is 'srgb' (linear otherwise)"),
-      );
-    }
-
     const device = this.gpuDevice;
     if (device === undefined) {
-      return ok({ id, tex, levels, gpuTexture: undefined });
+      return ok(undefined);
     }
 
     // WebGL2/wgpu exposes texture limits that are lower than many source
@@ -3328,50 +3229,24 @@ export class GpuResidencyCache {
           gpuTexture,
           tex,
           renderData.format,
-          decoded.bytes,
+          tex.data,
         );
         if (!written.ok) return written;
         uploaded = true;
-        return ok({ id, tex, levels, gpuTexture });
+        return createTexRes;
       }
 
-      // Uncompressed base-mip write; higher mips (when mipmap) are GPU-generated by
-      // the caller's blit pass. rowsPerImage is the pixel height for linear RGBA.
-      const textureLayout = deriveTextureLayout({
-        shape: tex.shape,
-        format: renderData.format,
-        mips: tex.mips,
-      });
-      if (!textureLayout.ok) {
-        return err(
-          new AssetError({
-            code: 'invalid-source-format',
-            expected: textureLayout.error.expected,
-            hint: textureLayout.error.hint,
-          }),
-        );
-      }
-      const baseLevel = textureLayout.value.levels[0];
-      if (baseLevel === undefined) {
-        return err(
-          new AssetError({
-            code: 'invalid-source-format',
-            expected: 'texture layout contains a base mip level',
-            hint: ASSET_ERROR_HINTS['invalid-source-format'],
-          }),
-        );
-      }
-      const bytesPerRow = baseLevel.bytesPerRow;
+      const bytesPerRow = renderData.bytesPerRow;
       const writeTextureRes = queue.writeTexture(
         { texture: gpuTexture, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
-        decoded.bytes,
+        tex.data,
         { offset: 0, bytesPerRow, rowsPerImage: height },
         { width, height, depthOrArrayLayers: renderData.depthOrArrayLayers },
       );
       if (!writeTextureRes.ok) return writeTextureRes;
 
       uploaded = true;
-      return ok({ id, tex, levels, gpuTexture });
+      return createTexRes;
     } finally {
       if (!uploaded) device.destroyTexture(gpuTexture);
     }
@@ -3403,7 +3278,6 @@ export class GpuResidencyCache {
   ): Promise<Result<AssetHandle<'equirect'>, AssetError | RhiError>> {
     const namespace = this.sourceNamespace(world);
     const id = Number(sourceHandle);
-    const previous = this.cubemapGpuHandles.get(id, namespace);
     let generated: TextureGpuEntry | undefined;
     if (sourcePod.kind === 'gpu-texture') {
       const ready = this.ensureGeneratedTexture(id as AssetHandle<'gpu-texture'>, sourcePod, world);
@@ -3417,27 +3291,39 @@ export class GpuResidencyCache {
         return Promise.resolve(ok(sourceHandle));
       }
       generated = ready.value;
+      const previous = this.cubemapGpuHandles.get(id, namespace);
       if (previous !== undefined && previous.generatedTexture !== generated.texture) {
         this.cubemapGpuHandles.delete(id, namespace);
-        this.cubemapIdempotentMap.delete(id, namespace);
         this.retireCubemap(previous);
       }
     }
     const current = this.cubemapGpuHandles.get(id, namespace);
-    if (current?.projection !== undefined) return current.projection;
-    if (current?.status === 'ready') return Promise.resolve(ok(sourceHandle));
-    const lease =
-      generated === undefined
-        ? undefined
-        : this.generatedAllocations.get(generated.texture)?.retain();
-    const projection = this.projectCubemapFromEquirect(
+    if (current !== undefined) {
+      if (current.status !== 'failed')
+        return current.projection ?? Promise.resolve(ok(sourceHandle));
+      return Promise.resolve(
+        err(
+          RhiError.featureNotEnabled(
+            'a prior cubemap projection for this equirect source did not fail',
+            'this equirect source already failed projection; the record arm must not retry (R-2). Inspect the original failure on the error channel',
+          ),
+        ),
+      );
+    }
+    const lease = generated && this.generatedAllocations.get(generated.texture)?.retain();
+    const work = this.projectCubemapFromEquirect(
       world,
+      namespace,
       sourceHandle,
       sourcePod,
       generated,
-    ).finally(() => {
-      void lease?.release(false);
-    });
+    );
+    const projection =
+      lease === undefined
+        ? work
+        : work.finally(() => {
+            void lease.release(false);
+          });
     const entry = this.cubemapGpuHandles.get(id, namespace);
     if (entry?.status === 'pending') entry.projection = projection;
     return projection;
@@ -3451,175 +3337,122 @@ export class GpuResidencyCache {
     projected: CubeRenderData,
     outputFormat: TextureFormat,
   ) {
-    const cubeFaceSize = projected.cubeFaceSize;
-    const sourceMipLevelCount = 1;
-    // Usage flags for the small equirect helper texture (sampled source for the
-    // IBL precompute pass); the cube texture's usage comes from the projection.
-    const gpuTextureResult = device.createTexture({
-      label: `cubemap-${sourceId}`,
-      size: { width: cubeFaceSize, height: cubeFaceSize, depthOrArrayLayers: 6 },
-      mipLevelCount: sourceMipLevelCount,
-      sampleCount: 1,
-      dimension: '2d',
-      format: outputFormat,
-      usage: projected.cubeUsage,
-      viewFormats: [],
-      textureBindingViewDimension: undefined,
-    });
-    if (!gpuTextureResult.ok) return err(gpuTextureResult.error);
-    const gpuTexture = gpuTextureResult.value;
-    const gpuTextureWrapper = new GpuTexture(device, gpuTexture, scope);
-
-    const cubeViewResult = device.createTextureView(gpuTexture, {
-      label: `cubemap-view-${sourceId}`,
-      dimension: 'cube',
-      arrayLayerCount: 6,
-    });
-    if (!cubeViewResult.ok) return err(cubeViewResult.error);
-    const cubeView = cubeViewResult.value;
-
-    const faceViews: TextureView[] = [];
-    for (let face = 0; face < 6; face++) {
-      const faceViewResult = device.createTextureView(gpuTexture, {
-        label: `cubemap-face-${sourceId}-${face}`,
-        dimension: '2d',
-        baseArrayLayer: face,
-        arrayLayerCount: 1,
-      });
-      if (!faceViewResult.ok) return err(faceViewResult.error);
-      faceViews.push(faceViewResult.value);
-    }
-
-    let equirectView: TextureView;
-    if ('view' in source) {
-      equirectView = source.view;
-    } else {
-      const { tex } = source;
-      const equirectTextureResult = device.createTexture({
-        label: `equirect-${sourceId}`,
-        size: {
-          width: tex.shape.extent.width,
-          height: tex.shape.extent.height,
-          depthOrArrayLayers: 1,
-        },
-        mipLevelCount: 1,
-        sampleCount: 1,
-        dimension: '2d',
-        format: tex.format,
-        usage: GPU_TEXTURE_USAGE_TEXTURE_BINDING | GPU_TEXTURE_USAGE_COPY_DST,
-        viewFormats: [],
-        textureBindingViewDimension: undefined,
-      });
-      if (!equirectTextureResult.ok) return err(equirectTextureResult.error);
-      const equirectGpuTex = equirectTextureResult.value;
-      scope._adopt('texture', equirectGpuTex, (texture) => {
-        device.destroyTexture(texture);
-      });
-
-      const equirectViewResult = device.createTextureView(equirectGpuTex, {
-        label: `equirect-view-${sourceId}`,
-        dimension: '2d',
-      });
-      if (!equirectViewResult.ok) return err(equirectViewResult.error);
-      equirectView = equirectViewResult.value;
-
-      const bytesPerPixel = textureFormatBlock(tex.format).bytesPerBlock;
-      const equirectWriteResult = device.queue.writeTexture(
-        { texture: equirectGpuTex },
-        tex.data,
-        {
-          bytesPerRow: tex.shape.extent.width * bytesPerPixel,
-          rowsPerImage: tex.shape.extent.height,
-        },
-        {
-          width: tex.shape.extent.width,
-          height: tex.shape.extent.height,
-          depthOrArrayLayers: 1,
-        },
+    return tryResult((u: <V>(r: Result<V, RhiError>) => V) => {
+      const cubeFaceSize = projected.cubeFaceSize;
+      const gpuTexture = u(
+        device.createTexture({
+          label: `cubemap-${sourceId}`,
+          size: { width: cubeFaceSize, height: cubeFaceSize, depthOrArrayLayers: 6 },
+          mipLevelCount: 1,
+          sampleCount: 1,
+          dimension: '2d',
+          format: outputFormat,
+          usage: projected.cubeUsage,
+          viewFormats: [],
+          textureBindingViewDimension: undefined,
+        }),
       );
-      if (!equirectWriteResult.ok) return err(equirectWriteResult.error);
-    }
-
-    const faceBufferResult = createFaceUniformsBuffer(device);
-    if (!faceBufferResult.ok) return err(faceBufferResult.error);
-    const faceBuf = faceBufferResult.value;
-    scope._adopt('buffer', faceBuf, (buffer) => {
-      device.destroyBuffer(buffer);
-    });
-    const prefilterBufferResult = createPrefilterUniformsBuffer(device);
-    if (!prefilterBufferResult.ok) return err(prefilterBufferResult.error);
-    const prefBuf = prefilterBufferResult.value;
-    scope._adopt('buffer', prefBuf, (buffer) => {
-      device.destroyBuffer(buffer);
-    });
-
-    const cubeVertexResult = device.createBuffer({
-      label: 'ibl-cube-verts',
-      size: CUBEMAP_FACE_VERTICES.byteLength,
-      usage: GPU_BUFFER_USAGE_VERTEX | GPU_BUFFER_USAGE_COPY_DST,
-      mappedAtCreation: false,
-    });
-    if (!cubeVertexResult.ok) return err(cubeVertexResult.error);
-    const cubeVertex = cubeVertexResult.value;
-    scope._adopt('buffer', cubeVertex, (buffer) => {
-      device.destroyBuffer(buffer);
-    });
-
-    const cubeVertexWriteResult = device.queue.writeBuffer(cubeVertex, 0, CUBEMAP_FACE_VERTICES);
-    if (!cubeVertexWriteResult.ok) return err(cubeVertexWriteResult.error);
-    const faceUniformsResult = writeAllFaceUniforms(device, faceBuf);
-    if (!faceUniformsResult.ok) return err(faceUniformsResult.error);
-    const prefilterUniformsResult = writeAllPrefilterUniforms(device, prefBuf);
-    if (!prefilterUniformsResult.ok) return err(prefilterUniformsResult.error);
-
-    return ok({
-      gpuTextureWrapper,
-      cubeView,
-      faceViews,
-      equirectView,
-      faceBuf,
-      prefBuf,
-      cubeVertex,
+      const gpuTextureWrapper = new GpuTexture(device, gpuTexture, scope);
+      const cubeView = u(
+        device.createTextureView(gpuTexture, {
+          label: `cubemap-view-${sourceId}`,
+          dimension: 'cube',
+          arrayLayerCount: 6,
+        }),
+      );
+      const faceViews: TextureView[] = [];
+      for (let face = 0; face < 6; face++) {
+        faceViews.push(
+          u(
+            device.createTextureView(gpuTexture, {
+              label: `cubemap-face-${sourceId}-${face}`,
+              dimension: '2d',
+              baseArrayLayer: face,
+              arrayLayerCount: 1,
+            }),
+          ),
+        );
+      }
+      let equirectView: TextureView;
+      if ('view' in source) {
+        equirectView = source.view;
+      } else {
+        const { tex } = source;
+        const { width, height } = tex.shape.extent;
+        const equirectGpuTex = u(
+          device.createTexture({
+            label: `equirect-${sourceId}`,
+            size: { width, height, depthOrArrayLayers: 1 },
+            mipLevelCount: 1,
+            sampleCount: 1,
+            dimension: '2d',
+            format: tex.format,
+            usage: GPU_TEXTURE_USAGE_TEXTURE_BINDING | GPU_TEXTURE_USAGE_COPY_DST,
+            viewFormats: [],
+            textureBindingViewDimension: undefined,
+          }),
+        );
+        scope._adopt('texture', equirectGpuTex, (t) => {
+          device.destroyTexture(t);
+        });
+        equirectView = u(
+          device.createTextureView(equirectGpuTex, {
+            label: `equirect-view-${sourceId}`,
+            dimension: '2d',
+          }),
+        );
+        const bytesPerPixel = textureFormatBlock(tex.format).bytesPerBlock;
+        u(
+          device.queue.writeTexture(
+            { texture: equirectGpuTex },
+            tex.data,
+            { bytesPerRow: width * bytesPerPixel, rowsPerImage: height },
+            { width, height, depthOrArrayLayers: 1 },
+          ),
+        );
+      }
+      const faceBuf = u(createFaceUniformsBuffer(device));
+      scope._adopt('buffer', faceBuf, (v) => {
+        device.destroyBuffer(v);
+      });
+      const prefBuf = u(createPrefilterUniformsBuffer(device));
+      scope._adopt('buffer', prefBuf, (v) => {
+        device.destroyBuffer(v);
+      });
+      const cubeVertex = u(
+        device.createBuffer({
+          label: 'ibl-cube-verts',
+          size: CUBEMAP_FACE_VERTICES.byteLength,
+          usage: GPU_BUFFER_USAGE_VERTEX | GPU_BUFFER_USAGE_COPY_DST,
+          mappedAtCreation: false,
+        }),
+      );
+      scope._adopt('buffer', cubeVertex, (v) => {
+        device.destroyBuffer(v);
+      });
+      u(device.queue.writeBuffer(cubeVertex, 0, CUBEMAP_FACE_VERTICES));
+      u(writeAllFaceUniforms(device, faceBuf));
+      u(writeAllPrefilterUniforms(device, prefBuf));
+      return {
+        gpuTextureWrapper,
+        cubeView,
+        faceViews,
+        equirectView,
+        faceBuf,
+        prefBuf,
+        cubeVertex,
+      };
     });
   }
 
   private async projectCubemapFromEquirect(
     world: RenderResourceScope,
+    namespace: GpuResourceNamespace,
     sourceHandle: AssetHandle<'equirect'>,
     sourcePod: EquirectAsset | GpuTextureAsset,
     generated: TextureGpuEntry | undefined,
   ): Promise<Result<AssetHandle<'equirect'>, AssetError | RhiError>> {
     const sourceId = Number(sourceHandle);
-    const namespace = this.sourceNamespace(world);
-
-    const existing = this.cubemapIdempotentMap.get(sourceId, namespace);
-    if (existing !== undefined) {
-      return ok(existing);
-    }
-
-    // R-2 / AC-09: a previously-failed projection is recorded EXPLICITLY as a
-    // 'failed' entry. Short-circuit here so the record arm never retries the
-    // upload every frame (the missing-key inference would loop forever).
-    if (this.cubemapGpuHandles.get(sourceId, namespace)?.status === 'failed') {
-      return err(
-        new RhiError({
-          code: 'feature-not-enabled',
-          expected: 'a prior cubemap projection for this equirect source did not fail',
-          hint: 'this equirect source already failed projection; the record arm must not retry (R-2). Inspect the original failure on the error channel',
-        }),
-      );
-    }
-
-    // feat-20260630 M3 / w18: a projection already in flight is marked
-    // 'pending' synchronously below (before the first await). A re-entry while
-    // pending short-circuits so the fire-and-forget record arm launches the
-    // async projection exactly once per source (D-4 idempotent; the record arm
-    // calls this every frame until status flips to ready/failed). The pending
-    // entry holds no live GPU resources yet; the record arm binds the white
-    // fallback while pending.
-    if (this.cubemapGpuHandles.get(sourceId, namespace)?.status === 'pending') {
-      return ok(sourceHandle);
-    }
 
     const revision = renderAssetRevision(world, sourceHandle);
     const epoch = this.deviceEpoch;
@@ -3640,7 +3473,6 @@ export class GpuResidencyCache {
     const superseded = () => {
       if (this.cubemapGpuHandles.get(sourceId, namespace) === entry) {
         this.cubemapGpuHandles.delete(sourceId, namespace);
-        this.cubemapIdempotentMap.delete(sourceId, namespace);
       }
       this.retireCubemap(entry);
       return ok(sourceHandle);
@@ -3686,12 +3518,10 @@ export class GpuResidencyCache {
       !pipelineScope.isAlive()
     ) {
       return recordFailed(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected:
-            'GpuResidencyCache is configured with an RhiDevice, shader factory, and DeviceScope',
-          hint: 'bind the renderer DeviceScope before a cubemap projection; raw GPU fallback is not supported',
-        }),
+        RhiError.unavailable(
+          'GpuResidencyCache is configured with an RhiDevice, shader factory, and DeviceScope',
+          'bind the renderer DeviceScope before a cubemap projection; raw GPU fallback is not supported',
+        ),
       );
     }
 
@@ -3710,21 +3540,21 @@ export class GpuResidencyCache {
     const { gpuTextureWrapper, cubeView, faceViews, equirectView, faceBuf, prefBuf, cubeVertex } =
       allocated.value;
 
+    const iblFail = (error: { expected: string; hint: string }) =>
+      recordFailed(
+        new AssetError({
+          code: 'ibl-precompute-not-dispatched',
+          expected: error.expected,
+          hint: error.hint,
+        }),
+      );
     const pipelinesResult = await createIblPipelines(
       pipelineScope,
       device,
       shaderModuleFactory,
       outputFormat,
     );
-    if (!pipelinesResult.ok) {
-      return recordFailed(
-        new AssetError({
-          code: 'ibl-precompute-not-dispatched',
-          expected: pipelinesResult.error.expected,
-          hint: pipelinesResult.error.hint,
-        }),
-      );
-    }
+    if (!pipelinesResult.ok) return iblFail(pipelinesResult.error);
 
     if (!current()) return superseded();
 
@@ -3740,15 +3570,7 @@ export class GpuResidencyCache {
       cubeVertexBuffer: cubeVertex,
     });
     if (!current()) return superseded();
-    if (!runResult.ok) {
-      return recordFailed(
-        new AssetError({
-          code: 'ibl-precompute-not-dispatched',
-          expected: runResult.error.expected,
-          hint: runResult.error.hint,
-        }),
-      );
-    }
+    if (!runResult.ok) return iblFail(runResult.error);
 
     // Publish the source's cube and IBL together after their queue fence.
     // Derived device resources never register a second runtime asset.
@@ -3766,10 +3588,7 @@ export class GpuResidencyCache {
       },
       namespace,
     );
-    const cubeHandle = sourceHandle;
-    this.cubemapIdempotentMap.set(sourceId, cubeHandle, namespace);
-
-    return ok(cubeHandle);
+    return ok(sourceHandle);
   }
 
   private prepareMeshIndexUpload(
@@ -3828,15 +3647,11 @@ export class GpuResidencyCache {
     splitStaticStreams = false,
   ): Result<MeshGpuHandles, RhiError> {
     const device = this.gpuDevice;
-    if (device === undefined) {
-      return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: 'GpuResidencyCache.configureGpuDevice wired before mesh ensureResident',
-          hint: 'a mesh ensureResident ran before the GPU device was wired; call gpuStore.configureGpuDevice in createRenderer',
-        }),
+    if (device === undefined)
+      return rhiUnavailable(
+        'GpuResidencyCache.configureGpuDevice wired before mesh ensureResident',
+        'a mesh ensureResident ran before the GPU device was wired; call gpuStore.configureGpuDevice in createRenderer',
       );
-    }
 
     const vertexCount = deriveVertexCount(mesh.vertices, renderData.layoutProjection);
     if (vertexCount === undefined) {
@@ -3883,74 +3698,61 @@ export class GpuResidencyCache {
       lodRanges !== undefined,
       profilePhase,
     );
-    const vboResult =
-      shared === undefined
-        ? runRecordProfilePhase(profilePhase, 'record/validation/residency/vertex-buffer', () =>
+    let vbo: Buffer | undefined = shared?.buffer.handle;
+    let ibo: Buffer | null = sharedIndex?.buffer.handle ?? null;
+    const uploaded = tryResult<void, RhiError>((u) => {
+      if (shared === undefined) {
+        vbo = u(
+          runRecordProfilePhase(profilePhase, 'record/validation/residency/vertex-buffer', () =>
             device.createBuffer({
               label: `mesh-${id}-vbo`,
               size: vertices.byteLength,
               usage: renderData.vertexUsage,
               mappedAtCreation: false,
             }),
-          )
-        : ok(shared.buffer.handle);
-    if (!vboResult.ok) return vboResult;
-    const vbo = vboResult.value;
-    let ibo: Buffer | null = sharedIndex?.buffer.handle ?? null;
-    const cleanupUpload = (): void => {
-      if (ibo !== null && sharedIndex === undefined) device.destroyBuffer(ibo);
-      if (shared === undefined) device.destroyBuffer(vbo);
-    };
-    if (indices !== undefined && sharedIndex === undefined) {
-      const iboResult = runRecordProfilePhase(
-        profilePhase,
-        'record/validation/residency/index-buffer',
-        () =>
-          device.createBuffer({
-            label: `mesh-${id}-ibo`,
-            size: indexBytes,
-            usage: renderData.indexUsage,
-            mappedAtCreation: false,
-          }),
-      );
-      if (!iboResult.ok) {
-        cleanupUpload();
-        return iboResult;
-      }
-      ibo = iboResult.value;
-    }
-
-    const vboWriteResult =
-      shared === undefined
-        ? runRecordProfilePhase(profilePhase, 'record/validation/residency/vertex-write', () =>
-            device.queue.writeBuffer(vbo, 0, transpose?.pack() ?? vertices),
-          )
-        : ok(undefined);
-    if (!vboWriteResult.ok) {
-      cleanupUpload();
-      return err(vboWriteResult.error);
-    }
-
-    if (indexWords !== undefined && sharedIndex === undefined) {
-      if (ibo === null) {
-        cleanupUpload();
-        return err(
-          new RhiError({
-            code: 'webgpu-runtime-error',
-            expected: `mesh-${id} index buffer to be allocated before its upload`,
-            hint: 'the indexed mesh upload lost its RHI index-buffer owner',
-          }),
+          ),
         );
       }
-      const iboWriteResult = runRecordProfilePhase(
-        profilePhase,
-        'record/validation/residency/index-write',
-        () => device.queue.writeBuffer(ibo, 0, indexWords),
-      );
-      if (!iboWriteResult.ok) {
-        cleanupUpload();
-        return err(iboWriteResult.error);
+      if (indices !== undefined && sharedIndex === undefined) {
+        ibo = u(
+          runRecordProfilePhase(profilePhase, 'record/validation/residency/index-buffer', () =>
+            device.createBuffer({
+              label: `mesh-${id}-ibo`,
+              size: indexBytes,
+              usage: renderData.indexUsage,
+              mappedAtCreation: false,
+            }),
+          ),
+        );
       }
+      if (shared === undefined) {
+        u(
+          runRecordProfilePhase(profilePhase, 'record/validation/residency/vertex-write', () =>
+            device.queue.writeBuffer(vbo as Buffer, 0, transpose?.pack() ?? vertices),
+          ),
+        );
+      }
+      if (indexWords !== undefined && sharedIndex === undefined) {
+        if (ibo === null)
+          u(
+            err(
+              RhiError.runtimeFailure(
+                `mesh-${id} index buffer to be allocated before its upload`,
+                'the indexed mesh upload lost its RHI index-buffer owner',
+              ),
+            ),
+          );
+        u(
+          runRecordProfilePhase(profilePhase, 'record/validation/residency/index-write', () =>
+            device.queue.writeBuffer(ibo as Buffer, 0, indexWords),
+          ),
+        );
+      }
+    });
+    if (!uploaded.ok) {
+      if (ibo !== null && sharedIndex === undefined) device.destroyBuffer(ibo);
+      if (vbo !== undefined && shared === undefined) device.destroyBuffer(vbo);
+      return uploaded;
     }
 
     // The geometry projection already contains every packed attribute,
@@ -3960,7 +3762,7 @@ export class GpuResidencyCache {
     const extraUvSets = countExtraUvSets(mesh.attributes);
     const vertexBuffer = this.retainMeshBuffer(
       shared ?? {
-        buffer: this.wrapBuf(vbo),
+        buffer: this.wrapBuf(vbo as Buffer),
         bytes: runRecordProfilePhase(
           profilePhase,
           'record/validation/residency/ownership-copy',

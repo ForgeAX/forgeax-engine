@@ -14,7 +14,7 @@ import { MaterialResource } from '../material-resource';
 import type { MeshPipelinePreparation } from '../publication/contract';
 import type { RenderableSnapshot } from '../render-system-extract';
 import { MaterialFrame } from '../scene/material-dispatch';
-import type { CandidateViewDemand } from './candidate-view-demand';
+import { type CandidateViewDemand, materializeCandidateSnapshot } from './candidate-view-demand';
 import type { InstalledFrameGraph, ValidatedRenderable } from './frame-snapshot';
 import type { PipelineRequestRuntime } from './geometry-pipeline-requests';
 import type { _InternalRenderPipelineContext } from './render-context';
@@ -306,12 +306,7 @@ export class CandidatePipelinePreparationOwner {
         }
         if (!state.pipelinePreparationPending) {
           const recheckDemand = this.warm(request, graph);
-          if (
-            this.disposed ||
-            !this.releases.has(request.release) ||
-            !input.isCurrent() ||
-            graph !== this.currentGraph()
-          ) {
+          if (!this.isRequestLive(request, graph)) {
             request.finish(
               err(unavailable('candidate or original view changed during native preparation')),
             );
@@ -325,6 +320,16 @@ export class CandidatePipelinePreparationOwner {
     }
   }
 
+  private isRequestLive(request: Request, graph: InstalledFrameGraph | undefined): boolean {
+    return (
+      !this.disposed &&
+      this.releases.has(request.release) &&
+      request.input.isCurrent() &&
+      graph !== undefined &&
+      graph === this.currentGraph()
+    );
+  }
+
   private project(
     request: Request,
     graph: InstalledFrameGraph,
@@ -335,36 +340,13 @@ export class CandidatePipelinePreparationOwner {
       runtime: Pick<PipelineRequestRuntime, 'getMaterialShaderArtifact' | 'shaderRegistry'>;
     },
   ): NonNullable<Request['projection']> {
-    const { input } = request;
+    const { input, resources, materials } = request;
     const { clustered, reflectionFallback, shadowViews, runtime } = facts;
     const { preparation } = input;
-    const { resources, materials } = request;
     const shaderRegistry = runtime.shaderRegistry;
     const resolve = runtime.getMaterialShaderArtifact;
-    const resourceFor = (id: number): MaterialResource => {
-      const resource = resources.get(id);
-      if (resource === undefined) throw new Error(`candidate material ${id} is absent`);
-      return resource;
-    };
-    const {
-      material,
-      materials: materialIds,
-      materialOverrides,
-      ...snapshot
-    } = preparation.template.snapshot;
     const base: RenderableSnapshot = {
-      ...snapshot,
-      material: resourceFor(material),
-      materials: materialIds.map(resourceFor),
-      ...(materialOverrides === undefined
-        ? {}
-        : {
-            materialOverrides: materialOverrides.map((id) =>
-              id === 0 ? undefined : resourceFor(id),
-            ),
-          }),
-      entityKey: preparation.entity,
-      transform: preparation.transform,
+      ...materializeCandidateSnapshot(preparation, resources),
       authorVisible: false,
       pipelinePreparation: preparation.template.dispatch,
     };
@@ -408,25 +390,12 @@ export class CandidatePipelinePreparationOwner {
       reflectionFallback,
       demand: shadowViews ? 'forward-and-shadow' : 'forward',
     });
-    return {
-      graph,
-      clustered,
-      reflectionFallback,
-      shadowViews,
-      entry,
-      artifacts,
-    };
+    return { graph, clustered, reflectionFallback, shadowViews, entry, artifacts };
   }
 
   /** A miss has no backend side effects and remains in the ordinary Record queue. */
   private warm(request: Request, graph: InstalledFrameGraph, observe = false): boolean {
-    if (
-      this.disposed ||
-      !this.releases.has(request.release) ||
-      !request.input.isCurrent() ||
-      graph !== this.currentGraph()
-    )
-      return false;
+    if (!this.isRequestLive(request, graph)) return false;
     const passes = graph.scenePipelinePreparations;
     if (
       passes === undefined ||
@@ -449,8 +418,7 @@ export class CandidatePipelinePreparationOwner {
     return (
       this.lookupDemand(request, graph, view) &&
       view.sourceCurrent() &&
-      request.input.isCurrent() &&
-      graph === this.currentGraph()
+      this.isRequestLive(request, graph)
     );
   }
   private lookupDemand(

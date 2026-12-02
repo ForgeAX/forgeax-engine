@@ -8,7 +8,7 @@ import {
   type FeatureConstraint,
   inspectConstraints,
 } from '../../src/brep/feature-constraints.ts';
-import { filletBox } from '../../src/brep/fillet-box.ts';
+import { filletBox } from '../../src/brep/fillet.ts';
 import { tessellate } from '../../src/brep/tessellate.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import {

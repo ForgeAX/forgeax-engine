@@ -5,7 +5,6 @@ import type {
   PostProcessReadEntry,
   PostProcessShaderEntry,
 } from '../../fullscreen-post-process-pass';
-import type { DepthOfFieldInspection } from '../../inspection-types';
 import {
   DEPTH_OF_FIELD_DEPTH_POST_PROCESS_IDS,
   DEPTH_OF_FIELD_POST_PROCESS_IDS,
@@ -14,12 +13,6 @@ import {
 interface DepthOfFieldShaderSources {
   readonly singleSample?: string | (() => string);
   readonly multisampled?: string | (() => string);
-}
-
-export function dofInspection(inspection: DepthOfFieldInspection | undefined): {
-  readonly depthOfField?: DepthOfFieldInspection;
-} {
-  return inspection === undefined ? {} : { depthOfField: Object.freeze(inspection) };
 }
 
 type DepthOfFieldRead = string | PostProcessReadEntry;

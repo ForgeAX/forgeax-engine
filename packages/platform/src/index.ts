@@ -1,33 +1,21 @@
 import type { Result } from '@forgeax/engine-types';
 
 export { withCombinedSignal } from './abort.js';
-export { createPlatformClock, nowMs } from './clock.js';
-export type { PlatformError, PlatformErrorCode } from './errors.js';
-export { platformError } from './errors.js';
-export { createPlatformLifecycle } from './lifecycle.js';
-export { releasePlatformResources } from './release.js';
-export type { SliceModule, SliceRegistry } from './slices.js';
-export type {
-  FileRead,
-  FileRef,
-  FileStorageBackend,
-  FileStore,
-  FileWrite,
-  RecordStorageBackend,
-  RecordStore,
-  StorageErrorCode,
-  StorageResult,
-} from './storage.js';
+export type { PlatformError, PlatformErrorCode } from './lifecycle.js';
 export {
-  createFileStore,
-  createRecordStore,
-  requireStorage,
-  StorageError,
-} from './storage.js';
+  createPlatformClock,
+  createPlatformLifecycle,
+  nowMs,
+  platformError,
+  releasePlatformResources,
+} from './lifecycle.js';
+export * from './storage.js';
 export type {
   ServeTaskWorkerOptions,
   SliceJob,
+  SliceModule,
   SliceOutcome,
+  SliceRegistry,
   TaskClient,
   TaskClientMessage,
   TaskPool,
@@ -47,7 +35,7 @@ export {
   serveTaskWorker,
 } from './task-pool.js';
 
-import type { PlatformError } from './errors.js';
+import type { PlatformError } from './lifecycle.js';
 
 export interface DisplayRect {
   readonly x: number;

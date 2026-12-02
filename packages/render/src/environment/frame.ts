@@ -17,7 +17,6 @@ import {
   validateAtmosphereParameters,
   validateFogParameters,
 } from '../extract/environment';
-import { environmentFactSignatures } from './signature';
 
 export type { EnvironmentCandidate, EnvironmentFrame, EnvironmentSource, FogCandidate, FogFrame };
 
@@ -193,18 +192,21 @@ export function selectEnvironment(
           };
   const sun = input.suns[0] === undefined ? undefined : freezeCandidate({ ...input.suns[0] });
   const fog = selectedFog === undefined ? undefined : freezeFog(selectedFog);
-  const signatureInput = {
-    environments: selected === undefined ? [] : [selected],
-    fogs: selectedFog === undefined ? [] : [selectedFog],
-    suns: input.suns,
-  };
-  const signatures = environmentFactSignatures(signatureInput);
-  const result = {
+  const environments = selected === undefined ? '[]' : JSON.stringify([selected]);
+  const fogs = selectedFog === undefined ? '[]' : JSON.stringify([selectedFog]);
+  const suns = JSON.stringify(
+    input.suns.length < 2
+      ? input.suns
+      : [...input.suns].sort((left, right) => left.entityKey - right.entityKey),
+  );
+  const result: SelectedEnvironmentFrame = {
     source: Object.freeze(source),
     fog,
-    ...signatures,
+    environmentSignature: `{"environments":${environments},"suns":${suns}}`,
+    fogSignature: `{"fogs":${fogs}}`,
+    signature: `{"environments":${environments},"fogs":${fogs},"suns":${suns}}`,
     revision: 0,
     sun,
-  } as SelectedEnvironmentFrame;
+  };
   return ok(Object.freeze(result));
 }

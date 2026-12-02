@@ -6,29 +6,25 @@ import type { SubsurfaceDemand } from './selection';
 /** Validate the fixed selection result before allocating view resources. */
 export function subsurfaceDemand(demand: SubsurfaceDemand): boolean {
   if (demand === 'missing-material')
-    throw new RhiError({
-      code: 'rhi-descriptor-invalid',
-      expected: 'an accepted material version for every selected surface',
-      hint: 'prepare the material frame and scene selection from the same publication',
-    });
+    throw RhiError.invalidDescriptor(
+      'an accepted material version for every selected surface',
+      'prepare the material frame and scene selection from the same publication',
+    );
   if (demand === 'invalid-values')
-    throw new RhiError({
-      code: 'rhi-descriptor-invalid',
-      expected: 'profileShapeMm RGB in [0,12] millimetres and mask in [0,1]',
-      hint: 'repair the ordinary MaterialAsset values and re-cook the same GUID',
-    });
+    throw RhiError.invalidDescriptor(
+      'profileShapeMm RGB in [0,12] millimetres and mask in [0,1]',
+      'repair the ordinary MaterialAsset values and re-cook the same GUID',
+    );
   if (demand === 'invalid-surface')
-    throw new RhiError({
-      code: 'rhi-descriptor-invalid',
-      expected: 'opaque Deferred Standard subsurface surface',
-      hint: 'use an opaque Standard root with a Deferred pass',
-    });
+    throw RhiError.invalidDescriptor(
+      'opaque Deferred Standard subsurface surface',
+      'use an opaque Standard root with a Deferred pass',
+    );
   if (demand !== 0 && demand.length > 16)
-    throw new RhiError({
-      code: 'rhi-descriptor-invalid',
-      expected: 'at most 16 active subsurface RGB profiles per view',
-      hint: 'reduce the distinct radius tuples in the ordinary material roster',
-    });
+    throw RhiError.invalidDescriptor(
+      'at most 16 active subsurface RGB profiles per view',
+      'reduce the distinct radius tuples in the ordinary material roster',
+    );
   return demand !== 0;
 }
 
@@ -49,12 +45,10 @@ export function subsurfaceTopology(
     (profile.gbufferFormat !== 'default' && profile.diffuseGi !== undefined) ||
     unsupportedView
   ) {
-    throw new RhiError({
-      code: 'rhi-descriptor-invalid',
-      expected:
-        'single-sample Deferred subsurface display/target view (GI requires the Default GBuffer)',
-      hint: 'select the supported Standard profile and remove the unsupported combination',
-    });
+    throw RhiError.invalidDescriptor(
+      'single-sample Deferred subsurface display/target view (GI requires the Default GBuffer)',
+      'select the supported Standard profile and remove the unsupported combination',
+    );
   }
   return {
     quality: profile.subsurfaceQuality ?? 'high',

@@ -13,7 +13,6 @@ import { ChildOf, GlobalTransform, Transform } from '@forgeax/engine-scene';
 import type { NavigationMeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import { NavigationAgent, NavigationAgentStatus, setNavigationPath } from '../agent';
-import { navigationMeshContribution } from '../asset-decoder';
 import {
   NavigationCharacter,
   navigationCharacterPlugin,
@@ -21,6 +20,7 @@ import {
   setNavigationTarget,
 } from '../character';
 import * as navmesh from '../navmesh';
+import { navigationMeshContribution } from '../navmesh';
 
 const asset: NavigationMeshAsset = {
   kind: 'navigation-mesh',

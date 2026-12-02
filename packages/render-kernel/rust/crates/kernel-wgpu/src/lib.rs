@@ -221,6 +221,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     emissive_texture_id: None,
                     occlusion_texture_id: None,
                     sampler_id: None,
+                    dynamic_texture_ids: Vec::new(),
                     label: Some("mat0".to_owned()),
                 },
                 vec![0u8; 16],
@@ -598,6 +599,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     emissive_texture_id: None,
                     occlusion_texture_id: None,
                     sampler_id: None,
+                    dynamic_texture_ids: Vec::new(),
                     label: Some("mat-red".to_owned()),
                 },
                 red_bytes,
@@ -617,6 +619,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     emissive_texture_id: None,
                     occlusion_texture_id: None,
                     sampler_id: None,
+                    dynamic_texture_ids: Vec::new(),
                     label: Some("mat-blue".to_owned()),
                 },
                 blue_bytes,
@@ -835,5 +838,95 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         assert_eq!(stats_after.surface_presents, stats_before.surface_presents);
         assert!(stats_after.completed_frames > stats_before.completed_frames);
         rt.destroy_dynamic_texture(tex_id).unwrap();
+    }
+
+    #[test]
+    fn direct_material_params_skin_joints_and_dynamic_texture_revisions_work() {
+        use crate::types::{NativeBlendComponent, NativeBlendState};
+        use forgeax_render_kernel_core::pso::LAYOUT_FAMILY_SCENE_4BGL;
+
+        let Ok(rt) = DedicatedNativeRenderThread::spawn_headless(2) else {
+            return;
+        };
+        assert!(rt.supports_scene_4bgl().unwrap());
+        let shader = rt
+            .register_shader_program(NativeShaderProgramDesc {
+                code: r#"
+                    struct VsOut { @builtin(position) pos: vec4<f32> };
+                    @vertex fn vs_main(@location(0) p: vec3<f32>) -> VsOut {
+                        var o: VsOut; o.pos = vec4<f32>(p, 1.0); return o;
+                    }
+                    @fragment fn fs_main() -> @location(0) vec4<f32> {
+                        return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+                    }
+                "#
+                .to_owned(),
+                vertex_entry_point: Some("vs_main".to_owned()),
+                fragment_entry_point: Some("fs_main".to_owned()),
+                layout_family_id: LAYOUT_FAMILY_SCENE_4BGL as u32,
+                vertex_buffer_layouts: vec![NativeVertexBufferLayout {
+                    array_stride: 12,
+                    step_mode: None,
+                    attributes: vec![NativeVertexAttribute {
+                        shader_location: 0,
+                        format: "float32x3".to_owned(),
+                        offset: 0,
+                    }],
+                }],
+                color_targets: vec![NativeColorTargetDesc {
+                    format: "rgba8unorm".to_owned(),
+                    blend_mode: Some("alpha".to_owned()),
+                    blend_state: Some(NativeBlendState {
+                        color: NativeBlendComponent {
+                            src_factor: Some("one".to_owned()),
+                            dst_factor: Some("one".to_owned()),
+                            operation: Some("add".to_owned()),
+                        },
+                        alpha: NativeBlendComponent {
+                            src_factor: Some("one".to_owned()),
+                            dst_factor: Some("one-minus-src-alpha".to_owned()),
+                            operation: Some("add".to_owned()),
+                        },
+                    }),
+                    write_mask: None,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let dyn_tex = rt.create_dynamic_texture(4, 4, 0).unwrap();
+        let mat = rt
+            .create_material(
+                NativeMaterialDesc {
+                    shader_program_id: shader,
+                    layout_family_id: LAYOUT_FAMILY_SCENE_4BGL as u32,
+                    render_state_bits: 1 | (1 << 6),
+                    variant_flags: 0,
+                    queue: 1000,
+                    base_color_texture_id: Some(dyn_tex),
+                    normal_texture_id: None,
+                    metallic_roughness_texture_id: None,
+                    emissive_texture_id: None,
+                    occlusion_texture_id: None,
+                    sampler_id: None,
+                    dynamic_texture_ids: vec![dyn_tex],
+                    label: Some("mat-parity".to_owned()),
+                },
+                vec![0u8; 16],
+            )
+            .unwrap();
+        rt.update_material_params(mat, vec![1u8; 16]).unwrap();
+        rt.set_skin_joints(
+            0,
+            vec![
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+        )
+        .unwrap();
+        // Same revision is a no-op; resize returns reallocated=true and refreshes referencing material BG.
+        assert!(!rt.upload_dynamic_texture(dyn_tex, 1, 4, 4, vec![255u8; 64]).unwrap());
+        assert!(!rt.upload_dynamic_texture(dyn_tex, 1, 4, 4, vec![128u8; 64]).unwrap());
+        assert!(rt.upload_dynamic_texture(dyn_tex, 2, 8, 8, vec![64u8; 256]).unwrap());
+        rt.destroy_material(mat).unwrap();
+        rt.destroy_dynamic_texture(dyn_tex).unwrap();
     }
 }

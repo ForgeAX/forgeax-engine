@@ -557,18 +557,6 @@ contact geometry before publishing any events.
 See [Physics solver participants](../physics/README.md#solver-participants) and the
 [async buoyancy app](../../apps/water/r5-gpu-mesh-async-pontoons/README.md).
 
-`queryWaterParticle` implements the basic CPU DI pins with an explicit
-`WaterParticleQueryInstance`. Tick the instance with the system position and exact
-Body generation/time, then query particle positions with ExecuteQuery,
-IncludeDepth, IncludeWaves and SimpleWaves pins (all default true). System depth
-is evaluated once per tick by default; the Engine `depthQueryMode` adapter can
-select particle depth. IncludeDepth=false always outputs zero, even if actual
-waves implicitly compute raw query depth. The plane normal remains independent
-of the full-wave surface normal. ExecuteQuery=false or an absent component
-returns invalid default outputs; GPU requests return
-`water-gpu-particle-query-unsupported`. See the
-CPU DI guide.
-
 `WaterFoamMaterialInput` keeps independent static maps, dynamic producer and
 Baked references/generations. Disabling one producer removes only its binding.
 The renderer's actual `meshMaterialBindings[].waterFoamInputs` inspection derives

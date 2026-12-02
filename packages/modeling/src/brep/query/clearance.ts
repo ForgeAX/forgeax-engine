@@ -1,7 +1,7 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { pushAll } from '../../arrays';
 import type { ModelingError } from '../../errors';
-import { brepError, type Shape } from '../types';
+import { brepFail, type Shape } from '../types';
 import type { P3 } from '../vec';
 import {
   type Contact,
@@ -48,7 +48,7 @@ export interface ClearanceOptions extends SearchOptions {
 }
 
 const unresolved = (reason: string, expected: string): Result<never, ModelingError> =>
-  err(brepError('brep-tol-exceeded', expected, { reason }));
+  brepFail('brep-tol-exceeded', expected, { reason });
 
 /** Points on the surface of `shape`: the valid centres of every piece after `depth` splits. */
 function boundarySamples(shape: Shape, depth: number): Result<P3[], ModelingError> {

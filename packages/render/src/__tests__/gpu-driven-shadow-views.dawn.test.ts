@@ -12,7 +12,7 @@ import type { RhiCommandEncoder, Texture } from '@forgeax/engine-rhi';
 import { rhi } from '@forgeax/engine-rhi-webgpu';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
-import { createShadowArrayFallbackView } from '../assembly/shadow-array-fallback';
+import { createShadowFallbackView } from '../assembly/webgpu-ready-resources.js';
 import { GpuResidencyCache } from '../device/gpu-residency';
 import { renderAblation, setRenderAblation } from '../diagnostics/render-ablation';
 import { batchLevelStride } from '../gpu-driven/batch-layout';
@@ -475,14 +475,18 @@ describe('GPU-driven shadow views Dawn structural evidence', () => {
     const sampled =
       targets.spot ??
       (() => {
-        const fallbackView = createShadowArrayFallbackView(device, (descriptor) => {
-          const result = device.createTexture({
-            ...descriptor,
-            usage: (descriptor.usage ?? 0) | GPU_TEXTURE_USAGE_COPY_SRC,
-          });
-          if (result.ok) fallback = result.value;
-          return result;
-        });
+        const fallbackView = createShadowFallbackView(
+          device,
+          (descriptor) => {
+            const result = device.createTexture({
+              ...descriptor,
+              usage: (descriptor.usage ?? 0) | GPU_TEXTURE_USAGE_COPY_SRC,
+            });
+            if (result.ok) fallback = result.value;
+            return result;
+          },
+          '2d-array',
+        );
         if (fallback === undefined) throw new Error('Missing layered device fallback');
         const physical = fallback;
         const texture = graph
@@ -584,7 +588,7 @@ describe('GPU-driven shadow views Dawn structural evidence', () => {
       ...source,
       batches: source.batches.map((batch) => ({
         ...batch,
-        lod: { coverages: [0, 0.5], ranges: [{ first: 7, count: 12, baseVertex: 0 }] },
+        lod: { screenSizes: [0, 0.5], ranges: [{ first: 7, count: 12, baseVertex: 0 }] },
       })),
     };
     const view = GpuDrivenView.create({
@@ -657,7 +661,7 @@ describe('GPU-driven shadow views Dawn structural evidence', () => {
       batches: source.batches.map((batch) => ({
         ...batch,
         lod: {
-          coverages: [1, 0.5],
+          screenSizes: [1, 0.5],
           hysteresis: 0.08,
           crossfade: true,
           ranges: [{ first: 7, count: 12, baseVertex: 0 }],

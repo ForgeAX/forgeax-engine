@@ -1,10 +1,10 @@
 // Runtime is the host assembly facade. Concrete Renderer construction and
 // frame interpretation live in the render owner assembly.
 import type { RenderError, Renderer, RendererOptions } from '@forgeax/engine-render';
+import { EngineEnvironmentError } from '@forgeax/engine-render/internal/backend-contract';
 import type { BundlerOptions } from '@forgeax/engine-render/internal/construct-renderer';
 import type { RhiCanvasTarget } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { EngineEnvironmentError } from './errors/environment';
 import { constructRuntimeRendererHost } from './renderer-host';
 
 /**

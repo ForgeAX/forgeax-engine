@@ -1,8 +1,8 @@
 //! Tileable f32 image filters: levels, invert, separable Gaussian blur, Scharr
 //! height-to-normal, blend modes, color ramp, and UV seam dilation.
 
-use super::buffer::ImageBuffer;
 use crate::error::KernelError;
+use super::buffer::{try_filled, ImageBuffer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -40,29 +40,75 @@ pub fn levels(
     gamma: f32,
     out_min: f32,
     out_max: f32,
-) -> ImageBuffer {
-    let mut out = src.clone();
+) -> Result<ImageBuffer, KernelError> {
+    let mut out = src.try_clone()?;
     let span = (in_max - in_min).max(1e-6);
     let inv_gamma = 1.0 / gamma.max(1e-4);
     for v in &mut out.data {
         let t = ((*v - in_min) / span).clamp(0.0, 1.0).powf(inv_gamma);
         *v = out_min + t * (out_max - out_min);
     }
-    out
+    Ok(out)
 }
 
-pub fn invert(src: &ImageBuffer) -> ImageBuffer {
-    let mut out = src.clone();
+/// Dot product of a 3-channel map with `axis`, plus `bias`, as one unclamped channel: the
+/// facing of a normal map toward a direction, or the coordinate of a position map along it.
+pub fn project_axis(src: &ImageBuffer, axis: [f32; 3], bias: f32) -> Result<ImageBuffer, KernelError> {
+    if src.channels != 3 {
+        return Err(KernelError::invalid_value("src", "a 3-channel map is required"));
+    }
+    let mut out = ImageBuffer::new(src.width, src.height, 1, 0.0)?;
+    for i in 0..out.pixel_count() {
+        out.data[i] = src.data[i * 3] * axis[0]
+            + src.data[i * 3 + 1] * axis[1]
+            + src.data[i * 3 + 2] * axis[2]
+            + bias;
+    }
+    Ok(out)
+}
+
+/// Bilinear resample to `width` x `height` (texel centres aligned, edges clamped).
+pub fn resize_bilinear(src: &ImageBuffer, width: u32, height: u32) -> Result<ImageBuffer, KernelError> {
+    let mut out = ImageBuffer::new(width, height, src.channels, 0.0)?;
+    let ch = src.channels as usize;
+    let (sw, sh) = (src.width as usize, src.height as usize);
+    let fx = sw as f32 / width as f32;
+    let fy = sh as f32 / height as f32;
+    for y in 0..height as usize {
+        let v = ((y as f32 + 0.5) * fy - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = v.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let ty = v - y0 as f32;
+        for x in 0..width as usize {
+            let u = ((x as f32 + 0.5) * fx - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = u.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let tx = u - x0 as f32;
+            for c in 0..ch {
+                let a = src.data[(y0 * sw + x0) * ch + c];
+                let b = src.data[(y0 * sw + x1) * ch + c];
+                let d = src.data[(y1 * sw + x0) * ch + c];
+                let e = src.data[(y1 * sw + x1) * ch + c];
+                out.data[(y * width as usize + x) * ch + c] =
+                    (a + (b - a) * tx) * (1.0 - ty) + (d + (e - d) * tx) * ty;
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn invert(src: &ImageBuffer) -> Result<ImageBuffer, KernelError> {
+    let mut out = src.try_clone()?;
     for v in &mut out.data {
         *v = (1.0 - *v).clamp(0.0, 1.0);
     }
-    out
+    Ok(out)
 }
 
 /// Tileable separable Gaussian blur with kernel radius in pixels.
-pub fn blur_gaussian(src: &ImageBuffer, radius: u32) -> ImageBuffer {
+pub fn blur_gaussian(src: &ImageBuffer, radius: u32) -> Result<ImageBuffer, KernelError> {
     if radius == 0 {
-        return src.clone();
+        return src.try_clone();
     }
     let r = radius.min(32) as i32;
     let sigma = (r as f32) * 0.5;
@@ -80,7 +126,7 @@ pub fn blur_gaussian(src: &ImageBuffer, radius: u32) -> ImageBuffer {
     let w = src.width;
     let h = src.height;
     let ch = src.channels as usize;
-    let mut tmp = vec![0.0f32; src.data.len()];
+    let mut tmp = try_filled(src.data.len(), 0.0f32, "blur")?;
     // Horizontal pass
     for y in 0..h {
         for x in 0..w {
@@ -94,13 +140,8 @@ pub fn blur_gaussian(src: &ImageBuffer, radius: u32) -> ImageBuffer {
             }
         }
     }
-    let tmp_buf = ImageBuffer {
-        width: w,
-        height: h,
-        channels: src.channels,
-        data: tmp,
-    };
-    let mut out = vec![0.0f32; src.data.len()];
+    let tmp_buf = ImageBuffer { width: w, height: h, channels: src.channels, data: tmp };
+    let mut out = try_filled(src.data.len(), 0.0f32, "blur")?;
     // Vertical pass
     for y in 0..h {
         for x in 0..w {
@@ -114,12 +155,7 @@ pub fn blur_gaussian(src: &ImageBuffer, radius: u32) -> ImageBuffer {
             }
         }
     }
-    ImageBuffer {
-        width: w,
-        height: h,
-        channels: src.channels,
-        data: out,
-    }
+    Ok(ImageBuffer { width: w, height: h, channels: src.channels, data: out })
 }
 
 /// Convert scalar height map (`[0, 1]`) into unit tangent-space normals (`[-1, 1]` RGB)
@@ -164,11 +200,7 @@ fn blend_scalar(a: f32, b: f32, mode: BlendMode) -> f32 {
         BlendMode::Multiply => a * b,
         BlendMode::Screen => 1.0 - (1.0 - a) * (1.0 - b),
         BlendMode::Overlay => {
-            if a < 0.5 {
-                2.0 * a * b
-            } else {
-                1.0 - 2.0 * (1.0 - a) * (1.0 - b)
-            }
+            if a < 0.5 { 2.0 * a * b } else { 1.0 - 2.0 * (1.0 - a) * (1.0 - b) }
         }
         BlendMode::Add => (a + b).min(1.0),
         BlendMode::Subtract => (a - b).max(0.0),
@@ -185,12 +217,9 @@ pub fn blend(
     opacity: f32,
 ) -> Result<ImageBuffer, KernelError> {
     if base.width != top.width || base.height != top.height {
-        return Err(KernelError::invalid_value(
-            "blend",
-            "buffer dimensions must match",
-        ));
+        return Err(KernelError::invalid_value("blend", "buffer dimensions must match"));
     }
-    let mut out = base.clone();
+    let mut out = base.try_clone()?;
     let n = base.pixel_count();
     let cb = base.channels as usize;
     let ct = top.channels as usize;
@@ -231,13 +260,16 @@ pub fn blend_normals_rnm(base: [f32; 3], detail: [f32; 3]) -> [f32; 3] {
 }
 
 /// Iterative edge dilation into uncovered UV gutter texels (prevents dark mipmap seams).
-pub fn dilate_uv_gutter(buf: &mut ImageBuffer, coverage: &[u8], radius_px: u32) {
+pub fn dilate_uv_gutter(buf: &mut ImageBuffer, coverage: &[u8], radius_px: u32) -> Result<(), KernelError> {
     let w = buf.width as i32;
     let h = buf.height as i32;
     let ch = buf.channels as usize;
-    let mut cov = coverage.to_vec();
-    let mut next_cov = cov.clone();
-    let mut next_data = buf.data.clone();
+    let mut cov = try_filled(coverage.len(), 0u8, "dilate")?;
+    cov.copy_from_slice(coverage);
+    let mut next_cov = try_filled(coverage.len(), 0u8, "dilate")?;
+    next_cov.copy_from_slice(coverage);
+    let mut next_data = try_filled(buf.data.len(), 0.0f32, "dilate")?;
+    next_data.copy_from_slice(&buf.data);
 
     for _ in 0..radius_px {
         let mut changed = false;
@@ -284,4 +316,5 @@ pub fn dilate_uv_gutter(buf: &mut ImageBuffer, coverage: &[u8], radius_px: u32) 
             break;
         }
     }
+    Ok(())
 }

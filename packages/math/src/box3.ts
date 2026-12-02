@@ -104,25 +104,15 @@ export function intersectsBox(a: Box3Like, b: Box3Like): boolean {
  * Build the tightest AABB enclosing `points`. Writes to `out` in place and
  * returns it. Empty `points` leaves `out` as the inverted-infinity empty box.
  */
+function resetEmpty(out: Box3): Box3 {
+  out[0] = out[1] = out[2] = Number.POSITIVE_INFINITY;
+  out[3] = out[4] = out[5] = Number.NEGATIVE_INFINITY;
+  return out;
+}
+
 export function fromPoints(out: Box3, points: readonly Vec3Like[]): Box3 {
-  out[0] = Number.POSITIVE_INFINITY;
-  out[1] = Number.POSITIVE_INFINITY;
-  out[2] = Number.POSITIVE_INFINITY;
-  out[3] = Number.NEGATIVE_INFINITY;
-  out[4] = Number.NEGATIVE_INFINITY;
-  out[5] = Number.NEGATIVE_INFINITY;
-  for (let i = 0; i < points.length; i++) {
-    const p = points[i] as Vec3Like;
-    const px = p[0] as number;
-    const py = p[1] as number;
-    const pz = p[2] as number;
-    if (px < (out[0] as number)) out[0] = px;
-    if (py < (out[1] as number)) out[1] = py;
-    if (pz < (out[2] as number)) out[2] = pz;
-    if (px > (out[3] as number)) out[3] = px;
-    if (py > (out[4] as number)) out[4] = py;
-    if (pz > (out[5] as number)) out[5] = pz;
-  }
+  resetEmpty(out);
+  for (let i = 0; i < points.length; i++) expandByPoint(out, points[i] as Vec3Like);
   return out;
 }
 
@@ -141,12 +131,7 @@ export function fromPoints(out: Box3, points: readonly Vec3Like[]): Box3 {
  * Related: `fromPoints` for `Vec3Like[]` input.
  */
 export function fromPositions(out: Box3, positions: ArrayLike<number>): Box3 {
-  out[0] = Number.POSITIVE_INFINITY;
-  out[1] = Number.POSITIVE_INFINITY;
-  out[2] = Number.POSITIVE_INFINITY;
-  out[3] = Number.NEGATIVE_INFINITY;
-  out[4] = Number.NEGATIVE_INFINITY;
-  out[5] = Number.NEGATIVE_INFINITY;
+  resetEmpty(out);
   if (positions.length < 3) return out;
   let minX = positions[0] as number;
   let minY = positions[1] as number;

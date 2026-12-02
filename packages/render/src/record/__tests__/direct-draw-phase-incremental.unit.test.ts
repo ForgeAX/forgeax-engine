@@ -41,7 +41,7 @@ import {
 } from '../draw-row-pages';
 import type { ValidatedRenderable } from '../frame-snapshot';
 import { makeZeroCameraFallbackSnapshot } from '../frame-snapshot';
-import { GeometryDrawOrder } from '../geometry-draw-order';
+import { GeometryDrawOrder } from '../main-pass-geometry';
 import { MaterialRelations } from '../material-binding-index';
 import { MemberMaterialPasses } from '../material-pass-groups';
 
@@ -429,7 +429,7 @@ it('revalidates only the affected direct geometry under continuous packet and Me
     unbatched(lodEntity, 500),
   ]);
   expect(
-    f.scene.adoptMesh(500, { ...asset, lods: [{ mesh: lodGuid.value, screenCoverage: 0.5 }] }),
+    f.scene.adoptMesh(500, { ...asset, lods: [{ mesh: lodGuid.value, screenSize: 0.5 }] }),
   ).toBe(true);
   let revision = 1;
   const resources = {
@@ -715,7 +715,7 @@ it('projects readonly LOD rows without changing placement or quiet camera identi
   f.write([
     {
       ...source(0, opaque),
-      lods: [{ mesh: guid.value, screenCoverage: 0.5 }],
+      lods: [{ mesh: guid.value, screenSize: 0.5 }],
     },
   ]);
   const phase = new DirectDrawPhase();

@@ -14,6 +14,7 @@ import {
 } from 'three/src/Three.Core.js';
 import { describe, expect, it } from 'vitest';
 import { lowerThreeSurface } from '../build/surface';
+import { ThreeDirectAssetCache } from '../direct/direct-asset-cache';
 import { materialTextures, projectMaterial, validateMaterial } from '../material';
 import { MeshBasicNodeMaterial, MeshStandardNodeMaterial } from '../node-materials';
 import {
@@ -428,5 +429,92 @@ describe('positionNode as the Surface vertex function', () => {
     const typed = normalizeThreeSurface(material);
     expect(typed.ok).toBe(false);
     if (!typed.ok) expect(typed.error.detail.reason).toBe('type');
+  });
+});
+
+describe('ThreeDirectAssetCache TSL reuse and texture preservation', () => {
+  function makeStubRenderer() {
+    let nextMatId = 1;
+    let nextTexId = 1;
+    const ensureMaterialCalls: Record<string, unknown>[] = [];
+    const registerShaderCalls: string[] = [];
+    const renderer = {
+      supportsScene4Bgl: true,
+      registerCustomShader(key: string) {
+        registerShaderCalls.push(key);
+        return { ok: true as const, value: key };
+      },
+      ensureTexture() {
+        return { ok: true as const, value: nextTexId++ };
+      },
+      ensureSampler() {
+        return { ok: true as const, value: 1 };
+      },
+      ensureMaterial(input: Record<string, unknown>) {
+        ensureMaterialCalls.push(input);
+        return { ok: true as const, value: nextMatId++ };
+      },
+      getMaterialRecord() {
+        return { queue: 2000 };
+      },
+      getSamplerId() {
+        return 0;
+      },
+      removeMaterial() {},
+      removeTexture() {},
+      removeSampler() {},
+      removeMesh() {},
+    };
+    return { renderer, ensureMaterialCalls, registerShaderCalls };
+  }
+
+  it('caches fallback entries for unsupported TSL NodeMaterials without per-frame recompilation', () => {
+    const { renderer, ensureMaterialCalls } = makeStubRenderer();
+    const cache = new ThreeDirectAssetCache(renderer as never);
+    const mat = new MeshStandardNodeMaterial();
+    mat.roughnessNode = Fn(() => float(0.3))();
+
+    cache.beginFrameEpoch();
+    const first = cache.ensureMaterial(mat, false);
+    if (first === undefined) throw new Error('expected initial fallback material entry');
+    expect(ensureMaterialCalls).toHaveLength(1);
+
+    cache.beginFrameEpoch();
+    const second = cache.ensureMaterial(mat, false);
+    expect(second).toBe(first);
+    expect(second?.materialId).toBe(first.materialId);
+    expect(ensureMaterialCalls).toHaveLength(1);
+
+    // Replacing the root node with a supported graph invalidates the cached fallback cleanly.
+    mat.roughnessNode = uniform(0.4);
+    cache.beginFrameEpoch();
+    const third = cache.ensureMaterial(mat, false);
+    expect(third).toBeDefined();
+    expect(third?.tslPlan).toBeDefined();
+    expect(ensureMaterialCalls).toHaveLength(2);
+  });
+
+  it('preserves TSL texture() bindings when refreshing live uniform scalars', () => {
+    const { renderer, ensureMaterialCalls } = makeStubRenderer();
+    const cache = new ThreeDirectAssetCache(renderer as never);
+    const mat = new MeshBasicNodeMaterial();
+    const img = new DataTexture(new Uint8Array([255, 128, 64, 255]), 1, 1);
+    const gain = uniform(1.0);
+    mat.colorNode = texture(img, uv()).mul(gain);
+
+    cache.beginFrameEpoch();
+    const first = cache.ensureMaterial(mat, false);
+    if (first === undefined) throw new Error('expected initial TSL material entry');
+    expect(first.tslPlan).toBeDefined();
+    const initialTexKey = ensureMaterialCalls[0]?.baseColorTextureKey;
+    expect(typeof initialTexKey).toBe('string');
+
+    gain.value = 0.5;
+    cache.beginFrameEpoch();
+    const second = cache.ensureMaterial(mat, false);
+    expect(second).toBe(first);
+    expect(ensureMaterialCalls).toHaveLength(2);
+    expect(ensureMaterialCalls[1]?.baseColorTextureKey).toBe(initialTexKey);
+    img.dispose();
   });
 });

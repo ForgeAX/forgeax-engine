@@ -36,12 +36,54 @@ export function shellOfFaces(shape: Shape): number[] {
   return out;
 }
 
-/** Per vertex, the distinct edges that end at it (a closed edge is listed once). */
-export function vertexEdges(shape: Shape): number[][] {
-  const out = shape.vertices.map(() => [] as number[]);
-  shape.edges.forEach((e, i) => {
-    (out[e.v0] as number[]).push(i);
-    if (e.v1 !== e.v0) (out[e.v1] as number[]).push(i);
-  });
-  return out;
+/** Return the owned list for one incidence group, preserving its first-use order. */
+export function groupMembers<K, V>(groups: Map<K, V[]>, key: K): V[] {
+  let members = groups.get(key);
+  if (members === undefined) {
+    members = [];
+    groups.set(key, members);
+  }
+  return members;
+}
+
+/** Incident edges in traversal order. A periodic edge contributes once at its single endpoint. */
+export function groupEdgeAtVertices(
+  at: Map<number, number[]>,
+  id: number,
+  v0: number,
+  v1: number,
+): void {
+  groupMembers(at, v0).push(id);
+  if (v0 !== v1) groupMembers(at, v1).push(id);
+}
+
+/** The two faces and coedges using edge `e`, in coedge order, or `undefined` when the edge is not manifold. */
+export function edgeFaces(
+  shape: Shape,
+  e: number,
+): { faces: [number, number]; coedges: [number, number] } | undefined {
+  let firstFace = -1,
+    firstCoedge = -1,
+    secondFace = -1,
+    secondCoedge = -1;
+  for (let face = 0; face < shape.faces.length; face++) {
+    for (const loop of (shape.faces[face] as Face).loops) {
+      for (const coedge of (shape.loops[loop] as Loop).coedges) {
+        if ((shape.coedges[coedge] as Coedge).edge !== e) continue;
+        if (firstFace < 0) {
+          firstFace = face;
+          firstCoedge = coedge;
+        } else if (secondFace < 0) {
+          secondFace = face;
+          secondCoedge = coedge;
+        } else return undefined;
+      }
+    }
+  }
+  return secondFace < 0
+    ? undefined
+    : {
+        faces: [firstFace, secondFace],
+        coedges: [firstCoedge, secondCoedge],
+      };
 }

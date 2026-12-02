@@ -201,6 +201,22 @@ export function defineSharedKernel<const Qs extends readonly QueryDescriptor[]>(
       }
       const spans = dispatchSpans.map((entry) => entry.span);
       const totalRows = spans.reduce((sum, span) => sum + span.length, 0);
+      const failKernel = (cause: unknown, partialWrite: boolean): never => {
+        world[worldInternal].poisonExecution({
+          code: 'shared-kernel-failed',
+          kernelName: definition.name,
+          cause,
+          partialWrite,
+          retryable: false,
+        });
+        if (isEcsFault(cause, 'shared-kernel-failed')) throw cause;
+        throw createSharedKernelFailureError(
+          definition.name,
+          world.execution.identity,
+          cause,
+          partialWrite,
+        );
+      };
       try {
         if (
           totalRows < (definition.minimumRows ?? 16_384) ||
@@ -211,38 +227,11 @@ export function defineSharedKernel<const Qs extends readonly QueryDescriptor[]>(
         const executor = world.getResource(SHARED_KERNEL_EXECUTOR_RESOURCE_KEY);
         const result = executor.execute(handle, dispatchSpans);
         if (isKernelDispatchFailure(result)) {
-          if (!result.partialWrite) {
-            return definition.run(spans);
-          }
-          world[worldInternal].poisonExecution({
-            code: 'shared-kernel-failed',
-            kernelName: definition.name,
-            cause: result.cause,
-            partialWrite: result.partialWrite,
-            retryable: false,
-          });
-          throw createSharedKernelFailureError(
-            definition.name,
-            world.execution.identity,
-            result.cause,
-            result.partialWrite,
-          );
+          if (!result.partialWrite) return definition.run(spans);
+          failKernel(result.cause, result.partialWrite);
         }
       } catch (cause) {
-        world[worldInternal].poisonExecution({
-          code: 'shared-kernel-failed',
-          kernelName: definition.name,
-          cause,
-          partialWrite: true,
-          retryable: false,
-        });
-        if (isEcsFault(cause, 'shared-kernel-failed')) throw cause;
-        throw createSharedKernelFailureError(
-          definition.name,
-          world.execution.identity,
-          cause,
-          true,
-        );
+        failKernel(cause, true);
       }
     },
   };

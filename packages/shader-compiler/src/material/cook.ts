@@ -1,9 +1,10 @@
-﻿import { materialProgramContextForPass } from '@forgeax/engine-pack/material-cook';
+import { materialProgramContextForPass } from '@forgeax/engine-pack/material-cook';
 import {
   createMaterialProgramArtifactReceipt,
   GPU_DRIVEN_MATERIAL_ROW_BYTES,
   STANDARD_SHARED_TRANSMISSION_SLOTS,
   standardParallaxSelectable,
+  standardProjectionMask,
 } from '@forgeax/engine-shader';
 import type {
   MaterialParameter,
@@ -24,6 +25,7 @@ import {
   deriveMaterialDynamicInputLayout,
   err,
   inferMaterialParameterKind,
+  isPostProcessBinding,
   isStandardRootModule,
   MATERIAL_NUMERIC_LAYOUT,
   MATERIAL_SURFACE_MODEL_PASSES,
@@ -55,12 +57,15 @@ import {
   composeSurfaceSource,
   digestMaterialSourceClosure,
   hasAuthoredMaterialInterface,
+  importedModules,
   type SurfaceComposition,
   type SurfaceCompositionRequest,
 } from './compose.js';
-import { ENGINE_MODULE_ALIASES } from './engine-module-aliases.js';
-import { engineMaterialForwardFog } from './forward-fog-contract.js';
-import { engineMaterialGBuffer } from './gbuffer-contract.js';
+import {
+  ENGINE_MODULE_ALIASES,
+  engineMaterialForwardFog,
+  engineMaterialGBuffer,
+} from './engine-material-contract.js';
 import { materialLightingResources, materialLightingSources } from './lighting-inputs.js';
 import {
   lowerStandardContract,
@@ -219,8 +224,6 @@ function surfaceProgramAbi(
   };
 }
 
-const IMPORT_RE = /^\s*#import\s+([A-Za-z0-9_:-]+)/gm;
-
 function newlineCount(source: string): number {
   return source.match(/\n/g)?.length ?? 0;
 }
@@ -250,30 +253,20 @@ function mapCookErrorToAuthoredSource(
   });
 }
 
+function cookCompileError(
+  expected: string,
+  message: string,
+  hint: string,
+): Result<never, ShaderError> {
+  return err(new ShaderError({ code: 'shader-compile-failed', expected, message, hint }));
+}
+
 function wgslType(parameter: ParamSchemaEntry): string {
-  switch (parameter.type) {
-    case 'f32':
-    case 'i32':
-    case 'u32':
-    case 'vec2':
-    case 'vec3':
-    case 'vec4':
-    case 'color':
-      return MATERIAL_NUMERIC_LAYOUT[parameter.type].wgslType;
-    case 'texture2d':
-    case 'texture2d_array':
-    case 'texture3d':
-    case 'texture_cube':
-    case 'texture_depth_2d':
-    case 'texture_cube_array':
-    case 'texture_external':
-      return MATERIAL_TEXTURE_LAYOUT[parameter.type].wgslType;
-    case 'sampler':
-    case 'sampler_comparison':
-      return parameter.type;
-    case 'storage_buffer':
-      return 'array<u32>';
-  }
+  const numeric = MATERIAL_NUMERIC_LAYOUT[parameter.type as keyof typeof MATERIAL_NUMERIC_LAYOUT];
+  if (numeric !== undefined) return numeric.wgslType;
+  const texture = MATERIAL_TEXTURE_LAYOUT[parameter.type as keyof typeof MATERIAL_TEXTURE_LAYOUT];
+  if (texture !== undefined) return texture.wgslType;
+  return parameter.type === 'storage_buffer' ? 'array<u32>' : parameter.type;
 }
 
 export interface GenerateParameterModuleOptions {
@@ -485,33 +478,22 @@ export function generateParameterModule(
   return `${lines.join('\n')}\n`;
 }
 
+const VERTEX_INPUT_FORMATS: Readonly<Record<string, string>> = {
+  f32: 'float32',
+  u32: 'uint32',
+  'vec2<f32>': 'float32x2',
+  'vec3<f32>': 'float32x3',
+  'vec4<f32>': 'float32x4',
+  'vec2<u32>': 'uint32x2',
+  'vec3<u32>': 'uint32x3',
+  'vec4<u32>': 'uint32x4',
+  'vec2<i32>': 'sint32x2',
+  'vec3<i32>': 'sint32x3',
+  'vec4<i32>': 'sint32x4',
+};
+
 function vertexInputFormat(type: string): string | undefined {
-  switch (type.replace(/\s+/g, '')) {
-    case 'f32':
-      return 'float32';
-    case 'u32':
-      return 'uint32';
-    case 'vec2<f32>':
-      return 'float32x2';
-    case 'vec3<f32>':
-      return 'float32x3';
-    case 'vec4<f32>':
-      return 'float32x4';
-    case 'vec2<u32>':
-      return 'uint32x2';
-    case 'vec3<u32>':
-      return 'uint32x3';
-    case 'vec4<u32>':
-      return 'uint32x4';
-    case 'vec2<i32>':
-      return 'sint32x2';
-    case 'vec3<i32>':
-      return 'sint32x3';
-    case 'vec4<i32>':
-      return 'sint32x4';
-    default:
-      return undefined;
-  }
+  return VERTEX_INPUT_FORMATS[type.replace(/\s+/g, '')];
 }
 
 function canonicalVertexInputFormat(semantic: string, type: string): string | undefined {
@@ -667,11 +649,8 @@ function sameVertexInputs(
   );
 }
 
-function sceneIndexEntry(source: string): string | undefined {
-  for (const match of source.matchAll(/@vertex\s+fn\s+([A-Za-z_]\w*)\s*\(/g)) {
-    if (match[1] === 'vs_scene_index') return match[1];
-  }
-  return undefined;
+function declaresSceneIndexEntry(source: string): boolean {
+  return /@vertex\s+fn\s+vs_scene_index\s*\(/.test(source);
 }
 
 function hasSceneIndexMaterialAccess(source: string): boolean {
@@ -684,49 +663,33 @@ function hasVisibleItemsDeclaration(source: string): boolean {
   );
 }
 
-interface SceneIndexBindingDeclaration {
-  readonly name: 'sceneMaterials' | 'visibleItems';
-  readonly group: number;
-  readonly binding: number;
-}
-
-function sceneIndexBindingDeclarations(source: string): readonly SceneIndexBindingDeclaration[] {
-  const declarations: SceneIndexBindingDeclaration[] = [];
+function invalidSceneIndexBinding(source: string, visibleItemsBinding: number): string | undefined {
   const pattern =
     /@group\s*\(\s*(\d+)\s*\)\s*@binding\s*\(\s*(\d+)\s*\)\s+var(?:<[^>]+>)?\s+(sceneMaterials|visibleItems)\b/g;
   for (const match of source.matchAll(pattern)) {
-    const group = Number(match[1]);
-    const binding = Number(match[2]);
-    const name = match[3];
-    if (
-      !Number.isSafeInteger(group) ||
-      !Number.isSafeInteger(binding) ||
-      (name !== 'sceneMaterials' && name !== 'visibleItems')
-    ) {
-      continue;
-    }
-    declarations.push({ name, group, binding });
-  }
-  return declarations;
-}
-
-function invalidSceneIndexBinding(
-  source: string,
-  imports: Readonly<Record<string, string>>,
-  visibleItemsBinding: number,
-): string | undefined {
-  const declarations = [
-    ...sceneIndexBindingDeclarations(source),
-    ...Object.values(imports).flatMap(sceneIndexBindingDeclarations),
-  ];
-  for (const declaration of declarations) {
-    const expectedGroup = declaration.name === 'sceneMaterials' ? 1 : 3;
-    const expectedBinding = declaration.name === 'sceneMaterials' ? 46 : visibleItemsBinding;
-    if (declaration.group !== expectedGroup || declaration.binding !== expectedBinding) {
-      return `${declaration.name} is declared at @group(${declaration.group}) @binding(${declaration.binding}); expected @group(${expectedGroup}) @binding(${expectedBinding})`;
-    }
+    const group = Number(match[1]),
+      binding = Number(match[2]),
+      name = match[3];
+    if (!Number.isSafeInteger(group) || !Number.isSafeInteger(binding)) continue;
+    const expectedGroup = name === 'sceneMaterials' ? 1 : 3;
+    const expectedBinding = name === 'sceneMaterials' ? 46 : visibleItemsBinding;
+    if (group !== expectedGroup || binding !== expectedBinding)
+      return `${name} is declared at @group(${group}) @binding(${binding}); expected @group(${expectedGroup}) @binding(${expectedBinding})`;
   }
   return undefined;
+}
+
+function checkSceneIndexBindings(composed: ComposedPassSource): Result<boolean, ShaderError> {
+  // A custom scene entry can declare its own visible-items buffer in any import.
+  let visibleItems = hasVisibleItemsDeclaration(composed.source);
+  const rootError = invalidSceneIndexBinding(composed.source, SCENE_VISIBLE_ITEMS_BINDING);
+  if (rootError !== undefined) return err(sceneIndexAbiError(rootError));
+  for (const source of Object.values(composed.imports)) {
+    const invalid = invalidSceneIndexBinding(source, SCENE_VISIBLE_ITEMS_BINDING);
+    if (invalid !== undefined) return err(sceneIndexAbiError(invalid));
+    visibleItems ||= hasVisibleItemsDeclaration(source);
+  }
+  return ok(!visibleItems);
 }
 
 function sceneIndexAbiError(
@@ -750,16 +713,6 @@ function sceneIndexAbiError(
       owner: 'shader-compiler scene-index publication',
     },
   });
-}
-
-function sourceClosureHasVisibleItemsDeclaration(
-  source: string,
-  imports: Readonly<Record<string, string>>,
-): boolean {
-  return (
-    hasVisibleItemsDeclaration(source) ||
-    Object.values(imports).some((importedSource) => hasVisibleItemsDeclaration(importedSource))
-  );
 }
 
 /**
@@ -846,32 +799,19 @@ function augmentSceneIndexParameterImports(source: string, includeVisibleItems: 
   );
 }
 
-function importModuleIds(source: string): readonly string[] {
-  const ids: string[] = [];
-  for (const match of source.matchAll(IMPORT_RE)) {
-    const raw = match[1];
-    if (raw !== undefined) ids.push(raw.replace(/::$/, '').split('::{')[0] ?? raw);
-  }
-  return ids;
-}
-
 function collectSourceClosure(
   source: string,
   sources: MaterialSourceCatalog,
   generated: string,
 ): Result<Readonly<Record<string, string>>, MaterialError> {
   const result: Record<string, string> = { 'forgeax_material::parameters': generated };
-  const pending = [...importModuleIds(source)];
-  const visited = new Set<string>();
-  while (pending.length > 0) {
-    const moduleId = pending.shift();
-    if (moduleId === undefined || visited.has(moduleId)) continue;
-    visited.add(moduleId);
+  const pending = new Set(importedModules(source));
+  for (const moduleId of pending) {
     if (moduleId === 'forgeax_material::parameters') continue;
     const record = sources.get(moduleId);
     if (!record.ok) return err(record.error);
     result[moduleId] = record.value.source;
-    pending.push(...importModuleIds(record.value.source));
+    for (const dependency of importedModules(record.value.source)) pending.add(dependency);
   }
   return ok(result);
 }
@@ -939,6 +879,14 @@ interface MaterialCookUnit {
   readonly mediumSurface: boolean;
 }
 
+/** Projection bits selected by the cooked material's effective values, defaults included. */
+function cookedProjection(unit: MaterialCookUnit): number {
+  const values: Readonly<Record<string, unknown>> = unit.asset.values ?? {};
+  return standardProjectionMask(
+    (name) => values[name] ?? unit.parameters.find((parameter) => parameter.name === name)?.default,
+  );
+}
+
 /** One pass under cook: its program source, variant context, and template family. */
 interface MaterialPassCook {
   readonly unit: MaterialCookUnit;
@@ -1000,7 +948,7 @@ function materialDeclaresSceneIndex(
   return passes.some((pass) => {
     if (pass.program.module === DEFAULT_SHADOW_CASTER) return false;
     const source = sources.get(pass.program.module);
-    return source.ok && sceneIndexEntry(source.value.source) !== undefined;
+    return source.ok && declaresSceneIndexEntry(source.value.source);
   });
 }
 
@@ -1127,13 +1075,10 @@ function* materialCompilation(
     selected !== undefined &&
     [...selected].some((name) => !unit.passes.some((pass) => pass.name === name))
   )
-    return err(
-      new ShaderError({
-        code: 'shader-compile-failed',
-        expected: 'selected material passes declared by the resolved material',
-        message: 'material derivative selection contains an undeclared pass',
-        hint: 'select derivative passes from the material producer roster',
-      }),
+    return cookCompileError(
+      'selected material passes declared by the resolved material',
+      'material derivative selection contains an undeclared pass',
+      'select derivative passes from the material producer roster',
     );
   for (const pass of unit.passes) {
     if (selected !== undefined && !selected.has(pass.name)) continue;
@@ -1201,15 +1146,13 @@ function surfaceDynamicInputLayout(
 ): Result<MaterialDynamicInputLayout | undefined, MaterialCookError> {
   if (asset.surface?.dynamicInput === undefined) return ok(undefined);
   const dynamicInput = deriveMaterialDynamicInputLayout(asset.surface.dynamicInput);
-  if (dynamicInput.ok) return ok(dynamicInput.value);
-  return err(
-    new ShaderError({
-      code: 'shader-compile-failed',
-      expected: 'a valid producer-derived Surface dynamic input layout',
-      message: dynamicInput.error.expected,
-      hint: dynamicInput.error.hint,
-    }),
-  );
+  return dynamicInput.ok
+    ? ok(dynamicInput.value)
+    : cookCompileError(
+        'a valid producer-derived Surface dynamic input layout',
+        dynamicInput.error.expected,
+        dynamicInput.error.hint,
+      );
 }
 
 interface MaterialRasterProgramInput {
@@ -1236,13 +1179,10 @@ export function rebuildMaterialRasterProgram(
   const compiled = compiler.compile(lowered.value.source, lowered.value.options);
   if (!compiled.ok) return compiled;
   if (`sha256:${sha256(compiled.value.wgsl)}` !== selection.artifactDigest)
-    return err(
-      new ShaderError({
-        code: 'shader-compile-failed',
-        expected: 'WGSL matching the selected material program artifact digest',
-        hint: 're-cook the Material Pack and Engine shader library together',
-        message: `material ${request.material} pass ${selection.pass} source does not match its cooked artifact`,
-      }),
+    return cookCompileError(
+      'WGSL matching the selected material program artifact digest',
+      `material ${request.material} pass ${selection.pass} source does not match its cooked artifact`,
+      're-cook the Material Pack and Engine shader library together',
     );
   return compiled;
 }
@@ -1258,26 +1198,20 @@ function prepareMaterialRasterProgram(
   const { unit } = prepared.value;
   const pass = unit.passes.find((candidate) => candidate.name === selection.pass);
   if (pass === undefined)
-    return err(
-      new ShaderError({
-        code: 'shader-compile-failed',
-        expected: 'a declared pass of the resolved material',
-        hint: 'select an existing pass from the material publication',
-        message: `material ${request.material} does not declare pass ${selection.pass}`,
-      }),
+    return cookCompileError(
+      'a declared pass of the resolved material',
+      `material ${request.material} does not declare pass ${selection.pass}`,
+      'select an existing pass from the material publication',
     );
   const lowered = prepareMaterialPass(unit, pass, selection.address === 'scene-index');
   if (!lowered.ok) return lowered;
   if (selection.address === 'direct') return ok(lowered.value.direct);
   const scene = lowered.value.scene;
   return scene === undefined
-    ? err(
-        new ShaderError({
-          code: 'shader-compile-failed',
-          expected: 'scene-index admission for the selected raster pass',
-          hint: 'select a published address for this material pass and device context',
-          message: `material ${request.material} pass ${pass.name} does not publish scene-index`,
-        }),
+    ? cookCompileError(
+        'scene-index admission for the selected raster pass',
+        `material ${request.material} pass ${pass.name} does not publish scene-index`,
+        'select a published address for this material pass and device context',
       )
     : ok(scene.program);
 }
@@ -1307,34 +1241,25 @@ function prepareMaterialPass(
       context.geometry === 'skinned' &&
       (pass.program.module === 'forgeax::single-layer-water' ||
         pass.program.module === 'forgeax::single-layer-medium')
-    ) {
-      return err(
-        new ShaderError({
-          code: 'shader-compile-failed',
-          expected: 'rigid or instanced geometry for the selected Water deformation template',
-          message: `material ${unit.request.material} pass ${pass.name} selects a Water template without Skin inputs`,
-          hint: 'use the Standard Skin template with the shared deformation slot or author a Skin-aware vertex template',
-        }),
+    )
+      return cookCompileError(
+        'rigid or instanced geometry for the selected Water deformation template',
+        `material ${unit.request.material} pass ${pass.name} selects a Water template without Skin inputs`,
+        'use the Standard Skin template with the shared deformation slot or author a Skin-aware vertex template',
       );
-    }
     if (
       (materialPassLightMode(pass) === 'PostProcess') !==
-        (pass.program.bindings === 'post-process') ||
-      (pass.program.bindings === 'post-process' &&
+        isPostProcessBinding(pass.program.bindings) ||
+      (isPostProcessBinding(pass.program.bindings) &&
         (unit.asset.surface !== undefined ||
           pass.outputs?.length !== 1 ||
           pass.outputs[0]?.format !== 'rgba16float'))
-    ) {
-      return err(
-        new ShaderError({
-          code: 'shader-compile-failed',
-          expected:
-            'an explicit PostProcess tag with the post-process binding contract and one current-output RGBA16float output',
-          message: `material ${unit.request.material} pass ${pass.name} has incompatible post-process declarations`,
-          hint: 'author the fullscreen material as an independent root and use a child for value/static overrides',
-        }),
+    )
+      return cookCompileError(
+        'an explicit PostProcess tag with the post-process binding contract and one current-output RGBA16float output',
+        `material ${unit.request.material} pass ${pass.name} has incompatible post-process declarations`,
+        'author the fullscreen material as an independent root and use a child for value/static overrides',
       );
-    }
 
     return undefined;
   };
@@ -1498,7 +1423,7 @@ function publishCompiledMaterialPass(
   );
   if (bindingFailure !== undefined) return err(bindingFailure);
   const validatePostProcessEntry = () => {
-    if (pass.program.bindings === 'post-process') {
+    if (isPostProcessBinding(pass.program.bindings)) {
       const vertex = compiled.reflection.entryPoints?.find(
         (entry) => entry.stage === 'vertex' && entry.name === abi.value.directEntry,
       );
@@ -1509,18 +1434,14 @@ function publishCompiledMaterialPass(
         abi.value.vertexInputs.length !== 0 ||
         vertex === undefined ||
         fragment === undefined ||
-        ![1, 2, 3].every((binding) =>
+        !(pass.program.bindings === 'post-process' ? [1, 2, 3] : [1, 3]).every((binding) =>
           fragment.bindings.some((read) => read.group === 0 && read.binding === binding),
         )
       ) {
-        return err(
-          new ShaderError({
-            code: 'shader-compile-failed',
-            expected:
-              'a reflected fullscreen vertex entry and fragment reads of scene color, depth and pass inputs',
-            message: `material ${unit.request.material} pass ${pass.name} does not consume its fullscreen ABI`,
-            hint: 'remove vertex attributes and consume the declared post-process input resources, then re-cook',
-          }),
+        return cookCompileError(
+          'a reflected fullscreen vertex entry and fragment reads of scene color, depth and pass inputs',
+          `material ${unit.request.material} pass ${pass.name} does not consume its fullscreen ABI`,
+          'remove vertex attributes and consume the declared post-process input resources, then re-cook',
         );
       }
     }
@@ -1547,24 +1468,20 @@ function cookedPassRecord(
   abi: MaterialProgramAbi,
 ): MaterialCookedPass {
   const { unit, pass } = cook;
-  const gbuffer = engineMaterialGBuffer({
-    ...(cook.sourceRecord.provenance === 'engine'
-      ? { reservedIdentifier: ENGINE_MODULE_ALIASES[pass.program.module] ?? pass.program.module }
-      : {}),
+  const file = {
+    reservedIdentifier:
+      cook.sourceRecord.provenance === 'engine'
+        ? (ENGINE_MODULE_ALIASES[pass.program.module] ?? pass.program.module)
+        : undefined,
     program: pass.program,
-  });
+  };
+  const gbuffer = engineMaterialGBuffer(file);
   const compactGbuffer =
     gbuffer !== undefined &&
     compiled.reflection.entryPoints?.some(({ name }) => name === 'fs_gbuffer_compact')
       ? ('standard-gbuffer/4' as const)
       : undefined;
-  const forwardFog =
-    pass.program.forwardFog ??
-    (cook.sourceRecord.provenance === 'engine'
-      ? engineMaterialForwardFog({
-          reservedIdentifier: ENGINE_MODULE_ALIASES[pass.program.module] ?? pass.program.module,
-        })
-      : undefined);
+  const forwardFog = engineMaterialForwardFog(file);
   return {
     pass: pass.name,
     context: cook.context,
@@ -1614,7 +1531,7 @@ function canCompileSceneSurface(cook: MaterialPassCook, entry: PassEntrySource):
     context.geometry !== 'terrain' &&
     context.capability !== 'uniform-fallback' &&
     cook.sceneSurfaceTemplate &&
-    sceneIndexEntry(entry.loweredSource) !== undefined &&
+    declaresSceneIndexEntry(entry.loweredSource) &&
     cook.unit.derived.totalBytes <= GPU_DRIVEN_MATERIAL_ROW_BYTES
   );
 }
@@ -1748,24 +1665,17 @@ function prepareDirectEntry(
       module !== 'forgeax_material::parameters' && hasAuthoredMaterialInterface(importedSource),
   );
   const authoredInterface = authoredRootInterface || importedAuthoredInterface;
-  const sourceDeclaresSceneIndex = sceneIndexEntry(composed.source) !== undefined;
   const customSceneProgram =
-    cook.context.capability !== 'uniform-fallback' &&
-    sourceDeclaresSceneIndex &&
     !cook.standardTemplate &&
-    !cook.shadowTemplate;
+    !cook.shadowTemplate &&
+    cook.context.capability !== 'uniform-fallback' &&
+    declaresSceneIndexEntry(composed.source);
+  let needsGeneratedVisibleItems = false;
   if (customSceneProgram) {
-    const invalidBinding = invalidSceneIndexBinding(
-      composed.source,
-      composed.imports,
-      SCENE_VISIBLE_ITEMS_BINDING,
-    );
-    if (invalidBinding !== undefined) return err(sceneIndexAbiError(invalidBinding));
+    const bindings = checkSceneIndexBindings(composed);
+    if (!bindings.ok) return bindings;
+    needsGeneratedVisibleItems = bindings.value;
   }
-  const needsGeneratedVisibleItems = !sourceClosureHasVisibleItemsDeclaration(
-    composed.source,
-    composed.imports,
-  );
   const generatedModuleForEntry = customSceneProgram
     ? sceneIndexParameterModule(cook, needsGeneratedVisibleItems)
     : ok(cook.unit.generatedModule);
@@ -1781,11 +1691,8 @@ function prepareDirectEntry(
       )
     : composed.source;
   const importsForEntry = customSceneProgram
-    ? Object.fromEntries(
-        Object.entries(composed.imports).map(([module, importedSource]) => [
-          module,
-          augmentSceneIndexParameterImports(importedSource, needsGeneratedVisibleItems),
-        ]),
+    ? lowerImportSources(composed.imports, (importedSource) =>
+        augmentSceneIndexParameterImports(importedSource, needsGeneratedVisibleItems),
       )
     : composed.imports;
   const sourceForEntry = customSceneProgram
@@ -1802,11 +1709,8 @@ function prepareDirectEntry(
       generatedModuleForEntry.value,
       loweredSource,
       cook.unit.mediumSurface
-        ? Object.fromEntries(
-            Object.entries(importsForEntry).map(([module, source]) => [
-              module,
-              lowerMediumPhysicalBindings(source, cook.unit.schema),
-            ]),
+        ? lowerImportSources(importsForEntry, (source) =>
+            lowerMediumPhysicalBindings(source, cook.unit.derived.userRegionBindingEnd),
           )
         : importsForEntry,
       usesInlineGeneratedModule,
@@ -1851,7 +1755,8 @@ function sceneIndexParameterModule(
 
 /** Relocate Engine template resources after the effective authored parameter region. */
 function lowerTemplateEntryBindings(cook: MaterialPassCook, source: string): string {
-  if (cook.unit.mediumSurface) return lowerMediumPhysicalBindings(source, cook.unit.schema);
+  if (cook.unit.mediumSurface)
+    return lowerMediumPhysicalBindings(source, cook.unit.derived.userRegionBindingEnd);
 
   const module = cook.pass.program.module;
   const standardFamily =
@@ -1860,42 +1765,64 @@ function lowerTemplateEntryBindings(cook: MaterialPassCook, source: string): str
     module === 'forgeax_material::pbr-skin' ||
     module === DEFAULT_SHADOW_CASTER;
   if (!standardFamily) return source;
-  return lowerStandardPhysicalBindings(source, cook.unit.schema);
+  return lowerStandardPhysicalBindings(
+    source,
+    cook.unit.schema,
+    false,
+    {},
+    cookedProjection(cook.unit),
+  );
 }
 
 /** Relocate only renderer-owned resources; authored texture slots retain derive(schema). */
-function lowerMediumPhysicalBindings(source: string, schema: readonly ParamSchemaEntry[]): string {
-  const start = derive(schema).userRegionBindingEnd;
-  const names = [
-    'mediumSkySh',
-    'mediumIrradianceSampler',
-    'mediumPrefilterMap',
-    'mediumPrefilterSampler',
-    'mediumBrdfLut',
-    'mediumSkylight',
-    'surfaceBackdropSampler',
-    'surfaceBackdropTexture',
-    'surfaceRawDepthSampler',
-    'surfaceRawDepthTexture',
-    'surfaceNearestLayerSampler',
-    'surfaceNearestLayerTexture',
-    'surfaceNearestDepthSampler',
-    'surfaceNearestDepthTexture',
-    'planarReflectionTexture',
-    'planarReflection',
-    'surfaceFoamSimulationSampler',
-    'surfaceFoamSimulationTexture',
-    'surfaceFoamHeightSampler',
-    'waterFluidFields',
-    'waterFluidDescriptors',
-  ];
+const MEDIUM_BINDING_NAMES = [
+  'mediumSkySh',
+  'mediumIrradianceSampler',
+  'mediumPrefilterMap',
+  'mediumPrefilterSampler',
+  'mediumBrdfLut',
+  'mediumSkylight',
+  'surfaceBackdropSampler',
+  'surfaceBackdropTexture',
+  'surfaceRawDepthSampler',
+  'surfaceRawDepthTexture',
+  'surfaceNearestLayerSampler',
+  'surfaceNearestLayerTexture',
+  'surfaceNearestDepthSampler',
+  'surfaceNearestDepthTexture',
+  'planarReflectionTexture',
+  'planarReflection',
+  'surfaceFoamSimulationSampler',
+  'surfaceFoamSimulationTexture',
+  'surfaceFoamHeightSampler',
+  'waterFluidFields',
+  'waterFluidDescriptors',
+];
+
+function lowerMediumPhysicalBindings(source: string, start: number): string {
   return source.replace(
     /(@group\(1\)\s*@binding\()\d+(\)\s+var(?:<[^>]+>)?\s+([A-Za-z_]\w*)\b)/g,
     (declaration, prefix: string, suffix: string, name: string) => {
-      const index = names.indexOf(name);
+      const index = MEDIUM_BINDING_NAMES.indexOf(name);
       return index < 0 ? declaration : `${prefix}${start + index}${suffix}`;
     },
   );
+}
+
+function lowerImportSources(
+  imports: Readonly<Record<string, string>>,
+  lower: (source: string) => string,
+): Readonly<Record<string, string>> {
+  let changed: Record<string, string> | undefined;
+  for (const module of Object.keys(imports)) {
+    const source = imports[module] as string;
+    const lowered = lower(source);
+    if (lowered !== source) {
+      changed ??= { ...imports };
+      changed[module] = lowered;
+    }
+  }
+  return changed ?? imports;
 }
 
 function entryImports(
@@ -1905,20 +1832,19 @@ function entryImports(
   importsForEntry: Readonly<Record<string, string>>,
   usesInlineGeneratedModule: boolean,
 ): Pick<PassEntrySource, 'compileImports' | 'effectiveClosureImports'> {
-  const sceneModule = generatedModuleForEntry !== generatedModule;
+  if (generatedModuleForEntry === generatedModule)
+    return { compileImports: importsForEntry, effectiveClosureImports: importsForEntry };
   const withSceneModule = {
     ...importsForEntry,
     'forgeax_material::parameters': generatedModuleForEntry,
   };
   return {
     compileImports:
-      sceneModule &&
       loweredSource.includes('forgeax_material::parameters') &&
       !/@group\s*\(\s*1\s*\)\s*@binding\s*\(\s*46\s*\)/.test(loweredSource)
         ? withSceneModule
         : importsForEntry,
-    effectiveClosureImports:
-      usesInlineGeneratedModule && sceneModule ? withSceneModule : importsForEntry,
+    effectiveClosureImports: usesInlineGeneratedModule ? withSceneModule : importsForEntry,
   };
 }
 
@@ -1997,6 +1923,64 @@ function stockSurfaceInputDefines(
   };
 }
 
+const WATER_SWITCH_DEFINES: readonly (readonly [string, keyof MaterialStaticSwitches, boolean])[] =
+  [
+    ['WATER_ENABLE_WAVES', 'waterWaves', true],
+    ['WATER_USE_INFO', 'waterInfo', true],
+    ['WATER_USE_BAKED_SIMULATION', 'waterBakedSimulation', false],
+    ['WATER_SHALLOW_SIMULATION', 'waterShallowSimulation', false],
+    ['WATER_SHALLOW_ADDITIVE', 'waterShallowAdditive', false],
+    ['WATER_OCEAN_PATCH', 'waterOceanPatch', false],
+    ['WATER_VISUAL_NORMAL_DETAIL', 'waterVisualNormalDetail', false],
+    ['WATER_OCEAN_ADVECTION_THREE_PHASE', 'waterOceanAdvectionThreePhase', false],
+    ['WATER_OCEAN_DISPLACEMENT', 'waterOceanDisplacement', false],
+    ['WATER_USE_FIXED_VELOCITY', 'waterFixedVelocity', false],
+    ['WATER_USE_FIXED_HEIGHT', 'waterFixedHeight', false],
+    ['WATER_USE_FIXED_DEPTH', 'waterFixedDepth', false],
+    ['WATER_DYNAMIC_BOUNDS_CLIP', 'waterDynamicBoundsClip', false],
+    ['WATER_USE_FLOWMAP', 'waterFlowmap', true],
+    ['WATER_USE_NORMAL_TEXTURE', 'waterNormalTexture', true],
+    ['WATER_USE_FOAM', 'waterFoam', true],
+    ['WATER_USE_REFRACTION', 'waterRefraction', true],
+    ['WATER_USE_REFLECTIONS', 'waterReflections', true],
+    ['WATER_USE_SSR', 'waterSsr', true],
+    ['WATER_RIVER', 'waterRiver', false],
+    ['WATER_OCEAN_FOAM', 'waterOceanFoam', false],
+    ['WATER_FLUID_SIMULATION', 'waterFluidSimulation', false],
+    ['WATER_TRANSITION_LAKE', 'waterTransitionLake', false],
+    ['WATER_TRANSITION_OCEAN', 'waterTransitionOcean', false],
+  ];
+
+function waterPassDefines(
+  cook: MaterialPassCook,
+  parameterNames: ReadonlySet<string>,
+): Record<string, boolean> {
+  const { unit, context } = cook;
+  const switches = unit.asset.staticSwitches;
+  const defines: Record<string, boolean> = {
+    MATERIAL_WATER_DEFORMATION_AVAILABLE: unit.asset.surface?.deformation !== undefined,
+    WATER_DEFAULT_DEFORMATION_AVAILABLE:
+      unit.asset.surface?.deformation?.module === 'forgeax_material::water_deformation_default',
+    WATER_SHADOW_PASS: context.pass === 'shadow',
+    WATER_VERTEX_FLOW_AVAILABLE: parameterNames.has('maximumFlowVelocityMPerSec'),
+    WATER_TRANSITION_AVAILABLE:
+      !(switches?.waterWaves ?? true) &&
+      (switches?.waterTransitionLake === true || switches?.waterTransitionOcean === true),
+    WATER_BAKED_HEIGHT_DEPTH_AVAILABLE:
+      switches?.waterBakedSimulation === true &&
+      (switches?.waterFixedHeight !== true || switches?.waterFixedDepth !== true),
+    WATER_HEIGHT_MAPPING_AVAILABLE:
+      (switches?.waterVertexMapping ?? true) &&
+      ((switches?.waterInfo ?? true) ||
+        switches?.waterBakedSimulation === true ||
+        switches?.waterFixedHeight === true),
+  };
+  for (const [define, key, fallback] of WATER_SWITCH_DEFINES) {
+    defines[define] = switches?.[key] ?? fallback;
+  }
+  return defines;
+}
+
 function passCompileDefines(
   cook: MaterialPassCook,
   composed: ComposedPassSource,
@@ -2007,56 +1991,6 @@ function passCompileDefines(
   const stockSurface = surfaceModule === 'forgeax_material::default_standard_surface';
   const customSurface = surfaceModule !== undefined && !stockSurface;
   const switches = unit.asset.staticSwitches;
-  const waterHeightMappingDefines = () => ({
-    WATER_BAKED_HEIGHT_DEPTH_AVAILABLE:
-      unit.asset.staticSwitches?.waterBakedSimulation === true &&
-      (unit.asset.staticSwitches?.waterFixedHeight !== true ||
-        unit.asset.staticSwitches?.waterFixedDepth !== true),
-    WATER_HEIGHT_MAPPING_AVAILABLE:
-      (unit.asset.staticSwitches?.waterVertexMapping ?? true) &&
-      ((unit.asset.staticSwitches?.waterInfo ?? true) ||
-        unit.asset.staticSwitches?.waterBakedSimulation === true ||
-        unit.asset.staticSwitches?.waterFixedHeight === true),
-  });
-  const waterGeometryDefines = () => ({
-    MATERIAL_WATER_DEFORMATION_AVAILABLE: unit.asset.surface?.deformation !== undefined,
-    WATER_DEFAULT_DEFORMATION_AVAILABLE:
-      unit.asset.surface?.deformation?.module === 'forgeax_material::water_deformation_default',
-    WATER_SHADOW_PASS: context.pass === 'shadow',
-    WATER_ENABLE_WAVES: unit.asset.staticSwitches?.waterWaves ?? true,
-    WATER_VERTEX_FLOW_AVAILABLE: parameterNames.has('maximumFlowVelocityMPerSec'),
-    WATER_TRANSITION_AVAILABLE:
-      !(unit.asset.staticSwitches?.waterWaves ?? true) &&
-      (unit.asset.staticSwitches?.waterTransitionLake === true ||
-        unit.asset.staticSwitches?.waterTransitionOcean === true),
-    WATER_USE_INFO: unit.asset.staticSwitches?.waterInfo ?? true,
-    WATER_USE_BAKED_SIMULATION: unit.asset.staticSwitches?.waterBakedSimulation ?? false,
-    WATER_SHALLOW_SIMULATION: unit.asset.staticSwitches?.waterShallowSimulation ?? false,
-    WATER_SHALLOW_ADDITIVE: unit.asset.staticSwitches?.waterShallowAdditive ?? false,
-    WATER_OCEAN_PATCH: unit.asset.staticSwitches?.waterOceanPatch ?? false,
-    WATER_VISUAL_NORMAL_DETAIL: unit.asset.staticSwitches?.waterVisualNormalDetail ?? false,
-    WATER_OCEAN_ADVECTION_THREE_PHASE:
-      unit.asset.staticSwitches?.waterOceanAdvectionThreePhase ?? false,
-    WATER_OCEAN_DISPLACEMENT: unit.asset.staticSwitches?.waterOceanDisplacement ?? false,
-    WATER_USE_FIXED_VELOCITY: unit.asset.staticSwitches?.waterFixedVelocity ?? false,
-    WATER_USE_FIXED_HEIGHT: unit.asset.staticSwitches?.waterFixedHeight ?? false,
-    WATER_USE_FIXED_DEPTH: unit.asset.staticSwitches?.waterFixedDepth ?? false,
-    ...waterHeightMappingDefines(),
-  });
-  const waterSurfaceDefines = () => ({
-    WATER_DYNAMIC_BOUNDS_CLIP: unit.asset.staticSwitches?.waterDynamicBoundsClip ?? false,
-    WATER_USE_FLOWMAP: unit.asset.staticSwitches?.waterFlowmap ?? true,
-    WATER_USE_NORMAL_TEXTURE: unit.asset.staticSwitches?.waterNormalTexture ?? true,
-    WATER_USE_FOAM: unit.asset.staticSwitches?.waterFoam ?? true,
-    WATER_USE_REFRACTION: unit.asset.staticSwitches?.waterRefraction ?? true,
-    WATER_USE_REFLECTIONS: unit.asset.staticSwitches?.waterReflections ?? true,
-    WATER_USE_SSR: unit.asset.staticSwitches?.waterSsr ?? true,
-    WATER_RIVER: unit.asset.staticSwitches?.waterRiver ?? false,
-    WATER_OCEAN_FOAM: unit.asset.staticSwitches?.waterOceanFoam ?? false,
-    WATER_FLUID_SIMULATION: unit.asset.staticSwitches?.waterFluidSimulation ?? false,
-    WATER_TRANSITION_LAKE: unit.asset.staticSwitches?.waterTransitionLake ?? false,
-    WATER_TRANSITION_OCEAN: unit.asset.staticSwitches?.waterTransitionOcean ?? false,
-  });
   const sheet = (cook.pass.renderState?.tags as Record<string, string> | undefined)
     ?.ThinTranslucent;
   return {
@@ -2083,8 +2017,7 @@ function passCompileDefines(
       standardPositionProof(cook, composed, cook.pass.program.vertexEntry ?? 'vs_main') ===
         'standard-input',
     STANDARD_STOCK_SURFACE_AVAILABLE: stockSurface,
-    ...waterGeometryDefines(),
-    ...waterSurfaceDefines(),
+    ...waterPassDefines(cook, parameterNames),
     ...lowerMaterialProgramVariantContext(context, cook.pass.program.bindings),
     ...unit.contractDefines,
     // The uniform fallback has the portable sampled-texture budget. Its
@@ -2138,11 +2071,8 @@ function composeSceneSurfaceEntry(
   return ok({
     source: lowerSceneSurfaceSource(cook.unit, sceneComposed.value),
     imports: cook.unit.mediumSurface
-      ? Object.fromEntries(
-          Object.entries(sceneComposed.value.imports).map(([module, source]) => [
-            module,
-            lowerMediumPhysicalBindings(source, schema),
-          ]),
+      ? lowerImportSources(sceneComposed.value.imports, (source) =>
+          lowerMediumPhysicalBindings(source, derived.userRegionBindingEnd),
         )
       : sceneComposed.value.imports,
   });
@@ -2152,9 +2082,15 @@ function lowerSceneSurfaceSource(unit: MaterialCookUnit, composed: SurfaceCompos
   if (unit.mediumSurface)
     return lowerMediumPhysicalBindings(
       lowerSingleLayerMediumSceneMaterial(composed.source, unit.schema),
-      unit.schema,
+      unit.derived.userRegionBindingEnd,
     );
-  let source = lowerStandardPhysicalBindings(composed.source, unit.schema);
+  let source = lowerStandardPhysicalBindings(
+    composed.source,
+    unit.schema,
+    false,
+    {},
+    cookedProjection(unit),
+  );
   if (composed.surfaceModule !== 'forgeax_material::default_standard_surface') {
     source = adaptCustomSurfaceForSceneIndex(source);
   }
@@ -2176,11 +2112,8 @@ function sceneIndexProgramInput(
     options: {
       id: `${cook.pass.program.module}::${cook.pass.name}::scene-index`,
       renderEntries: passRenderEntries(cook, 'vs_scene_index', fragmentEntry),
-      imports: Object.fromEntries(
-        Object.entries(sceneEntry.imports).map(([module, source]) => [
-          module,
-          lowerSceneMaterialAddresses(source, sceneRowStride),
-        ]),
+      imports: lowerImportSources(sceneEntry.imports, (source) =>
+        lowerSceneMaterialAddresses(source, sceneRowStride),
       ),
       defines: { ...compileDefines, GPU_DRIVEN_SCENE_INDEX_AVAILABLE: true },
     },
@@ -2350,17 +2283,14 @@ function sceneAbiFailure(abiKind: MaterialAbiKind, error: unknown): Result<never
   if (abiKind !== 'medium' && abiKind !== 'custom-scene') throw error;
   if (error instanceof ShaderError) return err(error);
   const medium = abiKind === 'medium';
-  return err(
-    new ShaderError({
-      code: 'shader-compile-failed',
-      expected: medium
-        ? `single-layer medium scene-index material with a ${GPU_DRIVEN_MATERIAL_ROW_BYTES}-byte opaque GPU Scene row`
-        : `custom scene-index material schema that fits the ${GPU_DRIVEN_MATERIAL_ROW_BYTES}-byte GPU Scene row`,
-      message: error instanceof Error ? error.message : String(error),
-      hint: medium
-        ? 'keep the medium template scene-index declarations and both nearest-layer/color Surface passes intact'
-        : 'reduce the published parameter schema or keep this material on its direct/specialized lane',
-    }),
+  return cookCompileError(
+    medium
+      ? `single-layer medium scene-index material with a ${GPU_DRIVEN_MATERIAL_ROW_BYTES}-byte opaque GPU Scene row`
+      : `custom scene-index material schema that fits the ${GPU_DRIVEN_MATERIAL_ROW_BYTES}-byte GPU Scene row`,
+    error instanceof Error ? error.message : String(error),
+    medium
+      ? 'keep the medium template scene-index declarations and both nearest-layer/color Surface passes intact'
+      : 'reduce the published parameter schema or keep this material on its direct/specialized lane',
   );
 }
 
@@ -2415,13 +2345,10 @@ function reflectPassVertexInputs(
     !sameVertexInputs(vertexInputs, materialVertexInputs(sceneCompiled.wgsl, 'vs_scene_index'))
   ) {
     if (abiKind === 'standard')
-      return err(
-        new ShaderError({
-          code: 'shader-compile-failed',
-          expected: 'matching direct and scene-index vertex inputs',
-          message: 'Standard direct and scene-index vertex inputs differ',
-          hint: 'keep the selected Surface geometry contract identical across address modes',
-        }),
+      return cookCompileError(
+        'matching direct and scene-index vertex inputs',
+        'Standard direct and scene-index vertex inputs differ',
+        'keep the selected Surface geometry contract identical across address modes',
       );
     throw new Error('direct and scene-index vertex inputs differ');
   }
@@ -2436,13 +2363,10 @@ function validateSkinVertexResources(
   const skinIndex = vertexInputs.some((input) => input.semantic === 'skinIndex');
   const skinWeight = vertexInputs.some((input) => input.semantic === 'skinWeight');
   if (skinIndex !== skinWeight)
-    return err(
-      new ShaderError({
-        code: 'shader-compile-failed',
-        expected: 'paired skinIndex and skinWeight vertex semantics',
-        message: 'incomplete reflected Skin vertex inputs',
-        hint: 'declare both Skin inputs on the actual vertex entry or neither',
-      }),
+    return cookCompileError(
+      'paired skinIndex and skinWeight vertex semantics',
+      'incomplete reflected Skin vertex inputs',
+      'declare both Skin inputs on the actual vertex entry or neither',
     );
   if (!skinIndex) return ok(undefined);
   const current = compiled.reflection.boundGlobals.find(
@@ -2460,13 +2384,10 @@ function validateSkinVertexResources(
         current.elementStride === 16 &&
         auxiliary.span === 16);
   if (valid) return ok(undefined);
-  return err(
-    new ShaderError({
-      code: 'shader-compile-failed',
-      expected: 'the reflected Skin task output/address or bounded current/previous uniform pair',
-      message: `invalid reflected Skin task resources (${context.capability}): current=${current?.addressSpace}/${current?.span}/${current?.elementStride}, auxiliary=${auxiliary?.addressSpace}/${auxiliary?.span}/${auxiliary?.elementStride}`,
-      hint: 'use the shared Skin task ABI before publishing a skinned vertex program',
-    }),
+  return cookCompileError(
+    'the reflected Skin task output/address or bounded current/previous uniform pair',
+    `invalid reflected Skin task resources (${context.capability}): current=${current?.addressSpace}/${current?.span}/${current?.elementStride}, auxiliary=${auxiliary?.addressSpace}/${auxiliary?.span}/${auxiliary?.elementStride}`,
+    'use the shared Skin task ABI before publishing a skinned vertex program',
   );
 }
 

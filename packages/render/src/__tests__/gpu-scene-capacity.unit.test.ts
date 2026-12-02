@@ -31,6 +31,42 @@ function fixture(texture = false) {
   };
 }
 
+it('preserves overlapping and out-of-order private writes through baseline recopy', async () => {
+  const f = fixture();
+  const observed = observeGpuInputBytes(f.device);
+  try {
+    while (!f.task.isCurrent()) f.task.step().unwrap();
+    f.bytes.fill(31);
+    const expected = f.bytes.slice();
+    for (const [first, after, value] of [
+      [1030, 1033, 1],
+      [1020, 1022, 2],
+      [1026, 1028, 3],
+      [1022, 1026, 4],
+      [1019, 1031, 5],
+      [1031, 1032, 6],
+      [1024, 1027, 7],
+      [30, 34, 8],
+    ] as const) {
+      const bytes = new Uint8Array((after - first) * 64).fill(value);
+      f.task.writeRows('transform', first * 64, bytes).unwrap();
+      expected.set(bytes, first * 64);
+    }
+    f.task.dirty('transform', 0, f.bytes.byteLength);
+    while (!f.task.isCurrent()) f.task.step().unwrap();
+    const target = f.task.preparedTables()?.[0];
+    if (target?.resource.kind !== 'buffer') throw new Error('Missing transform table');
+    const uploaded = observed.bytes.get(target.resource.buffer);
+    expect(uploaded?.every((value, index) => value === expected[index])).toBe(true);
+    expect(uploaded?.byteLength).toBe(expected.byteLength);
+  } finally {
+    await f.device.queue.onSubmittedWorkDone();
+    while (!f.task.retireStep()) {
+      /* exact private storage */
+    }
+  }
+});
+
 it('preserves owned target rows while recopying old-world bytes in both shared chunks', async () => {
   const f = fixture();
   const observed = observeGpuInputBytes(f.device);

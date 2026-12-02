@@ -35,6 +35,7 @@ type Session = RenderPublicationIdentity & {
   post(message: MeshResidencyRequest, transfers?: readonly ArrayBuffer[]): void;
   acknowledgePrograms?(programs: MeshPipelinePreparation['programs']): void;
 };
+type CreditWaiter = (outcome: 'ready' | 'failed', cause?: unknown) => void;
 interface Request {
   readonly session: Session;
   readonly prepared: Promise<Prepared>;
@@ -59,6 +60,66 @@ interface Request {
     reject(cause: unknown): void;
   };
 }
+function creditFence(request: Request): Promise<unknown> | undefined {
+  return (
+    request.release?.promise ?? (request.readiness === 'pending' ? request.prepared : undefined)
+  );
+}
+
+function sameCreditFences(
+  requests: ReadonlySet<Request>,
+  observed: readonly Promise<unknown>[],
+): boolean {
+  let count = 0;
+  for (const request of requests) {
+    const fence = creditFence(request);
+    if (fence !== undefined && fence !== observed[count++]) return false;
+  }
+  return count === observed.length;
+}
+
+interface CreditCapacity {
+  readonly waiters: Map<CreditWaiter, Promise<unknown>[]>;
+  readonly observed: WeakSet<Promise<unknown>>;
+}
+
+function observedCreditFences(
+  requests: ReadonlySet<Request>,
+  capacity: CreditCapacity,
+): Promise<unknown>[] {
+  const { waiters, observed } = capacity;
+  // Only callers waiting on the same physical fences share the captured list.
+  let fences = waiters.size === 0 ? undefined : waiters.values().next().value;
+  if (fences === undefined || !sameCreditFences(requests, fences)) {
+    fences = [];
+    for (const request of requests) {
+      const fence = creditFence(request);
+      if (fence === undefined) continue;
+      fences.push(fence);
+      if (!observed.has(fence)) {
+        observed.add(fence);
+        const preparing = fence === request.prepared;
+        const settle: CreditWaiter = (outcome, cause) => {
+          const deliver = () => {
+            observed.delete(fence);
+            for (const [waiter, watched] of waiters)
+              if (watched.includes(fence)) waiter(outcome, cause);
+          };
+          // A release settles directly. A preparation first publishes its result.
+          // Wait until queued aborts run before delivering either fence's outcome.
+          const turn = Promise.resolve();
+          void (preparing ? turn.then() : turn).then(deliver);
+        };
+        void fence.then(
+          () => settle('ready'),
+          (cause) => settle('failed', cause),
+        );
+      }
+    }
+  }
+  return fences;
+}
+
 const unavailable = (detail?: unknown) =>
   new DynamicGeometryError(
     'dynamic-geometry-gpu-not-ready',
@@ -67,29 +128,22 @@ const unavailable = (detail?: unknown) =>
     { actual: detail },
   );
 
+const MESH_RESIDENCY_ERROR_CODES: Readonly<Record<string, DynamicGeometryError['code']>> = {
+  'render-publication-invalid': 'dynamic-geometry-invalid',
+  'mesh-residency-invalid-handle': 'dynamic-geometry-invalid',
+  'mesh-residency-world-not-attached': 'dynamic-geometry-world-not-attached',
+  'mesh-residency-budget-exceeded': 'dynamic-geometry-budget-exceeded',
+  'mesh-residency-gpu-failed': 'dynamic-geometry-gpu-failed',
+  'mesh-residency-gpu-not-ready': 'dynamic-geometry-gpu-not-ready',
+};
+
 function preparationError(error: MeshResidencyFailure): DynamicGeometryError {
-  let code: DynamicGeometryError['code'];
-  switch (error.code) {
-    case 'render-publication-invalid':
-    case 'mesh-residency-invalid-handle':
-      code = 'dynamic-geometry-invalid';
-      break;
-    case 'mesh-residency-world-not-attached':
-      code = 'dynamic-geometry-world-not-attached';
-      break;
-    case 'mesh-residency-budget-exceeded':
-      code = 'dynamic-geometry-budget-exceeded';
-      break;
-    case 'mesh-residency-gpu-failed':
-      code = 'dynamic-geometry-gpu-failed';
-      break;
-    case 'mesh-residency-gpu-not-ready':
-      code = 'dynamic-geometry-gpu-not-ready';
-      break;
-    default:
-      code = error.code;
-  }
-  return new DynamicGeometryError(code, error.expected, error.hint, { actual: error });
+  return new DynamicGeometryError(
+    MESH_RESIDENCY_ERROR_CODES[error.code] ?? (error.code as DynamicGeometryError['code']),
+    error.expected,
+    error.hint,
+    { actual: error },
+  );
 }
 
 /** One request per receiver GPU lease, with no copy of source candidate lifecycle. */
@@ -97,6 +151,7 @@ export class SourceMeshResidency implements DynamicGeometryResidencyPort {
   readonly maxConcurrentPreparations = MESH_RESIDENCY_REQUEST_LIMIT;
   private readonly requests = new Map<number, Request>();
   private readonly credits = new Set<Request>();
+  private capacity?: CreditCapacity;
   private sequence = 0;
   private readonly byEntity = new Map<number | undefined, Map<number, Request>>();
   private completion = 0;
@@ -157,33 +212,9 @@ export class SourceMeshResidency implements DynamicGeometryResidencyPort {
       return Promise.resolve(err(unavailable('source is not ready or request was cancelled')));
     let pending = this.credits.size;
     while (options?.waitForCapacity && pending >= MESH_RESIDENCY_REQUEST_LIMIT) {
-      // Existing in-flight preparations and release fences own these credits.
-      // A held standalone lease has no automatic completion: retain refusal.
-      const completions = [...this.credits].flatMap((request) =>
-        request.release
-          ? [request.release.promise]
-          : request.readiness === 'pending'
-            ? [request.prepared.then(() => {})]
-            : [],
-      );
-      if (completions.length === 0) break;
-      await new Promise<void>((resolve, reject) => {
-        const abort = () => {
-          signal?.removeEventListener('abort', abort);
-          resolve();
-        };
-        signal?.addEventListener('abort', abort, { once: true });
-        void Promise.race(completions).then(
-          () => {
-            signal?.removeEventListener('abort', abort);
-            resolve();
-          },
-          (cause) => {
-            signal?.removeEventListener('abort', abort);
-            reject(cause);
-          },
-        );
-      });
+      const credit = this.waitForCredit(signal);
+      if (credit === undefined) break;
+      await credit;
       const current = this.session();
       if (
         signal?.aborted ||
@@ -333,6 +364,28 @@ export class SourceMeshResidency implements DynamicGeometryResidencyPort {
     }
     return prepared;
   };
+
+  /** Held standalone leases have no fence. Each outstanding fence needs only one listener. */
+  private waitForCredit(signal: AbortSignal | undefined): Promise<void> | undefined {
+    this.capacity ??= {
+      waiters: new Map(),
+      observed: new WeakSet(),
+    };
+    const { waiters } = this.capacity;
+    const fences = observedCreditFences(this.credits, this.capacity);
+    if (fences.length === 0) return undefined;
+    return new Promise((resolve, reject) => {
+      const abort = () => finish('ready');
+      const finish: CreditWaiter = (outcome, cause) => {
+        waiters.delete(finish);
+        signal?.removeEventListener('abort', abort);
+        if (outcome === 'failed') reject(cause);
+        else resolve();
+      };
+      waiters.set(finish, fences);
+      signal?.addEventListener('abort', abort, { once: true });
+    });
+  }
 
   receive(message: MeshResidencyResponse): void {
     const request = this.requests.get(message.requestId);

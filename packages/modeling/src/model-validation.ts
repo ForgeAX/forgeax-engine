@@ -1,8 +1,7 @@
-import { err } from '@forgeax/engine-types';
 import type { ResolvedDrawing } from './drawing';
 import { checkDrawings } from './drawing-check';
 import { checkEdgeFlow } from './edge-flow';
-import { modelingError } from './errors';
+import { invalidArgument, type ModelingError } from './errors';
 import { checkLayout, type LayoutFit, type ResolvedLayout } from './layout';
 import type { EditMesh } from './mesh';
 import type { JournalEntry } from './model-helpers';
@@ -41,90 +40,79 @@ export interface ValidationInputs {
   readonly layouts: readonly DeclaredLayout[];
 }
 
-function withCoverage(
-  report: ValidationReport,
-  fill: (ledger: CoverageLedger) => void,
-): ValidationReport {
-  const ledger = new CoverageLedger();
-  fill(ledger);
-  const coverage = mergeCoverage(report.coverage, ledger.coverage());
-  return { ...report, coverage, pass: report.pass && coverage.checked.length > 0 };
+interface SessionChecks {
+  ledger: CoverageLedger;
+  issues: Issue<ValidationCode>[];
+  pass: boolean;
 }
 
 function declared(ledger: CoverageLedger, code: ValidationCode, names: readonly string[]): void {
   if (names.length > 0) ledger.run(code, names);
-  else {
-    ledger.enumerated[code] = ['mesh'];
-    ledger.skip(code, 'mesh', 'missing-input');
+  else ledger.off(code, 'missing-input');
+}
+
+function invalidOptions(
+  checks: SessionChecks,
+  code: ValidationCode,
+  error: ModelingError,
+  subjects: readonly string[] = ['mesh'],
+): void {
+  checks.issues.push({ code, severity: 'error', detail: { check: 'options', error } });
+  checks.ledger.enumerated[code] = subjects;
+  for (const subject of subjects) checks.ledger.skip(code, subject, 'missing-input');
+  checks.pass = false;
+}
+
+function validateShutLines(
+  inputs: ValidationInputs,
+  checks: SessionChecks,
+  options: ValidateOptions,
+): void {
+  const { ledger, issues } = checks;
+  if (options.shutLines === undefined) {
+    ledger.off('shut-line', 'not-requested');
+    return;
   }
-}
-
-export function validateShutLines(
-  inputs: ValidationInputs,
-  report: ValidationReport,
-  options: ValidateOptions,
-): ValidationReport {
-  if (options.shutLines === undefined)
-    return withCoverage(report, (ledger) => ledger.off('shut-line', 'not-requested'));
   const measured = measureShutLines(inputs.mesh, options.shutLines, inputs.drawings);
-  const issues: Issue<ValidationCode>[] = measured.ok
-    ? measured.value.rows.flatMap((r): Issue<ValidationCode>[] => {
-        const out: Issue<ValidationCode>[] = [];
-        if (r.status === 'fail' || r.status === 'unmeasured')
-          out.push({ code: 'shut-line', severity: 'error', detail: { ...r } });
-        if (r.status === 'excepted')
-          out.push({ code: 'shut-line', severity: 'warn', detail: { check: 'excepted', ...r } });
-        const unused =
-          r.exception === undefined || r.status === 'unmeasured'
-            ? []
-            : shutLineChecks(r.exception.limits).filter(
-                (c) => !r.excepted.includes(c) && !r.failures.includes(c),
-              );
-        if (unused.length > 0)
-          out.push({
-            code: 'shut-line',
-            severity: 'warn',
-            detail: { check: 'exception-unused', id: r.id, unused, exception: r.exception },
-          });
-        return out;
-      })
-    : [
-        {
+  const rows = options.shutLines.table.map((row) => row.id);
+  if (!measured.ok) {
+    invalidOptions(checks, 'shut-line', measured.error, rows);
+    return;
+  }
+  checks.pass &&= measured.value.pass;
+  ledger.enumerated['shut-line'] = rows;
+  const done = new Set<string>();
+  for (const row of measured.value.rows) {
+    if (row.status === 'unmeasured') ledger.skip('shut-line', row.id, 'missing-input');
+    else done.add(row.id);
+    if (row.status === 'fail' || row.status === 'unmeasured')
+      issues.push({ code: 'shut-line', severity: 'error', detail: { ...row } });
+    if (row.status === 'excepted')
+      issues.push({ code: 'shut-line', severity: 'warn', detail: { check: 'excepted', ...row } });
+    if (row.exception !== undefined && row.status !== 'unmeasured') {
+      const unused = shutLineChecks(row.exception.limits).filter(
+        (check) => !row.excepted.includes(check) && !row.failures.includes(check),
+      );
+      if (unused.length > 0)
+        issues.push({
           code: 'shut-line',
-          severity: 'error',
-          detail: { check: 'options', error: measured.error },
-        },
-      ];
-  const rows = options.shutLines.table.map((r) => r.id);
-  return withCoverage(
-    {
-      ...report,
-      pass: report.pass && measured.ok && measured.value.pass,
-      issues: [...report.issues, ...issues],
-    },
-    (ledger) => {
-      ledger.enumerated['shut-line'] = rows;
-      if (!measured.ok) {
-        for (const id of rows) ledger.skip('shut-line', id, 'missing-input');
-        return;
-      }
-      const done = new Set<string>();
-      for (const r of measured.value.rows) {
-        if (r.status === 'unmeasured') ledger.skip('shut-line', r.id, 'missing-input');
-        else done.add(r.id);
-      }
-      ledger.evaluated['shut-line'] = done;
-    },
-  );
+          severity: 'warn',
+          detail: { check: 'exception-unused', id: row.id, unused, exception: row.exception },
+        });
+    }
+  }
+  ledger.evaluated['shut-line'] = done;
 }
 
-export function validateDrawings(
+function validateDrawings(
   inputs: ValidationInputs,
-  report: ValidationReport,
+  checks: SessionChecks,
   options: ValidateOptions,
-): ValidationReport {
-  if (options.drawing === undefined || options.drawing === false)
-    return withCoverage(report, (ledger) => ledger.off('drawing', 'not-requested'));
+): void {
+  if (options.drawing === undefined || options.drawing === false) {
+    checks.ledger.off('drawing', 'not-requested');
+    return;
+  }
   const findings = checkDrawings(
     inputs.mesh,
     inputs.tolerance,
@@ -132,182 +120,151 @@ export function validateDrawings(
     inputs.featureLines,
     options.drawing === true ? {} : options.drawing,
   );
-  const issues: Issue<ValidationCode>[] = findings.map((f) => ({
-    code: 'drawing',
-    severity: 'warn',
-    detail: { ...f },
-  }));
-  return withCoverage({ ...report, issues: [...report.issues, ...issues] }, (ledger) =>
-    declared(
-      ledger,
-      'drawing',
-      inputs.drawings.map((d) => d.name),
-    ),
+  for (const finding of findings)
+    checks.issues.push({ code: 'drawing', severity: 'warn', detail: { ...finding } });
+  declared(
+    checks.ledger,
+    'drawing',
+    inputs.drawings.map((drawing) => drawing.name),
   );
 }
 
-export function validateShellClearance(
-  inputs: ValidationInputs,
-  report: ValidationReport,
-): ValidationReport {
-  const issues: Issue<ValidationCode>[] = inputs.entries.flatMap((entry) =>
-    (entry.diagnostics ?? []).flatMap((d) =>
-      d.detail?.nearWalls === undefined
-        ? []
-        : [
-            {
-              code: 'thin-wall' as const,
-              severity: 'warn' as const,
-              detail: {
-                check: 'shell-clearance',
-                opIndex: entry.opIndex,
-                thickness: d.detail.thickness,
-                clearance: d.detail.clearance,
-                relieved: d.detail.relieved,
-                count: d.detail.nearCount,
-                walls: d.detail.nearWalls,
-                point: d.detail.point,
-              },
-            },
-          ],
-    ),
-  );
-  const shells = inputs.entries
-    .filter((entry) => entry.op === 'shell' && entry.status === 'ok')
-    .map((entry) => `op${entry.opIndex}`);
-  return withCoverage(
-    issues.length === 0 ? report : { ...report, issues: [...report.issues, ...issues] },
-    (ledger) => {
-      if (shells.length > 0) ledger.run('thin-wall', shells);
-    },
-  );
+function validateShellClearance(inputs: ValidationInputs, checks: SessionChecks): void {
+  const shells: string[] = [];
+  for (const entry of inputs.entries) {
+    if (entry.op === 'shell' && entry.status === 'ok') shells.push(`op${entry.opIndex}`);
+    if (!entry.diagnostics) continue;
+    for (const diagnostic of entry.diagnostics) {
+      const detail = diagnostic.detail;
+      if (detail?.nearWalls === undefined) continue;
+      checks.issues.push({
+        code: 'thin-wall',
+        severity: 'warn',
+        detail: {
+          check: 'shell-clearance',
+          opIndex: entry.opIndex,
+          thickness: detail.thickness,
+          clearance: detail.clearance,
+          relieved: detail.relieved,
+          count: detail.nearCount,
+          walls: detail.nearWalls,
+          point: detail.point,
+        },
+      });
+    }
+  }
+  if (shells.length > 0) checks.ledger.run('thin-wall', shells);
 }
 
-export function validateLayouts(
+function validateLayouts(
   inputs: ValidationInputs,
-  report: ValidationReport,
+  checks: SessionChecks,
   options: ValidateOptions,
-): ValidationReport {
-  if (options.layout === undefined || options.layout === false)
-    return withCoverage(report, (ledger) => ledger.off('patch-layout', 'not-requested'));
-  const layoutOptions = options.layout === true ? {} : options.layout;
-  const issues: Issue<ValidationCode>[] = inputs.layouts.flatMap((l) =>
-    checkLayout(l.resolved, inputs.featureLines, layoutOptions, {
-      ...(l.built === undefined ? {} : { built: l.built }),
-      ...(l.corners === undefined ? {} : { corners: l.corners }),
-      ...(l.fits === undefined ? {} : { fits: l.fits }),
-    }).map((issue) => ({
-      code: 'patch-layout' as const,
-      severity: 'warn' as const,
-      detail: {
-        check: issue.code,
-        layout: l.resolved.name,
-        opIndex: l.opIndex,
-        ...issue.detail,
-      },
-    })),
-  );
-  return withCoverage({ ...report, issues: [...report.issues, ...issues] }, (ledger) =>
-    declared(
-      ledger,
-      'patch-layout',
-      inputs.layouts.map((l) => l.resolved.name),
-    ),
+): void {
+  if (options.layout === undefined || options.layout === false) {
+    checks.ledger.off('patch-layout', 'not-requested');
+    return;
+  }
+  const config = options.layout === true ? {} : options.layout;
+  for (const layout of inputs.layouts) {
+    const findings = checkLayout(layout.resolved, inputs.featureLines, config, layout);
+    for (const issue of findings)
+      checks.issues.push({
+        code: 'patch-layout',
+        severity: 'warn',
+        detail: {
+          check: issue.code,
+          layout: layout.resolved.name,
+          opIndex: layout.opIndex,
+          ...issue.detail,
+        },
+      });
+  }
+  declared(
+    checks.ledger,
+    'patch-layout',
+    inputs.layouts.map((l) => l.resolved.name),
   );
 }
 
-export function validateEdgeFlow(
+function validateEdgeFlow(
   inputs: ValidationInputs,
-  report: ValidationReport,
+  checks: SessionChecks,
   options: ValidateOptions,
-): ValidationReport {
-  if (options.edgeFlow === undefined || options.edgeFlow === false)
-    return withCoverage(report, (ledger) => ledger.off('edge-flow', 'not-requested'));
+): void {
+  if (options.edgeFlow === undefined || options.edgeFlow === false) {
+    checks.ledger.off('edge-flow', 'not-requested');
+    return;
+  }
   const { lines: extra = [], ...flowOptions } = options.edgeFlow === true ? {} : options.edgeFlow;
-  const named = new Set(inputs.featureLines.map((l) => l.name));
-  const clash = extra.find(
-    (l, i) => named.has(l.name) || extra.findIndex((o) => o.name === l.name) !== i,
-  );
+  const named = new Set(inputs.featureLines.map((line) => line.name));
+  const clash = extra.find((line) => {
+    if (named.has(line.name)) return true;
+    named.add(line.name);
+    return false;
+  });
   const lines = [...inputs.featureLines, ...extra];
   const flow =
     clash === undefined
       ? checkEdgeFlow(inputs.mesh, lines, flowOptions)
-      : err(
-          modelingError('model-invalid-argument', 'edgeFlow line names are unique', {
-            line: clash.name,
-          }),
-        );
-  const issues: Issue<ValidationCode>[] = flow.ok
-    ? flow.value.issues.map((issue) => ({
-        code: 'edge-flow',
-        severity: issue.severity,
-        detail: {
-          check: issue.code,
-          ...issue.detail,
-          ...(issue.code === 'feature-loop'
-            ? { opIndex: inputs.qualitySources.get(issue.detail.line as string) }
-            : {}),
-        },
-      }))
-    : [{ code: 'edge-flow', severity: 'error', detail: { check: 'options', error: flow.error } }];
-  return withCoverage(
-    { ...report, pass: report.pass && flow.ok, issues: [...report.issues, ...issues] },
-    (ledger) => {
-      const subjects = ['mesh', ...lines.map((l) => l.name)];
-      if (flow.ok) ledger.run('edge-flow', subjects);
-      else {
-        ledger.enumerated['edge-flow'] = subjects;
-        for (const subject of subjects) ledger.skip('edge-flow', subject, 'missing-input');
-      }
-    },
-  );
+      : invalidArgument('edgeFlow line names are unique', { line: clash.name });
+  const subjects = ['mesh', ...lines.map((line) => line.name)];
+  if (!flow.ok) {
+    invalidOptions(checks, 'edge-flow', flow.error, subjects);
+    return;
+  }
+  for (const issue of flow.value.issues)
+    checks.issues.push({
+      code: 'edge-flow',
+      severity: issue.severity,
+      detail: {
+        check: issue.code,
+        ...issue.detail,
+        ...(issue.code === 'feature-loop'
+          ? { opIndex: inputs.qualitySources.get(issue.detail.line as string) }
+          : {}),
+      },
+    });
+  checks.ledger.run('edge-flow', subjects);
 }
 
-export function finishSurfaceQualityValidation(
+function validateSurfaceQuality(
   inputs: ValidationInputs,
-  report: ValidationReport,
+  checks: SessionChecks,
   options: ValidateOptions,
-): ValidationReport {
-  if (options.surfaceQuality === undefined || options.surfaceQuality === false)
-    return withCoverage(report, (ledger) => ledger.off('surface-quality', 'not-requested'));
+): void {
+  if (options.surfaceQuality === undefined || options.surfaceQuality === false) {
+    checks.ledger.off('surface-quality', 'not-requested');
+    return;
+  }
   const quality = checkSurfaceQuality(
     { surfaces: inputs.surfaces, curves: inputs.featureLines },
     options.surfaceQuality === true ? {} : options.surfaceQuality,
   );
-  const issues: Issue<ValidationCode>[] = quality.ok
-    ? quality.value.issues.map((issue) => {
-        const owner = (issue.detail.subject as string).split(':')[0] as string;
-        const opIndex = inputs.qualitySources.get(owner);
-        const point = qualityPoint(issue, inputs.surfaces);
-        return {
-          code: 'surface-quality',
-          severity: 'warn',
-          detail: {
-            check: issue.code,
-            ...(point === undefined ? {} : { point }),
-            ...(opIndex === undefined ? {} : { opIndex }),
-            ...issue.detail,
-          },
-        };
-      })
-    : [
-        {
-          code: 'surface-quality',
-          severity: 'error',
-          detail: { check: 'options', error: quality.error },
-        },
-      ];
-  return withCoverage(
-    { ...report, pass: report.pass && quality.ok, issues: [...report.issues, ...issues] },
-    (ledger) => {
-      const subjects = [...inputs.surfaces, ...inputs.featureLines].map((x) => x.name);
-      if (quality.ok) ledger.run('surface-quality', subjects.length === 0 ? ['mesh'] : subjects);
-      else {
-        ledger.enumerated['surface-quality'] = ['mesh'];
-        ledger.skip('surface-quality', 'mesh', 'missing-input');
-      }
-    },
-  );
+  if (!quality.ok) {
+    invalidOptions(checks, 'surface-quality', quality.error);
+    return;
+  }
+  for (const issue of quality.value.issues) {
+    const owner = (issue.detail.subject as string).split(':')[0] as string;
+    const opIndex = inputs.qualitySources.get(owner);
+    const point = qualityPoint(issue, inputs.surfaces);
+    checks.issues.push({
+      code: 'surface-quality',
+      severity: 'warn',
+      detail: {
+        check: issue.code,
+        ...(point === undefined ? {} : { point }),
+        ...(opIndex === undefined ? {} : { opIndex }),
+        ...issue.detail,
+      },
+    });
+  }
+  const subjects = [
+    ...inputs.surfaces.map((s) => s.name),
+    ...inputs.featureLines.map((l) => l.name),
+  ];
+  checks.ledger.run('surface-quality', subjects.length === 0 ? ['mesh'] : subjects);
 }
 
 /** Run every validation check requested on the session's current mesh and annotations. */
@@ -315,21 +272,19 @@ export function runValidationChecks(
   inputs: ValidationInputs,
   options: ValidateOptions,
 ): ValidationReport {
-  const report = validateShellClearance(
-    inputs,
-    validateDrawings(
-      inputs,
-      validateShutLines(
-        inputs,
-        validateLayouts(
-          inputs,
-          validateEdgeFlow(inputs, validateMesh(inputs.mesh, inputs.tolerance, options), options),
-          options,
-        ),
-        options,
-      ),
-      options,
-    ),
-  );
-  return finishSurfaceQualityValidation(inputs, report, options);
+  const mesh = validateMesh(inputs.mesh, inputs.tolerance, options);
+  const checks: SessionChecks = { ledger: new CoverageLedger(), issues: [], pass: mesh.pass };
+  validateEdgeFlow(inputs, checks, options);
+  validateLayouts(inputs, checks, options);
+  validateShutLines(inputs, checks, options);
+  validateDrawings(inputs, checks, options);
+  validateShellClearance(inputs, checks);
+  validateSurfaceQuality(inputs, checks, options);
+  const coverage = mergeCoverage(mesh.coverage, checks.ledger.coverage());
+  return {
+    ...mesh,
+    coverage,
+    pass: checks.pass && coverage.checked.length > 0,
+    issues: checks.issues.length ? [...mesh.issues, ...checks.issues] : mesh.issues,
+  };
 }

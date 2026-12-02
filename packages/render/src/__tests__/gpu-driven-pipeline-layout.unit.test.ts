@@ -8,10 +8,10 @@ import { standardPbrProgramKey } from '../gpu-driven/pbr-program';
 import { MaterialAbiRasterAdapter } from '../gpu-driven/production-raster-material';
 import { GPU_BUFFER_USAGE_STORAGE } from '../gpu-usage';
 import {
-  buildGpuDrivenPbrSkinPipelineLayout,
   buildGpuDrivenPrimitiveBindGroupLayout,
   buildPbrPipelineLayouts,
   buildPbrSkinLayouts,
+  buildSceneTablePipelineLayout,
 } from '../pbr-pipeline';
 import type { RenderSystemInternals } from '../record/render-context';
 import { standardPbrInputs } from './gpu-driven-production-fixture';
@@ -117,9 +117,11 @@ async function raster(useFactory = false, deformation: 'rigid' | 'skin' = 'rigid
               device,
               true,
             ),
-            gpuDrivenPbrSkinPipelineLayout: buildGpuDrivenPbrSkinPipelineLayout(
+            gpuDrivenPbrSkinPipelineLayout: buildSceneTablePipelineLayout(
               device,
+              'pbr-skin-gpu-driven-pl',
               skin,
+              skin.meshArrayBgl,
               instances,
             ),
           }),

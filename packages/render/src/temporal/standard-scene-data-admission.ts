@@ -1,5 +1,5 @@
 import { runtimeMaterialShaderId } from '@forgeax/engine-assets-runtime';
-import { isStandardRootModule, type MaterialPass } from '@forgeax/engine-types';
+import { isDeepFrozenJson, isStandardRootModule, type MaterialPass } from '@forgeax/engine-types';
 import { LIGHTING_CHANNELS_DEFAULT } from '../components/lighting-channels';
 import { materialUsesDirectDfgLut } from '../device/direct-dfg-lut';
 import { SceneDataUnavailableError } from '../errors/render';
@@ -8,16 +8,20 @@ import {
   type RenderFeatureWorkPlan,
   visitRenderFeaturePlanAccess,
 } from '../features/plan';
-import { type MaterialResource, ownedMaterialPassDeclaration } from '../material-resource';
+import {
+  buildMaterialProgramFact,
+  type MaterialResource,
+  ownedMaterialPassDeclaration,
+} from '../material-resource';
 import {
   isCanonicalStandardPbrMaterialShader,
   isStandardPbrSkinMaterialShader,
 } from '../pbr-pipeline';
 import { matchesRecordMode } from '../record/material-pass-selection';
 import type { RenderPipelineTopology } from '../render-pipeline';
-import type { DispatchEntry, RenderableSnapshot } from '../render-system-extract';
+import type { DispatchEntry, MaterialSnapshot, RenderableSnapshot } from '../render-system-extract';
+import { GenerationalWeakMap } from '../scene/generational-weak-map';
 import { DEFERRED_PASS_SELECTOR, FORWARD_PASS_SELECTOR, matchPass } from '../systems/pass-selector';
-import { materialProgramFact } from './material-program-facts';
 import type {
   SceneDataLane,
   StandardSceneDataContributorProgramFact,
@@ -420,18 +424,10 @@ function sameContributorProof(
 ) {
   return (
     ownedContributors.has(row) &&
+    sameCoverageRow(row, prior) &&
     (row === prior ||
-      (row.id === prior.id &&
-        row.publication === prior.publication &&
-        row.materialShaderId === prior.materialShaderId &&
-        row.geometry === prior.geometry &&
-        row.deformation === prior.deformation &&
-        row.entryPoint === prior.entryPoint &&
-        row.selectedProgram === prior.selectedProgram &&
-        row.gbufferWriter === prior.gbufferWriter &&
-        row.compactGbufferWriter === prior.compactGbufferWriter &&
+      (row.compactGbufferWriter === prior.compactGbufferWriter &&
         row.compactReceiverContext === prior.compactReceiverContext &&
-        (row.forwardOnly === true) === (prior.forwardOnly === true) &&
         row.facts?.authoredShaderId === prior.facts?.authoredShaderId &&
         row.facts?.materialSnapshotMissing === prior.facts?.materialSnapshotMissing &&
         row.facts?.selectedPassFound === prior.facts?.selectedPassFound &&
@@ -874,36 +870,22 @@ function contributorIdentityFields(
   ];
 }
 
-const MATERIAL_SNAPSHOT_MISSING: SurfaceContributorRejection = Object.freeze({
-  code: 1,
-  reason: 'material-snapshot-missing',
-  rejectedField: 'material-snapshot',
-});
-const SELECTED_PASS_MISSING: SurfaceContributorRejection = Object.freeze({
-  code: 2,
-  reason: 'selected-pass-missing',
-  rejectedField: 'selected-pass',
-});
-const AUTHORED_PROGRAM_NOT_STANDARD_PBR: SurfaceContributorRejection = Object.freeze({
-  code: 3,
-  reason: 'authored-program-not-standard-pbr',
-  rejectedField: 'authored-shader-id',
-});
-const MISSING_FRAGMENT_ENTRY: SurfaceContributorRejection = Object.freeze({
-  code: 4,
-  reason: 'missing-fragment-entry',
-  rejectedField: 'fragment-entry-point',
-});
-const UNSUPPORTED_GEOMETRY: SurfaceContributorRejection = Object.freeze({
-  code: 5,
-  reason: 'unsupported-geometry',
-  rejectedField: 'geometry',
-});
-const UNSUPPORTED_DEFORMATION: SurfaceContributorRejection = Object.freeze({
-  code: 6,
-  reason: 'unsupported-deformation',
-  rejectedField: 'deformation',
-});
+const rejection = (
+  code: number,
+  reason: StandardSceneDataContributorRejectionReason,
+  rejectedField: StandardSceneDataContributorRejectedField,
+): SurfaceContributorRejection => Object.freeze({ code, reason, rejectedField });
+
+const MATERIAL_SNAPSHOT_MISSING = rejection(1, 'material-snapshot-missing', 'material-snapshot');
+const SELECTED_PASS_MISSING = rejection(2, 'selected-pass-missing', 'selected-pass');
+const AUTHORED_PROGRAM_NOT_STANDARD_PBR = rejection(
+  3,
+  'authored-program-not-standard-pbr',
+  'authored-shader-id',
+);
+const MISSING_FRAGMENT_ENTRY = rejection(4, 'missing-fragment-entry', 'fragment-entry-point');
+const UNSUPPORTED_GEOMETRY = rejection(5, 'unsupported-geometry', 'geometry');
+const UNSUPPORTED_DEFORMATION = rejection(6, 'unsupported-deformation', 'deformation');
 
 const rejectionByCode = [
   undefined,
@@ -1186,19 +1168,19 @@ export function standardSceneDataContributorFromColumns(
   const expectedFragmentEntry = lane === 'deferred' ? 'fs_gbuffer' : 'fs_depth_masked';
   if (material === undefined)
     return ownContributor(
-      missingSnapshotContributor(row, sourceTuple, materialShaderId, expectedFragmentEntry),
+      incompleteContributor(row, sourceTuple, materialShaderId, expectedFragmentEntry),
     );
   const pass =
     selected === undefined ? passForDispatch(material, materialShaderId, tags) : selected.pass;
   if (pass === undefined)
     return ownContributor(
-      selectedPassMissingContributor(
-        material,
+      incompleteContributor(
         row,
         sourceTuple,
         materialShaderId,
-        tags,
         expectedFragmentEntry,
+        material,
+        tags,
       ),
     );
   return ownContributor(
@@ -1237,54 +1219,23 @@ function contributorSourceTuple(
   return Object.freeze([entityKey, materialHandle, passIndex] as const);
 }
 
-function missingSnapshotContributor(
+function incompleteContributor(
   row: ContributorRow | undefined,
   sourceTuple: StandardSceneDataContributorTuple,
   materialShaderId: string | undefined,
   expectedFragmentEntry: string,
+  material?: MaterialResource,
+  tags?: Record<string, string>,
 ): StandardSceneDataContributor {
-  return {
-    id: JSON.stringify(sourceTuple),
-    publication: '',
-    materialShaderId: materialShaderId ?? '',
-    geometry: 'unknown',
-    deformation: deformationForContributor(row, 'unknown'),
-    entryPoint: undefined,
-    selectedProgram: '',
-    facts: {
-      sourceTuple,
-      dispatchProgramKey: materialShaderId ?? '',
-      authoredModule: undefined,
-      authoredShaderId: undefined,
-      expectedFragmentEntry,
-      publishedFragmentEntries: Object.freeze([]),
-      registryLookupKey: undefined,
-      selectedPass: undefined,
-      publicationIdentity: undefined,
-      selectedProgramFacts: undefined,
-      programCandidates: Object.freeze([]),
-      morphWeightsPresent: row?.morph !== undefined,
-      skinBindingPresent: row?.skinBinding !== undefined,
-      materialSnapshotMissing: true,
-      selectedPassFound: false,
-    },
-  };
-}
-
-function selectedPassMissingContributor(
-  material: MaterialResource,
-  row: ContributorRow | undefined,
-  sourceTuple: StandardSceneDataContributorTuple,
-  materialShaderId: string | undefined,
-  tags: Record<string, string>,
-  expectedFragmentEntry: string,
-): StandardSceneDataContributor {
-  const candidate = material.snapshot.passes.find(
-    (entry) => passLightMode(entry) === tags.LightMode,
-  );
+  const candidate =
+    material === undefined
+      ? undefined
+      : material.snapshot.passes.find((entry) => passLightMode(entry) === tags?.LightMode);
   const candidateFact =
-    candidate === undefined ? undefined : materialProgramFact(material, candidate);
-  const geometry = material.snapshot.materialContext?.geometry ?? 'unknown';
+    material !== undefined && candidate !== undefined
+      ? materialProgramFact(material, candidate)
+      : undefined;
+  const geometry = material?.snapshot.materialContext?.geometry ?? 'unknown';
   return {
     id: JSON.stringify(sourceTuple),
     publication: '',
@@ -1299,15 +1250,15 @@ function selectedPassMissingContributor(
       authoredModule: candidateFact?.authoredModule,
       authoredShaderId: candidateFact?.authoredShaderId,
       expectedFragmentEntry,
-      publishedFragmentEntries: candidateFact?.fragmentEntryPoints ?? Object.freeze([]),
+      publishedFragmentEntries: candidateFact?.fragmentEntryPoints ?? emptyCoverage,
       registryLookupKey: candidateFact?.registryLookupKey,
       selectedPass: candidate?.name,
-      publicationIdentity: material.snapshot.materialPublication?.identity,
+      publicationIdentity: material?.snapshot.materialPublication?.identity,
       selectedProgramFacts: candidateFact?.program,
-      programCandidates: candidateFact === undefined ? Object.freeze([]) : [candidateFact],
+      programCandidates: candidateFact === undefined ? emptyCoverage : [candidateFact],
       morphWeightsPresent: row?.morph !== undefined,
       skinBindingPresent: row?.skinBinding !== undefined,
-      materialSnapshotMissing: false,
+      materialSnapshotMissing: material === undefined,
       selectedPassFound: false,
     },
   };
@@ -1362,22 +1313,9 @@ function selectedPassContributor(
       : undefined;
   const id =
     previous?.facts?.sourceTuple === sourceTuple ? previous.id : JSON.stringify(sourceTuple);
-  // The observation captures this call's publication and entries even on a live material.
-  const publication = observation.publication;
   const geometry = snapshot.materialContext?.geometry ?? 'unknown';
-  const deformation = deformationForContributor(
-    row,
-    snapshot.materialContext?.geometry ?? 'unknown',
-  );
-  const selectedProgram = observation.selectedProgram;
+  const deformation = deformationForContributor(row, geometry);
   const dispatchProgramKey = materialShaderId ?? '';
-  const authoredModule = pass.program.module;
-  const publishedFragmentEntries = selectedProgramFact.fragmentEntryPoints;
-  const registryLookupKey = selectedProgramFact.registryLookupKey;
-  const selectedPass = pass.name;
-  const publicationIdentity = selectedProgramFact.publicationIdentity;
-  const selectedProgramFacts = selectedProgramFact.program;
-  const programCandidates = observation.candidates;
   const morphWeightsPresent = row?.morph !== undefined;
   const skinBindingPresent = row?.skinBinding !== undefined;
   if (
@@ -1390,7 +1328,7 @@ function selectedPassContributor(
       previous,
       selectedProgramFact,
       sourceTuple,
-      publication,
+      observation.publication,
       forwardOnly,
       geometry,
       deformation,
@@ -1408,24 +1346,24 @@ function selectedPassContributor(
     ...(compactGbufferWriter === undefined ? {} : { compactGbufferWriter }),
     ...(compactReceiverContext === undefined ? {} : { compactReceiverContext }),
     id,
-    publication,
+    publication: observation.publication,
     materialShaderId: authoredShaderId ?? '',
     geometry,
     deformation,
     entryPoint,
-    selectedProgram,
+    selectedProgram: observation.selectedProgram,
     facts: {
       sourceTuple,
       dispatchProgramKey,
-      authoredModule,
+      authoredModule: pass.program.module,
       authoredShaderId,
       expectedFragmentEntry,
-      publishedFragmentEntries,
-      registryLookupKey,
-      selectedPass,
-      publicationIdentity,
-      selectedProgramFacts,
-      programCandidates,
+      publishedFragmentEntries: selectedProgramFact.fragmentEntryPoints,
+      registryLookupKey: selectedProgramFact.registryLookupKey,
+      selectedPass: pass.name,
+      publicationIdentity: selectedProgramFact.publicationIdentity,
+      selectedProgramFacts: selectedProgramFact.program,
+      programCandidates: observation.candidates,
       morphWeightsPresent,
       skinBindingPresent,
       materialSnapshotMissing: false,
@@ -1464,4 +1402,133 @@ function matchesSelectedContributor(
     previous.facts.morphWeightsPresent === morphWeightsPresent &&
     previous.facts.skinBindingPresent === skinBindingPresent
   );
+}
+
+type MaterialPassEntry = MaterialSnapshot['passes'][number];
+interface ProgramObservation {
+  readonly fact: StandardSceneDataContributorProgramFact;
+  readonly selectedProgram: string;
+  readonly candidates: readonly StandardSceneDataContributorProgramFact[];
+  publicationKey: string | undefined;
+  publication: string;
+}
+const programSelections = new GenerationalWeakMap<
+  MaterialSnapshot,
+  Map<MaterialPassEntry, ProgramObservation> | false
+>();
+const PROGRAM_FIELDS = [
+  'passes',
+  'materialProgramKeys',
+  'materialProgramInputs',
+  'materialPublication',
+  'materialContext',
+] as const;
+type ProgramInputs = {
+  readonly [Name in (typeof PROGRAM_FIELDS)[number]]: MaterialSnapshot[Name];
+};
+const materialProgramSelections = new WeakMap<
+  MaterialResource,
+  { inputs: ProgramInputs; entries: Map<MaterialPassEntry, ProgramObservation> }
+>();
+const fixedProgramTrees = new WeakSet<object>();
+
+function denseArrays(node: object): boolean {
+  if (Array.isArray(node))
+    for (let index = 0; index < node.length; index++) if (!Object.hasOwn(node, index)) return false;
+  for (const child of Object.values(node))
+    if (child !== null && typeof child === 'object' && !denseArrays(child)) return false;
+  return true;
+}
+function fixedTree(value: unknown): boolean {
+  if (value === null || value === undefined) return true;
+  if (typeof value !== 'object') return typeof value !== 'function';
+  if (fixedProgramTrees.has(value)) return true;
+  if (!isDeepFrozenJson(value) || !denseArrays(value)) return false;
+  fixedProgramTrees.add(value);
+  return true;
+}
+function fixedProgramSnapshot(snapshot: MaterialSnapshot): boolean {
+  try {
+    if (!Object.isFrozen(snapshot)) return false;
+    const prototype = Object.getPrototypeOf(snapshot);
+    if (prototype !== Object.prototype && prototype !== null) return false;
+    for (const name of PROGRAM_FIELDS) {
+      const descriptor = Object.getOwnPropertyDescriptor(snapshot, name);
+      if (descriptor === undefined || !('value' in descriptor) || !fixedTree(descriptor.value))
+        return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function materialProgramObservations(
+  material: MaterialResource,
+  snapshot: MaterialSnapshot,
+): Map<MaterialPassEntry, ProgramObservation> {
+  const latest = materialProgramSelections.get(material);
+  if (
+    latest !== undefined &&
+    PROGRAM_FIELDS.every((name) => latest.inputs[name] === snapshot[name])
+  )
+    return latest.entries;
+  const entries = new Map<MaterialPassEntry, ProgramObservation>();
+  materialProgramSelections.set(material, {
+    inputs: {
+      passes: snapshot.passes,
+      materialProgramKeys: snapshot.materialProgramKeys,
+      materialProgramInputs: snapshot.materialProgramInputs,
+      materialPublication: snapshot.materialPublication,
+      materialContext: snapshot.materialContext,
+    },
+    entries,
+  });
+  return entries;
+}
+
+/** Only complete immutable observations can share serialization and selected facts. */
+export function retainedMaterialProgramFacts(
+  material: MaterialResource,
+  snapshot: MaterialSnapshot,
+  pass: MaterialPassEntry,
+  fallbackProgramKey: string | undefined,
+): ProgramObservation | undefined {
+  let entries = programSelections.get(snapshot);
+  if (entries === false) return undefined;
+  if (entries === undefined) {
+    if (!fixedProgramSnapshot(snapshot)) {
+      programSelections.set(snapshot, false);
+      return undefined;
+    }
+    entries = materialProgramObservations(material, snapshot);
+    programSelections.set(snapshot, entries);
+  }
+  const publicationKey = snapshot.materialProgramKeys?.[pass.name] ?? fallbackProgramKey;
+  let selection = entries.get(pass);
+  if (selection === undefined) {
+    const fact = materialProgramFact(material, pass);
+    selection = {
+      fact,
+      selectedProgram: JSON.stringify(fact.program ?? null),
+      candidates: Object.freeze([fact]),
+      publicationKey,
+      publication: JSON.stringify([snapshot.materialPublication?.identity ?? null, publicationKey]),
+    };
+    entries.set(pass, selection);
+  } else if (selection.publicationKey !== publicationKey) {
+    selection.publicationKey = publicationKey;
+    selection.publication = JSON.stringify([
+      snapshot.materialPublication?.identity ?? null,
+      publicationKey,
+    ]);
+  }
+  return selection;
+}
+
+export function materialProgramFact(
+  material: MaterialResource,
+  pass: MaterialResource['snapshot']['passes'][number],
+): StandardSceneDataContributorProgramFact {
+  return buildMaterialProgramFact(material.snapshot, pass);
 }

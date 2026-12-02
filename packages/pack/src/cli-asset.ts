@@ -138,36 +138,33 @@ function artifactInputs(
 export async function inspectOfflineAsset(
   options: OfflineAssetEvidenceOptions,
 ): Promise<Result<AssetEvidence, AssetCliError>> {
-  if (!isValidAssetGuidString(options.guid)) {
+  if (!isValidAssetGuidString(options.guid))
     return err({
       code: 'pack-guid-malformed',
       expected: '36-char RFC 4122 dash-form GUID (8-4-4-4-12 lowercase hex)',
       hint: 'use AssetGuid.random() or a UUIDv7 generator; all GUID fields must be 36-char RFC 4122 dash-form',
       detail: { raw: options.guid, reason: 'invalid-format' },
     });
-  }
   const catalog = await readJson(options.catalog);
   if (!catalog.ok) return catalog;
   const rows = catalogRows(catalog.value);
-  if (rows === undefined) {
+  if (rows === undefined)
     return err({
       code: 'asset-evidence-input-invalid',
       expected: 'catalog JSON array or {entries: []} object',
       hint: 'rebuild the catalog and rerun asset inspect',
       detail: { path: options.catalog },
     });
-  }
   const row = rows.find(
     (candidate) => candidate.guid?.toString().toLowerCase() === options.guid.toLowerCase(),
   );
-  if (row === undefined || typeof row.packageUrl !== 'string') {
+  if (row === undefined || typeof row.packageUrl !== 'string')
     return err({
       code: 'asset-not-found',
       expected: 'catalog row with GUID and packageUrl',
       hint: 'rebuild the catalog or verify the GUID came from the project source inventory',
       detail: { guid: options.guid },
     });
-  }
   const packageUrl = row.packageUrl;
   const packageFile = packagePath(options.project, packageUrl);
   const packageValue = await readJson(packageFile);
@@ -177,14 +174,13 @@ export async function inspectOfflineAsset(
   const asset = parsedPack.value.assets.find(
     (candidate) => candidate.guid.toLowerCase() === options.guid.toLowerCase(),
   );
-  if (asset === undefined) {
+  if (asset === undefined)
     return err({
       code: 'asset-evidence-input-invalid',
       expected: 'Pack v2 package asset with the requested GUID',
       hint: 'recook the package and rebuild the catalog so the GUID and package agree',
       detail: { guid: options.guid, packageUrl },
     });
-  }
   const source = await readSourceInventory({ projectRoot: options.project, guid: options.guid });
   const receiptUrl = typeof row.cookReceiptUrl === 'string' ? row.cookReceiptUrl : undefined;
   const receipt =

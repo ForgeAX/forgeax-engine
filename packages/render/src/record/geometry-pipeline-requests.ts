@@ -3,44 +3,9 @@ import {
   type VertexLayoutProjection,
   vertexLayoutHasColor,
 } from '@forgeax/engine-geometry';
-import { withSupportedLeanInputs } from '@forgeax/engine-shader';
-import {
-  STANDARD_PBR_REQUIRED_SAMPLED_TEXTURES,
-  standardTransmissionAdmission,
-} from '../assembly/device-feature-admission';
-import { requiresProbeBlendRecord } from '../assembly/material/artifact-probe-blend';
-import type { MaterialShaderArtifactRequest } from '../assembly/material/assembly';
-import {
-  MaterialPipelineRequestCache,
-  type MaterialPipelineRequestFacts,
-} from '../assembly/material/pipeline-request-cache';
-import { isDepthVelocityEntry } from '../gpu-driven/raster-selection';
-import {
-  classifyOitDraw,
-  OIT_FRAGMENT_ENTRY,
-  OIT_PREMULTIPLIED_FRAGMENT_ENTRY,
-} from '../oit/eligibility';
-import {
-  POINTS_LINES_MATERIAL_SHADER_ID,
-  POINTS_LINES_VERTEX_LAYOUT,
-  pointsLinesFragmentEntry,
-} from '../points-lines/record';
-import type { PointsLinesStyle } from '../points-lines/snapshot';
-import { PREDEPTH_FRAGMENT_ENTRY, predepthCoversMaterial } from '../predepth-coverage';
-import { markPipelinePreparationPending } from '../render-system-presentation';
-import type { MaterialFrame } from '../scene/material-dispatch';
-import { recordingDrawPose, recordingDrawReflected } from './draw-row-pages';
-import type { DrawRows, ValidatedRenderable } from './frame-snapshot';
-import { variantSetFromDefines } from './helpers';
-import { detectNineSliceScaleTooSmall } from './main-pass-material';
-import { selectStandardForwardScreenEntry } from './standard-opaque-entry';
-
-// Shared exact geometry PSO request producer.
-
 import { type RenderPipeline, RhiError } from '@forgeax/engine-rhi';
-import type { MaterialShaderArtifact } from '@forgeax/engine-shader';
+import { type MaterialShaderArtifact, withSupportedLeanInputs } from '@forgeax/engine-shader';
 import {
-  type MaterialRenderState,
   type MaterialSurfacePassKind,
   ok,
   type PassKind,
@@ -48,12 +13,23 @@ import {
   type Result,
   SINGLE_LAYER_WATER_PASS_OUTPUTS,
 } from '@forgeax/engine-types';
+import { getOrInit } from '../assembly/bgl-helpers';
+import {
+  STANDARD_PBR_REQUIRED_SAMPLED_TEXTURES,
+  standardTransmissionAdmission,
+} from '../assembly/device-feature-admission';
+import type { MaterialShaderArtifactRequest } from '../assembly/material/assembly';
 import { materialPipelineArtifactRequest } from '../assembly/material/pipeline-helpers';
+import {
+  MaterialPipelineRequestCache,
+  type MaterialPipelineRequestFacts,
+} from '../assembly/material/pipeline-request-cache';
 import {
   MaterialSampledTextureBudgetExceededError,
   RendererContractFailureError,
   type VertexColorVariantConflictError,
 } from '../errors/render';
+import { isDepthVelocityEntry } from '../gpu-driven/raster-selection';
 import { maskedInEarlyPassVariantSet, materialAlphaMask } from '../material-alpha-mask';
 import {
   clippingCapRenderState,
@@ -70,7 +46,12 @@ import {
   standardSurfaceDiscardMask,
 } from '../material-stage-constants';
 import { SPRITE_PREMULTIPLIED_ALPHA_BLEND } from '../materials';
-import { oitAccumulateRenderState } from '../oit/eligibility';
+import {
+  classifyOitDraw,
+  OIT_FRAGMENT_ENTRY,
+  OIT_PREMULTIPLIED_FRAGMENT_ENTRY,
+  oitAccumulateRenderState,
+} from '../oit/eligibility';
 import {
   isCanonicalStandardPbrMaterialShader,
   isStandardPbrMaterialShader,
@@ -85,18 +66,40 @@ import {
   standardTopologyVariantSet,
   variantSetFromVertexLayoutProjection,
 } from '../pipeline-spec';
-
-import type { RenderRecordPhase } from '../render-contract';
+import {
+  POINTS_LINES_MATERIAL_SHADER_ID,
+  POINTS_LINES_VERTEX_LAYOUT,
+  pointsLinesFragmentEntry,
+} from '../points-lines/record';
+import type { PointsLinesStyle } from '../points-lines/snapshot';
+import { PREDEPTH_FRAGMENT_ENTRY, predepthCoversDraw } from '../predepth-coverage';
+import type { FramePresentationPendingReason, RenderRecordPhase } from '../render-contract';
 import type { DispatchEntry, MaterialSnapshot } from '../render-system-extract';
-import { admitsInlineSsr, withInlineSsrVariant } from '../ssr/admission';
-import { geometryRenderStateForTopology, selectGeometryPipeline } from './main-pass-material';
+import { markPipelinePreparationPending } from '../render-system-presentation';
+import type { MaterialFrame } from '../scene/material-dispatch';
+import {
+  admitsInlineSsr,
+  mayPublishInlineReflection,
+  withInlineSsrVariant,
+} from '../ssr/admission';
+import { recordingDrawPose, recordingDrawReflected } from './draw-row-pages';
+import type { DrawRows, ValidatedRenderable } from './frame-snapshot';
+import { variantSetFromDefines } from './helpers';
+import {
+  detectNineSliceScaleTooSmall,
+  geometryRenderStateForTopology,
+  selectGeometryPipeline,
+} from './main-pass-material';
 import type {
   _InternalRenderPipelineContext,
   MaterialShaderPipelineEntry,
   RecordProfileRunner,
   RenderSystemInternals,
 } from './render-context';
-import { selectForwardFragmentEntry } from './standard-opaque-entry';
+import {
+  selectForwardFragmentEntry,
+  selectStandardForwardScreenEntry,
+} from './standard-opaque-entry';
 import { materialFogViewOffset, translucentFogComposition } from './view-ubo';
 
 /** Compute-produced vertices keep the source mesh's interleaved ABI. */
@@ -107,48 +110,23 @@ export function drawVertexLayout(entry: ValidatedRenderable) {
     : deriveVertexLayoutProjectionFromMask(layout.mask).unwrap();
 }
 
-/** Resolve the material artifact key from the draw's declared shader family. */
-function geometryMaterialVariantSet(
-  shaderId: string | undefined,
-  isSpriteShader: boolean,
-  clusteredLighting: boolean,
-  storageBuffer: boolean,
-  perInstance: boolean,
-  capabilities: string,
-  authored: string | undefined,
-): string | undefined {
-  return isSpriteShader
-    ? shaderId === 'forgeax::sprite-lit' || (!storageBuffer && clusteredLighting)
-      ? `${capabilities}+PER_INSTANCE_REGION=${perInstance}`
-      : perInstance
-        ? ''
-        : undefined
-    : authored === undefined
-      ? capabilities
-      : `${capabilities}+${authored}`;
-}
-
 type DirectSurfaceLayoutKind =
   | 'surface-direct-pbr'
   | 'surface-direct-cluster-pbr'
   | 'scene-direct-unlit'
   | 'scene-direct-cluster-unlit';
 
-/** Direct medium color and motion programs share the same frame address ABI. */
-function directMediumLayoutKind(
-  surfaceModel: MaterialSnapshot['surfaceModel'],
-  passKind: PassKind,
-  clusteredLighting: boolean,
-): DirectSurfaceLayoutKind | undefined {
-  return surfaceModel === 'single-layer-medium' &&
-    (passKind === 'forward' || passKind === 'temporal')
-    ? clusteredLighting
-      ? 'surface-direct-cluster-pbr'
-      : 'surface-direct-pbr'
-    : undefined;
-}
-
 type GeometryRenderState = ReturnType<typeof geometryRenderStateForTopology>;
+
+const DATA_ONLY_SURFACE_PASSES = new Set<MaterialSurfacePassKind>([
+  'depth',
+  'visibility',
+  'coverage',
+  'depth-velocity',
+  'shadow',
+  'velocity',
+  'nearest-layer',
+]);
 
 /** Device and draw facts have a closed domain. Only authored axes extend these keys. */
 const DRAW_CAPABILITY_VARIANTS = Array.from({ length: 3 * 32 }, (_, key) => {
@@ -162,25 +140,6 @@ const DRAW_CAPABILITY_VARIANTS = Array.from({ length: 3 * 32 }, (_, key) => {
   const alpha = key >> 5;
   return alpha === 0 ? withTransmission : `${withTransmission}+ALPHA_MASK=${alpha === 2}`;
 });
-
-function drawCapabilityVariant(
-  clustered: boolean,
-  storage: boolean,
-  vertexColor: boolean,
-  probeBlend: boolean,
-  transmission: boolean,
-  canonical: boolean,
-  alphaMask: boolean,
-): string {
-  const key =
-    Number(vertexColor) |
-    (Number(probeBlend) << 1) |
-    (Number(storage) << 2) |
-    (Number(clustered) << 3) |
-    (Number(transmission) << 4) |
-    ((canonical ? (alphaMask ? 2 : 1) : 0) << 5);
-  return DRAW_CAPABILITY_VARIANTS[key] as string;
-}
 
 const UNLIT_DRAW_VARIANTS = Array.from({ length: 32 }, (_, key) => {
   const color = (key & 1) !== 0;
@@ -239,8 +198,6 @@ export function isHdrGeometryTarget(
   return colorFormatOverride === undefined ? tonemapActive : colorFormatOverride.endsWith('float');
 }
 
-// One diagnostic per material and renderer: an exceeded material stays
-// exceeded every frame, so repeating the event would only flood the registry.
 const SAMPLED_TEXTURE_BUDGET_REPORTS = new WeakMap<object, Set<number>>();
 
 function reportSampledTextureBudgetExceeded(
@@ -249,11 +206,11 @@ function reportSampledTextureBudgetExceeded(
   conflicts: readonly string[],
 ): void {
   const materialHandle = material.materialHandle ?? -1;
-  let reported = SAMPLED_TEXTURE_BUDGET_REPORTS.get(runtime.errorRegistry);
-  if (reported === undefined) {
-    reported = new Set();
-    SAMPLED_TEXTURE_BUDGET_REPORTS.set(runtime.errorRegistry, reported);
-  }
+  const reported = getOrInit(
+    SAMPLED_TEXTURE_BUDGET_REPORTS,
+    runtime.errorRegistry,
+    () => new Set<number>(),
+  );
   if (reported.has(materialHandle)) return;
   reported.add(materialHandle);
   runtime.errorRegistry.fire(
@@ -305,54 +262,45 @@ export function geometryRenderStateForPass(
   );
 }
 
-function selectForwardSsrVariant(
+/**
+ * Ask a forward colour draw for its inline-reflection program on a frame that admits
+ * SSR. Engine programs qualify by name. A program cooked in a game Pack has a
+ * content-addressed id: it is asked too, and the family resolver keeps the request only
+ * when that family publishes the sibling (resolveMaterialPipelineVariantSet).
+ */
+export function selectForwardSsrVariant(
   variant: string | undefined,
   enabled: boolean,
+  blended: boolean | undefined,
+  oit: boolean,
   passKind: PassKind,
   colorCount: number,
   coverage: boolean,
   shader: string,
 ): string | undefined {
   return enabled &&
+    !blended &&
+    !oit &&
     passKind === 'forward' &&
     colorCount > 0 &&
     !coverage &&
-    (isStandardPbrMaterialShader(shader) || shader.startsWith('forgeax::standard-terrain'))
+    mayPublishInlineReflection(shader)
     ? withInlineSsrVariant(variant)
     : variant;
 }
 
-/**
- * Receiver shape and modifier-free lighting are independent per-frame facts:
- * forward Standard colour draws select each source-level axis. Masked and
- * visible-surface variants keep the general receiver, matching the rows the
- * publication keeps.
- */
-function withFrameLightingVariant(
-  variantSet: string | undefined,
-  frameAxes: string | undefined,
-  materialShaderId: string,
-): string | undefined {
-  if (
-    frameAxes === undefined ||
-    materialShaderId !== 'forgeax::default-standard-pbr' ||
-    (variantSet ?? '').includes('ALPHA_MASK=true') ||
-    (variantSet ?? '').includes('VISIBLE_SURFACE_AVAILABLE=true')
-  )
-    return variantSet;
-  return variantSet ? `${variantSet}+${frameAxes}` : frameAxes;
-}
-
-function temporalPassState(base: GeometryRenderState, coverageOnly: boolean): GeometryRenderState {
-  const state = { ...base };
-  delete state.outputs;
+const temporalPassState = (
+  base: GeometryRenderState,
+  coverageOnly: boolean,
+): GeometryRenderState => {
+  const { outputs: _o, ...rest } = base ?? {};
   return {
-    ...state,
+    ...rest,
     colorWriteMask: 15,
     depthWriteEnabled: coverageOnly,
     depthCompare: 'less-equal' as const,
   };
-}
+};
 const opaqueDepthState = (state: GeometryRenderState): GeometryRenderState => ({
   ...state,
   colorWriteMask: 0,
@@ -395,16 +343,40 @@ export function authoredTransparentDepthWrite(
   );
 }
 
+function validateMaterialOutputs(
+  outputs: NonNullable<MaterialSnapshot['renderState']>['outputs'],
+  colorFormats: readonly GPUTextureFormat[],
+): void {
+  if (
+    outputs !== undefined &&
+    (outputs.length !== colorFormats.length ||
+      outputs.some((output, index) => output.format !== colorFormats[index]))
+  ) {
+    throw RhiError.runtimeFailure(
+      'material outputs match the graph attachments in location order',
+      `bind ${outputs.map((output) => `${output.name}:${output.format}`).join(', ')}; received ${colorFormats.join(', ')}`,
+    );
+  }
+}
+
+/** An empty stock key already selects the fallback receiver when its attachment exists. */
+function reflectionReceiverVariant(
+  shaderId: string,
+  variants: string | undefined,
+  available: boolean,
+) {
+  if (!isCanonicalStandardPbrMaterialShader(shaderId) || (available && variants === ''))
+    return variants;
+  return `${variants ? `${variants}+` : ''}REFLECTION_FALLBACK_AVAILABLE=${available}`;
+}
+
 export function resolveGeometryMaterialVariantSet(
   shaderId: string,
-  projection: import('@forgeax/engine-geometry').VertexLayoutProjection,
+  projection: VertexLayoutProjection,
   variantSet: string | undefined,
   fixedArtifact: boolean,
 ): Result<string | undefined, VertexColorVariantConflictError> {
-  // Builtin sprite variants own the region ABI; mesh color axes would erase the explicit all-true key.
-  if (shaderId === 'forgeax::sprite' || shaderId === 'forgeax::sprite-lit') {
-    return ok(variantSet);
-  }
+  if (shaderId === 'forgeax::sprite' || shaderId === 'forgeax::sprite-lit') return ok(variantSet);
   if (fixedArtifact) return ok(undefined);
   return variantSetFromVertexLayoutProjection(projection, variantSet);
 }
@@ -436,40 +408,6 @@ function drawMaterialShaderId(
   return isStandardPbrSkinMaterialShader(material.materialShaderId)
     ? material.materialShaderId
     : SKIN_MATERIAL_SHADER_ID;
-}
-
-/** A forward pass without color attachments is the depth-only scene prepass. */
-function isColorlessForwardPass(passKind: PassKind, colorFormats: readonly unknown[]): boolean {
-  return passKind === 'forward' && colorFormats.length === 0;
-}
-
-function viewSurfaceDiscards(
-  artifact: MaterialShaderArtifact | undefined,
-  clipping: { readonly planes: readonly unknown[] } | undefined,
-): number | undefined {
-  return effectiveStandardSurfaceDiscards(
-    artifact,
-    standardSurfaceDiscardMask(false, (clipping?.planes.length ?? 0) > 0),
-  );
-}
-
-function prepassFragmentEntry(
-  colorless: boolean,
-  variantSet: string | undefined,
-  artifact: MaterialShaderArtifact | undefined,
-  surfaceDiscards: number | undefined,
-  fragmentEntry: string | undefined,
-  alphaToCoverageEnabled: boolean,
-): string | null | undefined {
-  return colorlessFragmentEntry(
-    colorless,
-    variantSet,
-    artifact?.receipt,
-    surfaceDiscards,
-    fragmentEntry,
-    artifact?.program,
-    alphaToCoverageEnabled,
-  );
 }
 
 /** All PipelineState members consumed by the pure geometry request producer. */
@@ -548,9 +486,7 @@ export function geometryPipelineRequestContext(
     warnedNineSliceScaleEntities: c.frameState.warnedNineSliceScaleEntities,
     directionalShadowSimple: c.directionalShadowSimple === true,
     leanLighting: c.leanLighting === true,
-    forwardInlineSsr:
-      ssr?.status === 'admitted' &&
-      admitsInlineSsr(c.runtime.device, c.pipelineState.extendedLightingAvailable, ssr),
+    forwardInlineSsr: admitsInlineSsr(ssr),
     ...(c.waterInfoFormat === undefined ? {} : { waterInfoFormat: c.waterInfoFormat }),
   };
 }
@@ -571,398 +507,88 @@ export interface GeometryPipelineRequestOptions {
   readonly oit: 'accumulate' | 'residual' | undefined;
 }
 
-/** A canonical Standard draw over the exact prepass depth: masked ones test `equal`. */
-function seededGeometryRenderState(
-  seeded: boolean,
-  state: MaterialRenderState | undefined,
-  shaderId: string | undefined,
-  alphaMask: boolean,
-): MaterialRenderState | undefined {
-  if (!seeded) return state;
-  const masked = isCanonicalStandardPbrMaterialShader(shaderId) && alphaMask;
-  return seededDepthRenderState(state, masked);
+/** Shared fragment-entry and OIT classification for recording and hidden preparation. */
+export function resolveOitDrawEntry(
+  passKind: PassKind,
+  fragmentEntryPoint: string | undefined,
+  selectedFragmentEntry: string | undefined,
+  oit: 'accumulate' | 'residual' | undefined,
+  materialShaderId: string | undefined,
+  skinned: boolean,
+  renderState: MaterialSnapshot['renderState'],
+): { readonly fragmentEntry: string | undefined; readonly accumulate: boolean } | undefined {
+  let fragmentEntry =
+    passKind === 'temporal'
+      ? isDepthVelocityEntry(fragmentEntryPoint)
+        ? fragmentEntryPoint
+        : undefined
+      : selectStandardForwardScreenEntry(fragmentEntryPoint, selectedFragmentEntry);
+  if (oit === undefined) return { fragmentEntry, accumulate: false };
+  const eligibility = classifyOitDraw({ materialShaderId, skinned, renderState, fragmentEntry });
+  if (eligibility.eligible !== (oit === 'accumulate')) return undefined;
+  if (eligibility.eligible)
+    fragmentEntry = eligibility.premultiplied
+      ? OIT_PREMULTIPLIED_FRAGMENT_ENTRY
+      : OIT_FRAGMENT_ENTRY;
+  return { fragmentEntry, accumulate: eligibility.eligible };
 }
 
-/** The opaque program a seeded draw selects (maskedInEarlyPassVariantSet); unseeded keeps its own. */
-function seededDrawVariantSet(
-  seededDepth: boolean,
-  transparent: boolean | undefined,
-  oitAccumulateDraw: boolean,
-  variantSet: string | undefined,
-  unseeded: MaterialRenderState | undefined,
-  seeded: MaterialRenderState | undefined,
-  fragmentEntry: string | undefined,
-): string | undefined {
-  const seededOpaque = seededDepth && transparent !== true && !oitAccumulateDraw;
-  return seededOpaque
-    ? maskedInEarlyPassVariantSet(variantSet, unseeded, seeded, fragmentEntry)
-    : variantSet;
+interface DrawRequest {
+  entry: ValidatedRenderable;
+  topology: PrimitiveTopology;
+  material: MaterialSnapshot;
+  shaderId: string | undefined;
+  selectedRenderState: MaterialSnapshot['renderState'];
+  vertexEntry: string | undefined;
+  fragmentEntry: string | undefined;
+  oitAccumulate: boolean;
+  authoredVariantSet: string | undefined;
+  layout: VertexLayoutProjection;
+  reflected: boolean;
+  preparation: boolean;
+  sceneDirect: boolean;
+  alphaMask: boolean;
+  isSkin: boolean;
+  hasVertexColor: boolean;
+  artifact: MaterialShaderArtifact | undefined;
+  coveredByPredepth: boolean;
+  probeBlend: boolean;
+  isSprite: boolean;
+  renderState: GeometryRenderState;
+  unseeded: GeometryRenderState;
+  viewOffset: number;
+  materialEntry: MaterialShaderPipelineEntry | null;
 }
 
-/** One exact request producer for normal recording and explicit candidate demand. */
-export function createGeometryPipelineRequests(
-  c: GeometryPipelineRequestContext,
-  options: GeometryPipelineRequestOptions,
-  profile?: RecordProfileRunner,
-  profilePhase?: RenderRecordPhase,
-  workspace?: {
-    readonly materialPipelines: MaterialPipelineRequestCache<MaterialShaderPipelineEntry>;
-    readonly materialFacts: MaterialPipelineRequestFacts;
-  },
-) {
-  const { runtime, pipelineState } = c;
-  const {
-    passKind,
-    sampleCount,
-    colorFormats,
-    coverageOnly,
-    tonemapActive,
-    msaaActive,
-    viewBindGroupDynamicOffset,
-    transparentDepthWrite,
-    seededDepth = false,
-    depthPrepass = false,
-    opaqueDepthPrimed = false,
-    surfacePass,
-    oit,
-  } = options;
-  const colorFormatOverride = c.transparentColorFormat as GPUTextureFormat | undefined;
-  const clusteredLighting = c.lightingKind === 'clustered';
-  const isHdrTarget = isHdrGeometryTarget(tonemapActive, colorFormatOverride);
-  const frameLightingAxes =
-    passKind !== 'deferred' &&
-    !coverageOnly &&
-    (c.directionalShadowSimple === true || c.leanLighting === true)
-      ? `DIRECTIONAL_SHADOW_SIMPLE=${c.directionalShadowSimple === true}+LEAN_LIGHTING=${c.leanLighting === true}`
-      : undefined;
-  const withCoverageVariant = (variantSet: string | undefined) =>
-    variantSetForCoveragePass(variantSet, coverageOnly && surfacePass !== 'velocity');
-  const viewOffsetForBlend = (blend: GPUBlendState | undefined, fog?: boolean): number => {
-    const composition =
-      c.translucentFog === true && fog !== false ? translucentFogComposition(blend) : undefined;
-    const dataOnly =
-      coverageOnly ||
-      surfacePass === 'depth' ||
-      surfacePass === 'visibility' ||
-      surfacePass === 'coverage' ||
-      surfacePass === 'depth-velocity' ||
-      surfacePass === 'shadow' ||
-      surfacePass === 'velocity' ||
-      surfacePass === 'nearest-layer';
-    return materialFogViewOffset(
-      viewBindGroupDynamicOffset,
-      c.vertexHeightFog === true || c.captureInlineFog === true,
-      dataOnly ? false : fog,
-      composition,
-    );
-  };
-  // The pass owns one selection per distinct physical request and issuing factory.
-  const materialPipelines =
-    workspace?.materialPipelines ??
-    new MaterialPipelineRequestCache<MaterialShaderPipelineEntry>(Infinity);
-  const lookupFacts = workspace?.materialFacts ?? [];
-  // The pass owns one ordered additional-target sequence for all of its draws.
-  let additionalColorFormats: readonly GPUTextureFormat[] | undefined;
-  const colorless = isColorlessForwardPass(passKind, colorFormats);
-  function submitMaterialPipeline(
-    factory: PipelineRequestRuntime['getMaterialShaderPipelineEntry'],
-    materialShaderId: string,
-    renderState: MaterialSnapshot['renderState'],
-    topology: PrimitiveTopology,
-    indexFormat: GPUIndexFormat,
-    fallbackVariantSet: string | undefined,
-    colorFormat: GPUTextureFormat | undefined,
-    layoutProjection: VertexLayoutProjection,
-    vertexEntry: string | undefined,
-    fragmentEntry: string | undefined,
-    textureMask: number | undefined,
-    layoutKind: DirectSurfaceLayoutKind | undefined,
-    reflectionFallbackFormats: readonly GPUTextureFormat[] | undefined,
-    viewShadows: boolean | undefined,
-    waterInfoFormat: 'rgba16float' | 'rgba32float' | undefined,
-    shaderArtifact: MaterialShaderArtifact | undefined,
-    surfaceDiscards: number | undefined,
-  ): MaterialShaderPipelineEntry | null {
-    return (
-      factory?.(
-        materialShaderId,
-        isHdrTarget,
-        renderState,
-        topology,
-        indexFormat,
-        fallbackVariantSet,
-        passKind,
-        undefined,
-        sampleCount,
-        colorlessFormat(colorless, colorFormat),
-        undefined,
-        undefined,
-        undefined,
-        layoutProjection,
-        undefined,
-        layoutKind,
-        undefined,
-        reflectionFallbackFormats,
-        vertexEntry,
-        prepassFragmentEntry(
-          colorless,
-          fallbackVariantSet,
-          shaderArtifact,
-          surfaceDiscards,
-          fragmentEntry,
-          renderState?.alphaToCoverageEnabled === true,
-        ),
-        undefined,
-        materialAbiRasterConstants(
-          textureMask,
-          surfaceDiscards,
-          effectiveStandardShadowReception(shaderArtifact, viewShadows),
-        ),
-        waterInfoFormat,
-      ) ?? null
-    );
-  }
+type PipelineRequestWorkspace = {
+  readonly materialPipelines: MaterialPipelineRequestCache<MaterialShaderPipelineEntry>;
+  readonly materialFacts: MaterialPipelineRequestFacts;
+};
 
-  // Select the instrumentation at the pass boundary. Plain requests send
-  // their operands directly to the backend without an action or argument array.
-  const submit =
-    profile === undefined || profilePhase === undefined
-      ? submitMaterialPipeline
-      : (...args: Parameters<typeof submitMaterialPipeline>) =>
-          profile(profilePhase, () => submitMaterialPipeline(...args));
-
-  function issueMaterialPipeline(
-    factory: PipelineRequestRuntime['getMaterialShaderPipelineEntry'],
-    materialShaderId: string,
-    renderState: MaterialSnapshot['renderState'],
-    topology: PrimitiveTopology,
-    indexFormat: GPUIndexFormat,
-    pipelineVariantSet: string | undefined,
-    colorFormat: GPUTextureFormat | undefined,
-    layoutProjection: import('@forgeax/engine-geometry').VertexLayoutProjection,
-    vertexEntry: string | undefined,
-    fragmentEntry: string | undefined,
-    textureMask: number | undefined,
-    layoutKind: DirectSurfaceLayoutKind | undefined,
-    reflectionFallbackFormats: readonly GPUTextureFormat[] | undefined,
-    viewShadows: boolean | undefined,
-    waterInfoFormat: 'rgba16float' | 'rgba32float' | undefined,
-  ): MaterialShaderPipelineEntry | null {
-    // Published Surface artifacts carry both direct and scene-index modules.
-    // The boot artifact may be the scene-index specialization selected by the
-    // retained producer, so a direct slot-3 layout must still resolve the
-    // explicit capability key. This keeps the module source, entry point and
-    // pipeline layout on the same GPU_DRIVEN_SCENE_INDEX_AVAILABLE=false ABI.
-    const resolvedVariantSetResult = resolveGeometryMaterialVariantSet(
-      materialShaderId,
-      layoutProjection,
-      pipelineVariantSet,
-      runtime.getMaterialArtifact?.(materialShaderId) !== undefined && layoutKind === undefined,
-    );
-    if (!resolvedVariantSetResult.ok) {
-      drawPipelineReported = true;
-      runtime.errorRegistry.fire(resolvedVariantSetResult.error);
-      return null;
-    }
-    const resolvedVariantSet = resolvedVariantSetResult.value;
-    const fallbackVariantSet = !isCanonicalStandardPbrMaterialShader(materialShaderId)
-      ? resolvedVariantSet
-      : c.reflectionFallbackColorFormat !== undefined && resolvedVariantSet === ''
-        ? ''
-        : `${resolvedVariantSet === undefined || resolvedVariantSet === '' ? '' : `${resolvedVariantSet}+`}REFLECTION_FALLBACK_AVAILABLE=${c.reflectionFallbackColorFormat !== undefined}`;
-    const shaderArtifact = runtime.getMaterialShaderArtifact?.(
-      materialShaderId,
-      materialPipelineArtifactRequest(fallbackVariantSet, passKind, layoutProjection, layoutKind),
-    );
-    const surfaceDiscards = viewSurfaceDiscards(shaderArtifact, c.clipping);
-    return submit(
-      factory,
-      materialShaderId,
-      renderState,
-      topology,
-      indexFormat,
-      fallbackVariantSet,
-      colorFormat,
-      layoutProjection,
-      vertexEntry,
-      fragmentEntry,
-      textureMask,
-      layoutKind,
-      reflectionFallbackFormats,
-      viewShadows,
-      waterInfoFormat,
-      shaderArtifact,
-      surfaceDiscards,
-    );
-  }
-  // The simple receiver is an optimization of the general one; the general
-  // row draws every frame correctly. A pending receiver or lighting
-  // specialization falls back to that full program for the current draw.
-  const resolveMaterialPipeline = (
-    materialShaderId: string,
-    renderState: MaterialSnapshot['renderState'],
-    topology: PrimitiveTopology,
-    indexFormat: 'uint16' | 'uint32',
-    variantSet: string | undefined,
-    colorFormat: GPUTextureFormat | undefined,
-    layoutProjection: import('@forgeax/engine-geometry').VertexLayoutProjection,
-    vertexEntry?: string,
-    fragmentEntry?: string,
-    textureMask?: number,
-    layoutKind?: DirectSurfaceLayoutKind,
-    pipelinePreparation = false,
-    waterInfoFormat?: 'rgba16float' | 'rgba32float',
-  ): MaterialShaderPipelineEntry | null => {
-    const baseVariantSet = withCoverageVariant(variantSet);
-    // Skinned Standard has no visible-surface variant: deformed draws publish no
-    // rows, so its uncovered entry fills the identity target with row 0.
-    const skinnedVisibleSurface =
-      c.visibleSurface &&
-      passKind === 'deferred' &&
-      isStandardPbrSkinMaterialShader(materialShaderId) &&
-      (fragmentEntry === undefined ||
-        fragmentEntry === 'fs_gbuffer' ||
-        fragmentEntry === 'fs_gbuffer_compact');
-    if (skinnedVisibleSurface && fragmentEntry !== 'fs_gbuffer_compact')
-      fragmentEntry = SKIN_UNCOVERED_GBUFFER_ENTRY;
-    const visibleVariantSet =
-      !c.visibleSurface || skinnedVisibleSurface
-        ? baseVariantSet
-        : `${baseVariantSet ? `${baseVariantSet}+` : ''}VISIBLE_SURFACE_AVAILABLE=true`;
-    const generalVariantSet = selectForwardSsrVariant(
-      visibleVariantSet,
-      c.forwardInlineSsr === true,
-      passKind,
-      colorFormats.length,
-      coverageOnly,
-      materialShaderId,
-    );
-    let pipelineVariantSet = withFrameLightingVariant(
-      generalVariantSet,
-      frameLightingAxes,
-      materialShaderId,
-    );
-    // Deferred targets follow the graph's ordered GBuffer contract, including
-    // an admitted temporal-v1 attachment. Forward fallback remains an extra
-    // output only for its Standard producer; other forward shaders keep their
-    // own single-target contract.
-    const outputs = renderState?.outputs;
-    if (
-      outputs !== undefined &&
-      (outputs.length !== colorFormats.length ||
-        outputs.some((output, index) => output.format !== colorFormats[index]))
-    ) {
-      throw new RhiError({
-        code: 'webgpu-runtime-error',
-        expected: 'material outputs match the graph attachments in location order',
-        hint: `bind ${outputs.map((output) => `${output.name}:${output.format}`).join(', ')}; received ${colorFormats.join(', ')}`,
-      });
-    }
-    // The OIT accumulation pass carries accum + weight; both OIT fragment
-    // entries write both locations.
-    let reflectionFallbackFormats: readonly GPUTextureFormat[] | undefined;
-    if (
-      outputs !== undefined ||
-      oit === 'accumulate' ||
-      passKind === 'deferred' ||
-      (isCanonicalStandardPbrMaterialShader(materialShaderId) &&
-        c.reflectionFallbackColorFormat !== undefined)
-    ) {
-      if (additionalColorFormats === undefined) {
-        additionalColorFormats = colorFormats.slice(1);
-      }
-      reflectionFallbackFormats = additionalColorFormats;
-    }
-    const renderStateKey = renderStateHash(renderState);
-    const viewShadows = c.viewShadows;
-    const layoutDigest = layoutProjection.digest;
-    const stripIndexFormat = pipelineStripIndexFormat(topology, indexFormat);
-    for (;;) {
-      const factory =
-        pipelinePreparation || passKind === 'forward' || passKind === 'deferred'
-          ? (runtime.prepareMaterialShaderPipelineEntry ?? runtime.getMaterialShaderPipelineEntry)
-          : runtime.getMaterialShaderPipelineEntry;
-      lookupFacts[0] = materialShaderId;
-      lookupFacts[1] = renderStateKey;
-      lookupFacts[2] = topology;
-      lookupFacts[3] = stripIndexFormat;
-      lookupFacts[4] = pipelineVariantSet;
-      lookupFacts[5] = vertexEntry;
-      lookupFacts[6] = fragmentEntry;
-      lookupFacts[7] = layoutDigest;
-      lookupFacts[8] = colorFormat;
-      lookupFacts[9] = viewShadows;
-      lookupFacts[10] = reflectionFallbackFormats;
-      lookupFacts[11] = textureMask;
-      lookupFacts[12] = layoutKind;
-      lookupFacts[13] = waterInfoFormat;
-      lookupFacts[14] = factory;
-      const previous = materialPipelines.get(lookupFacts);
-      if (previous !== undefined) return previous;
-      // Artifact lookup, profiling and the backend can issue nested requests.
-      const issued = materialPipelines.captureFacts(lookupFacts);
-      const handle = issueMaterialPipeline(
-        factory,
-        materialShaderId,
-        renderState,
-        topology,
-        indexFormat,
-        pipelineVariantSet,
-        colorFormat,
-        layoutProjection,
-        vertexEntry,
-        fragmentEntry,
-        textureMask,
-        layoutKind,
-        reflectionFallbackFormats,
-        viewShadows,
-        waterInfoFormat,
-      );
-      // A pending specialization may be ready on the next draw in this same pass.
-      if (handle !== null) materialPipelines.set(issued, handle);
-      if (handle !== null || pipelineVariantSet === generalVariantSet) return handle;
-      // A pending lighting specialization can use the general receiver for this draw.
-      drawPipelineReported = true;
-      // Each result is installed under the variant the device actually accepted.
-      pipelineVariantSet = generalVariantSet;
-    }
-  };
-
-  /** The actual expanded primitive request shared by preparation and drawing. */
-  const resolvePointsLinesPipeline = (
-    material: MaterialSnapshot,
-    style: PointsLinesStyle | undefined,
-    layout: import('@forgeax/engine-geometry').VertexLayoutProjection,
-    preparation = false,
-  ): MaterialShaderPipelineEntry | null =>
-    resolveMaterialPipeline(
-      POINTS_LINES_MATERIAL_SHADER_ID,
-      geometryRenderStateForTopology('line-list', { ...material.renderState, cullMode: 'none' }),
-      'triangle-list',
-      'uint32',
-      undefined,
-      colorFormatOverride,
-      layout,
-      undefined,
-      pointsLinesFragmentEntry(style),
-      undefined,
-      undefined,
-      preparation,
-    );
-
-  // True when the current resolution reported or observed per-draw facts; such
-  // a selection is resolved again for each draw instead of being reused.
-  let drawPipelineReported = false;
-  const pipelineSelection: {
+class GeometryPipelineRequests {
+  private readonly colorFormatOverride: GPUTextureFormat | undefined;
+  private readonly clusteredLighting: boolean;
+  private readonly isHdrTarget: boolean;
+  private readonly frameLightingAxes: string | undefined;
+  private readonly dataOnlyPass: boolean;
+  private readonly materialPipelines: MaterialPipelineRequestCache<MaterialShaderPipelineEntry>;
+  private readonly lookupFacts: MaterialPipelineRequestFacts;
+  private additionalColorFormats: readonly GPUTextureFormat[] | undefined;
+  private readonly colorless: boolean;
+  private readonly forwardInlineSsr: boolean;
+  private readonly waterSurface: MaterialSurfacePassKind | undefined;
+  private readonly waterStateKey: string | undefined;
+  private readonly waterOutputs: NonNullable<MaterialSnapshot['renderState']>['outputs'];
+  private readonly draw = {} as DrawRequest;
+  reported = false;
+  readonly pipelineSelection: {
     pipeline: RenderPipeline | null;
     material: MaterialShaderPipelineEntry | null;
     probeBlend: boolean;
     viewOffset: number;
     shader: string | undefined;
     variantSet: string | undefined;
-    /** The pipeline reads the slot's GPU Scene rows instead of packed instances. */
     sceneDirect: boolean;
-    /** The last draw does not take part in this pass (no pipeline requested). */
     skipped: boolean;
   } = {
     pipeline: null,
@@ -974,33 +600,303 @@ export function createGeometryPipelineRequests(
     sceneDirect: false,
     skipped: false,
   };
-  /**
-   * Default-unlit draws pick the packed-instance program, or the GPU Scene
-   * direct program when the slot is resident; null reports a layout failure.
-   */
-  const resolveUnlitPipeline = (
+
+  constructor(
+    private readonly c: GeometryPipelineRequestContext,
+    private readonly options: GeometryPipelineRequestOptions,
+    private readonly profile?: RecordProfileRunner,
+    private readonly profilePhase?: RenderRecordPhase,
+    workspace?: PipelineRequestWorkspace,
+  ) {
+    const { passKind, colorFormats, coverageOnly, tonemapActive, surfacePass, oit } = options;
+    this.colorFormatOverride = c.transparentColorFormat as GPUTextureFormat | undefined;
+    this.clusteredLighting = c.lightingKind === 'clustered';
+    this.isHdrTarget = isHdrGeometryTarget(tonemapActive, this.colorFormatOverride);
+    this.frameLightingAxes =
+      passKind !== 'deferred' &&
+      !coverageOnly &&
+      (c.directionalShadowSimple === true || c.leanLighting === true)
+        ? `DIRECTIONAL_SHADOW_SIMPLE=${c.directionalShadowSimple === true}+LEAN_LIGHTING=${c.leanLighting === true}`
+        : undefined;
+    this.dataOnlyPass =
+      coverageOnly || (surfacePass !== undefined && DATA_ONLY_SURFACE_PASSES.has(surfacePass));
+    this.materialPipelines =
+      workspace?.materialPipelines ??
+      new MaterialPipelineRequestCache<MaterialShaderPipelineEntry>(Infinity);
+    this.lookupFacts = workspace?.materialFacts ?? [];
+    this.colorless = passKind === 'forward' && colorFormats.length === 0;
+    this.forwardInlineSsr =
+      c.forwardInlineSsr === true &&
+      oit === undefined &&
+      passKind === 'forward' &&
+      colorFormats.length > 0 &&
+      !coverageOnly;
+    this.waterSurface = surfacePass === 'nearest-layer' ? undefined : surfacePass;
+    this.waterStateKey = this.waterSurface === undefined ? undefined : `water-${this.waterSurface}`;
+    this.waterOutputs =
+      this.waterSurface === undefined
+        ? undefined
+        : SINGLE_LAYER_WATER_PASS_OUTPUTS[this.waterSurface];
+  }
+
+  readonly viewOffsetForBlend = (blend: GPUBlendState | undefined, fog?: boolean): number =>
+    materialFogViewOffset(
+      this.options.viewBindGroupDynamicOffset,
+      this.c.vertexHeightFog === true || this.c.captureInlineFog === true,
+      this.dataOnlyPass ? false : fog,
+      this.c.translucentFog === true && fog !== false
+        ? translucentFogComposition(blend)
+        : undefined,
+    );
+
+  private resolveMaterialVariants(
+    shaderId: string,
+    renderState: MaterialSnapshot['renderState'],
+    variantSet: string | undefined,
+    fragmentEntry: string | undefined,
+  ) {
+    const { passKind, coverageOnly, surfacePass } = this.options;
+    const base = variantSetForCoveragePass(variantSet, coverageOnly && surfacePass !== 'velocity');
+    const skinnedVisibleSurface =
+      this.c.visibleSurface &&
+      passKind === 'deferred' &&
+      isStandardPbrSkinMaterialShader(shaderId) &&
+      (fragmentEntry === undefined ||
+        fragmentEntry === 'fs_gbuffer' ||
+        fragmentEntry === 'fs_gbuffer_compact');
+    const visible =
+      !this.c.visibleSurface || skinnedVisibleSurface
+        ? base
+        : `${base ? `${base}+` : ''}VISIBLE_SURFACE_AVAILABLE=true`;
+    const generalVariantSet =
+      this.forwardInlineSsr &&
+      renderState?.blend === undefined &&
+      mayPublishInlineReflection(shaderId)
+        ? withInlineSsrVariant(visible)
+        : visible;
+    return {
+      fragmentEntry:
+        skinnedVisibleSurface && fragmentEntry !== 'fs_gbuffer_compact'
+          ? SKIN_UNCOVERED_GBUFFER_ENTRY
+          : fragmentEntry,
+      generalVariantSet,
+    };
+  }
+
+  private resolveAdditionalFormats(
+    shaderId: string,
+    outputs: NonNullable<MaterialSnapshot['renderState']>['outputs'],
+  ): readonly GPUTextureFormat[] | undefined {
+    if (
+      outputs !== undefined ||
+      this.options.oit === 'accumulate' ||
+      this.options.passKind === 'deferred' ||
+      (isCanonicalStandardPbrMaterialShader(shaderId) &&
+        this.c.reflectionFallbackColorFormat !== undefined)
+    ) {
+      this.additionalColorFormats ??= this.options.colorFormats.slice(1);
+      return this.additionalColorFormats;
+    }
+    return undefined;
+  }
+
+  private issueMaterialPipeline(
+    factory: PipelineRequestRuntime['getMaterialShaderPipelineEntry'],
+    shaderId: string,
+    renderState: MaterialSnapshot['renderState'],
+    topology: PrimitiveTopology,
     indexFormat: GPUIndexFormat,
+    pipelineVariantSet: string | undefined,
+    colorFormat: GPUTextureFormat | undefined,
     layout: VertexLayoutProjection,
-    unlitHasColor: boolean,
-    smMaterialShaderId: string | undefined,
-    smTopology: PrimitiveTopology,
-    submeshMaterial: MaterialSnapshot,
-    pipelineRenderState: MaterialSnapshot['renderState'],
     vertexEntry: string | undefined,
     fragmentEntry: string | undefined,
-    pipelinePreparation: boolean,
-    sceneDirect: boolean,
-    alphaMask: boolean,
-  ): MaterialShaderPipelineEntry | null => {
-    const shaderId = smMaterialShaderId ?? 'forgeax::default-unlit';
-    const storage = runtime.device.caps.storageBuffer;
-    const textureCluster = !storage && clusteredLighting;
-    let sceneLayout: DirectSurfaceLayoutKind | undefined;
-    // A resident slot can read the Scene rows. Texture-backed clustered
-    // devices keep the cluster group(2) in that direct layout.
-    if (sceneDirect && vertexEntry === undefined) {
-      sceneLayout = textureCluster ? 'scene-direct-cluster-unlit' : 'scene-direct-unlit';
+    textureMask: number | undefined,
+    layoutKind: DirectSurfaceLayoutKind | undefined,
+    extraFormats: readonly GPUTextureFormat[] | undefined,
+    waterInfoFormat: 'rgba16float' | 'rgba32float' | undefined,
+  ): MaterialShaderPipelineEntry | null {
+    const { c, options } = this;
+    const { runtime } = c;
+    const resolvedVariantSetResult = resolveGeometryMaterialVariantSet(
+      shaderId,
+      layout,
+      pipelineVariantSet,
+      runtime.getMaterialArtifact?.(shaderId) !== undefined && layoutKind === undefined,
+    );
+    if (!resolvedVariantSetResult.ok) {
+      this.reported = true;
+      runtime.errorRegistry.fire(resolvedVariantSetResult.error);
+      return null;
     }
+    const fallbackVariantSet = reflectionReceiverVariant(
+      shaderId,
+      resolvedVariantSetResult.value,
+      c.reflectionFallbackColorFormat !== undefined,
+    );
+    const shaderArtifact = runtime.getMaterialShaderArtifact?.(
+      shaderId,
+      materialPipelineArtifactRequest(fallbackVariantSet, options.passKind, layout, layoutKind),
+    );
+    const surfaceDiscards = effectiveStandardSurfaceDiscards(
+      shaderArtifact,
+      standardSurfaceDiscardMask(false, (c.clipping?.planes.length ?? 0) > 0),
+    );
+    const run = () =>
+      factory?.(
+        shaderId,
+        this.isHdrTarget,
+        renderState,
+        topology,
+        indexFormat,
+        fallbackVariantSet,
+        options.passKind,
+        undefined,
+        options.sampleCount,
+        colorlessFormat(this.colorless, colorFormat),
+        undefined,
+        undefined,
+        undefined,
+        layout,
+        undefined,
+        layoutKind,
+        undefined,
+        extraFormats,
+        vertexEntry,
+        colorlessFragmentEntry(
+          this.colorless,
+          fallbackVariantSet,
+          shaderArtifact?.receipt,
+          surfaceDiscards,
+          fragmentEntry,
+          shaderArtifact?.program,
+          renderState?.alphaToCoverageEnabled === true,
+        ),
+        undefined,
+        materialAbiRasterConstants(
+          textureMask,
+          surfaceDiscards,
+          effectiveStandardShadowReception(shaderArtifact, c.viewShadows),
+        ),
+        waterInfoFormat,
+      ) ?? null;
+    return this.profile === undefined || this.profilePhase === undefined
+      ? run()
+      : this.profile(this.profilePhase, run);
+  }
+
+  readonly resolveMaterialPipeline = (
+    shaderId: string,
+    renderState: MaterialSnapshot['renderState'],
+    topology: PrimitiveTopology,
+    indexFormat: 'uint16' | 'uint32',
+    variantSet: string | undefined,
+    colorFormat: GPUTextureFormat | undefined,
+    layout: VertexLayoutProjection,
+    vertexEntry?: string,
+    fragmentEntry?: string,
+    textureMask?: number,
+    layoutKind?: DirectSurfaceLayoutKind,
+    preparation = false,
+    waterInfoFormat?: 'rgba16float' | 'rgba32float',
+  ): MaterialShaderPipelineEntry | null => {
+    const { c, options } = this;
+    const lookupFacts = this.lookupFacts;
+    const { runtime } = c;
+    const { passKind, colorFormats } = options;
+    const resolved = this.resolveMaterialVariants(shaderId, renderState, variantSet, fragmentEntry);
+    let pipelineVariantSet =
+      this.frameLightingAxes !== undefined &&
+      shaderId === 'forgeax::default-standard-pbr' &&
+      !(resolved.generalVariantSet ?? '').includes('ALPHA_MASK=true') &&
+      !(resolved.generalVariantSet ?? '').includes('VISIBLE_SURFACE_AVAILABLE=true')
+        ? resolved.generalVariantSet
+          ? `${resolved.generalVariantSet}+${this.frameLightingAxes}`
+          : this.frameLightingAxes
+        : resolved.generalVariantSet;
+    const outputs = renderState?.outputs;
+    validateMaterialOutputs(outputs, colorFormats);
+    const extraFormats = this.resolveAdditionalFormats(shaderId, outputs);
+    const renderStateKey = renderStateHash(renderState);
+    const stripIndexFormat = pipelineStripIndexFormat(topology, indexFormat);
+    const factory =
+      preparation || passKind === 'forward' || passKind === 'deferred'
+        ? (runtime.prepareMaterialShaderPipelineEntry ?? runtime.getMaterialShaderPipelineEntry)
+        : runtime.getMaterialShaderPipelineEntry;
+    for (;;) {
+      lookupFacts[0] = shaderId;
+      lookupFacts[1] = renderStateKey;
+      lookupFacts[2] = topology;
+      lookupFacts[3] = stripIndexFormat;
+      lookupFacts[4] = pipelineVariantSet;
+      lookupFacts[5] = vertexEntry;
+      lookupFacts[6] = resolved.fragmentEntry;
+      lookupFacts[7] = layout.digest;
+      lookupFacts[8] = colorFormat;
+      lookupFacts[9] = c.viewShadows;
+      lookupFacts[10] = extraFormats;
+      lookupFacts[11] = textureMask;
+      lookupFacts[12] = layoutKind;
+      lookupFacts[13] = waterInfoFormat;
+      lookupFacts[14] = factory;
+      const previous = this.materialPipelines.get(lookupFacts);
+      if (previous !== undefined) return previous;
+      const issued = this.materialPipelines.captureFacts(lookupFacts);
+      const handle = this.issueMaterialPipeline(
+        factory,
+        shaderId,
+        renderState,
+        topology,
+        indexFormat,
+        pipelineVariantSet,
+        colorFormat,
+        layout,
+        vertexEntry,
+        resolved.fragmentEntry,
+        textureMask,
+        layoutKind,
+        extraFormats,
+        waterInfoFormat,
+      );
+      if (handle !== null) this.materialPipelines.set(issued, handle);
+      if (handle !== null || pipelineVariantSet === resolved.generalVariantSet) return handle;
+      this.reported = true;
+      pipelineVariantSet = resolved.generalVariantSet;
+    }
+  };
+
+  /** The actual expanded primitive request shared by preparation and drawing. */
+  readonly resolvePointsLinesPipeline = (
+    material: MaterialSnapshot,
+    style: PointsLinesStyle | undefined,
+    layout: VertexLayoutProjection,
+    preparation = false,
+  ): MaterialShaderPipelineEntry | null =>
+    this.resolveMaterialPipeline(
+      POINTS_LINES_MATERIAL_SHADER_ID,
+      geometryRenderStateForTopology('line-list', { ...material.renderState, cullMode: 'none' }),
+      'triangle-list',
+      'uint32',
+      undefined,
+      this.colorFormatOverride,
+      layout,
+      undefined,
+      pointsLinesFragmentEntry(style),
+      undefined,
+      undefined,
+      preparation,
+    );
+
+  private resolveUnlitPipeline(unlitHasColor: boolean): MaterialShaderPipelineEntry | null {
+    const d = this.draw;
+    const storage = this.c.runtime.device.caps.storageBuffer;
+    const textureCluster = !storage && this.clusteredLighting;
+    let sceneLayout: DirectSurfaceLayoutKind | undefined =
+      d.sceneDirect && d.vertexEntry === undefined
+        ? textureCluster
+          ? 'scene-direct-cluster-unlit'
+          : 'scene-direct-unlit'
+        : undefined;
     for (;;) {
       const direct = sceneLayout !== undefined;
       const variantKey =
@@ -1008,250 +904,280 @@ export function createGeometryPipelineRequests(
         (Number(storage) << 1) |
         (Number(textureCluster) << 2) |
         (Number(direct) << 3) |
-        (Number(alphaMask) << 4);
-      const entry = resolveMaterialPipeline(
-        shaderId,
-        pipelineRenderState,
-        smTopology,
-        indexFormat,
+        (Number(d.alphaMask) << 4);
+      const entry = this.resolveMaterialPipeline(
+        d.shaderId ?? 'forgeax::default-unlit',
+        d.renderState,
+        d.topology,
+        d.entry.mesh.indexFormat,
         UNLIT_DRAW_VARIANTS[variantKey],
-        colorFormatOverride,
-        layout,
-        vertexEntry,
-        fragmentEntry,
-        submeshMaterial.standardTextureMask,
+        this.colorFormatOverride,
+        d.layout,
+        d.vertexEntry,
+        d.fragmentEntry,
+        d.material.standardTextureMask,
         sceneLayout,
-        pipelinePreparation,
+        d.preparation,
       );
-      // Publish the selection only after the backend has returned.
       if (entry !== null || !direct) {
-        pipelineSelection.sceneDirect = direct;
+        this.pipelineSelection.sceneDirect = direct;
         return entry;
       }
-      // A pending direct pipeline keeps the packed-instance program for this draw.
-      drawPipelineReported = true;
+      this.reported = true;
       sceneLayout = undefined;
     }
-  };
+  }
 
-  const resolveDrawArtifact = (
-    vertexColorAvailable: boolean,
-    smMaterialShaderId: string | undefined,
-    alphaMask: boolean,
-    authoredVariantSet: string | undefined,
-    isSkinEntry: boolean,
-  ): MaterialShaderArtifact | undefined => {
-    if (smMaterialShaderId === undefined) return undefined;
+  private resolveDrawArtifact(): MaterialShaderArtifact | undefined {
+    const d = this.draw;
+    if (d.shaderId === undefined) return undefined;
     const key =
-      Number(vertexColorAvailable) |
-      (Number(alphaMask) << 1) |
-      (Number(clusteredLighting) << 2) |
-      (Number(isSkinEntry) << 3) |
-      (Number((c.clipping?.planes.length ?? 0) > 0) << 4);
+      Number(d.hasVertexColor) |
+      (Number(d.alphaMask) << 1) |
+      (Number(this.clusteredLighting) << 2) |
+      (Number(d.isSkin) << 3) |
+      (Number((this.c.clipping?.planes.length ?? 0) > 0) << 4);
     const request = DRAW_ARTIFACT_REQUESTS[key] as MaterialShaderArtifactRequest;
-    return runtime.getMaterialShaderArtifact?.(
-      smMaterialShaderId,
-      authoredVariantSet === undefined ? request : { ...request, variantSet: authoredVariantSet },
-    );
-  };
-
-  const assertDrawForwardFog = (
-    shaderArtifact: MaterialShaderArtifact | undefined,
-    smMaterialShaderId: string | undefined,
-    materialPipelineEntry: MaterialShaderPipelineEntry | null,
-    pipelineRenderState: MaterialSnapshot['renderState'],
-  ): void => {
-    if (
-      c.vertexHeightFog === true &&
-      !coverageOnly &&
-      (surfacePass === undefined || surfacePass === 'color') &&
-      pipelineRenderState?.fog !== false
-    ) {
-      let contract =
-        shaderArtifact?.program.forwardFog ??
-        shaderArtifact?.receipt?.forwardFog ??
-        materialPipelineEntry?.program?.forwardFog;
-      if (contract === undefined) {
-        const registry = runtime.shaderRegistry;
-        const key = smMaterialShaderId ?? 'forgeax::default-unlit';
-        const declaration = registry?.materialArtifactDeclaration(key);
-        if (declaration?.kind === 'source') {
-          contract = declaration.forwardFog ?? declaration.receipt?.forwardFog;
-        } else {
-          const registered = registry?.findMaterialArtifact(key);
-          if (registered?.ok) contract = registered.value.program.forwardFog;
-        }
-      }
-      if (contract !== 'height-vertex/1')
-        throw new RendererContractFailureError(
-          'draw',
-          `material program ${smMaterialShaderId ?? 'forgeax::default-unlit'} must declare forwardFog: height-vertex/1 and apply vertex fog before blending, or author renderState.fog: false`,
-        );
-    }
-  };
-
-  const resolveDrawCoverage = (
-    fragmentEntry: string | undefined,
-    coveredByPredepth: boolean,
-  ): string | undefined | false => {
-    pipelineSelection.skipped = fragmentEntry === PREDEPTH_FRAGMENT_ENTRY && !coveredByPredepth;
-    return pipelineSelection.skipped ? false : fragmentEntry;
-  };
-
-  function drawProbeBlend(
-    shaderArtifact: ReturnType<typeof resolveDrawArtifact>,
-    smMaterialShaderId: string | undefined,
-    submeshMaterial: MaterialSnapshot,
-    probeBlendRecordAvailable: boolean,
-  ): boolean {
-    return (
-      !(
-        coverageOnly &&
-        surfacePass !== 'velocity' &&
-        isCanonicalStandardPbrMaterialShader(smMaterialShaderId)
-      ) &&
-      runtime.device.caps.storageBuffer &&
-      ((shaderArtifact !== undefined && requiresProbeBlendRecord(shaderArtifact)) ||
-        (probeBlendRecordAvailable &&
-          (isStandardPbrMaterialShader(smMaterialShaderId) ||
-            submeshMaterial.surfaceModel === 'single-layer-medium' ||
-            submeshMaterial.surfaceModel === 'single-layer-water')))
+    return this.c.runtime.getMaterialShaderArtifact?.(
+      d.shaderId,
+      d.authoredVariantSet === undefined
+        ? request
+        : { ...request, variantSet: d.authoredVariantSet },
     );
   }
 
-  function selectSpriteShader(
-    shader: string | undefined,
-    entry: ValidatedRenderable,
-    submeshMaterial: MaterialSnapshot,
-  ): boolean {
-    if (shader !== 'forgeax::sprite' && shader !== 'forgeax::sprite-lit') return false;
-    // Sprite draws observe their per-entity nine-slice scale on every draw.
-    drawPipelineReported = true;
-    const slices = submeshMaterial.paramSnapshot?.slicesAndMode as readonly number[] | undefined;
+  private assertDrawForwardFog(): void {
+    const d = this.draw;
+    const { coverageOnly, surfacePass } = this.options;
+    if (
+      this.c.vertexHeightFog !== true ||
+      coverageOnly ||
+      (surfacePass !== undefined && surfacePass !== 'color') ||
+      d.renderState?.fog === false
+    )
+      return;
+    let contract =
+      d.artifact?.program.forwardFog ??
+      d.artifact?.receipt?.forwardFog ??
+      d.materialEntry?.program?.forwardFog;
+    if (contract === undefined) {
+      const registry = this.c.runtime.shaderRegistry;
+      const key = d.shaderId ?? 'forgeax::default-unlit';
+      const declaration = registry?.materialArtifactDeclaration(key);
+      if (declaration?.kind === 'source')
+        contract = declaration.forwardFog ?? declaration.receipt?.forwardFog;
+      else {
+        const registered = registry?.findMaterialArtifact(key);
+        if (registered?.ok) contract = registered.value.program.forwardFog;
+      }
+    }
+    if (contract !== 'height-vertex/1')
+      throw new RendererContractFailureError(
+        'draw',
+        `material program ${d.shaderId ?? 'forgeax::default-unlit'} must declare forwardFog: height-vertex/1 and apply vertex fog before blending, or author renderState.fog: false`,
+      );
+  }
+
+  private drawProbeBlend(): boolean {
+    const d = this.draw;
+    return (
+      !(
+        this.options.coverageOnly &&
+        this.options.surfacePass !== 'velocity' &&
+        isCanonicalStandardPbrMaterialShader(d.shaderId)
+      ) &&
+      this.c.runtime.device.caps.storageBuffer &&
+      (d.artifact?.program.probeBlendRecordRequired ||
+        (d.entry.source.probeBlendRecord !== undefined &&
+          (isStandardPbrMaterialShader(d.shaderId) ||
+            d.material.surfaceModel === 'single-layer-medium' ||
+            d.material.surfaceModel === 'single-layer-water')))
+    );
+  }
+
+  private selectSpriteShader(): boolean {
+    const d = this.draw;
+    if (d.shaderId !== 'forgeax::sprite' && d.shaderId !== 'forgeax::sprite-lit') return false;
+    this.reported = true;
+    const slices = d.material.paramSnapshot?.slicesAndMode as readonly number[] | undefined;
     if (slices !== undefined)
       detectNineSliceScaleTooSmall(
-        recordingDrawPose(entry),
+        recordingDrawPose(d.entry),
         [slices[0] ?? 0, slices[1] ?? 0, slices[2] ?? 0, slices[3] ?? 0],
-        entry.renderableIndex,
-        c.warnedNineSliceScaleEntities,
-        runtime.metrics,
+        d.entry.renderableIndex,
+        this.c.warnedNineSliceScaleEntities,
+        this.c.runtime.metrics,
       );
     return true;
   }
 
-  // Surface pass and output contract belong to this pass; only the base state changes per draw.
-  const waterSurface = surfacePass === 'nearest-layer' ? undefined : surfacePass;
-  const waterStateKey = waterSurface === undefined ? undefined : `water-${waterSurface}`;
-  const waterOutputs =
-    waterSurface === undefined ? undefined : SINGLE_LAYER_WATER_PASS_OUTPUTS[waterSurface];
-  function waterSurfaceState(state: GeometryRenderState): GeometryRenderState {
-    if (waterOutputs === undefined) return state;
-    return {
-      ...state,
-      outputs: waterOutputs,
-      ...(waterSurface !== 'forward-color'
-        ? {}
-        : {
-            blend: {
-              color: {
-                operation: 'add',
-                srcFactor: 'src-alpha',
-                dstFactor: 'one-minus-src-alpha',
-              },
-              alpha: { operation: 'add', srcFactor: 'zero', dstFactor: 'one' },
-            },
-          }),
-    };
-  }
+  private readonly waterSurfaceState = (state: GeometryRenderState): GeometryRenderState =>
+    this.waterOutputs === undefined
+      ? state
+      : {
+          ...state,
+          outputs: this.waterOutputs,
+          ...(this.waterSurface !== 'forward-color'
+            ? {}
+            : {
+                blend: {
+                  color: {
+                    operation: 'add',
+                    srcFactor: 'src-alpha',
+                    dstFactor: 'one-minus-src-alpha',
+                  },
+                  alpha: { operation: 'add', srcFactor: 'zero', dstFactor: 'one' },
+                },
+              }),
+        };
 
-  function depthAndWaterState(
-    pipelineRenderState: GeometryRenderState,
-    surfaceModel: MaterialSnapshot['surfaceModel'],
-  ): GeometryRenderState {
+  private resolveRenderState(): void {
+    const d = this.draw;
+    const {
+      passKind,
+      coverageOnly,
+      surfacePass,
+      opaqueDepthPrimed = false,
+      depthPrepass = false,
+      seededDepth = false,
+      transparentDepthWrite,
+    } = this.options;
+    let state = geometryRenderStateForPass(
+      reflectedRenderState(
+        d.isSprite
+          ? derivedRenderState(d.selectedRenderState, 'sprite', spriteState)
+          : geometryRenderStateForTopology(d.topology, d.selectedRenderState),
+        d.reflected,
+      ),
+      passKind,
+      coverageOnly,
+      surfacePass,
+      d.fragmentEntry,
+      // A seeded pass loads depth from earlier opaque writers. Stock coverage tests it
+      // through the seeded state below; any other material (Terrain, displaced
+      // positions) may already own that depth through the depth-velocity prepass,
+      // so it accepts its own equal depth instead of rejecting every fragment.
+      opaqueDepthPrimed || (seededDepth && !d.coveredByPredepth),
+    );
     if (depthPrepass && passKind !== 'temporal')
-      pipelineRenderState = derivedRenderState(
-        pipelineRenderState,
-        'opaque-depth',
-        opaqueDepthState,
+      state = derivedRenderState(state, 'opaque-depth', opaqueDepthState);
+    if (d.material.surfaceModel === 'single-layer-water' && this.waterStateKey !== undefined)
+      state = derivedRenderState(state, this.waterStateKey, this.waterSurfaceState);
+    d.unseeded = state;
+    if (seededDepth && d.coveredByPredepth)
+      state = seededDepthRenderState(
+        state,
+        isCanonicalStandardPbrMaterialShader(d.shaderId) && d.alphaMask,
       );
-    if (surfaceModel === 'single-layer-water' && waterStateKey !== undefined)
-      pipelineRenderState = derivedRenderState(
-        pipelineRenderState,
-        waterStateKey,
-        waterSurfaceState,
-      );
-    return pipelineRenderState;
-  }
-
-  function transparentPassState(
-    pipelineRenderState: GeometryRenderState,
-    transparent: boolean | undefined,
-    selectedRenderState: MaterialSnapshot['renderState'],
-  ): GeometryRenderState {
     if (
       transparentDepthWrite &&
       passKind === 'forward' &&
-      (transparent === true || selectedRenderState?.blend !== undefined)
-    ) {
-      pipelineRenderState = authoredTransparentDepthWrite(transparent, selectedRenderState)
-        ? derivedRenderState(
-            pipelineRenderState,
-            'transparent-depth-write',
-            transparentDepthWriteState,
-          )
-        : derivedRenderState(
-            pipelineRenderState,
-            'transparent-depth-read',
-            transparentDepthReadState,
-          );
-    }
-    return pipelineRenderState;
+      (d.material.transparent === true || d.selectedRenderState?.blend !== undefined)
+    )
+      state = authoredTransparentDepthWrite(d.material.transparent, d.selectedRenderState)
+        ? derivedRenderState(state, 'transparent-depth-write', transparentDepthWriteState)
+        : derivedRenderState(state, 'transparent-depth-read', transparentDepthReadState);
+    if (isStandardPbrMaterialShader(d.shaderId) && !d.isSkin)
+      state = clippingCapRenderState(state, this.c.clipping);
+    d.viewOffset = this.viewOffsetForBlend(state?.blend, state?.fog);
+    d.renderState = d.oitAccumulate ? oitAccumulateRenderState(state) : state;
   }
 
-  function drawTransmissionAvailable(submeshMaterial: MaterialSnapshot): boolean {
-    const transmissionAdmission = standardTransmissionAdmission(
-      submeshMaterial,
-      runtime.device.limits.maxSampledTexturesPerShaderStage,
+  private drawTransmissionAvailable(material: MaterialSnapshot): boolean {
+    const admission = standardTransmissionAdmission(
+      material,
+      this.c.runtime.device.limits.maxSampledTexturesPerShaderStage,
     );
-    if (transmissionAdmission?.kind === 'exceeded') {
-      drawPipelineReported = true;
-      reportSampledTextureBudgetExceeded(runtime, submeshMaterial, transmissionAdmission.conflicts);
+    if (admission?.kind === 'exceeded') {
+      this.reported = true;
+      reportSampledTextureBudgetExceeded(this.c.runtime, material, admission.conflicts);
     }
-    return transmissionAdmission !== undefined && transmissionAdmission.kind !== 'exceeded';
+    return admission !== undefined && admission.kind !== 'exceeded';
   }
 
-  function drawWaterVariant(
-    materialCapabilityVariantSet: string,
-    hasWaterOwner: boolean,
-    standardPbrMaterial: boolean,
-    waterSystemInputs: boolean,
-    waterInfoFormat: GeometryPipelineRequestContext['waterInfoFormat'],
-  ): string {
-    return hasWaterOwner && (standardPbrMaterial || waterSystemInputs)
-      ? `${materialCapabilityVariantSet}+WATER_WAVES_AVAILABLE=true+WATER_INFO_RGBA16=${waterInfoFormat === 'rgba16float'}`
-      : materialCapabilityVariantSet;
+  private styledVariantForDraw(shaderId: string, storage: boolean, capVar: string) {
+    const d = this.draw;
+    const waterOwner = d.entry.source.waterOwner;
+    const standardWater =
+      isStandardPbrMaterialShader(shaderId) ||
+      d.material.surfaceModel === 'standard' ||
+      d.material.waterDeformation !== undefined;
+    const waterSystemInputs = d.artifact?.receipt?.systemInputs?.water === 'water-frame/3';
+    const waterInfoFormat =
+      waterSystemInputs || (waterOwner !== undefined && standardWater)
+        ? (waterOwner?.targetFormat ?? this.c.waterInfoFormat)
+        : undefined;
+    const waterVar =
+      waterOwner !== undefined && (standardWater || waterSystemInputs)
+        ? `${capVar}+WATER_WAVES_AVAILABLE=true+WATER_INFO_RGBA16=${waterInfoFormat === 'rgba16float'}`
+        : capVar;
+    const perInstance = d.entry.source.spriteInstances !== undefined;
+    const variantSet = d.isSprite
+      ? shaderId === 'forgeax::sprite-lit' || (!storage && this.clusteredLighting)
+        ? `${waterVar}+PER_INSTANCE_REGION=${perInstance}`
+        : perInstance
+          ? ''
+          : undefined
+      : d.authoredVariantSet === undefined
+        ? waterVar
+        : `${waterVar}+${d.authoredVariantSet}`;
+    return { waterInfoFormat, variantSet };
   }
 
-  function standardWaterMaterial(shader: string, material: MaterialSnapshot): boolean {
-    return (
-      isStandardPbrMaterialShader(shader) ||
-      material.surfaceModel === 'standard' ||
-      material.waterDeformation !== undefined
+  private resolveStyledPipeline(shaderId: string): string | undefined {
+    const d = this.draw;
+    const { passKind, seededDepth = false } = this.options;
+    const storage = this.c.runtime.device.caps.storageBuffer;
+    const capKey =
+      Number(d.hasVertexColor) |
+      (Number(d.probeBlend) << 1) |
+      (Number(storage) << 2) |
+      (Number(this.clusteredLighting) << 3) |
+      (Number(this.drawTransmissionAvailable(d.material)) << 4) |
+      ((isCanonicalStandardPbrMaterialShader(shaderId) ? (d.alphaMask ? 2 : 1) : 0) << 5);
+    const { waterInfoFormat, variantSet } = this.styledVariantForDraw(
+      shaderId,
+      storage,
+      DRAW_CAPABILITY_VARIANTS[capKey] as string,
     );
+    const forwardFragmentEntry = selectForwardFragmentEntry({
+      passKind,
+      fragmentEntry: d.fragmentEntry,
+      oitAccumulate: d.oitAccumulate,
+      viewOffset: d.viewOffset,
+      atmosphereCapture: this.c.capturedAtmosphere,
+    });
+    const drawVariantSet =
+      seededDepth && d.coveredByPredepth && d.material.transparent !== true && !d.oitAccumulate
+        ? maskedInEarlyPassVariantSet(variantSet, d.unseeded, d.renderState, forwardFragmentEntry)
+        : variantSet;
+    const layoutKind: DirectSurfaceLayoutKind | undefined =
+      d.material.surfaceModel === 'single-layer-medium' &&
+      (passKind === 'forward' || passKind === 'temporal')
+        ? this.clusteredLighting
+          ? 'surface-direct-cluster-pbr'
+          : 'surface-direct-pbr'
+        : undefined;
+    d.materialEntry = this.resolveMaterialPipeline(
+      shaderId,
+      d.renderState,
+      d.topology,
+      d.entry.mesh.indexFormat,
+      drawVariantSet,
+      this.colorFormatOverride,
+      d.layout,
+      d.vertexEntry,
+      forwardFragmentEntry,
+      d.material.standardTextureMask,
+      layoutKind,
+      d.preparation,
+      waterInfoFormat,
+    );
+    return drawVariantSet;
   }
 
-  function drawWaterTargetFormat(
-    waterOwner: ValidatedRenderable['source']['waterOwner'],
-    standardPbrMaterial: boolean,
-    waterSystemInputs: boolean,
-  ): GeometryPipelineRequestContext['waterInfoFormat'] {
-    return waterSystemInputs || (waterOwner !== undefined && standardPbrMaterial)
-      ? (waterOwner?.targetFormat ?? c.waterInfoFormat)
-      : undefined;
-  }
-
-  const resolveDrawPipeline = (
-    entry: import('./frame-snapshot').ValidatedRenderable,
+  readonly resolveDrawPipeline = (
+    entry: ValidatedRenderable,
     smTopology: PrimitiveTopology,
     submeshMaterial: MaterialSnapshot,
     selectedPass: Omit<DispatchEntry, 'entityIndex' | 'renderableIndex'> | undefined,
@@ -1267,235 +1193,78 @@ export function createGeometryPipelineRequests(
     sceneDirect = false,
     alphaMask = materialAlphaMask(submeshMaterial.paramSnapshot),
   ): boolean => {
-    const isSkinEntry = entry.source.skinBinding !== undefined;
-    const waterOwner = entry.source.waterOwner;
-    const probeBlendRecordAvailable =
-      runtime.device.caps.storageBuffer && entry.source.probeBlendRecord !== undefined;
-    const smMaterialShaderId = drawMaterialShaderId(
+    const d = this.draw;
+    const sourceLayout = entry.mesh.layoutProjection;
+    d.entry = entry;
+    d.topology = smTopology;
+    d.material = submeshMaterial;
+    d.isSkin = entry.source.skinBinding !== undefined;
+    d.shaderId = drawMaterialShaderId(
       entry,
       selectedPass !== undefined,
       selectedShaderId,
       submeshMaterial,
     );
-    const sourceLayout = entry.mesh.layoutProjection;
-    const hasVertexColor = vertexLayoutHasColor(sourceLayout);
-    const shaderArtifact = resolveDrawArtifact(
-      hasVertexColor,
-      smMaterialShaderId,
-      alphaMask,
-      authoredVariantSet,
-      isSkinEntry,
-    );
-    const coveredByPredepth =
-      (seededDepth || fragmentEntry === PREDEPTH_FRAGMENT_ENTRY) &&
-      predepthCoversMaterial(shaderArtifact, selectedRenderState);
-    const coverageEntry = resolveDrawCoverage(fragmentEntry, coveredByPredepth);
-    if (coverageEntry === false) return false;
-    fragmentEntry = coverageEntry;
-    const probeBlendAvailable = drawProbeBlend(
-      shaderArtifact,
-      smMaterialShaderId,
-      submeshMaterial,
-      probeBlendRecordAvailable,
-    );
-    const isSpriteShader = selectSpriteShader(smMaterialShaderId, entry, submeshMaterial);
-    // Preserve the dedicated sprite-pass state when the linear-LDR graph
-    // routes a sprite through this generic geometry path. Negative scale
-    // flips winding, so back-face culling would erase the quad.
-    const basePipelineRenderState = isSpriteShader
-      ? derivedRenderState(selectedRenderState, 'sprite', spriteState)
-      : geometryRenderStateForTopology(smTopology, selectedRenderState);
-    let pipelineRenderState = geometryRenderStateForPass(
-      reflectedRenderState(basePipelineRenderState, reflected),
-      passKind,
-      coverageOnly,
-      surfacePass,
-      fragmentEntry,
-      opaqueDepthPrimed,
-    );
-    pipelineRenderState = depthAndWaterState(pipelineRenderState, submeshMaterial.surfaceModel);
-    const unseededRenderState = pipelineRenderState;
-    pipelineRenderState = seededGeometryRenderState(
-      seededDepth && coveredByPredepth,
-      pipelineRenderState,
-      smMaterialShaderId,
-      alphaMask,
-    );
-    pipelineRenderState = transparentPassState(
-      pipelineRenderState,
-      submeshMaterial.transparent,
-      selectedRenderState,
-    );
-    if (isStandardPbrMaterialShader(smMaterialShaderId) && !isSkinEntry)
-      pipelineRenderState = clippingCapRenderState(pipelineRenderState, c.clipping);
-    // Fog composition follows the authored blend, before OIT replaces it.
-    const viewOffset = viewOffsetForBlend(pipelineRenderState?.blend, pipelineRenderState?.fog);
-    if (oitAccumulateDraw) pipelineRenderState = oitAccumulateRenderState(pipelineRenderState);
-    let smPipelineHandle: typeof pipelineState.unlitPipeline;
-    let materialPipelineEntry: MaterialShaderPipelineEntry | null = null;
+    d.selectedRenderState = selectedRenderState;
+    d.vertexEntry = vertexEntry;
+    d.fragmentEntry = fragmentEntry;
+    d.oitAccumulate = oitAccumulateDraw;
+    d.authoredVariantSet = authoredVariantSet;
+    d.layout = layout;
+    d.reflected = reflected;
+    d.preparation = pipelinePreparation;
+    d.sceneDirect = sceneDirect;
+    d.alphaMask = alphaMask;
+    d.hasVertexColor = vertexLayoutHasColor(sourceLayout);
+    d.artifact = this.resolveDrawArtifact();
+    d.coveredByPredepth =
+      (this.options.seededDepth === true || fragmentEntry === PREDEPTH_FRAGMENT_ENTRY) &&
+      predepthCoversDraw(entry.source, d.artifact, selectedRenderState);
+    this.pipelineSelection.skipped =
+      fragmentEntry === PREDEPTH_FRAGMENT_ENTRY && !d.coveredByPredepth;
+    if (this.pipelineSelection.skipped) return false;
+    d.probeBlend = this.drawProbeBlend();
+    d.isSprite = this.selectSpriteShader();
+    this.resolveRenderState();
+    let pipeline: RenderPipeline | null;
     let sceneDirectSelected = false;
-    let resolvedPipelineVariantSet: string | undefined;
-    if (smMaterialShaderId === undefined || smMaterialShaderId === 'forgeax::default-unlit') {
-      materialPipelineEntry = resolveUnlitPipeline(
-        entry.mesh.indexFormat,
-        layout,
-        layout === sourceLayout ? hasVertexColor : vertexLayoutHasColor(layout),
-        smMaterialShaderId,
-        smTopology,
-        submeshMaterial,
-        pipelineRenderState,
-        vertexEntry,
-        fragmentEntry,
-        pipelinePreparation,
-        sceneDirect,
-        alphaMask,
+    let variantSet: string | undefined;
+    if (d.shaderId === undefined || d.shaderId === 'forgeax::default-unlit') {
+      d.materialEntry = this.resolveUnlitPipeline(
+        layout === sourceLayout ? d.hasVertexColor : vertexLayoutHasColor(layout),
       );
-      sceneDirectSelected = pipelineSelection.sceneDirect;
-      smPipelineHandle =
-        materialPipelineEntry?.pipeline ??
-        (colorFormatOverride === undefined
-          ? selectGeometryPipeline(pipelineState, isHdrTarget, msaaActive)
+      sceneDirectSelected = this.pipelineSelection.sceneDirect;
+      pipeline =
+        d.materialEntry?.pipeline ??
+        (this.colorFormatOverride === undefined
+          ? selectGeometryPipeline(this.c.pipelineState, this.isHdrTarget, this.options.msaaActive)
           : null);
-    } else if (smMaterialShaderId !== undefined) {
-      // feat-20260609 M4.5 / w38 (D-11): the variantSet handed to
-      // getMaterialShaderPipeline MUST mirror the boot-time
-      // `definesKey` rule at createRenderer.ts:2483-2485 (sortedEntries
-      // .every(v=>v===true) ? '' : 'A=v+...'). manifest variant.definesKey
-      // is `''` for the all-true variant, so HDRP (both axes true) must
-      // pass the canonical empty key to hit that variant via
-      // findVariantByKey. Passing the expanded form would produce a
-      // miss and silently fall back to the registered default WGSL,
-      // creating a layout/binding mismatch under HDRP.
-      //
-      // URP path passes the explicit expanded form because the URP
-      // variant's manifest definesKey IS that exact non-empty string
-      // (CLUSTER_FORWARD_AVAILABLE=false+STORAGE_BUFFER_AVAILABLE=true)
-      // -- the canonical-empty rule only applies to the all-true case.
-      // The all-true HDRP variant uses the canonical empty key only when
-      // every variant axis is true. A plain mesh adds the geometry-owned
-      // VERTEX_COLOR_AVAILABLE=false axis, so retain the two capability
-      // axes explicitly or the selector would silently choose the URP
-      // group(2) layout for an HDRP cluster bind group.
-      const materialCapabilityVariantSet = drawCapabilityVariant(
-        clusteredLighting,
-        runtime.device.caps.storageBuffer,
-        hasVertexColor,
-        probeBlendAvailable,
-        drawTransmissionAvailable(submeshMaterial),
-        isCanonicalStandardPbrMaterialShader(smMaterialShaderId),
-        alphaMask,
-      );
-      const standardPbrMaterial = standardWaterMaterial(smMaterialShaderId, submeshMaterial);
-      const waterSystemInputs = shaderArtifact?.receipt?.systemInputs?.water === 'water-frame/3';
-      const waterInfoFormat = drawWaterTargetFormat(
-        waterOwner,
-        standardPbrMaterial,
-        waterSystemInputs,
-      );
-      const waterCapabilityVariantSet = drawWaterVariant(
-        materialCapabilityVariantSet,
-        waterOwner !== undefined,
-        standardPbrMaterial,
-        waterSystemInputs,
-        waterInfoFormat,
-      );
-      const variantSet = geometryMaterialVariantSet(
-        smMaterialShaderId,
-        isSpriteShader,
-        clusteredLighting,
-        runtime.device.caps.storageBuffer,
-        entry.source.spriteInstances !== undefined,
-        waterCapabilityVariantSet,
-        authoredVariantSet,
-      );
-      // Draws on the unfogged View slot skip the translucent fog chain.
-      const forwardFragmentEntry = selectForwardFragmentEntry({
-        passKind,
-        fragmentEntry,
-        oitAccumulate: oitAccumulateDraw,
-        viewOffset,
-        atmosphereCapture: c.capturedAtmosphere,
-      });
-      // A seeded masked draw meets the depth its own prepass alpha test wrote
-      // (`equal`, no write), so it selects the program without the alpha
-      // discard; that opaque key takes the simple receiver like any opaque draw.
-      const drawVariantSet = seededDrawVariantSet(
-        seededDepth && coveredByPredepth,
-        submeshMaterial.transparent,
-        oitAccumulateDraw,
-        variantSet,
-        unseededRenderState,
-        pipelineRenderState,
-        forwardFragmentEntry,
-      );
-      resolvedPipelineVariantSet = drawVariantSet;
-      const cachedPipeline = resolveMaterialPipeline(
-        smMaterialShaderId,
-        pipelineRenderState,
-        smTopology,
-        entry.mesh.indexFormat,
-        drawVariantSet,
-        colorFormatOverride,
-        layout,
-        vertexEntry,
-        forwardFragmentEntry,
-        submeshMaterial.standardTextureMask,
-        directMediumLayoutKind(submeshMaterial.surfaceModel, passKind, clusteredLighting),
-        pipelinePreparation,
-        waterInfoFormat,
-      );
-      // feat-20260615-pipeline-spec-ssot M6-T1: cache miss resolves to
-      // null uniformly across URP / HDRP / skin shaders. Charter P3
-      // explicit failure: the pre-M6 URP-path silent fallback to the
-      // boot-time `pipelineState.standardPipeline*` (M4.5-followup w43)
-      // masked real PipelineSpecError build failures behind a
-      // layout-compatible-but-wrong PSO. The per-submesh
-      // `if (smPipelineHandle === null) continue` skip-draw (which
-      // already covered HDRP-active and skin miss paths) is now the
-      // single uniform recovery shape -- one frame of skip-draw on
-      // first-touch, then the cached PSO flows in once the async
-      // build resolves. The pre-loop skin-PSO probe still skips the
-      // entire entry on first-submesh probe miss; this site only
-      // fires on per-submesh topology variance miss.
-      materialPipelineEntry = cachedPipeline;
-      smPipelineHandle = cachedPipeline?.pipeline ?? null;
     } else {
-      smPipelineHandle = selectGeometryPipeline(pipelineState, isHdrTarget, msaaActive);
+      variantSet = this.resolveStyledPipeline(d.shaderId);
+      pipeline = d.materialEntry?.pipeline ?? null;
     }
-    assertDrawForwardFog(
-      shaderArtifact,
-      smMaterialShaderId,
-      materialPipelineEntry,
-      pipelineRenderState,
-    );
-    pipelineSelection.pipeline = smPipelineHandle;
-    pipelineSelection.material = materialPipelineEntry;
-    pipelineSelection.probeBlend = probeBlendAvailable;
-    pipelineSelection.viewOffset = viewOffset;
-    pipelineSelection.shader = smMaterialShaderId;
-    pipelineSelection.sceneDirect = sceneDirectSelected;
-    pipelineSelection.variantSet = resolvedPipelineVariantSet;
+    this.assertDrawForwardFog();
+    const sel = this.pipelineSelection;
+    sel.pipeline = pipeline;
+    sel.material = d.materialEntry;
+    sel.probeBlend = d.probeBlend;
+    sel.viewOffset = d.viewOffset;
+    sel.shader = d.shaderId;
+    sel.sceneDirect = sceneDirectSelected;
+    sel.variantSet = variantSet;
     return true;
   };
+}
 
-  // Explicit preparation shares the exact draw resolver for one prepared pass.
-  // Draws of one invocation that share every pipeline input share one
-  // selection. Only a resolved pipeline without per-draw reports is reused, so
-  // a pending build still retries on the next draw.
-
-  return {
-    resolveMaterialPipeline,
-    resolvePointsLinesPipeline,
-    resolveDrawPipeline,
-    pipelineSelection,
-    viewOffsetForBlend,
-    get reported() {
-      return drawPipelineReported;
-    },
-    set reported(value: boolean) {
-      drawPipelineReported = value;
-    },
-  };
+/** One exact request producer for normal recording and explicit candidate demand. */
+export function createGeometryPipelineRequests(
+  c: GeometryPipelineRequestContext,
+  options: GeometryPipelineRequestOptions,
+  profile?: RecordProfileRunner,
+  profilePhase?: RenderRecordPhase,
+  workspace?: PipelineRequestWorkspace,
+) {
+  return new GeometryPipelineRequests(c, options, profile, profilePhase, workspace);
 }
 
 export type GeometryPipelinePassMatch = (
@@ -1507,7 +1276,7 @@ export type GeometryPipelinePreparationContext = GeometryPipelineRequestContext 
   readonly pipelinePreparationEntries?: DrawRows;
   readonly frameState: {
     pipelinePreparationPending?: boolean;
-    pipelinePreparationPendingReason?: import('../render-contract').FramePresentationPendingReason;
+    pipelinePreparationPendingReason?: FramePresentationPendingReason;
   };
 };
 /** Preparation calls the same producer as a normal draw without draw setup or GPU plans. */
@@ -1524,33 +1293,23 @@ export function prepareGeometryPipelineRequests(
   let rowLayout: VertexLayoutProjection | undefined;
   let reflected = false;
   const preparePass = (
-    entry: import('./frame-snapshot').ValidatedRenderable,
+    entry: ValidatedRenderable,
     topology: PrimitiveTopology,
     material: MaterialSnapshot,
     selectedPass: Omit<DispatchEntry, 'entityIndex' | 'renderableIndex'>,
     authoredVariantSet: string | undefined,
   ): void => {
-    let fragmentEntry =
-      passKind === 'temporal'
-        ? isDepthVelocityEntry(fragmentEntryPoint)
-          ? fragmentEntryPoint
-          : undefined
-        : selectStandardForwardScreenEntry(fragmentEntryPoint, selectedPass.fragmentEntry);
-    let accumulate = false;
-    if (oit !== undefined) {
-      const eligibility = classifyOitDraw({
-        materialShaderId: selectedPass.materialShaderId,
-        skinned: entry.source.skinBinding !== undefined,
-        renderState: selectedPass.renderState,
-        fragmentEntry,
-      });
-      if (eligibility.eligible !== (oit === 'accumulate')) return;
-      accumulate = eligibility.eligible;
-      if (eligibility.eligible)
-        fragmentEntry = eligibility.premultiplied
-          ? OIT_PREMULTIPLIED_FRAGMENT_ENTRY
-          : OIT_FRAGMENT_ENTRY;
-    }
+    const entryOit = resolveOitDrawEntry(
+      passKind,
+      fragmentEntryPoint,
+      selectedPass.fragmentEntry,
+      oit,
+      selectedPass.materialShaderId,
+      entry.source.skinBinding !== undefined,
+      selectedPass.renderState,
+    );
+    if (entryOit === undefined) return;
+    const { fragmentEntry, accumulate } = entryOit;
     if (entry.source.pointsLines !== undefined) {
       if (
         resolvePointsLinesPipeline(
@@ -1588,7 +1347,6 @@ export function prepareGeometryPipelineRequests(
       true,
     );
     if (!resolved && pipelineSelection.skipped) return;
-    // A fallback visible pipeline does not qualify an explicitly requested authored PSO.
     if (!resolved || pipelineSelection.material === null)
       markPipelinePreparationPending(frameState, {
         code: 'material-pipeline-preparation',
@@ -1599,30 +1357,26 @@ export function prepareGeometryPipelineRequests(
           : { shader: selectedPass.materialShaderId.slice(0, 256) }),
       });
   };
-  const preparePipelines = (passMatches: GeometryPipelinePassMatch): void => {
-    for (const entry of c.pipelinePreparationEntries ?? []) {
-      rowLayout = undefined;
-      const passes = entry.source.pipelinePreparation ?? [];
-      const authoredVariantSet = variantSetFromDefines(passes.at(-1)?.defines);
-      let nextSubmeshIndex = 0;
-      for (const sm of entry.mesh.submeshes) {
-        const submeshIndex = nextSubmeshIndex++;
-        if (skipDraw?.(entry, submeshIndex)) continue;
-        const material = c.materialFrame?.get(
-          entry.source.materials[sm.materialSlot] ?? entry.source.material,
-        )?.snapshot;
-        if (material === undefined)
-          throw new Error('Pipeline preparation has no accepted material');
-        for (const preparedPass of passes) {
-          if (
-            preparedPass.materialHandle !== (material.materialHandle ?? 0) ||
-            !passMatches(preparedPass, material)
-          )
-            continue;
-          preparePass(entry, sm.topology, material, preparedPass, authoredVariantSet);
-        }
+  for (const entry of c.pipelinePreparationEntries ?? []) {
+    rowLayout = undefined;
+    const passes = entry.source.pipelinePreparation ?? [];
+    const authoredVariantSet = variantSetFromDefines(passes.at(-1)?.defines);
+    let nextSubmeshIndex = 0;
+    for (const sm of entry.mesh.submeshes) {
+      const submeshIndex = nextSubmeshIndex++;
+      if (skipDraw?.(entry, submeshIndex)) continue;
+      const material = c.materialFrame?.get(
+        entry.source.materials[sm.materialSlot] ?? entry.source.material,
+      )?.snapshot;
+      if (material === undefined) throw new Error('Pipeline preparation has no accepted material');
+      for (const preparedPass of passes) {
+        if (
+          preparedPass.materialHandle !== (material.materialHandle ?? 0) ||
+          !passMatches(preparedPass, material)
+        )
+          continue;
+        preparePass(entry, sm.topology, material, preparedPass, authoredVariantSet);
       }
     }
-  };
-  preparePipelines(passMatches);
+  }
 }

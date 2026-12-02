@@ -25,7 +25,7 @@ import {
   packageTargetPaths,
   readEngineBinding,
 } from './engine-binding.js';
-import { filesystemPathRelative, isFilesystemPathWithin } from './filesystem-path.js';
+import { filesystemPathRelative, hashFile, isFilesystemPathWithin } from './filesystem-path.js';
 import { parsePnpmLockDocuments } from './sdk-bootstrap.js';
 import type { CommandError } from './types.js';
 
@@ -160,6 +160,18 @@ function stamp(info: BigIntStats): { stamp: string; mode: number; size: number }
   };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function reasonOf(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+function sameJson(left: unknown, right: unknown): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
 function dependencyClosureError(
   code: string,
   reason: string,
@@ -175,6 +187,10 @@ function dependencyClosureError(
   return error;
 }
 
+function fail(code: string, reason: string, detail?: Readonly<Record<string, unknown>>): never {
+  throw dependencyClosureError(code, reason, detail);
+}
+
 function normalizeRecordedPath(path: string): string {
   const resolved = resolve(path);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
@@ -186,41 +202,30 @@ function workspaceProject(
 ): { readonly name?: unknown; readonly version?: unknown } | undefined {
   const projects = state.projects;
   if (projects === undefined) return undefined;
+  const target = normalizeRecordedPath(root);
   const key = Object.keys(projects).find(
-    (candidate) => normalizeRecordedPath(candidate) === normalizeRecordedPath(root),
+    (candidate) => normalizeRecordedPath(candidate) === target,
   );
   return key === undefined ? undefined : projects[key];
 }
 
 function packageManifest(value: unknown, root: string): Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value))
-    throw dependencyClosureError(
-      'project-dependency-manifest-invalid',
-      'Dependency package.json is not an object.',
-      { root },
-    );
-  return value as Record<string, unknown>;
+  if (!isRecord(value))
+    fail('project-dependency-manifest-invalid', 'Dependency package.json is not an object.', {
+      root,
+    });
+  return value;
 }
 
 async function readPackageManifest(root: string): Promise<Record<string, unknown>> {
   try {
     return packageManifest(JSON.parse(await readFile(join(root, 'package.json'), 'utf8')), root);
   } catch (cause) {
-    if (
-      cause !== null &&
-      typeof cause === 'object' &&
-      'code' in cause &&
-      cause.code === 'project-dependency-manifest-invalid'
-    )
-      throw cause;
-    throw dependencyClosureError(
-      'project-dependency-manifest-unreadable',
-      'Dependency package.json could not be read.',
-      {
-        root,
-        reason: cause instanceof Error ? cause.message : String(cause),
-      },
-    );
+    if (isRecord(cause) && cause.code === 'project-dependency-manifest-invalid') throw cause;
+    fail('project-dependency-manifest-unreadable', 'Dependency package.json could not be read.', {
+      root,
+      reason: reasonOf(cause),
+    });
   }
 }
 
@@ -231,10 +236,6 @@ async function pathIsFile(path: string): Promise<boolean> {
     if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw cause;
   }
-}
-
-function contentDigest(content: Uint8Array): string {
-  return sha256(content);
 }
 
 interface ProofPathIdentity {
@@ -280,7 +281,7 @@ async function readProvenFile(proofs: Map<string, SnapshotProof>, path: string):
   const content = await readFile(path);
   recordSnapshotProof(proofs, {
     ...identity,
-    digest: contentDigest(content),
+    digest: sha256(content),
     kind: 'file',
   });
   return content;
@@ -326,7 +327,7 @@ async function verifySnapshotProofs(proofs: readonly SnapshotProof[]): Promise<v
       if (!proofPathMatches(proof, before)) throw dependencySourceChanged(proof.path);
       const digest =
         proof.kind === 'file'
-          ? contentDigest(await readFile(proof.path))
+          ? sha256(await readFile(proof.path))
           : await enginePackageRuntimeIdentity(proof.realPath);
       const after = await proofPathIdentity(proof.path);
       if (!proofPathMatches(proof, after) || digest !== proof.digest)
@@ -342,8 +343,7 @@ function parsePnpmLockfile(bytes: Buffer): PnpmLockfile {
   const lock = parsePnpmLockDocuments(bytes.toString('utf8')).at(-1)?.toJS() as
     | PnpmLockfile
     | undefined;
-  if (lock === null || typeof lock !== 'object' || Array.isArray(lock))
-    throw new Error('The pnpm project lockfile document must be a mapping.');
+  if (!isRecord(lock)) throw new Error('The pnpm project lockfile document must be a mapping.');
   return lock;
 }
 
@@ -356,23 +356,18 @@ async function readPnpmWorkspace(
   let workspaceManifest: unknown;
   let state: PnpmWorkspaceState;
   try {
-    const workspacePath = join(root, 'pnpm-workspace.yaml');
-    const workspaceStatePath = join(root, 'node_modules', '.pnpm-workspace-state-v1.json');
     const [workspaceBytes, workspaceStateBytes] = await Promise.all([
-      readProvenFile(proofs, workspacePath),
-      readProvenFile(proofs, workspaceStatePath),
+      readProvenFile(proofs, join(root, 'pnpm-workspace.yaml')),
+      readProvenFile(proofs, join(root, 'node_modules', '.pnpm-workspace-state-v1.json')),
     ]);
     workspaceManifest = parse(workspaceBytes.toString('utf8')) as unknown;
     state = JSON.parse(workspaceStateBytes.toString('utf8')) as PnpmWorkspaceState;
   } catch (cause) {
     if (isDependencySourceChanged(cause)) throw cause;
-    throw dependencyClosureError(
+    fail(
       'project-pnpm-workspace-state-missing',
       'pnpm workspace patterns or installed workspace state are unavailable.',
-      {
-        root,
-        reason: cause instanceof Error ? cause.message : String(cause),
-      },
+      { root, reason: reasonOf(cause) },
     );
   }
   const configuredPatterns = (workspaceManifest as { readonly packages?: unknown } | null)
@@ -393,44 +388,39 @@ async function readPnpmWorkspace(
     patterns.some((pattern) => typeof pattern !== 'string') ||
     (recordedPatterns !== undefined &&
       (!Array.isArray(recordedPatterns) ||
-        (!implicitRoot && JSON.stringify(patterns) !== JSON.stringify(recordedPatterns))))
+        (!implicitRoot && !sameJson(patterns, recordedPatterns))))
   )
-    throw dependencyClosureError(
+    fail(
       'project-pnpm-workspace-state-stale',
       'pnpm installed workspace patterns do not match pnpm-workspace.yaml.',
-      {
-        root,
-      },
+      { root },
     );
   const configuredOverrides = pnpmOverrides(
     (workspaceManifest as { readonly overrides?: unknown }).overrides,
     root,
   );
   const lockedOverrides = pnpmOverrides(lock.overrides, root);
-  if (JSON.stringify(configuredOverrides) !== JSON.stringify(lockedOverrides))
-    throw dependencyClosureError(
+  if (!sameJson(configuredOverrides, lockedOverrides))
+    fail(
       'project-pnpm-overrides-mismatch',
       'The installing workspace overrides differ from the project lockfile.',
       { root },
     );
   if (Object.keys(configuredOverrides).length > 0) {
     if (typeof modules.virtualStoreDir !== 'string')
-      throw dependencyClosureError(
+      fail(
         'project-pnpm-overrides-mismatch',
         'The overridden dependency graph has no installed virtual-store identity.',
         { root },
       );
-    const installedLockBytes = await readProvenFile(
-      proofs,
-      join(resolve(root, modules.virtualStoreDir), 'lock.yaml'),
+    const installedLock = parsePnpmLockfile(
+      await readProvenFile(proofs, join(resolve(root, modules.virtualStoreDir), 'lock.yaml')),
     );
-    const installedLock = parsePnpmLockfile(installedLockBytes);
     if (
-      JSON.stringify(pnpmOverrides(installedLock.overrides, root)) !==
-        JSON.stringify(lockedOverrides) ||
-      JSON.stringify(installedLock.importers) !== JSON.stringify(lock.importers)
+      !sameJson(pnpmOverrides(installedLock.overrides, root), lockedOverrides) ||
+      !sameJson(installedLock.importers, lock.importers)
     )
-      throw dependencyClosureError(
+      fail(
         'project-pnpm-overrides-mismatch',
         'The installed override graph or importers differ from the project lockfile.',
         { root },
@@ -501,7 +491,7 @@ function pnpmImporter(
 ): PnpmImporter {
   const path = filesystemPathRelative(root, packageRoot);
   if (path === undefined)
-    throw dependencyClosureError(
+    fail(
       'project-pnpm-importer-mismatch',
       linked
         ? 'The linked package is outside its installing pnpm workspace.'
@@ -511,7 +501,7 @@ function pnpmImporter(
   const key = path === '' ? '.' : path.split(sep).join('/');
   const importer = lock.importers?.[key];
   if (importer === undefined)
-    throw dependencyClosureError(
+    fail(
       'project-pnpm-importer-missing',
       linked
         ? 'The linked package has no importer in its installing pnpm lockfile.'
@@ -529,7 +519,7 @@ async function pnpmContext(
   const packageRoot = await realpath(packageRootInput);
   const { root, workspaceRoot } = await pnpmRoots(packageRoot);
   if (root === undefined)
-    throw dependencyClosureError(
+    fail(
       'project-pnpm-record-missing',
       'No pnpm workspace or project lockfile owns this package.',
       {
@@ -539,11 +529,10 @@ async function pnpmContext(
 
   let lock: PnpmLockfile;
   let modules: PnpmModulesState;
-  const lockPath = join(root, 'pnpm-lock.yaml');
   const modulesPath = join(root, 'node_modules', '.modules.yaml');
   try {
     const [lockBytes, modulesBytes] = await Promise.all([
-      readProvenFile(proofs, lockPath),
+      readProvenFile(proofs, join(root, 'pnpm-lock.yaml')),
       readProvenFile(proofs, modulesPath),
     ]);
     lock = parsePnpmLockfile(lockBytes);
@@ -556,41 +545,28 @@ async function pnpmContext(
       };
   } catch (cause) {
     if (isDependencySourceChanged(cause)) throw cause;
-    throw dependencyClosureError(
+    fail(
       'project-pnpm-record-unreadable',
       'The pnpm lockfile or installed module metadata is unavailable.',
-      {
-        root,
-        reason: cause instanceof Error ? cause.message : String(cause),
-      },
+      { root, reason: reasonOf(cause) },
     );
   }
   if (String(lock.lockfileVersion) !== '9.0')
-    throw dependencyClosureError(
+    fail(
       'project-pnpm-lock-unsupported',
       'Only pnpm lockfile version 9.0 is supported for local dependency proof.',
-      {
-        root,
-        lockfileVersion: lock.lockfileVersion ?? null,
-      },
+      { root, lockfileVersion: lock.lockfileVersion ?? null },
     );
   if (modules.packageManager !== `pnpm@${expectedPnpmVersion}`)
-    throw dependencyClosureError(
+    fail(
       'project-pnpm-install-mismatch',
       'Installed modules were not produced by the package-manager version reported by doctor.',
-      {
-        root,
-        expected: `pnpm@${expectedPnpmVersion}`,
-        actual: modules.packageManager ?? null,
-      },
+      { root, expected: `pnpm@${expectedPnpmVersion}`, actual: modules.packageManager ?? null },
     );
 
   const importer = pnpmImporter(root, packageRoot, lock);
-
-  let workspace: PnpmContext['workspace'];
-  if (workspaceRoot !== undefined) {
-    workspace = await readPnpmWorkspace(root, lock, modules, proofs);
-  }
+  const workspace =
+    workspaceRoot === undefined ? undefined : await readPnpmWorkspace(root, lock, modules, proofs);
   return {
     root,
     packageRoot,
@@ -616,7 +592,7 @@ function assertWorkspaceProject(
     installed.name !== manifest.name ||
     (typeof manifest.version === 'string' && installed.version !== manifest.version)
   )
-    throw dependencyClosureError(
+    fail(
       'project-workspace-package-mismatch',
       'The current workspace package differs from pnpm installed workspace identity.',
       {
@@ -636,20 +612,15 @@ function isEngineDependency(name: string): boolean {
 
 function pnpmOverrides(value: unknown, root: string): Readonly<Record<string, string>> {
   if (value === undefined) return {};
-  if (
-    value === null ||
-    typeof value !== 'object' ||
-    Array.isArray(value) ||
-    Object.values(value).some((entry) => typeof entry !== 'string')
-  )
-    throw dependencyClosureError(
+  if (!isRecord(value) || Object.values(value).some((entry) => typeof entry !== 'string'))
+    fail(
       'project-pnpm-overrides-mismatch',
       'pnpm overrides must be a mapping of selectors to string specifiers.',
       { root },
     );
   return Object.fromEntries(
     Object.entries(value).sort(([left], [right]) => left.localeCompare(right)),
-  );
+  ) as Record<string, string>;
 }
 
 function dependencySpecifier(context: PnpmContext, name: string, declared: string): string {
@@ -670,7 +641,7 @@ function dependencySpecifier(context: PnpmContext, name: string, declared: strin
     return target === name || target.startsWith(`${name}@`);
   });
   if (competing || selected === '-' || selected.startsWith('$') || selected.startsWith('catalog:'))
-    throw dependencyClosureError(
+    fail(
       'project-pnpm-override-unsupported',
       'This dependency override needs selector, removal, or catalog resolution that is not proven by the local doctor.',
       { root: context.root, dependency: name, declared, override: selected },
@@ -690,7 +661,7 @@ function lockEntry(context: PnpmContext, name: string, specifier: string): strin
       | undefined;
     const locator = snapshot?.dependencies?.[name] ?? snapshot?.optionalDependencies?.[name];
     if (typeof locator !== 'string')
-      throw dependencyClosureError(
+      fail(
         'project-pnpm-dependency-mismatch',
         'The installed file package dependency has no selected pnpm snapshot locator.',
         { dependency: name, from: context.packageRoot, snapshot: context.snapshotKey },
@@ -705,7 +676,7 @@ function lockEntry(context: PnpmContext, name: string, specifier: string): strin
   ].filter((entry): entry is PnpmLockEntry => entry !== undefined);
   const entry = candidates.find((candidate) => candidate.specifier === specifier);
   if (entry === undefined || typeof entry.version !== 'string')
-    throw dependencyClosureError(
+    fail(
       'project-pnpm-dependency-mismatch',
       'The package manifest dependency does not match its pnpm importer record.',
       {
@@ -719,13 +690,10 @@ function lockEntry(context: PnpmContext, name: string, specifier: string): strin
       },
     );
   if (candidates.length !== 1)
-    throw dependencyClosureError(
+    fail(
       'project-pnpm-dependency-ambiguous',
       'The pnpm importer contains more than one record for a dependency.',
-      {
-        dependency: name,
-        from: context.packageRoot,
-      },
+      { dependency: name, from: context.packageRoot },
     );
   return entry.version;
 }
@@ -776,18 +744,18 @@ function lockedSnapshotIdentity(lock: PnpmLockfile, locator: string) {
 
 async function resolveVirtualStore(
   context: PnpmContext,
-  fail: (reason: string, missingLayout?: boolean) => never,
+  reject: (reason: string, missingLayout?: boolean) => never,
 ): Promise<{ root: string; maxLength: number }> {
   const { virtualStoreDir, virtualStoreDirMaxLength } = context.modules;
   if (typeof virtualStoreDir !== 'string' || typeof virtualStoreDirMaxLength !== 'number')
-    fail('Installed pnpm metadata does not identify a bounded virtual-store layout.', true);
+    reject('Installed pnpm metadata does not identify a bounded virtual-store layout.', true);
   try {
     return {
       root: await realpath(resolve(context.root, virtualStoreDir)),
       maxLength: virtualStoreDirMaxLength,
     };
   } catch (cause) {
-    fail(cause instanceof Error ? cause.message : String(cause));
+    reject(reasonOf(cause));
   }
 }
 
@@ -795,15 +763,15 @@ async function resolveVirtualPackage(
   store: { root: string; maxLength: number },
   locator: string,
   name: string,
-  fail: (reason: string) => never,
+  reject: (reason: string) => never,
   unrepresentable: string,
 ): Promise<string> {
   const entry = pnpmVirtualStoreEntry(locator, store.maxLength);
-  if (entry === undefined) fail(unrepresentable);
+  if (entry === undefined) reject(unrepresentable);
   try {
     return await realpath(join(store.root, entry, 'node_modules', ...name.split('/')));
   } catch (cause) {
-    fail(cause instanceof Error ? cause.message : String(cause));
+    reject(reasonOf(cause));
   }
 }
 
@@ -834,7 +802,7 @@ async function verifyNpmAliasPlacement(
     typeof actualManifest.version !== 'string' ||
     identity.version !== actualManifest.version
   )
-    throw dependencyClosureError(
+    fail(
       'project-dependency-identity-mismatch',
       'The npm alias target does not match its pnpm locator and installed package manifest.',
       {
@@ -846,34 +814,27 @@ async function verifyNpmAliasPlacement(
       },
     );
 
-  const fail = (reason: string, missingLayout = false): never => {
-    throw dependencyClosureError(
+  const reject = (reason: string, missingLayout = false): never =>
+    fail(
       'project-dependency-identity-mismatch',
       missingLayout
         ? 'Installed pnpm metadata does not identify a bounded virtual-store layout for the npm alias.'
         : 'The npm alias target has no resolvable pnpm virtual-store placement.',
       { dependency, locator, installed: actual.root, ...(missingLayout ? {} : { reason }) },
     );
-  };
-  const store = await resolveVirtualStore(context, fail);
+  const store = await resolveVirtualStore(context, reject);
   const expectedPackageRoot = await resolveVirtualPackage(
     store,
     locator,
     targetName,
-    fail,
+    reject,
     'The pnpm locator exceeds the recorded store layout.',
   );
   if (!(await matchesVirtualPackageLink(actual, store.root, expectedPackageRoot)))
-    throw dependencyClosureError(
+    fail(
       'project-dependency-identity-mismatch',
       'The installed npm alias link does not resolve to the package placement selected by its pnpm locator.',
-      {
-        dependency,
-        targetName,
-        locator,
-        installed: actual.root,
-        expected: expectedPackageRoot,
-      },
+      { dependency, targetName, locator, installed: actual.root, expected: expectedPackageRoot },
     );
 }
 
@@ -883,7 +844,7 @@ function fileDependencyUnverified(
   installed: string,
   reason: string,
 ): never {
-  throw dependencyClosureError(
+  fail(
     'project-file-dependency-unverified',
     'The installed file package copy cannot be proven equal to its declared directory source and pnpm placement.',
     { dependency, declaredTarget, installed, reason },
@@ -897,31 +858,31 @@ async function verifyFileDependencyPlacement(
   declaredTarget: string,
   actual: InstalledPackage,
 ): Promise<void> {
-  const fail = (reason: string): never =>
+  const reject = (reason: string): never =>
     fileDependencyUnverified(name, declaredTarget, actual.root, reason);
-  const store = await resolveVirtualStore(context, fail);
+  const store = await resolveVirtualStore(context, reject);
   const virtualLock = await readProvenFile(context.proofs, join(store.root, 'lock.yaml'))
     .then(parsePnpmLockfile)
     .catch((cause) => {
       if (isDependencySourceChanged(cause)) throw cause;
-      return fail(cause instanceof Error ? cause.message : String(cause));
+      return reject(reasonOf(cause));
     });
-  if (JSON.stringify(virtualLock) !== JSON.stringify(context.lock))
-    fail('The installed virtual-store lock does not match the project lockfile.');
+  if (!sameJson(virtualLock, context.lock))
+    reject('The installed virtual-store lock does not match the project lockfile.');
   const snapshotKey = `${name}@${locator}`;
   if (lockedSnapshotIdentity(context.lock, snapshotKey) === undefined)
-    fail(
+    reject(
       'The current lockfile does not resolve the declared installed package snapshot for this locator.',
     );
   const expected = await resolveVirtualPackage(
     store,
     snapshotKey,
     name,
-    fail,
+    reject,
     'The pnpm locator cannot be represented within the recorded virtual-store path limit.',
   );
   if (!(await matchesVirtualPackageLink(actual, store.root, expected)))
-    fail(
+    reject(
       'The installed link does not resolve to the package placement selected by its pnpm locator.',
     );
 }
@@ -937,13 +898,8 @@ async function packageFileMatches(source: string, installed: string): Promise<bo
     (sourceInfo.mode & 0o111) !== (installedInfo.mode & 0o111)
   )
     return false;
-  const digest = async (path: string): Promise<string> => {
-    const hash = createHash('sha256');
-    for await (const chunk of createReadStream(path)) hash.update(chunk);
-    return hash.digest('hex');
-  };
-  const [sourceDigest, installedDigest] = await Promise.all([digest(source), digest(installed)]);
-  return sourceDigest === installedDigest;
+  const [a, b] = await Promise.all([hashFile(source), hashFile(installed)]);
+  return a.sha256 === b.sha256;
 }
 
 async function packagePayloadMatches(source: string, installed: string): Promise<boolean> {
@@ -951,7 +907,7 @@ async function packagePayloadMatches(source: string, installed: string): Promise
     packageFiles(source),
     packageFiles(installed),
   ]);
-  if (JSON.stringify(files) !== JSON.stringify(installedFiles)) return false;
+  if (!sameJson(files, installedFiles)) return false;
   for (const file of files)
     if (!(await packageFileMatches(join(source, file), join(installed, file)))) return false;
   return true;
@@ -987,18 +943,18 @@ function dependencyDeclaration({ name, source, specifier, locator }: DependencyP
 }
 
 async function verifyLinkedDependency(placement: DependencyPlacement): Promise<string> {
-  const { source, name, specifier, actual, context, boundPackage, locator } = placement;
+  const { name, specifier, actual, context, boundPackage, locator } = placement;
   if (context.snapshotKey !== undefined && isEngineDependency(name) && boundPackage === undefined)
-    throw dependencyClosureError(
+    fail(
       'project-local-dependency',
       'Local Engine packages require an explicit healthy Engine source binding.',
       { dependencies: [name] },
     );
   if (!locator.startsWith('link:'))
-    throw dependencyClosureError(
+    fail(
       'project-pnpm-dependency-mismatch',
       'A linked dependency is not recorded as a pnpm link locator.',
-      { dependency: name, from: source, specifier, locator },
+      dependencyDeclaration(placement),
     );
   let declaredTarget: string;
   let lockedTarget: string;
@@ -1008,13 +964,10 @@ async function verifyLinkedDependency(placement: DependencyPlacement): Promise<s
       ? await resolveDeclaredDependency(context, specifier, 'link:')
       : lockedTarget;
   } catch (cause) {
-    throw dependencyClosureError(
+    fail(
       'project-dependency-link-unresolved',
       'The declared or locked dependency link target is unavailable.',
-      {
-        ...dependencyDeclaration(placement),
-        cause: cause instanceof Error ? cause.message : String(cause),
-      },
+      { ...dependencyDeclaration(placement), cause: reasonOf(cause) },
     );
   }
   if (
@@ -1022,7 +975,7 @@ async function verifyLinkedDependency(placement: DependencyPlacement): Promise<s
     declaredTarget !== lockedTarget ||
     !matchesInstalledSource(actual, declaredTarget, boundPackage)
   )
-    throw dependencyClosureError(
+    fail(
       'project-dependency-identity-mismatch',
       'The installed symbolic link must match its declaration, pnpm locator and Engine binding.',
       {
@@ -1039,25 +992,20 @@ async function verifyLinkedDependency(placement: DependencyPlacement): Promise<s
 async function verifyWorkspaceDependency(placement: DependencyPlacement): Promise<string> {
   const { source, name, actual, context, boundPackage, locator } = placement;
   if (!locator.startsWith('link:'))
-    throw dependencyClosureError(
+    fail(
       'project-workspace-locator-mismatch',
       'A workspace dependency is not recorded as a pnpm workspace link.',
-      {
-        ...dependencyDeclaration(placement),
-      },
+      dependencyDeclaration(placement),
     );
   if (context.workspace === undefined)
-    throw dependencyClosureError(
+    fail(
       'project-workspace-state-missing',
       'A workspace dependency has no normal pnpm workspace state.',
-      {
-        dependency: name,
-        from: source,
-      },
+      { dependency: name, from: source },
     );
   const target = await resolveLockedLink(context, locator);
   if (!matchesInstalledSource(actual, target, boundPackage))
-    throw dependencyClosureError(
+    fail(
       'project-workspace-locator-mismatch',
       'The installed workspace package does not resolve to the lockfile and Engine binding target.',
       {
@@ -1071,14 +1019,10 @@ async function verifyWorkspaceDependency(placement: DependencyPlacement): Promis
     );
   const targetManifest = await readPackageManifest(target);
   if (targetManifest.name !== name)
-    throw dependencyClosureError(
+    fail(
       'project-dependency-identity-mismatch',
       'The workspace target package name does not match its requested name.',
-      {
-        dependency: name,
-        target,
-        actualName: targetManifest.name ?? null,
-      },
+      { dependency: name, target, actualName: targetManifest.name ?? null },
     );
   assertWorkspaceProject(context, target, targetManifest, name);
   return target;
@@ -1112,42 +1056,31 @@ async function verifyFileDependency(placement: DependencyPlacement): Promise<Ver
   const { source, name, specifier, actual, actualManifest, context, boundPackage, locator } =
     placement;
   if (!locator.startsWith('file:'))
-    throw dependencyClosureError(
+    fail(
       'project-file-locator-mismatch',
       'A file dependency is not recorded as a pnpm file locator.',
-      {
-        ...dependencyDeclaration(placement),
-      },
+      dependencyDeclaration(placement),
     );
   const declaredTarget = await resolveDeclaredDependency(context, specifier, 'file:');
-  const targetStat = await stat(declaredTarget);
-  if (!targetStat.isDirectory())
-    throw dependencyClosureError(
+  if (!(await stat(declaredTarget)).isDirectory())
+    fail(
       'project-file-dependency-unsupported',
       'Only file: directory dependencies are supported; archive inputs are not proven by this doctor leaf.',
-      {
-        dependency: name,
-        from: source,
-        target: declaredTarget,
-      },
+      { dependency: name, from: source, target: declaredTarget },
     );
   const resolution = context.lock.packages?.[`${name}@${locator.split('(')[0]}`]?.resolution;
   if (resolution?.type !== 'directory' || typeof resolution.directory !== 'string')
-    throw dependencyClosureError(
+    fail(
       'project-file-dependency-unsupported',
       'The pnpm lockfile does not identify a file directory source for this dependency.',
-      {
-        dependency: name,
-        locator,
-        resolution: resolution ?? null,
-      },
+      { dependency: name, locator, resolution: resolution ?? null },
     );
   const lockedTarget = await realpath(resolve(context.root, resolution.directory));
   if (
     lockedTarget !== declaredTarget ||
     (boundPackage !== undefined && lockedTarget !== boundPackage)
   )
-    throw dependencyClosureError(
+    fail(
       'project-file-locator-mismatch',
       'The file dependency source differs from its pnpm lock locator or Engine binding.',
       {
@@ -1159,7 +1092,7 @@ async function verifyFileDependency(placement: DependencyPlacement): Promise<Ver
     );
   const sourceManifest = await readPackageManifest(declaredTarget);
   if (sourceManifest.name !== name || actualManifest.name !== name)
-    throw dependencyClosureError(
+    fail(
       'project-dependency-identity-mismatch',
       'The file dependency package name does not match its requested name.',
       {
@@ -1193,7 +1126,7 @@ async function verifyRegistryDependency({
 }: DependencyPlacement): Promise<string> {
   const resolvedVersion = locator.split('(')[0];
   if (typeof actualManifest.version !== 'string' || resolvedVersion !== actualManifest.version)
-    throw dependencyClosureError(
+    fail(
       'project-engine-version-mismatch',
       'The installed registry package version does not match the version resolved by pnpm.',
       {
@@ -1210,7 +1143,7 @@ async function verifyRegistryDependency({
     boundManifest !== undefined &&
     (boundManifest.name !== name || typeof boundManifest.version !== 'string')
   )
-    throw dependencyClosureError(
+    fail(
       'project-dependency-identity-mismatch',
       'The selected local Engine package does not match its public package identity.',
       {
@@ -1258,14 +1191,10 @@ async function installedPackage(from: string, name: string): Promise<InstalledPa
     try {
       return { path, root: await realpath(path) };
     } catch (cause) {
-      throw dependencyClosureError(
+      fail(
         'project-dependency-link-unresolved',
         'An installed package link exists but its target is unavailable.',
-        {
-          dependency: name,
-          path,
-          reason: cause instanceof Error ? cause.message : String(cause),
-        },
+        { dependency: name, path, reason: reasonOf(cause) },
       );
     }
   }
@@ -1287,7 +1216,7 @@ async function assertPublicPackageExports(
   ]);
   for (const target of new Set(targets)) {
     if (!target.startsWith('./'))
-      throw dependencyClosureError(
+      fail(
         'project-engine-export-invalid',
         'A local Engine public target must be package-relative.',
         {
@@ -1298,51 +1227,34 @@ async function assertPublicPackageExports(
     const wildcardCount = [...target].filter((character) => character === '*').length;
     const absolute = resolve(packageRoot, target);
     if (!isFilesystemPathWithin(packageRoot, absolute))
-      throw dependencyClosureError(
-        'project-engine-export-invalid',
-        'A local Engine public target escapes its package.',
-        {
-          packageRoot,
-          target,
-        },
-      );
+      fail('project-engine-export-invalid', 'A local Engine public target escapes its package.', {
+        packageRoot,
+        target,
+      });
     if (wildcardCount === 0) {
       if (!(await pathIsFile(absolute)))
-        throw dependencyClosureError(
-          'project-engine-export-missing',
-          'A local Engine public export target is missing.',
-          {
-            packageRoot,
-            target,
-          },
-        );
+        fail('project-engine-export-missing', 'A local Engine public export target is missing.', {
+          packageRoot,
+          target,
+        });
       continue;
     }
     if (wildcardCount !== 1 || !basename(target).includes('*'))
-      throw dependencyClosureError(
+      fail(
         'project-engine-export-unsupported',
         'Only one filename wildcard in a public export target is supported.',
-        {
-          packageRoot,
-          target,
-        },
+        { packageRoot, target },
       );
-    const directory = resolve(packageRoot, dirname(target));
     const filenamePattern = basename(target);
     const wildcard = filenamePattern.indexOf('*');
-    const matches = (await readdir(directory)).filter((name) =>
-      new RegExp(
-        `^${escapeRegExp(filenamePattern.slice(0, wildcard))}.+${escapeRegExp(filenamePattern.slice(wildcard + 1))}$`,
-      ).test(name),
+    const pattern = new RegExp(
+      `^${escapeRegExp(filenamePattern.slice(0, wildcard))}.+${escapeRegExp(filenamePattern.slice(wildcard + 1))}$`,
     );
-    if (matches.length === 0)
-      throw dependencyClosureError(
+    if (!(await readdir(resolve(packageRoot, dirname(target)))).some((name) => pattern.test(name)))
+      fail(
         'project-engine-export-missing',
         'A local Engine public export wildcard has no built target.',
-        {
-          packageRoot,
-          target,
-        },
+        { packageRoot, target },
       );
   }
 }
@@ -1359,13 +1271,10 @@ async function planSnapshot(
   const binding = bindingResult.value;
   const bindingIdentity = JSON.stringify(binding);
   if (proofRequest !== undefined && proofRequest.expectedBinding !== bindingIdentity)
-    throw dependencyClosureError(
+    fail(
       'project-engine-binding-changed',
       'The Engine binding changed while doctor was checking dependencies.',
-      {
-        expectedBinding: proofRequest.expectedBinding,
-        actualBinding: bindingIdentity,
-      },
+      { expectedBinding: proofRequest.expectedBinding, actualBinding: bindingIdentity },
     );
   const boundPackages = new Map<string, string>();
   if (binding) {
@@ -1378,7 +1287,7 @@ async function planSnapshot(
         (proofRequest.expectedEngineDigest !== undefined &&
           inspected.value.digest !== proofRequest.expectedEngineDigest)
       )
-        throw dependencyClosureError(
+        fail(
           'project-engine-binding-changed',
           'The local Engine is no longer healthy or differs from the status doctor just observed.',
           {
@@ -1406,7 +1315,7 @@ async function planSnapshot(
     const existing = contexts.get(canonical);
     if (existing !== undefined) {
       if (installedBy !== undefined && existing.root !== installedBy.root)
-        throw dependencyClosureError(
+        fail(
           'project-pnpm-dependency-ambiguous',
           'The same workspace package was selected by different pnpm install roots.',
           { packageRoot: canonical, root: existing.root, installedBy: installedBy.root },
@@ -1429,7 +1338,7 @@ async function planSnapshot(
       return context;
     }
     if (proofRequest?.pnpmVersion === undefined)
-      throw dependencyClosureError(
+      fail(
         'project-pnpm-version-missing',
         'The package-manager version was not supplied for local dependency verification.',
       );
@@ -1487,7 +1396,7 @@ async function planSnapshot(
     // importers have pnpm placement records in this installation.
     if (specifier.startsWith('npm:') && context !== undefined) {
       if (alias === undefined || alias !== actualManifest.name)
-        throw dependencyClosureError(
+        fail(
           'project-dependency-identity-mismatch',
           'The npm alias target does not match the installed package manifest.',
           {
@@ -1536,7 +1445,7 @@ async function planSnapshot(
       protocol !== undefined &&
       isEngineDependency(name)
     )
-      throw dependencyClosureError(
+      fail(
         'project-local-dependency',
         'Local Engine packages require an explicit healthy Engine source binding.',
         { dependencies: [name] },
@@ -1580,14 +1489,10 @@ async function planSnapshot(
       signal?.throwIfAborted();
       const declaredSpecifier = names[name];
       if (typeof declaredSpecifier !== 'string')
-        throw dependencyClosureError(
-          'project-dependency-manifest-invalid',
-          'A dependency declaration must be a string.',
-          {
-            dependency: name,
-            from: source,
-          },
-        );
+        fail('project-dependency-manifest-invalid', 'A dependency declaration must be a string.', {
+          dependency: name,
+          from: source,
+        });
       const specifier =
         context === undefined
           ? declaredSpecifier
@@ -1608,7 +1513,7 @@ async function planSnapshot(
       )
         continue;
       if (installed === undefined || (actual === undefined && proofRequest !== undefined))
-        throw dependencyClosureError(
+        fail(
           'project-dependency-not-installed',
           `Snapshot dependency is not installed: ${name} (from ${source}).`,
           { dependency: name, from: source },
@@ -1617,7 +1522,7 @@ async function planSnapshot(
         const actualManifest = await readPackageManifest(actual.root);
         const alias = npmAliasTarget(specifier);
         if (actualManifest.name !== name && alias !== actualManifest.name)
-          throw dependencyClosureError(
+          fail(
             'project-dependency-identity-mismatch',
             'The installed package name does not match its dependency declaration.',
             {
@@ -1653,12 +1558,11 @@ async function planSnapshot(
             continue;
           // packlist includes declared npm bundles. Keep their physical layout:
           // bundled modules can resolve platform leaves provided by the root.
-          if (file.startsWith('node_modules/') && file.endsWith('/package.json')) {
+          if (file.startsWith('node_modules/') && file.endsWith('/package.json'))
             packages.set(
               await realpath(dirname(join(installed, file))),
               dirname(join(destination, file)),
             );
-          }
           await tree(join(installed, file), join(destination, file));
         }
       }
@@ -1822,12 +1726,11 @@ async function createRunSnapshotAttempt(
     // replaced without modifying the old directory that we just copied.
     const currentPlan = await planSnapshot(resolve(projectRoot), signal);
     const change = snapshotChange(plan, currentPlan);
-    if (change !== undefined) {
+    if (change !== undefined)
       throw new SnapshotChangedError(
         `Project inputs changed while snapshotting; retry from a stable version: ${JSON.stringify(change)}`,
         { cause: change },
       );
-    }
     signal?.throwIfAborted();
     return { root: join(directory, 'project'), version: `sha256:${digest.digest('hex')}`, dispose };
   } catch (error) {

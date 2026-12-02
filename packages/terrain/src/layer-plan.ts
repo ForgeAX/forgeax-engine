@@ -13,20 +13,24 @@ import {
 import { terrainTextureGuid } from './texture-binding.js';
 import { terrainFailure } from './validation.js';
 
-const supported = new Set([
-  'baseColor',
-  'metallic',
-  'roughness',
-  'emissive',
-  'emissiveIntensity',
-  'occlusionStrength',
-  'normalScale',
-  'baseColorTexture',
-  'metallicRoughnessTexture',
-  'normalTexture',
-  'emissiveTexture',
-  'occlusionTexture',
-]);
+const supported = new Set(
+  'baseColor metallic roughness emissive emissiveIntensity occlusionStrength normalScale baseColorTexture metallicRoughnessTexture normalTexture emissiveTexture occlusionTexture'.split(
+    ' ',
+  ),
+);
+
+function parameterDefaults(
+  material: MaterialAsset,
+  onlySupported = false,
+): NonNullable<MaterialAsset['values']> {
+  return Object.fromEntries(
+    (material.parameters ?? []).flatMap((p) =>
+      !('default' in p) || p.default === undefined || (onlySupported && !supported.has(p.name))
+        ? []
+        : [[p.name, p.default] as const],
+    ),
+  ) as NonNullable<MaterialAsset['values']>;
+}
 
 /** Shared scalar facts. Texture identities stay separate from material numbers. */
 export interface TerrainMaterialChannels {
@@ -99,15 +103,8 @@ export function terrainMaterialChannels(
         'GUID textures with default UV0, repeat addressing and linear filtering; custom texture coordinates or sampler bindings are unsupported by the foundation cooker',
       );
   }
-  const defaults = Object.fromEntries(
-    (material.parameters ?? []).flatMap((parameter) =>
-      !('default' in parameter) || parameter.default === undefined
-        ? []
-        : [[parameter.name, parameter.default] as const],
-    ),
-  );
   const values = materialValuesToLinearRuntime(
-    { ...defaults, ...material.values },
+    { ...parameterDefaults(material), ...material.values },
     material.parameters ?? [],
     material.colorSpace,
   );
@@ -159,14 +156,10 @@ function resolveLayerChannels(
       resolved.error,
     );
   const resolvedMaterial = resolved.value.asset;
-  const defaults = Object.fromEntries(
-    (resolvedMaterial.parameters ?? []).flatMap((parameter) =>
-      !('default' in parameter) || parameter.default === undefined || !supported.has(parameter.name)
-        ? []
-        : [[parameter.name, parameter.default] as const],
-    ),
-  );
-  const material = { ...resolvedMaterial, values: { ...defaults, ...resolvedMaterial.values } };
+  const material = {
+    ...resolvedMaterial,
+    values: { ...parameterDefaults(resolvedMaterial, true), ...resolvedMaterial.values },
+  };
   for (const name of ['normalTexture', 'metallicRoughnessTexture', 'occlusionTexture']) {
     const value = material.values?.[name];
     const guid = terrainTextureGuid(value);
@@ -251,6 +244,27 @@ export function planTerrainLayers(
       'at most 128 MiB of distinct active RGBA8 source images',
     );
   return ok({ layers, textures, bytes });
+}
+
+/** A layer without an authored period repeats once per subsection. */
+export function terrainLayerPeriod(
+  source: Pick<TerrainSource, 'layers' | 'spacing' | 'subsectionVertices'>,
+  layer: number,
+): number {
+  return source.layers[layer]?.period ?? (source.subsectionVertices - 1) * source.spacing;
+}
+
+/** Repeats per Terrain-local metre for the four active layer slots of one section. */
+export function terrainLayerFrequencies(
+  source: Pick<TerrainSource, 'layers' | 'spacing' | 'subsectionVertices'>,
+  active: readonly number[],
+  encoding: 'weights' | 'ids' = 'weights',
+): number[] {
+  // ID controls select among every author layer per fragment, so they share one period.
+  return Array.from(
+    { length: 4 },
+    (_, slot) => 1 / terrainLayerPeriod(source, encoding === 'ids' ? 0 : (active[slot] ?? -1)),
+  );
 }
 
 export function terrainLayerModes(source: TerrainSource, active: readonly number[]): number[] {

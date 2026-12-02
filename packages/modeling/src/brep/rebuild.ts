@@ -6,6 +6,7 @@ import { coedgeEnds, coedgeGreen, UV_TOL } from './faces';
 import { surfaceDomain } from './surfaces';
 import {
   brepError,
+  brepFail,
   type Coedge,
   type Curve,
   deepFreeze,
@@ -93,29 +94,6 @@ export function draftUses(d: Draft): Map<number, DraftUse[]> {
     }
   }
   return out;
-}
-
-/** A copy a failed trial can write to without touching `d`; `commitDraft` adopts a successful one. */
-export function forkDraft(d: Draft): Draft {
-  return {
-    tol: d.tol,
-    maxTol: d.maxTol,
-    vertices: d.vertices.slice(),
-    curves: d.curves.slice(),
-    surfaces: d.surfaces.slice(),
-    edges: d.edges.slice(),
-    coedges: d.coedges.slice(),
-    loops: d.loops.map((l) => ({ coedges: l.coedges.slice(), outer: l.outer })),
-    faces: d.faces.map((f) => ({ ...f, loops: f.loops.slice() })),
-    shells: d.shells.map((s) => s.slice()),
-    vertexFrom: d.vertexFrom.map((a) => a.slice()),
-    edgeFrom: d.edgeFrom.map((a) => a.slice()),
-    faceFrom: d.faceFrom.map((a) => a.slice()),
-  };
-}
-
-export function commitDraft(d: Draft, fork: Draft): void {
-  Object.assign(d, fork);
 }
 
 export function partial(op: string, reason: string, ids?: Record<string, unknown>): ModelingError {
@@ -300,13 +278,11 @@ export function setFaceLoops(
   const outerAt = areas.reduce((best, a, i) => (a > (areas[best] as number) ? i : best), 0);
   const positive = areas.filter((a) => a > 0).length;
   if (positive !== 1) {
-    return err(
-      brepError('brep-orientation', 'exactly one counter-clockwise outer loop', {
-        op,
-        face,
-        outerLoops: positive,
-      }),
-    );
+    return brepFail('brep-orientation', 'exactly one counter-clockwise outer loop', {
+      op,
+      face,
+      outerLoops: positive,
+    });
   }
   const dom = surfaceDomain(surface);
   const outer = chains[outerAt] as readonly number[];
@@ -384,9 +360,9 @@ export function compact(d: Draft): Result<EditResult, ModelingError> {
     .map((s) => ({ faces: s.map((f) => at(fi, f)).sort((a, b) => a - b) }))
     .filter((s) => s.faces.length > 0);
   if (shells.length === 0) {
-    return err(
-      brepError('brep-bad-argument', 'an edit that leaves at least one face', { op: 'compact' }),
-    );
+    return brepFail('brep-bad-argument', 'an edit that leaves at least one face', {
+      op: 'compact',
+    });
   }
   const shape: Shape = deepFreeze({
     tol: d.tol,
@@ -438,7 +414,7 @@ export function checkEditable(shape: Shape, op: string): Result<boolean, Modelin
   const other = report.issues.filter((i) => !(i.code === 'brep-edge-use' && i.ids.uses === 1));
   const first = other[0];
   if (first !== undefined) {
-    return err(brepError(first.code, first.message, { op, reason: 'input-invalid', ...first.ids }));
+    return brepFail(first.code, first.message, { op, reason: 'input-invalid', ...first.ids });
   }
   return ok(report.issues.length > 0);
 }
@@ -458,9 +434,7 @@ export function finishDraft(
   const bad = allowOpen ? nonOpenIssues(out.value.shape) : report.issues;
   const first = bad[0];
   if (first !== undefined) {
-    return err(
-      brepError(first.code, first.message, { op, reason: 'result-invalid', ...first.ids }),
-    );
+    return brepFail(first.code, first.message, { op, reason: 'result-invalid', ...first.ids });
   }
   return out;
 }

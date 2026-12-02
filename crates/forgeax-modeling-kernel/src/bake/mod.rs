@@ -1,9 +1,13 @@
 //! High-to-low cage resolution (`cage`), correspondence raycasting (`correspond`),
-//! and multi-map evaluation (`eval`) over `EditMesh` + `Bvh`.
+//! and multi-map evaluation (`eval`) over `EditMesh` + `Bvh`, plus the single-mesh
+//! UV-space self-bake (`mesh_maps`) that procedural surfaces read their masks from.
 
 pub mod cage;
 pub mod correspond;
 pub mod eval;
+pub mod full;
+pub mod full_cage;
+pub mod mesh_maps;
 
 #[cfg(test)]
 mod tests {
@@ -203,6 +207,7 @@ mod tests {
                     BakeSlotSpec::default(),
                     BakeSlotSpec {
                         base_color: [0.2, 0.6, 0.9, 1.0],
+                        material_id: None,
                         roughness: 0.3,
                         metallic: 0.8,
                         emissive: [0.0; 3],

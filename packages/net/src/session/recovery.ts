@@ -59,8 +59,8 @@ export const DEFAULT_NET_RECOVERY_POLICY: NetRecoveryPolicy = Object.freeze({
   reconnectDelaysMs: Object.freeze([0, 100, 200, 400, 800]),
 });
 
-function policyError(field: string, reason: string) {
-  return err<NetError>(
+const policyError = (field: string, reason: string) =>
+  err<NetError>(
     new NetError({
       code: 'recovery-policy-invalid',
       expected: 'finite positive recovery policy bounds',
@@ -68,26 +68,24 @@ function policyError(field: string, reason: string) {
       detail: { field, reason },
     }),
   );
-}
 
-function isPositiveSafeInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
-}
+const isPositiveSafeInteger = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+
+const POSITIVE_POLICY_FIELDS = [
+  'maxSessions',
+  'maxPendingPackets',
+  'ackTimeoutMs',
+  'maxPacketRetries',
+  'maxReconnectAttempts',
+  'reconnectDeadlineMs',
+] as const satisfies readonly (keyof Omit<NetRecoveryPolicy, 'reconnectDelaysMs'>)[];
 
 /** Validate a complete policy without mutating it. */
 export function validateNetRecoveryPolicy(policy: NetRecoveryPolicy): Result<void, NetError> {
-  const positiveFields: readonly (keyof Omit<NetRecoveryPolicy, 'reconnectDelaysMs'>)[] = [
-    'maxSessions',
-    'maxPendingPackets',
-    'ackTimeoutMs',
-    'maxPacketRetries',
-    'maxReconnectAttempts',
-    'reconnectDeadlineMs',
-  ];
-  for (const field of positiveFields) {
+  for (const field of POSITIVE_POLICY_FIELDS)
     if (!isPositiveSafeInteger(policy[field]))
       return policyError(field, 'value must be a positive safe integer');
-  }
   if (
     !Array.isArray(policy.reconnectDelaysMs) ||
     policy.reconnectDelaysMs.length === 0 ||

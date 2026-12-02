@@ -197,27 +197,3 @@ export function joinBranches(branches: readonly JoinBranch[], eps: number): Join
   for (const r of refs) if (!used.has(r.branch)) walk(r);
   return out;
 }
-
-/** Adapter for an `SsiBranch`: its ends are the first and last marched points. */
-export function fromSsiBranch(b: {
-  readonly closed: boolean;
-  readonly points: readonly P3[];
-  readonly ends: readonly [string, string];
-}): JoinBranch {
-  const first = b.points[0] as P3;
-  const last = b.points[b.points.length - 1] as P3;
-  return { closed: b.closed, ends: [first, last], stops: [b.ends[0], b.ends[1]] };
-}
-
-/** Adapter for an `IntersectionBranch`: its ends are the curve evaluated at t0 and t1. */
-export function fromIntersectionBranch(
-  b: {
-    readonly closed: boolean;
-    readonly t0: number;
-    readonly t1: number;
-    readonly curve: unknown;
-  },
-  at: (curve: unknown, t: number) => P3,
-): JoinBranch {
-  return { closed: b.closed, ends: [at(b.curve, b.t0), at(b.curve, b.t1)] };
-}

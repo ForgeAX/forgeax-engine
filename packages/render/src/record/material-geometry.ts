@@ -18,10 +18,9 @@ export function materialGeometry(
   )
     return mesh;
   if (mesh.submeshes.length !== 1)
-    throw new RhiError({
-      code: 'rhi-descriptor-invalid',
-      expected: 'one source submesh for nine-slice sprite geometry',
-      hint: 'bind each nine-slice sprite to its own mesh; replacing a multi-submesh mesh would discard other draws',
-    });
+    throw RhiError.invalidDescriptor(
+      'one source submesh for nine-slice sprite geometry',
+      'bind each nine-slice sprite to its own mesh; replacing a multi-submesh mesh would discard other draws',
+    );
   return nineSlice();
 }

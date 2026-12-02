@@ -5,7 +5,7 @@
  * that loops until `stop` runs at most `maxIter` iterations.
  */
 import type { Issue } from '../report';
-import { environmentOf, type ToolEnvironment } from './environment';
+import { environmentOf, type ToolEnvironment } from './report';
 
 /** Version tag of the `model.converge` report. */
 export const MODEL_CONVERGE_REPORT = 'forgeax.model.converge/1';

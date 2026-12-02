@@ -37,7 +37,6 @@ import {
 import { sameValue } from '../same-value';
 import { SHADOW_ATLAS_DEFAULT_LAYERS } from '../shadow-atlas';
 import { shadowPlanes } from '../shadow-frustum';
-import { renderWorldFor } from './render-world';
 import { readViewField, requireViewField } from './view-field';
 
 /** Spot shadow tiles in the renderer-owned spot depth array. */
@@ -1126,11 +1125,6 @@ export function renderLightsOf(world: World): RenderLights {
     OWNERS.set(world, owner);
   }
   return owner;
-}
-
-/** The light owner of a record context's Render World. */
-export function renderLightsFor(owner: { readonly renderWorld?: World | undefined }): RenderLights {
-  return renderLightsOf(renderWorldFor(owner));
 }
 
 /** The retained atmosphere Sun a capture generation pins its directional light to. */

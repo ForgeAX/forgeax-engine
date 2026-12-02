@@ -66,7 +66,7 @@ export function capsuleShadowParticipates(
 export function inspectCapsuleShadow(
   renderables: FrameList<RenderableSnapshot>,
   materials: MaterialFrame | undefined,
-  laneAdmitted: boolean,
+  laneAdmitted: boolean | 'forward-direct-output' | 'forward-prepass-disabled',
   directionalShadow: boolean,
   submission: CapsuleShadowSubmission | undefined,
   demand: NonNullable<
@@ -84,7 +84,7 @@ export function inspectCapsuleShadow(
     if (state.status !== 'ready') reason = state.status;
     else if (!capsuleShadowParticipates(source, materials)) reason = 'no-shadow-caster-pass';
     else if (!directionalShadow) reason = 'no-directional-shadow';
-    else if (!laneAdmitted) reason = 'forward-path';
+    else if (laneAdmitted !== true) reason = laneAdmitted || 'forward-path';
     if (reason === undefined) admitted += 1;
     else fallbacks[reason] = (fallbacks[reason] ?? 0) + 1;
   }

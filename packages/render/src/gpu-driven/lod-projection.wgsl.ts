@@ -11,9 +11,10 @@ export type LodViewCamera = Pick<
 >;
 
 /**
- * Projection-dependent scale such that projected height is
- * `2 * radius * scale / depth` (perspective) or `2 * radius * scale`
- * (orthographic). Non-positive means the camera cannot rank LODs; the kernel
+ * Projection-dependent scale such that the screen size (sphere diameter over
+ * view height, Unreal `ScreenSize`) is `2 * radius * scale / depth`
+ * (perspective, scale = 1 / (2 tan(fov / 2))) or `2 * radius * scale`
+ * (orthographic, scale = 1 / view height). Non-positive means the camera cannot rank LODs; the kernel
  * then reports an invalid height and selection falls back to the root.
  * Resolving `tan` on the host keeps the kernel free of the loose Vulkan
  * trigonometric precision bound.
@@ -21,7 +22,7 @@ export type LodViewCamera = Pick<
 export function lodHeightScale(camera: LodViewCamera): number {
   if (camera.projection === 'perspective') {
     if (!Number.isFinite(camera.fov) || camera.fov <= 0) return 0;
-    const scale = 1 / Math.tan(camera.fov / 2);
+    const scale = 1 / (2 * Math.tan(camera.fov / 2));
     return Number.isFinite(scale) && scale > 0 ? scale : 0;
   }
   const height = Math.abs(camera.orthoTop - camera.orthoBottom);
@@ -51,8 +52,8 @@ export function writeLodViewConstants(
 /**
  * Per-view LOD kernels. The including shader must declare the GPU Scene
  * `GpuSceneLod` row (`gpuSceneWgsl(GPU_SCENE_LAYOUTS.lod)`); row zero is the
- * root with coverage 1, row `n > 0` carries the absolute projected-height
- * threshold that introduces level `n`, and row zero's hysteresis governs the
+ * root (its screen size is never read), row `n > 0` carries the screen size
+ * that introduces level `n` (it may exceed 1), and row zero's hysteresis governs the
  * chain. The functions are exact ports of the CPU references:
  * `projectedHeight` of `projectedHeightForCandidate` (the distance is measured
  * from the transformed local bounds centre), `selectLodLevel` of
@@ -115,7 +116,7 @@ fn selectLodLevel(
   let lowest = min(levelCount, ${LOD_PROJECTION_ROW_CAPACITY}u) - 1u;
   var selected = lowest;
   for (var level = 0u; level < lowest; level += 1u) {
-    if (height >= rows[level + 1u].screenCoverage) {
+    if (height >= rows[level + 1u].screenSize) {
       selected = level;
       break;
     }
@@ -126,10 +127,10 @@ fn selectLodLevel(
     // even when the raw choice jumps several levels.
     let hysteresis = clamp(rows[0].hysteresis, 0.0, 0.99);
     if (selected > previousLevel) {
-      if (height >= rows[previousLevel + 1u].screenCoverage * (1.0 - hysteresis)) {
+      if (height >= rows[previousLevel + 1u].screenSize * (1.0 - hysteresis)) {
         selected = previousLevel;
       }
-    } else if (height < rows[previousLevel].screenCoverage * (1.0 + hysteresis)) {
+    } else if (height < rows[previousLevel].screenSize * (1.0 + hysteresis)) {
       selected = previousLevel;
     }
   }
@@ -148,15 +149,15 @@ fn lodCrossfade(
   if (lodFinite(height) && height > 0.0 && hysteresis > 0.0) {
     let lowest = min(levelCount, ${LOD_PROJECTION_ROW_CAPACITY}u) - 1u;
     for (var level = 0u; level < lowest; level += 1u) {
-      let threshold = rows[level + 1u].screenCoverage;
+      let threshold = rows[level + 1u].screenSize;
       // Midpoints to both neighbouring thresholds bound the band, so even
       // dense authoring never admits three levels at once.
       var halfWidth = threshold * min(hysteresis, 0.99);
       if (level > 0u) {
-        halfWidth = min(halfWidth, (rows[level].screenCoverage - threshold) * 0.5);
+        halfWidth = min(halfWidth, (rows[level].screenSize - threshold) * 0.5);
       }
       var next = 0.0;
-      if (level + 1u < lowest) { next = rows[level + 2u].screenCoverage; }
+      if (level + 1u < lowest) { next = rows[level + 2u].screenSize; }
       halfWidth = min(halfWidth, (threshold - next) * 0.5);
       if (
         halfWidth <= 0.0 ||
@@ -183,6 +184,6 @@ fn lodCoarsestHeight(
 ) -> f32 {
   let level = coarsest + 1u;
   if (level >= min(levelCount, ${LOD_PROJECTION_ROW_CAPACITY}u)) { return 0.0; }
-  return rows[level].screenCoverage * (1.0 + rows[0].hysteresis);
+  return rows[level].screenSize * (1.0 + rows[0].hysteresis);
 }
 `;

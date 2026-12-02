@@ -40,8 +40,8 @@ it(
     expect(lightData).toMatchObject({
       resourceKind: 'storage-buffer',
       addressSpace: 'storage',
-      elementStride: 96,
-      span: 96,
+      elementStride: 112,
+      span: 112,
     });
     expect(lightData?.members?.map(({ name, offset, type }) => ({ name, offset, type }))).toEqual([
       { name: 'position', offset: 0, type: 'vec4<f32>' },
@@ -50,6 +50,7 @@ it(
       { name: 'auxiliary', offset: 48, type: 'vec4<f32>' },
       { name: 'metadata', offset: 64, type: 'vec4<u32>' },
       { name: 'channels', offset: 80, type: 'vec4<u32>' },
+      { name: 'source', offset: 96, type: 'vec4<f32>' },
     ]);
     const clusterUniform = clusterGlobals.find(
       (global) => global.group === 0 && global.binding === 33,

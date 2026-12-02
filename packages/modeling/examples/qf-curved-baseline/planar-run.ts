@@ -4,7 +4,7 @@
 import { execSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { boxWithThroughHole } from '../../src/brep/boolean-hole.ts';
+import { boxWithThroughHole } from '../../src/brep/__tests__/boolean-hole-support.ts';
 import { quadrangulate } from '../../src/brep/quad.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import { renderShape } from '../brep-kit/render.ts';

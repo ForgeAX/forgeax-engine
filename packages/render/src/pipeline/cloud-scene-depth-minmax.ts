@@ -11,8 +11,8 @@ import {
   type TextureView,
 } from '@forgeax/engine-rhi';
 import { ok, type Result } from '@forgeax/engine-types';
+import { bglTex, bgView, createFullscreenRenderPipeline, STAGE_F } from '../assembly/bgl-helpers';
 import { CLOUD_DEPTH_RANGE_QUARTER } from '../cloud/contracts';
-import { GPU_SHADER_STAGE_FRAGMENT } from '../gpu-stage';
 import {
   GPU_TEXTURE_USAGE_COPY_SRC,
   GPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
@@ -107,11 +107,10 @@ function addDepthRangePass(
         const factory =
           frame.runtime.immediateShaderModuleFactory ?? frame.runtime.shaderModuleFactory;
         if (factory === undefined) {
-          throw new RhiError({
-            code: 'rhi-not-available',
-            expected: 'a cloud scene depth shader module factory',
-            hint: 'construct the renderer through its backend pack',
-          });
+          throw RhiError.unavailable(
+            'a cloud scene depth shader module factory',
+            'construct the renderer through its backend pack',
+          );
         }
         const module = factory
           .createShaderModule({ code: CLOUD_SCENE_DEPTH_MINMAX_WGSL, label: name })
@@ -119,28 +118,20 @@ function addDepthRangePass(
         const layout = device
           .createBindGroupLayout({
             entries: [
-              {
-                binding: bindingIndex,
-                visibility: GPU_SHADER_STAGE_FRAGMENT,
-                texture: {
-                  sampleType: stage === 'half' ? 'depth' : 'unfilterable-float',
-                  viewDimension: '2d',
-                },
-              },
+              bglTex(bindingIndex, STAGE_F, stage === 'half' ? 'depth' : 'unfilterable-float'),
             ],
           })
           .unwrap();
         program = {
           layout,
-          pipeline: device
-            .createRenderPipeline({
-              label: name,
-              layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }).unwrap(),
-              vertex: { module, entryPoint: 'vs_main', buffers: [] },
-              fragment: { module, entryPoint: `fs_${stage}`, targets: [{ format }] },
-              primitive: { topology: 'triangle-list' },
-            })
-            .unwrap(),
+          pipeline: createFullscreenRenderPipeline(device, {
+            label: name,
+            layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }).unwrap(),
+            module,
+            vertexEntry: 'vs_main',
+            fragmentEntry: `fs_${stage}`,
+            targets: [{ format }],
+          }).unwrap(),
         };
       }
       const source = resources.textureView(input).unwrap();
@@ -148,12 +139,7 @@ function addDepthRangePass(
         binding = {
           source,
           group: device
-            .createBindGroup({
-              layout: program.layout,
-              entries: [
-                { binding: bindingIndex, resource: { kind: 'textureView', value: source } },
-              ],
-            })
+            .createBindGroup({ layout: program.layout, entries: [bgView(bindingIndex, source)] })
             .unwrap(),
         };
       }

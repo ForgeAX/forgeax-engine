@@ -33,7 +33,8 @@ it.each(
   // MSDF is an entry source without an import-path declaration. Read its
   // ordinary entry bytes; it is not a reusable module in the catalog.
   const path = join(root, name);
-  const source = { path, source: readFileSync(path, 'utf8') };
+  const catalogSource = files.find((entry) => entry.path === path)?.source;
+  const source = { path, source: catalogSource ?? readFileSync(path, 'utf8') };
   const paramSchema = engineMaterialParamSchema(identifier);
   for (const storage of pointShadows ? [true] : [false, true]) {
     const defines = engineShaderDefines(

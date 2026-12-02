@@ -10,7 +10,7 @@ import {
   packGlobalSdfComposition,
   prepareGlobalSdfCompositionRecorder,
 } from '../../raytracing/global-sdf';
-import { createGlobalSdfBuffers } from '../../raytracing/global-sdf-buffers';
+import { createRayBuffers } from '../../raytracing/global-sdf-buffers';
 import { createGlobalSdfTexture } from '../../raytracing/global-sdf-texture';
 import {
   createSdfSceneTextureProjection,
@@ -142,7 +142,7 @@ export async function createVisibilityControl(
 ) {
   const epoch = 1;
   const packed = packGlobalSdfComposition(source, grid, { sourceEpoch: epoch }).unwrap();
-  const allocation = createGlobalSdfBuffers(device, 'visibility-control', packed.data).unwrap();
+  const allocation = createRayBuffers(device, 'visibility-control', packed.data).unwrap();
   let canonical: Awaited<ReturnType<typeof createSdfSceneTextureProjection>> | undefined;
   let coarse: Awaited<ReturnType<typeof createGlobalSdfTexture>> | undefined;
   const dispose = () => {

@@ -27,8 +27,9 @@ export const COMPACT_DEFERRED_COLOR_FORMATS = [
 export const STANDARD_TEMPORAL_FORMAT = 'rgba16float' as const;
 export const STANDARD_VISIBLE_SURFACE_FORMAT = 'rgba32uint' as const;
 
-// The active subsurface lane retains every ordinary receiver attachment.
-export const SUBSURFACE_DEFERRED_COLOR_FORMATS = [
+// Subsurface profiles and the Two-Sided Foliage tint widen the lighting context
+// to the custom-data word; every ordinary receiver attachment is retained.
+export const CUSTOM_DATA_DEFERRED_COLOR_FORMATS = [
   DEFERRED_COLOR_FORMATS[0],
   DEFERRED_COLOR_FORMATS[1],
   DEFERRED_COLOR_FORMATS[2],
@@ -54,5 +55,17 @@ function attachmentBytes(formats: readonly GPUTextureFormat[]) {
 
 // Format blocks own graph targets, device requests and temporal MRT admission.
 export const DEFERRED_ATTACHMENT_BYTES = attachmentBytes(DEFERRED_COLOR_FORMATS);
-export const SUBSURFACE_ATTACHMENT_BYTES = attachmentBytes(SUBSURFACE_DEFERRED_COLOR_FORMATS);
+export const CUSTOM_DATA_ATTACHMENT_BYTES = attachmentBytes(CUSTOM_DATA_DEFERRED_COLOR_FORMATS);
 export const COMPACT_DEFERRED_ATTACHMENT_BYTES = attachmentBytes(COMPACT_DEFERRED_COLOR_FORMATS);
+
+/** Base Deferred admission shared by device-default and camera-feature selection. */
+export function supportsStandardDeferred(
+  caps: { readonly storageBuffer: boolean; readonly maxColorAttachments: number },
+  bytesPerSample: number | undefined,
+): boolean {
+  return (
+    caps.storageBuffer &&
+    caps.maxColorAttachments >= DEFERRED_COLOR_FORMATS.length &&
+    (bytesPerSample ?? 32) >= DEFERRED_ATTACHMENT_BYTES.surface
+  );
+}

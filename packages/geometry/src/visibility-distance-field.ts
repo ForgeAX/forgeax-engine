@@ -1,4 +1,5 @@
-import { ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result, sha256Async } from '@forgeax/engine-types';
+import { hasDistinctF32Centers, includeTriangleBounds } from './deformation-math';
 import {
   type DistanceFieldError,
   distanceFieldFailure,
@@ -113,14 +114,6 @@ interface VisibilityTriangles {
   readonly twoSidedCount: number;
 }
 
-function includeVisibilityBounds(min: FieldTriple, max: FieldTriple, triangle: QueryTriangle) {
-  for (const p of triangle)
-    for (const axis of [0, 1, 2] as const) {
-      min[axis] = Math.min(min[axis], p[axis]);
-      max[axis] = Math.max(max[axis], p[axis]);
-    }
-}
-
 function collectVisibilityTriangles(
   indices: ArrayLike<number>,
   points: readonly FieldVec3[],
@@ -153,7 +146,7 @@ function collectVisibilityTriangles(
     activeFlags.push(flag);
     triangles.push([a, b, c]);
     originalPrimitives.push(i / 3);
-    includeVisibilityBounds(min, max, [a, b, c]);
+    includeTriangleBounds(min, max, [a, b, c]);
   }
   if (!triangles.length)
     return distanceFieldFailure('visibility geometry has no nondegenerate triangles');
@@ -229,17 +222,8 @@ function latticeDimensions(
       `visibility field exceeds ${MAX_VISIBILITY_DISTANCE_FIELD_AXIS} samples per axis; choose voxel size or repair representation granularity`,
       'distance-field-limit',
     );
-  for (const axis of [0, 1, 2] as const) {
-    let previous = -Infinity;
-    for (let i = 0; i < dimensions[axis]; i++) {
-      const p = Math.fround(origin[axis] + Math.fround(i * spacing));
-      if (!Number.isFinite(p) || p <= previous)
-        return distanceFieldFailure('visibility samples must have distinct finite f32 centers');
-      previous = p;
-    }
-    if (lo[axis] - origin[axis] < spacing * 0.99 || previous - hi[axis] < spacing * 0.99)
-      return distanceFieldFailure('visibility gradient border was lost to coordinate precision');
-  }
+  const centerError = hasDistinctF32Centers(origin, dimensions, spacing, lo, hi);
+  if (centerError !== undefined) return distanceFieldFailure(centerError);
   return ok(dimensions);
 }
 
@@ -523,7 +507,5 @@ export async function visibilityDistanceFieldSourceDigest(
   const sourceBytes = new Uint8Array(64 + flags.length);
   sourceBytes.set(new TextEncoder().encode(meshDigest));
   sourceBytes.set(flags, 64);
-  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', sourceBytes)), (b) =>
-    b.toString(16).padStart(2, '0'),
-  ).join('');
+  return sha256Async(sourceBytes);
 }

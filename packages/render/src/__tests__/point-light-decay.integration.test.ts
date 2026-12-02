@@ -29,7 +29,7 @@ it('defaults to inverse-square and carries authored point decay without changing
   const after = extractSource(world, assets).lights;
   expect(after.point[0]?.decay).toBeCloseTo(1.4);
   expect(packDirectLightSlot(required(after.point[0]))[7]).toBeCloseTo(1.4);
-  expect(packDirectLightSlot(required(after.point[0])).byteLength).toBe(96);
+  expect(packDirectLightSlot(required(after.point[0])).byteLength).toBe(112);
   const analytic = packLights([required(after.point[0])]).unwrap();
   expect(analytic.byteLength).toBe(64);
   const analyticFloats = new Float32Array(

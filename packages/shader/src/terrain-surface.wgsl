@@ -20,8 +20,12 @@ fn evaluate_terrain_surface(input: SurfaceInput, authored: vec4<f32>) -> Surface
   var orm: array<vec4<f32>,4>;
   var emissions: array<vec4<f32>,4>;
   var heightBlend=false;
+  let metres=input.positionOS.xz;
+  let ddx=dpdx(metres);
+  let ddy=dpdy(metres);
   for(var i=0;i<4;i++) {
-    let layer=terrain_layer(i32(material.terrainLayerIndices[i]),input);
+    let frequency=material.terrainLayerFrequencies[i];
+    let layer=terrain_layer(i32(material.terrainLayerIndices[i]),metres*frequency,ddx*frequency,ddy*frequency);
     colors[i]=layer.color; normals[i]=layer.normalHeight;
     orm[i]=vec4<f32>(layer.orm,0.0); emissions[i]=vec4<f32>(layer.emission,0.0);
     if(material.terrainLayerModes[i] == 1.0) {

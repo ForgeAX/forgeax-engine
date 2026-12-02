@@ -14,34 +14,14 @@ export { Layer } from './layer';
 export * from './lens-effects';
 export * from './light-helpers';
 export { LightProbe } from './light-probe';
-export {
-  type LineCap,
-  LineCapValue,
-  Lines,
-  type LineWidthUnits,
-  LineWidthUnitsValue,
-  lineCapFromU32,
-  lineWidthUnitsFromU32,
-} from './lines';
+export * from './lines';
 export * from './mesh-filter';
 export * from './mesh-renderer';
 export { MotionBlur } from './motion-blur';
-export {
-  PlanarReflection,
-  type PlanarReflectionData,
-  PlanarReflectionInvalidError,
-} from './planar-reflection';
+export * from './planar-reflection';
 export { PointLight } from './point-light';
 export { PointLightShadow } from './point-light-shadow';
-export {
-  type PointShape,
-  PointShapeValue,
-  type PointSizeUnits,
-  PointSizeUnitsValue,
-  Points,
-  pointShapeFromU32,
-  pointSizeUnitsFromU32,
-} from './points';
+export * from './points';
 export { PostProcessParams } from './post-process-params';
 export { RectAreaLight } from './rect-area-light';
 export * from './reflection-probe';
@@ -52,12 +32,7 @@ export {
 } from './scene-instance';
 export * from './screen-space-reflection';
 export { ShadowParticipation } from './shadow-participation';
-export {
-  SKYBOX_MODE_CUBEMAP,
-  SkyboxBackground,
-  type SkyboxMode,
-  skyboxModeFromF32,
-} from './skybox-background';
+export * from './skybox-background';
 export { Skylight } from './skylight';
 export { SortKey } from './sort-key';
 export { SpotLight } from './spot-light';
@@ -72,9 +47,4 @@ export {
 export { SpriteRegionOverride } from './sprite-region-override';
 export * from './stereo-camera';
 export { Tilemap, TilemapSort } from './tilemap';
-export {
-  Visibility,
-  type VisibilityState,
-  VisibilityStateValue,
-  visibilityStateFromU32,
-} from './visibility';
+export * from './visibility';

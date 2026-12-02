@@ -18,29 +18,34 @@ export {
   type AudioErrorCode,
   type AudioErrorDetail,
 } from '@forgeax/engine-types';
-export * from './acoustic-controls';
-export { AcousticRegion, AcousticShapeValue, createAcousticRegionSystem } from './acoustic-regions';
-export { audioContribution } from './assets/audio-decoder';
-export type {
-  AudioListenerPose,
-  AudioPlayOptions,
-  AudioPreparationReceipt,
-  AudioSourcePose,
-  AudioState,
-} from './audio-backend';
 export {
-  AUDIO_ENGINE_RESOURCE_KEY,
-  type AudioBackend,
-  type BusName,
-} from './audio-backend';
+  type AcousticEnvironment,
+  type AcousticParameter,
+  AcousticRegion,
+  type AcousticRoutes,
+  AcousticShapeValue,
+  acousticFailure,
+  createAcousticRegionSystem,
+  validateAcousticEnvironment,
+  validateAcousticRoutes,
+} from './acoustic-regions';
+export {
+  type AudioClipIdentity,
+  admitAudioStream,
+  audioContribution,
+  validAudioStream,
+} from './assets/audio-decoder';
+export * from './audio-backend';
 export * from './audio-buses';
 export * from './audio-intent';
-export { admitAudioStream, validAudioStream } from './audio-stream';
-export * from './audio-tick-system';
-export type { AudioClipIdentity } from './clip-publication';
-export { AudioListener, AudioSource } from './components';
 export * from './music';
-export { type AudioPlaybackRateLease, acquireAudioPlaybackRate } from './playback-rate';
-export { audioPlugin } from './plugin-factory';
-export { audioBackendPlugin } from './plugin-service';
-export { AudioTickOrder } from './system-order';
+export {
+  type AudioPlaybackRateLease,
+  AudioTickOrder,
+  acquireAudioPlaybackRate,
+  audioBackendPlugin,
+  audioPlugin,
+  audioTickSystem,
+  listenerPoseFromWorldMatrix,
+  sourcePoseFromWorldMatrix,
+} from './plugin-factory';

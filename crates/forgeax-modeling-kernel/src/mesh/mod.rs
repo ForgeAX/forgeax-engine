@@ -2,8 +2,10 @@
 //! semantic parity to `@forgeax/engine-modeling`'s TS `EditMesh`.
 
 pub mod bvh;
+pub mod dmath;
 pub mod geom;
 pub mod rewrite;
+pub mod triangulate;
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
@@ -411,6 +413,33 @@ impl EditMesh {
             }
         }
         Ok(())
+    }
+
+    /// Pre-allocate undirected edges `(a, b)` in explicit order before `add_face` calls so
+    /// lossless TS->Rust synchronization preserves half-edge ordering and polarity.
+    pub fn reserve_edges(&mut self, pairs: &[i32]) -> Result<i32, KernelError> {
+        if pairs.len() % 2 != 0 {
+            return Err(KernelError::invalid_value(
+                "pairs",
+                "edge vertex pairs must have even length",
+            ));
+        }
+        let mut created = 0i32;
+        for chunk in pairs.chunks_exact(2) {
+            let a = chunk[0];
+            let b = chunk[1];
+            if !self.is_vertex_alive(a) || !self.is_vertex_alive(b) || a == b {
+                return Err(KernelError::precondition(
+                    "edge",
+                    "reserved edge endpoints must be distinct live vertices",
+                ));
+            }
+            if self.find_half(a, b) == NONE {
+                self.create_edge(a, b);
+                created += 1;
+            }
+        }
+        Ok(created)
     }
 
     pub fn add_face(&mut self, loop_verts: &[i32], material: i32) -> Result<i32, KernelError> {

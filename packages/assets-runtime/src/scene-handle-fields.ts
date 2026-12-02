@@ -88,7 +88,7 @@ export function extractSceneEntityHandleGuids(
       const decoded = resolveSceneComponentFields(entityKey, compName, rawFields, refs, schema);
       if (!decoded.ok) continue;
 
-      for (const [fieldName, value] of Object.entries(decoded.value)) {
+      for (const [fieldName, value] of Object.entries(decoded.value))
         forEachHandleGuid(schema[fieldName], value, (guidString, arrayIndex) => {
           entries.push({
             entityKey,
@@ -98,7 +98,6 @@ export function extractSceneEntityHandleGuids(
             ...(arrayIndex !== undefined ? { arrayIndex } : {}),
           });
         });
-      }
     }
   }
 

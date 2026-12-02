@@ -2,6 +2,7 @@ import { World } from '@forgeax/engine-ecs';
 import {
   ANTIALIAS_MSAA,
   Camera,
+  DEFAULT_STANDARD_PROFILE,
   DirectionalLight,
   ShadowParticipation,
 } from '@forgeax/engine-render';
@@ -164,6 +165,19 @@ it('replaces Forward skinned cascades with posed capsule visibility on WebGL2', 
     world.set(scene.light, DirectionalLight, { contactShadowLength: 0.2 }).unwrap();
     const combined = await sample('msaa-contact-capsule', 'capsule');
     expect(combined.inspection?.admitted).toBe(1);
+    renderValue(renderer.setProfile({ ...DEFAULT_STANDARD_PROFILE, forwardPrepass: false }));
+    const off = await sample('prepass-off', 'capsule', 2);
+    expect(off.inspection).toMatchObject({
+      requested: 1,
+      admitted: 0,
+      fallbacks: { 'forward-prepass-disabled': 1 },
+    });
+    const regular = await sample('prepass-off-raster', 'raster', 2);
+    expect(off.luminance).toEqual(regular.luminance);
+    const unshadowed = await sample('prepass-off-none', 'none', 2);
+    expect(
+      shadowMask(unshadowed.luminance, off.luminance, CAPSULE_SHADOW_SIZE).stats.maxDarken,
+    ).toBeGreaterThan(0.1);
     expect(errors, JSON.stringify(errors)).toEqual([]);
     await commands.writeFile(
       `${DIRECTORY}/evidence.json`,

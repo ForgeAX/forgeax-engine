@@ -1,7 +1,6 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { validateCookedMaterialRecord } from '@forgeax/engine-pack';
 import {
   createMaterialPackCooker,
   getShaderCompilerFingerprint,
@@ -26,8 +25,8 @@ import {
   ThreeSurfaceError,
   type ThreeSurfaceRecipe,
 } from '../node-surface';
-import { packMaterialPrograms } from './program-publication';
-import { materialXPerlinWgsl } from './surface-noise';
+import { materialXPerlinWgsl } from '../surface-noise';
+import { cookMaterialRecord, packMaterialPrograms } from './program-publication';
 
 const wgslType = (type: SurfaceExpression['type']) =>
   type === 'float' ? 'f32' : type === 'bool' ? 'bool' : `${type}<f32>`;
@@ -306,13 +305,10 @@ export async function cookThreeSurface(
     recipe = { ...recipe, programGuid };
     bindThreeSurface(material, recipe).unwrap();
     clearSurfaceProgramSelection(source);
-    const cooked = await cooker.cook({
+    const record = await cookMaterialRecord(cooker, {
       guid: programGuid,
       source: withClipping(source, { planes: [] }),
     });
-    const record = validateCookedMaterialRecord(
-      (cooked.payload as { cooked: unknown }).cooked,
-    ).unwrap();
     return { recipe, publication: await packMaterialPrograms([record]) };
   } finally {
     await rm(root, { recursive: true, force: true });

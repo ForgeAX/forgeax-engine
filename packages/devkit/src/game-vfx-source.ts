@@ -1,5 +1,6 @@
 /** One native VFX assembly is constructed independently in each execution realm. */
 export const gameVfxSource = `import { createVfxRuntimeHost } from '@forgeax/engine/vfx-render';
+import { ParticleEffectPlayer } from '@forgeax/engine/vfx';
 export function createGameVfx({ isolateViewGraph = true, instanceArenas = true, nativePlanning = true, retainedResources = true, dependencies = [] as readonly string[], providers = undefined as NonNullable<Parameters<typeof createVfxRuntimeHost>[0]>['providers'], providersForWorld = undefined as NonNullable<Parameters<typeof createVfxRuntimeHost>[0]>['providersForWorld'] } = {}) {
   const host = createVfxRuntimeHost({
     instanceArenas,
@@ -17,6 +18,9 @@ export function createGameVfx({ isolateViewGraph = true, instanceArenas = true, 
       name: 'forgeax:game-vfx',
       inject: ['world', 'assets'],
       async apply(ctx) {
+        // Scenes author players: their schema is registered before any scene can load.
+        const player = ctx.world.components.register(ParticleEffectPlayer).unwrap();
+        ctx.effect(() => () => player.dispose(), 'devkit/game-vfx-components');
         const attached = await host.attachWorld({ world: ctx.world, assets: ctx.assets });
         if (!attached.ok) throw attached.error;
         ctx.effect(() => async () => {

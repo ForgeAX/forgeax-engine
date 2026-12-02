@@ -19,6 +19,8 @@ export interface BvhOptions {
 const BOX_PAD = 1e-8;
 /** Relative and absolute slack of node pruning against rounding (see `slab`). */
 const PRUNE_SLACK = 1e-9;
+const boxLimit = (distance: number) =>
+  Number.isFinite(distance) ? distance + distance * PRUNE_SLACK + PRUNE_SLACK : distance;
 /** SAH bins per axis. */
 const BINS = 16;
 /** Tree depth past which splits are median splits. */
@@ -44,6 +46,40 @@ export interface NearestPoint {
 
 const finite3 = (v: readonly number[]) =>
   Number.isFinite(v[0]) && Number.isFinite(v[1]) && Number.isFinite(v[2]);
+
+/** Record offsets shared by all roots in one device buffer. */
+interface GpuTreeCursor {
+  node: number;
+  triangle: number;
+}
+
+/** Numeric lists retain integer patches; typed views share the final upload buffer. */
+function writeGpuInteger(
+  words: number[] | Int32Array | Uint32Array,
+  offset: number,
+  value: number,
+) {
+  if (Array.isArray(words)) words.push(offset, value);
+  else words[offset] = value;
+}
+
+/** Use the source indices for an identity subset and preserve local triangle order otherwise. */
+export function subsetBvh(
+  surface: { readonly position: ArrayLike<number>; readonly indices: ArrayLike<number> },
+  triangles: ArrayLike<number>,
+): TriangleBvh {
+  if (surface.indices instanceof Uint32Array && triangles.length * 3 === surface.indices.length) {
+    let t = 0;
+    while (t < triangles.length && triangles[t] === t) t++;
+    if (t === triangles.length) return new TriangleBvh(surface.position, surface.indices);
+  }
+  const local = new Uint32Array(triangles.length * 3);
+  for (let i = 0; i < triangles.length; i++) {
+    const t = triangles[i] as number;
+    for (let k = 0; k < 3; k++) local[i * 3 + k] = surface.indices[t * 3 + k] as number;
+  }
+  return new TriangleBvh(surface.position, local);
+}
 
 export class TriangleBvh {
   /** Node boxes: six values per node (min xyz, max xyz). */
@@ -99,49 +135,53 @@ export class TriangleBvh {
         centroid[t * 3 + c] = (a + b) / 2;
       }
     }
-    const order = Int32Array.from({ length: triangles }, (_, i) => i);
+    const order = new Int32Array(triangles);
+    for (let t = 0; t < order.length; t++) order[t] = t;
     const binCounts = new Int32Array(BINS);
     const binBoxes = new Float64Array(BINS * 6);
     const rightArea = new Float64Array(BINS);
     const rightCount = new Int32Array(BINS);
     const partScratch = new Int32Array(triangles);
-    const areaOf = (
-      x0: number,
-      y0: number,
-      z0: number,
-      x1: number,
-      y1: number,
-      z1: number,
-    ): number => {
-      const dx = x1 - x0;
-      const dy = y1 - y0;
-      const dz = z1 - z0;
-      return dx * dy + dy * dz + dz * dx;
-    };
+    const cb = new Float64Array(6);
+    const scan = new Float64Array(6);
+    function resetBox(box: Float64Array, at = 0) {
+      for (let c = 0; c < 3; c++) {
+        box[at + c] = Infinity;
+        box[at + c + 3] = -Infinity;
+      }
+    }
+    function includeBin(bin: number) {
+      const at = bin * 6;
+      for (let c = 0; c < 3; c++) {
+        const min = binBoxes[at + c] as number;
+        const max = binBoxes[at + c + 3] as number;
+        if (min < (scan[c] as number)) scan[c] = min;
+        if (max > (scan[c + 3] as number)) scan[c + 3] = max;
+      }
+    }
+    function scanArea() {
+      const x = (scan[3] as number) - (scan[0] as number);
+      const y = (scan[4] as number) - (scan[1] as number);
+      const z = (scan[5] as number) - (scan[2] as number);
+      return x * y + y * z + z * x;
+    }
     /**
      * Best binned SAH split of order[start, end): partitions the slice in place (stable,
      * so ties keep triangle order) and returns the first right index, or undefined when
      * no bin boundary separates the centroids.
      */
-    const sahSplit = (start: number, end: number, cb: readonly number[]): number | undefined => {
+    const sahSplit = (start: number, end: number): number | undefined => {
       let bestCost = Infinity;
       let bestAxis = -1;
       let bestBin = -1;
+      let bestLeftCount = 0;
       for (let axis = 0; axis < 3; axis++) {
         const cLo = cb[axis] as number;
         const extent = (cb[axis + 3] as number) - cLo;
         if (!(extent > 0)) continue;
         const invExtent = BINS / extent;
         binCounts.fill(0);
-        for (let b = 0; b < BINS; b++) {
-          const o = b * 6;
-          binBoxes[o] = Infinity;
-          binBoxes[o + 1] = Infinity;
-          binBoxes[o + 2] = Infinity;
-          binBoxes[o + 3] = -Infinity;
-          binBoxes[o + 4] = -Infinity;
-          binBoxes[o + 5] = -Infinity;
-        }
+        for (let b = 0; b < BINS; b++) resetBox(binBoxes, b * 6);
         for (let i = start; i < end; i++) {
           const t = order[i] as number;
           const b = Math.min(
@@ -151,111 +191,73 @@ export class TriangleBvh {
           binCounts[b] = (binCounts[b] as number) + 1;
           const o = b * 6;
           const t3 = t * 3;
-          const lx = lo[t3] as number;
-          const ly = lo[t3 + 1] as number;
-          const lz = lo[t3 + 2] as number;
-          const hx = hi[t3] as number;
-          const hy = hi[t3 + 1] as number;
-          const hz = hi[t3 + 2] as number;
-          if (lx < (binBoxes[o] as number)) binBoxes[o] = lx;
-          if (ly < (binBoxes[o + 1] as number)) binBoxes[o + 1] = ly;
-          if (lz < (binBoxes[o + 2] as number)) binBoxes[o + 2] = lz;
-          if (hx > (binBoxes[o + 3] as number)) binBoxes[o + 3] = hx;
-          if (hy > (binBoxes[o + 4] as number)) binBoxes[o + 4] = hy;
-          if (hz > (binBoxes[o + 5] as number)) binBoxes[o + 5] = hz;
+          for (let c = 0; c < 3; c++) {
+            const min = lo[t3 + c] as number;
+            const max = hi[t3 + c] as number;
+            if (min < (binBoxes[o + c] as number)) binBoxes[o + c] = min;
+            if (max > (binBoxes[o + c + 3] as number)) binBoxes[o + c + 3] = max;
+          }
         }
-        let ax0 = Infinity,
-          ay0 = Infinity,
-          az0 = Infinity,
-          ax1 = -Infinity,
-          ay1 = -Infinity,
-          az1 = -Infinity;
+        resetBox(scan);
         let n = 0;
         for (let b = BINS - 1; b > 0; b--) {
-          const o = b * 6;
-          if ((binBoxes[o] as number) < ax0) ax0 = binBoxes[o] as number;
-          if ((binBoxes[o + 1] as number) < ay0) ay0 = binBoxes[o + 1] as number;
-          if ((binBoxes[o + 2] as number) < az0) az0 = binBoxes[o + 2] as number;
-          if ((binBoxes[o + 3] as number) > ax1) ax1 = binBoxes[o + 3] as number;
-          if ((binBoxes[o + 4] as number) > ay1) ay1 = binBoxes[o + 4] as number;
-          if ((binBoxes[o + 5] as number) > az1) az1 = binBoxes[o + 5] as number;
+          includeBin(b);
           n += binCounts[b] as number;
-          rightArea[b] = n > 0 ? areaOf(ax0, ay0, az0, ax1, ay1, az1) : 0;
+          rightArea[b] = n > 0 ? scanArea() : 0;
           rightCount[b] = n;
         }
-        let lx0 = Infinity,
-          ly0 = Infinity,
-          lz0 = Infinity,
-          lx1 = -Infinity,
-          ly1 = -Infinity,
-          lz1 = -Infinity;
+        resetBox(scan);
         let m = 0;
         for (let b = 1; b < BINS; b++) {
-          const o = (b - 1) * 6;
-          if ((binBoxes[o] as number) < lx0) lx0 = binBoxes[o] as number;
-          if ((binBoxes[o + 1] as number) < ly0) ly0 = binBoxes[o + 1] as number;
-          if ((binBoxes[o + 2] as number) < lz0) lz0 = binBoxes[o + 2] as number;
-          if ((binBoxes[o + 3] as number) > lx1) lx1 = binBoxes[o + 3] as number;
-          if ((binBoxes[o + 4] as number) > ly1) ly1 = binBoxes[o + 4] as number;
-          if ((binBoxes[o + 5] as number) > lz1) lz1 = binBoxes[o + 5] as number;
+          includeBin(b - 1);
           m += binCounts[b - 1] as number;
           const r = rightCount[b] as number;
           if (m === 0 || r === 0) continue;
-          const cost = areaOf(lx0, ly0, lz0, lx1, ly1, lz1) * m + (rightArea[b] as number) * r;
+          const cost = scanArea() * m + (rightArea[b] as number) * r;
           if (cost < bestCost) {
             bestCost = cost;
             bestAxis = axis;
             bestBin = b;
+            bestLeftCount = m;
           }
         }
       }
       if (bestAxis < 0) return undefined;
       const cLo = cb[bestAxis] as number;
       const invExtent = BINS / ((cb[bestAxis + 3] as number) - cLo);
-      let leftLen = 0;
+      let left = 0;
+      let right = bestLeftCount;
       for (let i = start; i < end; i++) {
         const t = order[i] as number;
         const b = Math.min(
           BINS - 1,
           Math.floor(((centroid[t * 3 + bestAxis] as number) - cLo) * invExtent),
         );
-        if (b < bestBin) partScratch[leftLen++] = t;
-      }
-      let rightPos = leftLen;
-      for (let i = start; i < end; i++) {
-        const t = order[i] as number;
-        const b = Math.min(
-          BINS - 1,
-          Math.floor(((centroid[t * 3 + bestAxis] as number) - cLo) * invExtent),
-        );
-        if (b >= bestBin) partScratch[rightPos++] = t;
+        if (b < bestBin) partScratch[left++] = t;
+        else if (b >= bestBin) partScratch[right++] = t;
       }
       order.set(partScratch.subarray(0, end - start), start);
-      return start + leftLen;
+      return start + bestLeftCount;
     };
-    const boxes: number[] = [];
     const children: number[] = [];
     const counts: number[] = [];
     const build = (node: number, start: number, end: number, depth: number) => {
-      const b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
-      const cb = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
-      for (let i = start; i < end; i++) {
-        const t = order[i] as number;
-        for (let c = 0; c < 3; c++) {
-          b[c] = Math.min(b[c] as number, lo[t * 3 + c] as number);
-          b[c + 3] = Math.max(b[c + 3] as number, hi[t * 3 + c] as number);
-          cb[c] = Math.min(cb[c] as number, centroid[t * 3 + c] as number);
-          cb[c + 3] = Math.max(cb[c + 3] as number, centroid[t * 3 + c] as number);
-        }
-      }
-      for (let c = 0; c < 6; c++) boxes[node * 6 + c] = b[c] as number;
       if (end - start <= LEAF) {
         children[node] = -1 - start;
         counts[node] = end - start;
         return;
       }
+      resetBox(cb);
+      for (let i = start; i < end; i++) {
+        const t = order[i] as number;
+        for (let c = 0; c < 3; c++) {
+          const x = centroid[t * 3 + c] as number;
+          cb[c] = Math.min(cb[c] as number, x);
+          cb[c + 3] = Math.max(cb[c + 3] as number, x);
+        }
+      }
       // Deep chains fall back to median splits, which bound the depth by log2 of the count.
-      const at = !median && depth < SAH_DEPTH ? sahSplit(start, end, cb) : undefined;
+      const at = !median && depth < SAH_DEPTH ? sahSplit(start, end) : undefined;
       let mid: number;
       if (at === undefined) {
         let axis = 0;
@@ -266,11 +268,12 @@ export class TriangleBvh {
           )
             axis = c;
         }
-        const slice = Array.from(order.subarray(start, end)).sort(
-          (x, y) =>
-            (centroid[x * 3 + axis] as number) - (centroid[y * 3 + axis] as number) || x - y,
-        );
-        order.set(slice, start);
+        order
+          .subarray(start, end)
+          .sort(
+            (x, y) =>
+              (centroid[x * 3 + axis] as number) - (centroid[y * 3 + axis] as number) || x - y,
+          );
         mid = (start + end) >> 1;
       } else {
         mid = at;
@@ -286,6 +289,31 @@ export class TriangleBvh {
     children.push(0);
     counts.push(0);
     if (triangles > 0) build(0, 0, triangles, 0);
+    // Children always follow their parent. Fit each leaf once, then union its bounds upward.
+    const boxes = new Float64Array(triangles > 0 ? children.length * 6 : 0);
+    for (let node = boxes.length / 6 - 1; node >= 0; node--) {
+      const child = children[node] as number;
+      const at = node * 6;
+      for (let c = 0; c < 3; c++) {
+        if (child >= 0) {
+          const left = child * 6 + c;
+          boxes[at + c] = Math.min(boxes[left] as number, boxes[left + 6] as number);
+          boxes[at + c + 3] = Math.max(boxes[left + 3] as number, boxes[left + 9] as number);
+        } else {
+          let min = Infinity;
+          let max = -Infinity;
+          const first = -1 - child;
+          const end = first + (counts[node] as number);
+          for (let i = first; i < end; i++) {
+            const offset = (order[i] as number) * 3 + c;
+            min = Math.min(min, lo[offset] as number);
+            max = Math.max(max, hi[offset] as number);
+          }
+          boxes[at + c] = min;
+          boxes[at + c + 3] = max;
+        }
+      }
+    }
     // Boxes grow by a margin above the triangle test's edge slack: a hit the slack admits just
     // outside a triangle is never culled by its (tighter or looser) box, so no tree loses it.
     const pad =
@@ -296,7 +324,13 @@ export class TriangleBvh {
           return sum + d * d;
         }, 0) + 1,
       );
-    this.box = Float64Array.from(boxes, (v, i) => (i % 6 < 3 ? v - pad : v + pad));
+    for (let i = 0; i < boxes.length; i += 6) {
+      for (let c = 0; c < 3; c++) {
+        boxes[i + c] = (boxes[i + c] as number) - pad;
+        boxes[i + c + 3] = (boxes[i + c + 3] as number) + pad;
+      }
+    }
+    this.box = boxes;
     this.pad = pad;
     this.child = Int32Array.from(children);
     this.count = Uint8Array.from(counts);
@@ -307,40 +341,66 @@ export class TriangleBvh {
     return this.child.length;
   }
 
-  /** @internal Stackless preorder for a device-side occlusion query. */
-  _appendOcclusionTree(nodes: number[], triangles: number[]): number {
+  /** All device trees use an eight-word preorder node and a contiguous triangle span per leaf. */
+  private writeGpuTree(
+    nodes: number[] | Float32Array,
+    integer: (at: number, word: number) => void,
+    triangle: (id: number, slot: number) => void,
+    cursor: GpuTreeCursor,
+  ): number {
     if (this.order.length === 0) return -1;
     const visit = (node: number) => {
-      const record = nodes.length;
-      for (let c = 0; c < 3; c++) nodes.push(this.box[node * 6 + c] as number);
-      nodes.push(0);
-      for (let c = 3; c < 6; c++) nodes.push(this.box[node * 6 + c] as number);
-      nodes.push(0);
+      const at = cursor.node++ * 8;
+      for (let c = 0; c < 3; c++) {
+        nodes[at + c] = this.box[node * 6 + c] as number;
+        nodes[at + 4 + c] = this.box[node * 6 + 3 + c] as number;
+      }
+      nodes[at + 3] = 0;
+      nodes[at + 7] = 0;
       const child = this.child[node] as number;
+      const count = this.count[node] as number;
       if (child < 0) {
-        nodes[record + 3] = -(triangles.length / 12) - 1;
-        const start = -1 - child;
-        const count = this.count[node] as number;
-        for (let i = start; i < start + count; i++) {
-          const t = this.order[i] as number;
-          for (let k = 0; k < 3; k++) {
-            for (let c = 0; c < 3; c++) {
-              const a = this.corner(t, 0, c);
-              triangles.push(k === 0 ? a : this.corner(t, k, c) - a);
-            }
-            triangles.push(0);
-          }
-        }
-        nodes[record + 7] = (nodes.length / 8) * 16 + count;
+        integer(at + 3, -cursor.triangle - 1);
+        const first = -1 - child;
+        for (let i = first; i < first + count; i++)
+          triangle(this.order[i] as number, cursor.triangle++);
       } else {
         visit(child);
         visit(child + 1);
-        nodes[record + 7] = (nodes.length / 8) * 16;
       }
+      integer(at + 7, cursor.node * 16 + count);
     };
-    const root = nodes.length / 8;
+    const root = cursor.node;
     visit(0);
     return root;
+  }
+
+  /** @internal Stackless preorder for a device-side occlusion query. */
+  _appendOcclusionTree(
+    nodes: number[] | Float32Array,
+    triangles: number[] | Float32Array,
+    cursor = { node: nodes.length / 8, triangle: triangles.length / 12 },
+  ): number {
+    const links = Array.isArray(nodes)
+      ? nodes
+      : new Int32Array(nodes.buffer, nodes.byteOffset, nodes.length);
+    return this.writeGpuTree(
+      nodes,
+      (at, word) => {
+        links[at] = word;
+      },
+      (t, slot) => {
+        const at = slot * 12;
+        for (let c = 0; c < 3; c++) {
+          const a = this.corner(t, 0, c);
+          triangles[at + c] = a;
+          triangles[at + 4 + c] = this.corner(t, 1, c) - a;
+          triangles[at + 8 + c] = this.corner(t, 2, c) - a;
+        }
+        triangles[at + 3] = triangles[at + 7] = triangles[at + 11] = 0;
+      },
+      cursor,
+    );
   }
 
   /**
@@ -350,11 +410,11 @@ export class TriangleBvh {
    * Normal layout (48 bytes): n0(f32x3), 0, n1(f32x3), 0, n2(f32x3), 0.
    */
   _appendBakeTree(
-    nodesF32: number[],
-    nodesI32Mask: number[],
-    trisF32: number[],
-    trisU32: number[],
-    triNormals: number[],
+    nodesF32: number[] | Float32Array,
+    nodesI32: number[] | Int32Array,
+    trisF32: number[] | Float32Array,
+    trisU32: number[] | Uint32Array,
+    triNormals: number[] | Float32Array,
     globalMap: ArrayLike<number>,
     detail: {
       readonly normal: Float32Array;
@@ -364,74 +424,34 @@ export class TriangleBvh {
     faceNormal: Float64Array,
     floater: Uint8Array,
     stray: Uint8Array,
+    cursor = { node: nodesF32.length / 8, triangle: trisF32.length / 16 },
   ): number {
-    if (this.order.length === 0) return -1;
-    const visit = (node: number) => {
-      const record = nodesF32.length;
-      for (let c = 0; c < 3; c++) nodesF32.push(this.box[node * 6 + c] as number);
-      nodesF32.push(0);
-      for (let c = 3; c < 6; c++) nodesF32.push(this.box[node * 6 + c] as number);
-      nodesF32.push(0);
-      const child = this.child[node] as number;
-      if (child < 0) {
-        const triStart = trisF32.length / 16;
-        nodesI32Mask.push(record + 3, -triStart - 1);
-        const start = -1 - child;
-        const count = this.count[node] as number;
-        for (let i = start; i < start + count; i++) {
-          const local = this.order[i] as number;
-          const gt = globalMap[local] as number;
-          const ax = this.corner(local, 0, 0);
-          const ay = this.corner(local, 0, 1);
-          const az = this.corner(local, 0, 2);
-          const e1x = this.corner(local, 1, 0) - ax;
-          const e1y = this.corner(local, 1, 1) - ay;
-          const e1z = this.corner(local, 1, 2) - az;
-          const e2x = this.corner(local, 2, 0) - ax;
-          const e2y = this.corner(local, 2, 1) - ay;
-          const e2z = this.corner(local, 2, 2) - az;
-          const baseIdx = trisF32.length;
-          const fl = ((floater[gt] ?? 0) & 1) | (((stray[gt] ?? 0) & 1) << 1);
-          const slot = detail.triangleSlot[gt] ?? 0;
-          trisF32.push(
-            ax,
-            ay,
-            az,
-            0,
-            e1x,
-            e1y,
-            e1z,
-            0,
-            e2x,
-            e2y,
-            e2z,
-            0,
-            faceNormal[gt * 3] as number,
-            faceNormal[gt * 3 + 1] as number,
-            faceNormal[gt * 3 + 2] as number,
-            0,
-          );
-          trisU32.push(baseIdx + 3, gt >>> 0, baseIdx + 7, fl >>> 0, baseIdx + 11, slot >>> 0);
-          for (let k = 0; k < 3; k++) {
-            const vi = (detail.indices[gt * 3 + k] as number) * 3;
-            triNormals.push(
-              detail.normal[vi] as number,
-              detail.normal[vi + 1] as number,
-              detail.normal[vi + 2] as number,
-              0,
-            );
-          }
+    let normalAt = Array.isArray(triNormals) ? triNormals.length : cursor.triangle * 12;
+    return this.writeGpuTree(
+      nodesF32,
+      (at, word) => writeGpuInteger(nodesI32, at, word),
+      (t, slot) => {
+        const gt = globalMap[t] as number;
+        const at = slot * 16;
+        for (let c = 0; c < 3; c++) {
+          const a = this.corner(t, 0, c);
+          trisF32[at + c] = a;
+          trisF32[at + 4 + c] = this.corner(t, 1, c) - a;
+          trisF32[at + 8 + c] = this.corner(t, 2, c) - a;
+          trisF32[at + 12 + c] = faceNormal[gt * 3 + c] as number;
         }
-        nodesI32Mask.push(record + 7, (nodesF32.length / 8) * 16 + count);
-      } else {
-        visit(child);
-        visit(child + 1);
-        nodesI32Mask.push(record + 7, (nodesF32.length / 8) * 16);
-      }
-    };
-    const root = nodesF32.length / 8;
-    visit(0);
-    return root;
+        trisF32[at + 3] = trisF32[at + 7] = trisF32[at + 11] = trisF32[at + 15] = 0;
+        writeGpuInteger(trisU32, at + 3, gt >>> 0);
+        writeGpuInteger(trisU32, at + 7, ((floater[gt] ?? 0) & 1) | (((stray[gt] ?? 0) & 1) << 1));
+        writeGpuInteger(trisU32, at + 11, (detail.triangleSlot[gt] ?? 0) >>> 0);
+        for (let k = 0; k < 3; k++) {
+          const v = (detail.indices[gt * 3 + k] as number) * 3;
+          for (let c = 0; c < 3; c++) triNormals[normalAt++] = detail.normal[v + c] as number;
+          triNormals[normalAt++] = 0;
+        }
+      },
+      cursor,
+    );
   }
 
   private corner(t: number, k: number, c: number): number {
@@ -441,9 +461,7 @@ export class TriangleBvh {
   /** Entry distance of a ray into a node box, or Infinity. */
   private slab(node: number, o: readonly number[], inv: readonly number[], tmax: number): number {
     let near = 0;
-    // Conservative by a rounding margin: a box whose computed entry lands a few ulps past
-    // the closest hit so far is still visited, so the result never depends on the tree.
-    let far = Number.isFinite(tmax) ? tmax + tmax * PRUNE_SLACK + PRUNE_SLACK : tmax;
+    let far = tmax;
     for (let c = 0; c < 3; c++) {
       const lo = this.box[node * 6 + c] as number;
       const hi = this.box[node * 6 + c + 3] as number;
@@ -456,6 +474,7 @@ export class TriangleBvh {
       const b = (hi - x) * (inv[c] as number);
       near = Math.max(near, Math.min(a, b));
       far = Math.min(far, Math.max(a, b));
+      if (near > far) return Infinity;
     }
     return near <= far ? near : Infinity;
   }
@@ -468,16 +487,24 @@ export class TriangleBvh {
     tmax: number,
     minT?: number,
   ) {
-    const ax = this.corner(t, 0, 0);
-    const ay = this.corner(t, 0, 1);
-    const az = this.corner(t, 0, 2);
-    const e1 = [this.corner(t, 1, 0) - ax, this.corner(t, 1, 1) - ay, this.corner(t, 1, 2) - az];
-    const e2 = [this.corner(t, 2, 0) - ax, this.corner(t, 2, 1) - ay, this.corner(t, 2, 2) - az];
+    const a = (this.indices[t * 3] as number) * 3;
+    const b = (this.indices[t * 3 + 1] as number) * 3;
+    const c = (this.indices[t * 3 + 2] as number) * 3;
+    const positions = this.positions;
+    const ax = positions[a] as number,
+      ay = positions[a + 1] as number,
+      az = positions[a + 2] as number;
+    const e1x = (positions[b] as number) - ax,
+      e1y = (positions[b + 1] as number) - ay,
+      e1z = (positions[b + 2] as number) - az;
+    const e2x = (positions[c] as number) - ax,
+      e2y = (positions[c + 1] as number) - ay,
+      e2z = (positions[c + 2] as number) - az;
     const [dx, dy, dz] = d as [number, number, number];
-    const px = dy * (e2[2] as number) - dz * (e2[1] as number);
-    const py = dz * (e2[0] as number) - dx * (e2[2] as number);
-    const pz = dx * (e2[1] as number) - dy * (e2[0] as number);
-    const det = (e1[0] as number) * px + (e1[1] as number) * py + (e1[2] as number) * pz;
+    const px = dy * e2z - dz * e2y;
+    const py = dz * e2x - dx * e2z;
+    const pz = dx * e2y - dy * e2x;
+    const det = e1x * px + e1y * py + e1z * pz;
     if (det === 0) return undefined;
     const inv = 1 / det;
     const sx = (o[0] as number) - ax;
@@ -485,22 +512,23 @@ export class TriangleBvh {
     const sz = (o[2] as number) - az;
     const u = (sx * px + sy * py + sz * pz) * inv;
     if (u < -EDGE_SLACK || u > 1 + EDGE_SLACK) return undefined;
-    const qx = sy * (e1[2] as number) - sz * (e1[1] as number);
-    const qy = sz * (e1[0] as number) - sx * (e1[2] as number);
-    const qz = sx * (e1[1] as number) - sy * (e1[0] as number);
+    const qx = sy * e1z - sz * e1y;
+    const qy = sz * e1x - sx * e1z;
+    const qz = sx * e1y - sy * e1x;
     const v = (dx * qx + dy * qy + dz * qz) * inv;
     if (v < -EDGE_SLACK || u + v > 1 + EDGE_SLACK) return undefined;
-    const hit = ((e2[0] as number) * qx + (e2[1] as number) * qy + (e2[2] as number) * qz) * inv;
+    const hit = (e2x * qx + e2y * qy + e2z * qz) * inv;
     if (!(hit <= tmax && (minT === undefined ? hit >= 0 : hit > minT))) return undefined;
     // A ray almost in the triangle's plane gets a hit distance from round-off; a hit point
     // outside the triangle's box is that, and dropping it keeps every result inside every
     // box that holds the triangle, so the tree never decides it.
-    for (let c = 0; c < 3; c++) {
-      const x = (o[c] as number) + (d[c] as number) * hit;
-      const a = this.corner(t, 0, c);
-      const b = this.corner(t, 1, c);
-      const e = this.corner(t, 2, c);
-      if (x < Math.min(a, b, e) - this.pad || x > Math.max(a, b, e) + this.pad) return undefined;
+    for (let axis = 0; axis < 3; axis++) {
+      const x = (o[axis] as number) + (d[axis] as number) * hit;
+      const v0 = positions[a + axis] as number,
+        v1 = positions[b + axis] as number,
+        v2 = positions[c + axis] as number;
+      if (x < Math.min(v0, v1, v2) - this.pad || x > Math.max(v0, v1, v2) + this.pad)
+        return undefined;
     }
     const cu = Math.min(1, Math.max(0, u));
     const cv = Math.min(1 - cu, Math.max(0, v));
@@ -515,16 +543,22 @@ export class TriangleBvh {
     any = false,
     accept?: (triangle: number) => boolean,
     minT?: number,
+    scratch?: { inverse: number[]; stack: number[] },
   ): RayHit | undefined {
     if (this.order.length === 0) return undefined;
-    const inv = [1 / (d[0] as number), 1 / (d[1] as number), 1 / (d[2] as number)];
+    const inv = scratch?.inverse ?? [];
+    for (let k = 0; k < 3; k++) inv[k] = 1 / (d[k] as number);
     let best: RayHit | undefined;
     let limit = tmax;
-    const stack = [0];
-    while (stack.length > 0) {
-      const node = stack.pop() as number;
+    let far = boxLimit(limit);
+    const stack = scratch?.stack ?? [0];
+    stack[0] = 0;
+    let depth = 1;
+    while (depth > 0) {
+      const node = stack[--depth] as number;
       this.visits++;
-      if (this.slab(node, o, inv, limit) === Infinity) continue;
+      // Children passed their box test when enqueued. Only a closer hit can invalidate it.
+      if ((node === 0 || best !== undefined) && this.slab(node, o, inv, far) === Infinity) continue;
       const c = this.child[node] as number;
       if (c < 0) {
         const start = -1 - c;
@@ -536,19 +570,20 @@ export class TriangleBvh {
           if (best === undefined || hit.t < best.t || (hit.t === best.t && t < best.triangle)) {
             best = { triangle: t, ...hit };
             limit = hit.t;
+            far = boxLimit(limit);
           }
           if (any) return best;
         }
         continue;
       }
-      const a = this.slab(c, o, inv, limit);
-      const b = this.slab(c + 1, o, inv, limit);
+      const a = this.slab(c, o, inv, far);
+      const b = this.slab(c + 1, o, inv, far);
       if (a <= b) {
-        if (b !== Infinity) stack.push(c + 1);
-        if (a !== Infinity) stack.push(c);
+        if (b !== Infinity) stack[depth++] = c + 1;
+        if (a !== Infinity) stack[depth++] = c;
       } else {
-        if (a !== Infinity) stack.push(c);
-        stack.push(c + 1);
+        if (a !== Infinity) stack[depth++] = c;
+        stack[depth++] = c + 1;
       }
     }
     return best;

@@ -29,7 +29,19 @@ for (const template of ['default-standard-pbr.wgsl', 'default-standard-pbr-skin.
       const compiler = await import(
         /* @vite-ignore */ new URL('../../../shader-compiler/dist/index.mjs', import.meta.url).href
       );
-      const templateSource = readFileSync(resolve(shaderRoot, template), 'utf8');
+      const templateSource =
+        template === 'default-standard-pbr-skin.wgsl'
+          ? required(
+              compiler
+                .stockShaderVariants(
+                  'default-standard-pbr.wgsl',
+                  readFileSync(resolve(shaderRoot, 'default-standard-pbr.wgsl'), 'utf8'),
+                )
+                ?.find(
+                  (variant: { fileName: string; source: string }) => variant.fileName === template,
+                )?.source,
+            )
+          : readFileSync(resolve(shaderRoot, template), 'utf8');
       const productionBlock = probePreblendSource(templateSource);
       // Count requested coefficient reads without replacing the production
       // header/identity/control flow. This is a work falsifier, not a claim

@@ -1,5 +1,5 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { type ModelingError, modelingError } from './errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { modelingFailure as fail, type ModelingError } from './errors';
 import { patchTags } from './finish';
 import { CORNER_CHANNEL_DIMENSIONS, type CornerChannelName, type EditMesh } from './mesh';
 import type { OpDiagnostic, RoleCounts } from './ops';
@@ -36,15 +36,6 @@ export interface LightmapOptions {
 export interface Carrier {
   readonly channel: CornerChannelName;
   readonly surfaces: readonly { readonly name: string }[];
-}
-
-function fail(
-  code: 'model-invalid-argument' | 'model-precondition',
-  message: string,
-  detail: Record<string, unknown>,
-  hint?: string,
-) {
-  return err(modelingError(code, message, detail, hint));
 }
 
 /** True when `channel` is the recorded carrier and a face of a recorded patch has a value in it. */
@@ -224,7 +215,9 @@ export function lightmapUv(
       resolution,
     });
   if (options.from !== undefined && options.from !== 'uv0')
-    return fail('model-invalid-argument', 'uv.lightmap from is uv0', { from: options.from });
+    return fail('model-invalid-argument', 'uv.lightmap from is uv0', {
+      from: options.from,
+    });
   if (options.domain !== undefined && options.domain !== 'copyTo-uv2')
     return fail('model-invalid-argument', 'uv.lightmap domain is copyTo-uv2', {
       domain: options.domain,

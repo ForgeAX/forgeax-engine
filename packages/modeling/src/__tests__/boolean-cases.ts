@@ -1,3 +1,4 @@
+import { atan2, cos, sin } from '../dmath';
 import type { Tuple3 } from '../geom';
 import { type Model, model, type OpReport } from '../model';
 import { sel } from '../selectors';
@@ -35,8 +36,10 @@ export interface IdentityCheck {
 }
 
 export function prism(n: number, r: number, h: number): number {
-  return (n / 2) * r * r * Math.sin((2 * Math.PI) / n) * h;
+  return (n / 2) * r * r * sin((2 * Math.PI) / n) * h;
 }
+
+const asin = (x: number): number => atan2(x, Math.sqrt(1 - x * x));
 
 const round = (x: number, step = 0.001) => Math.round(x / step) * step;
 
@@ -315,11 +318,7 @@ function radial(seed: number): SpikeCase {
       m.cylinder({ radiusTop: R, radiusBottom: R, height: t, radialSegments: 48, label: 'disk' });
       for (let i = 0; i < count; i++) {
         const angle = ((2 * Math.PI) / count) * i;
-        const center: [number, number, number] = [
-          Math.cos(angle) * R * 0.6,
-          0,
-          Math.sin(angle) * R * 0.6,
-        ];
+        const center: [number, number, number] = [cos(angle) * R * 0.6, 0, sin(angle) * R * 0.6];
         if (kind === 0) {
           tools.cylinder({
             radiusTop: hole,
@@ -400,11 +399,7 @@ function radialWindows(seed: number): SpikeCase {
       const step = (2 * Math.PI) / spokes;
       const front = sel.inBox([-1, t - 1e-6, -1], [1, t + 1e-6, 1]);
       for (let k = 0; k < spokes; k++) {
-        const normal = (a: number, sign: number): Tuple3 => [
-          sign * Math.cos(a),
-          0,
-          -sign * Math.sin(a),
-        ];
+        const normal = (a: number, sign: number): Tuple3 => [sign * cos(a), 0, -sign * sin(a)];
         const from = normal(k * step - step / 2, 1);
         const to = normal(k * step + step / 2, -1);
         const slack = (n: Tuple3): Tuple3 => [-n[0] * 1e-6, 0, -n[2] * 1e-6];
@@ -417,11 +412,10 @@ function radialWindows(seed: number): SpikeCase {
       }
       const half = (radius: number) => (share * step * radius) / 2;
       const at = (radius: number, angle: number): [number, number] => [
-        radius * Math.sin(angle),
-        -radius * Math.cos(angle),
+        radius * sin(angle),
+        -radius * cos(angle),
       ];
-      const side = (radius: number) =>
-        Math.asin(Math.min(0.45 * step * radius, half(radius)) / radius);
+      const side = (radius: number) => asin(Math.min(0.45 * step * radius, half(radius)) / radius);
       const ring: [number, number][] = [];
       const arc = (radius: number, from: number, to: number, n: number) => {
         for (let i = 0; i <= n; i++) ring.push(at(radius, from + ((to - from) * i) / n));

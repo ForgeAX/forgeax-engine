@@ -40,7 +40,8 @@ it.each([
   try {
     const analysis = state.tsr;
     if (!analysis) throw new Error('missing raster TSR state');
-    expect(state.childScope.resourceDelta()).toBe(16);
+    // 16 history textures + 1 GPU tsr-exposure-history buffer for tsr-exposure-sync.
+    expect(state.childScope.resourceDelta()).toBe(17);
     expect(textures.mock.calls.every(([descriptor]) => ((descriptor.usage ?? 0) & 8) === 0)).toBe(
       true,
     );
@@ -64,7 +65,8 @@ it('keeps TSR histories on input-only DRS changes and publishes analysis extents
   } as CameraSnapshot;
   const state = getTemporalGpuState(frame, device, scope, 64, 64, false, camera);
   try {
-    expect(state.childScope.resourceDelta()).toBe(16);
+    // 16 history textures + 1 GPU tsr-exposure-history buffer for tsr-exposure-sync.
+    expect(state.childScope.resourceDelta()).toBe(17);
     // Guide and Moire histories are FP16 (UE GCS guide), then the two resurrection snapshots (guide,
     // color, RGBA8 stability each), then color, temporal and the RGBA8 stability.
     expect(textures.mock.calls.map(([d]) => d.format)).toEqual([
@@ -106,7 +108,7 @@ it('keeps TSR histories on input-only DRS changes and publishes analysis extents
     expect(inspected.historyBytes).toBe(
       (40 + TSR_ANALYSIS_HISTORY_BYTES_PER_PIXEL + TSR_RESURRECTION_SLOTS * 20) * 64 * 64,
     );
-    expect(inspected.resources.active).toBe(16);
+    expect(inspected.resources.active).toBe(17);
     expect(
       getTemporalGpuState(frame, device, scope, 64, 64, false, { ...camera, antialias: 'taa' }),
     ).not.toBe(state);
@@ -159,7 +161,7 @@ it('isolates two TSR views and a TAA view, including an aborted write and owner 
     expect(b.readIndex).toBe(1);
     expect(c.readIndex).toBe(0);
     retireTemporalGpuState(a);
-    expect(b.childScope.resourceDelta()).toBe(16);
+    expect(b.childScope.resourceDelta()).toBe(17);
     // TAA adds the flickering history pair; TSR does not allocate it.
     expect(c.childScope.resourceDelta()).toBe(8);
   } finally {

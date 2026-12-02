@@ -218,17 +218,28 @@ function candidateRecoveryFields(candidate: VolumeCandidateIdentity) {
   };
 }
 
-function acceptedVolumeSelectedLight(lkg: AcceptedVolumetricFogLkg) {
-  if (lkg.lightEntity === undefined || lkg.lightKind === undefined) return {};
+function volumeSelectedLight(
+  source: {
+    readonly lightEntity?: ExtractedVolumetricFog['lightEntity'] | undefined;
+    readonly lightKind?: ExtractedVolumetricFog['lightKind'] | undefined;
+    readonly pointLightEntity?: ExtractedVolumetricFog['pointLightEntity'] | undefined;
+    readonly spotLightEntity?: ExtractedVolumetricFog['spotLightEntity'] | undefined;
+    readonly projector?: ExtractedVolumetricFog['projector'] | undefined;
+  },
+  shadowTile = -1,
+) {
+  if (source.lightEntity === undefined || source.lightKind === undefined) return {};
   return {
     selectedLight: {
-      entity: lkg.lightEntity,
-      kind: lkg.lightKind,
+      entity: source.lightEntity,
+      kind: source.lightKind,
       revision: 0,
-      shadowTile: -1,
-      ...(lkg.pointLightEntity === undefined ? {} : { pointLightEntity: lkg.pointLightEntity }),
-      ...(lkg.spotLightEntity === undefined ? {} : { spotLightEntity: lkg.spotLightEntity }),
-      ...(lkg.projector === undefined ? {} : { projector: lkg.projector }),
+      shadowTile,
+      ...(source.pointLightEntity === undefined
+        ? {}
+        : { pointLightEntity: source.pointLightEntity }),
+      ...(source.spotLightEntity === undefined ? {} : { spotLightEntity: source.spotLightEntity }),
+      ...(source.projector === undefined ? {} : { projector: source.projector }),
     },
   };
 }
@@ -249,7 +260,7 @@ function inspectAcceptedVolume(
     status,
     ...(status === 'degraded' ? { lkgGeneration: lkg.generation } : {}),
     ...candidateRecoveryFields(candidate),
-    ...acceptedVolumeSelectedLight(lkg),
+    ...volumeSelectedLight(lkg),
     ...(candidateFailure === undefined ? {} : { candidateFailure }),
   } satisfies import('../volume/recovery').VolumeRecoveryState;
   frameState.volumetricFogInspection = inspectVolumetricFog({
@@ -267,24 +278,6 @@ function inspectAcceptedVolume(
   return true;
 }
 
-function submittedVolumeSelectedLight(fog: ExtractedVolumetricFog, lights: ViewLights) {
-  if (fog.lightEntity === undefined || fog.lightKind === undefined) return {};
-  return {
-    selectedLight: {
-      entity: fog.lightEntity,
-      kind: fog.lightKind,
-      revision: 0,
-      shadowTile:
-        lights.spot.find((spot) => spot.entity === fog.spotLightEntity)?.shadowAtlasTile ??
-        lights.spot.find((spot) => spot.entity === fog.lightEntity)?.shadowAtlasTile ??
-        -1,
-      ...(fog.pointLightEntity === undefined ? {} : { pointLightEntity: fog.pointLightEntity }),
-      ...(fog.spotLightEntity === undefined ? {} : { spotLightEntity: fog.spotLightEntity }),
-      ...(fog.projector === undefined ? {} : { projector: fog.projector }),
-    },
-  };
-}
-
 /**
  * A successfully submitted available candidate is the only path that may
  * become the new accepted projection.
@@ -296,6 +289,10 @@ function inspectSubmittedVolume(
   candidate: VolumeCandidateIdentity,
   resourceFacts: VolumeResourceFacts,
 ) {
+  const shadowTile =
+    lights.spot.find((spot) => spot.entity === fog.spotLightEntity)?.shadowAtlasTile ??
+    lights.spot.find((spot) => spot.entity === fog.lightEntity)?.shadowAtlasTile ??
+    -1;
   const recovery =
     candidate === undefined
       ? undefined
@@ -304,7 +301,7 @@ function inspectSubmittedVolume(
           generation: candidate.generation,
           deviceEpoch: frameState.volumetricFogInspection.deviceEpoch,
           status: 'accepted' as const,
-          ...submittedVolumeSelectedLight(fog, lights),
+          ...volumeSelectedLight(fog, shadowTile),
         };
   return inspectVolumetricFog({
     authored: true,

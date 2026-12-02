@@ -1065,6 +1065,54 @@ evicts the membership producer's binding merely because a prewarm call omits
 the lighting topology. Its writer still validates device, layout and buffer
 identity before reuse. Failed creations publish no reusable handle.
 
+### Forward depth prepass
+
+Standard Forward enables `forwardPrepass` by default on WebGPU and WebGL2. Set
+`forwardPrepass: false` on the Standard profile to let opaque color write the
+first scene depth. Inline SSR, lighting SSAO/GTAO, projected decals and
+screen-space contact/capsule shadows require early depth. Their requests take
+effect again when the prepass is enabled. SSR and lighting AO report
+`forward-prepass-disabled` in inspection when requested without it. Directional
+shadows can still sample the shadow map directly. Color-only post effects and
+single-sample temporal consumers can run with depth produced by opaque color.
+
+With 4x MSAA and inline SSR, WebGPU seeds Hi-Z from the multisampled depth.
+Portable WebGL2 draws its shared prepass into sampleable single-sample depth;
+opaque color writes its own multisampled depth. Both schedule one early geometry
+pass for this combination.
+
+### Forward direct output (ultra-low-end LDR)
+
+Set `directOutput: true` on the Standard Forward profile to draw opaque, skybox,
+sprite and sorted transparent geometry directly into the display surface
+(`rgba8unorm` / `bgra8unorm`, 1x write or 4x MSAA resolve) without allocating an
+offscreen HDR scene-color target or running a fullscreen post-processing pass:
+
+- **Per-fragment output**: Camera `tonemap`, `exposure`, `whitePoint` and output
+  gamut are carried in the View UBO (`surfaceMipBias.yzw`). Built-in Forward
+  shaders (`default-standard-pbr`, `default-standard-pbr-skin`, `unlit`,
+  `skybox`, `sprite`, `sprite-lit`) tone-map and display-encode before writing
+  the surface; `Camera.clearColor` is encoded with the same operator on CPU.
+- **Single-pass depth discard**: `forwardPrepass` is disabled and opaque plus
+  sorted transparent draws merge into one raster pass with `depthStoreOp: 'discard'`
+  and `stencilStoreOp: 'discard'`. With 4x MSAA, the transient 4x surface-format
+  color attachment discards after resolving directly into the display surface.
+- **Excluded features and diagnostics**: Post-processing (Bloom, Auto Exposure,
+  3D LUT, White Balance, Lens Effects/Flare, Vignette, Grain, Sharpen, DoF,
+  Motion Blur, Barrel Distortion, Outline), screen/temporal AA (`FXAA`/`TAA`/`TSR`/`SMAA`),
+  SSR, lighting SSAO/GTAO, projected decals, screen-space contact/capsule shadows,
+  transmission, OIT, full Atmosphere, volumetric clouds/fog, dynamic resolution
+  and linear observation domains are disabled while preserving authored settings.
+  SSR, lighting AO, OIT, capsule shadow and forward directional shadow inspection
+  report `forward-direct-output`.
+- **No-float-RT devices**: When `directOutput: true` is active on a `raw-only`
+  (WebGL2) surface, surface configuration and the 4x MSAA capability probe do not
+  require `rgba16floatRenderable`.
+- **Known limitation**: Alpha-blended transparent draws blend in display-encoded
+  8-bit space (matching Three.js `WebGLRenderer` direct draw). On `raw-only`
+  surfaces, requesting a `final-display` frame observation allocates one
+  copyable 8-bit intermediate for readback and presents it.
+
 ### Device-based Standard path
 
 `RendererOptions.standardProfile` and `renderer.setProfile()` accept
@@ -1664,7 +1712,11 @@ Resident rigid Standard PBR meshes (opaque or alpha-masked) use
 complementary screen-door coverage in the GPU LOD lane. Author the usual
 `MeshAsset.lods` and `lodHysteresis`; no second component or material alpha
 animation is required. The existing fractional boundary band defaults to 0.08;
-zero retains a hard switch. Outside the band, exactly one level is drawn.
+zero retains a hard switch, and its batches keep the discard-free Standard
+surface (no dither specialization). Outside the band, exactly one level is
+drawn. The band is spatial, not a timed transition: every instance inside it
+stays dithered while the camera holds, which TSR resolves as moving noise on
+dense instanced foliage. Use `lodHysteresis: 0` for large `Instances` forests.
 
 For boundary $b$ and half-width $w$, the lower-detail coverage is
 $t = 0.5 + (b - h) / (2w)$, where $h$ is projected screen height. Each band is
@@ -1678,21 +1730,39 @@ new band directly; they do not enqueue intermediate levels.
 | Path | Behavior |
 |:--|:--|
 | Standard Forward / Deferred / generated ShadowCaster | The selected pair uses the same signed coverage value; depth writes and authored alpha clipping remain enabled. |
-| Standard temporal data for rigid LOD meshes | Reuses the selected geometry and coverage; transition samples reject stale color history. |
+| Standard temporal data for rigid LOD meshes | Reuses the selected geometry and coverage; transition samples reject stale color history. The depth-and-velocity prepass and the scene-data producers (`fs_scene_velocity`, `fs_temporal`, `fs_temporal_depth`) consume the colour pass's per-level compacted indirect commands, as Unreal's HISM does for every mesh pass. Admission is by name for the stock Standard program, or by the program's own proof for a content-addressed (Pack-cooked) one: `positionBounds: 'standard-input'`, `vs_temporal` and those fragment entries. A program without either proof records a direct residual draw at LOD0 in that pass. |
 | Cached camera-only frame | Grouping, candidates and the filtered plan are retained across every band and threshold; the GPU cull recomputes height, level and coverage from the view camera. |
 | Missing lower mesh or invalid projection | Resident fallback remains visible; a missing level never fades to an empty draw. |
 | Skinned, transparent, or arbitrary custom shader | Existing single-level behavior; no uncontracted opacity or extra draw is injected. |
 | CPU lane (no compute, storage or indirect, e.g. WebGL2) | Rigid indexed meshes hard-select resident levels per camera from the same projected height, without crossfade. Explicit `Instances` select each composed entity/instance transform independently. Uniform-only opaque collections group equal levels inside each 128-instance page, so alternating levels need at most one draw per page/level/submesh. Main and shadow recording share the same packing and selected resident `first/count/baseVertex` ranges. Authored matrices, generations and ordinal identities remain unchanged; each distinct view permutation owns its buffer. Unchanged revisions upload nothing, a proven next revision uploads affected buckets, and skipped revisions upload conservatively. Blended collections retain original-order consecutive runs; storage-backed CPU draws retain their existing ranges. Skinned and morphed instances keep LOD0. Source submeshes retain material/claim identity; meshes without resident ranges keep their source index range and zero base vertex. |
 
 The GPU cull owns selection. Each candidate derives its projected height from
-the GpuScene root transform and local bounds plus the view's
-`LodViewConstants` (camera position, projection, height scale), then hard
-selects a level or, for crossfade-capable batches, a coverage pair. LOD
-distance uses the transformed local AABB center, so relocating the mesh-local
-origin with a compensating entity transform preserves coverage and selection.
-LOD members with an identical chain share one batch; the batch owns one indirect
-command and one visible segment per level, so a level change moves an item
-between segments without touching the plan. There is no CPU height payload.
+its composed world matrix (GpuScene root transform times its instance row, the
+same matrix the frustum and occlusion tests use) and local bounds plus the
+view's `LodViewConstants` (camera position, projection, height scale), then
+hard selects a level or, for crossfade-capable batches, a coverage pair. Every
+`Instances` row is one candidate, so each instance selects its own level from
+its own position and scale, as on the CPU lane: a forest drawn as one entity
+per variant draws near trees at LOD0 and far trees at their impostor level
+while the camera moves, with no game-side distance split. The selection writes
+each visible instance into its level's compacted segment of the batch, and each
+level is one indirect command; a plain entity's identity instance row leaves its
+height unchanged. LOD distance uses the transformed local AABB center, so
+relocating the mesh-local origin with a compensating entity transform preserves
+coverage and selection. LOD members with an identical chain share one batch;
+the batch owns one indirect command and one visible segment per level, so a
+level change moves an item between segments without touching the plan. There
+is no CPU height payload and no per-frame CPU walk of instances.
+
+The compared quantity is the **screen size** (Unreal `ScreenSize`): the
+bounding sphere's diameter over the view height, `r / (d * tan(fov / 2))` for a
+sphere of radius `r` at distance `d` (`2r / viewHeight` orthographic). A
+level is drawn once the screen size falls below its `MeshLodLevel.screenSize`.
+Thresholds may exceed 1, so a large mesh near the camera (a 25 m tree 30 m
+away has screen size 1.5 under a 37 degree view) can switch as early as the
+content allows. Author a switch distance with `lodScreenSize({ radius,
+distance, fovY })` from `@forgeax/engine-types`. The GPU row stores the root's
+screen size as the largest finite f32; selection never reads it.
 
 Lower mesh levels become physically resident independently as their ordinary
 Catalog payloads arrive. Missing levels retain their authored index without
@@ -1921,7 +1991,13 @@ The regression fixtures are `lod-transition.unit.test.ts` in Render and the
 shared `lod-transition.fixture.ts` Browser/Dawn journey in Runtime. The Dawn
 journey saves real frame tapes, selected work indices, bindings, color/depth
 readback, and live/fresh-device replay comparisons under
-`artifacts/lod-transition/dawn/`.
+`artifacts/lod-transition/dawn/`. Per-instance selection is gated by
+`instance-lod.fixture.ts` (Runtime, Browser and Dawn): one `Instances` entity
+whose near row must draw LOD0 and far row LOD1 in the same frame, then again
+after the camera moves; `lod-origin.unit.test.ts` holds the CPU reference.
+`instance-lod-scene-data.dawn.test.ts` (Runtime) requires the Deferred + TSR
+`standard-scene-data` pass of a cooked forward-only chain to draw the same
+indirect commands as its colour pass.
 
 References: [Three.js LOD](https://github.com/mrdoob/three.js/blob/dev/src/objects/LOD.js)
 uses hysteretic single-object visibility; the contrasting coverage approach is
@@ -2450,7 +2526,7 @@ low-profile default after visible artifact feedback.
 | `boundsMin`, `boundsMax` | Finite world coordinates, strictly increasing on each axis; not transformed by `Transform` |
 | `extinction`, `albedo`, `emission` | Nonnegative RGB; albedo additionally at most 1 |
 | `anisotropy`, `maxDistance` | Finite, respectively `(-1, 1)` and positive world units |
-| `light`, `spotLight` | Same-World selected light and optional Point/Spot pair, as in the existing single-volume contract |
+| `light`, `spotLight` | Same-World selected light (Directional, Point or Spot). `spotLight` is set only for the Point + Spot pair, where both lights scatter (see below) |
 
 Uniform sampling uses `sampling: VolumetricFogSamplingValue.uniform` in ECS or
 `sampling: 'uniform'` in pure authoring. Omit `density`; `extinction` scales the
@@ -2459,10 +2535,38 @@ The composite reconstructs depth-edge footprints on the actual scene silhouette,
 retaining hardware filtering on continuous surfaces and finite sky comparisons.
 
 Pure `VolumetricFogAuthoring` validation uses the string sampling labels, not
-the ECS numeric values. `extractVolumetricFog()` returns an available `fogs`
-collection and validates every member atomically. Overflow returns
-`volume-owner-conflict` with `detail.ownerCount`; invalid author parameters
-retain the existing structured error contract.
+the ECS numeric values. `extractVolumetricFog(inputs, eye?)` validates every
+member atomically and returns an available `fogs` collection with the input
+position of each kept owner (`kept`); invalid author parameters retain the
+existing structured error contract.
+
+**Owner budget.** One view integrates at most `MAX_VOLUMETRIC_FOG_OWNERS` (11)
+owners: each owner binds its own 3D density texture, and integration already
+binds five other textures under the portable 16 sampled-texture limit. With
+more owners, the renderer keeps the 11 most important as seen from the primary
+display camera and skips the rest for that frame, like Unreal's per-view light
+budgets. Importance is `volumetricFogImportance(bounds, eye)`: the box's
+bounding radius squared over its squared distance from the camera plus that
+radius, so a camera inside a box scores 1 and a large near medium outranks a
+small far one. Ties keep World query order, so a held camera keeps one set. On
+entering the over-budget state the World receives one
+`volume-owner-budget-exceeded` warning (`detail: { ownerCount, budget,
+dropped }`, `dropped` in World query order); it fires again only after the
+count has returned within budget. The budget is a binding limit, not a profile
+setting. To show more media: merge nearby lamps into one owner whose bounds
+cover them, with a shared density texture (or one `uniform` box) and the
+lamps' light; reserve owners for media the camera approaches; or let the
+camera-ranked set swap owners as the camera moves (a swapped owner appears or
+disappears at once).
+
+**Which light scatters.** `light` selects the source. A `SpotLight` entity
+there gives a cone-shaped beam on its own; no PointLight is needed. The
+optional pair (`light` = PointLight, `spotLight` = SpotLight) integrates two
+lights, as the pinned Three.js volumetric spot-light example does: the
+PointLight scatters in every direction inside the bounds (limited only by its
+`range` and decay), so it lights the whole box around the lamp, and the
+SpotLight adds the cone. Use the pair only for a lamp that should glow around
+its bulb too, and give that PointLight a short `range`.
 
 Read `renderer.inspect().volumetricFog.ownerCount` after a completed frame for
 the accepted collection, alongside status, pass count, memory, and generation.
@@ -3124,6 +3228,48 @@ const material = Materials.standard({
 });
 ```
 
+#### Texture coordinates and scrolling
+
+Each texture value can carry `coordinates`: `set` selects the UV set and `transform` follows
+`KHR_texture_transform` (`uv' = rotate(uv * scale, rotation) + offset`). `transform.scroll` adds a
+constant offset velocity in transformed UV units per second, Unreal's Panner and Godot's animated
+`uv1_offset`, for flowing water, foam and conveyor belts:
+
+```ts
+Materials.standard({
+  baseColor: [1, 1, 1, 0.85],
+  baseColorTexture: {
+    texture: foamGuid,
+    sampler: repeatSamplerGuid, // the default material sampler also repeats
+    coordinates: { transform: { scale: [1, 6], scroll: [0, -0.8] } },
+  },
+  normalTexture: { texture: rippleGuid, coordinates: { transform: { scale: [2, 8], scroll: [0, -1.1] } } },
+  alphaHash: true,
+  alphaMode: 'opaque',
+  roughness: 0.2,
+});
+```
+
+The GPU adds `fract(scroll * t)` to the offset, where `t` is the View's render elapsed seconds (the
+World clock, so a paused World stops the flow); `fract` keeps the term bounded and is invisible
+through a repeating sampler. The material row is written once, so a scrolling material costs no
+per-frame CPU work, material publication or pipeline change, and a static scene pays nothing.
+Scroll applies to every Standard slot (base, alpha, normal, bump, metallic/roughness, occlusion,
+emissive, triplanar planes and the physical layers) on Forward and Deferred, to the alpha coverage
+of their temporal entries, and to Unlit `baseColorTexture` and `alphaTexture`. Each slot scrolls on its own,
+so two maps of one texture with different scrolls are sampled separately. `Materials.standard` and
+`Materials.unlit` throw `MaterialAuthoringContractError` (`parameter: 'textureScroll'`, `actual:
+{ slot, scroll }`) for a scroll that is not two finite numbers, and for one on `displacementTexture`
+(vertex displacement and its bounds are static); projected decals refuse it with
+`ProjectedDecalInvalidError`. Ray-traced hit shading has no View clock and samples `t = 0`.
+Scrolling content has no motion vectors, so TAA/TSR see it as shading change; a fast scroll on a
+fine texture can smear under a held camera. Time and `scroll * t` are f32: at 1 UV/s the step is
+about half a 2048 texel after one hour and doubles with each doubling of the session time.
+
+A game can also animate `offset` itself: replacing the material values
+(`assets.update(material, { values: { baseColorTexture: { texture, coordinates } } })`) re-publishes
+the material each frame and is not the intended route for continuous motion.
+
 Import the scalar images as linear data. Pack publication preserves GUID edges,
 channel values, sampler references and coordinates, including child-material
 GUID shorthand. glTF keeps its standard packed metallic-roughness input;
@@ -3293,6 +3439,9 @@ A Surface only defines material properties; it receives no sun, sky or camera da
 model. The stock `model: 'single-layer-medium'` water adds the main `DirectionalLight`
 glint (Three.js `Water` specular, widened by the wave-normal footprint), samples the
 Skylight prefiltered environment along the reflection direction, and fogs its own light.
+When the camera's `ScreenSpaceReflection` is admitted, on either render path, the colour
+pass first traces the opaque depth pyramid along the mirror direction and reads the hit from
+the opaque colour of the same frame; a miss keeps the sky and a planar capture still wins.
 Bind the same generated HDR equirect asset to `SkyboxBackground` and `Skylight` so
 the visible sky and water reflection share one source.
 Generate a fixed sky in a build-time Pack; use `Atmosphere` for a physical sky that changes
@@ -3716,7 +3865,10 @@ submission projection reports `actualLane: 'direct'` with
 `actualLaneReason: 'reflection-fallback-mrt'`. Deferred writes that fallback in its
 lighting pass, so its G-buffer keeps the GPU-driven lane. This is a pass-ownership
 constraint, not a device-capability result; the reason is absent again when a
-later frame resumes the ordinary GPU-driven lane.
+later frame resumes the ordinary GPU-driven lane. An admitted inline Forward SSR
+trace attaches no fallback MRT and keeps the GPU-driven lane. A view that does give
+the raster up while it draws a single-layer medium keeps the same owner in its direct
+geometry lane, so the Surface frame its direct medium draws address is still prepared.
 Direct rows contain the actual command range (`firstInstance` remains `0`),
 the producer's separate `surfaceFrameBase`, and the member identities bound by
 that command. Every command reports the exact selected artifact's
@@ -3835,7 +3987,7 @@ plan. Register it at construction with
 `createRenderer(canvas, { features: [feature] })`. A feature never receives a
 device, queue, encoder, staging builder, or submit callback.
 
-Standard registers the static Outline, LensEffects, LensFlare and SMAA shader
+Standard registers the static Outline, LensEffects, LensFlare, LightShafts and SMAA shader
 programs once through its existing built-in post-process owner. That owner keeps
 parameter buffers through empty Feature frames and recreates them on device
 recovery; camera snapshots and Standard topology still control activation,
@@ -3966,6 +4118,43 @@ Newton iteration on) picks the N.H / V.H of the brightest point on the disc and
 bit-identical to before. Not ported: Unreal's soft source radius and the
 anisotropic X/Y terms. Direct lighting also floors roughness at 0.02 (Unreal
 `View.MinRoughness`, SceneView.cpp:2921); environment lobes are unaffected.
+
+### Extended point and spot sources (`sourceRadius`, `sourceLength`)
+
+`PointLight` and `SpotLight` take Unreal's `SourceRadius` and `SourceLength`
+in metres (finite, >= 0, default 0). `sourceRadius` makes the emitter a
+sphere; `sourceLength` makes it a tube centred on the light, along the point
+light's Transform +Y axis or the spot's `direction`; both together give a
+capsule. They change specular only: the lobe is evaluated toward the
+representative point (Karis 2013, "Real Shading in Unreal Engine 4"), the
+point of the tube nearest the mirror ray and then of the sphere around it, and
+renormalized by `alpha / alpha'` for the tube and `(alpha / alpha')^2` for
+the sphere with `alpha' = saturate(alpha + extent / (2 * distance))` (the
+tube's extent is its half length). Diffuse, the distance attenuation, the cone,
+IES, cookies and shadows keep the light centre, as in Unreal. A glossy floor
+then reflects the lamp's size; at a grazing view a vertical tube reflects as a
+streak running from under the lamp toward the camera (wet floors and roads).
+Forward and Deferred share the evaluator (`lighting-punctual.wgsl`
+`punctualSpecularSource`); the extent travels in row 6 of the 112-byte
+`DirectLightSlot` (tube half axis xyz, sphere radius w). An invalid value
+drops the light with `resource-invalid-value` naming the field.
+
+```ts
+// A hanging lamp: a 1.2 m tube with a 3 cm radius over a wet floor.
+world.spawn(
+  { component: Transform, data: { pos: [0, 3.5, -14] } },
+  { component: SpotLight, data: { direction: [0, -1, 0], intensity: 4000, outerConeDeg: 85,
+    sourceRadius: 0.03, sourceLength: 1.2 } },
+);
+```
+
+Limits: the energy normalization is Karis's approximation, not an exact
+integral; the no-storage View-uniform point lane (`maxStorageBuffersPerShaderStage
+= 0`) and the HDRP slot keep point sources; volumetric fog keeps the centre.
+Gates: `shader/src/__tests__/punctual-specular-source.dawn.test.ts` (representative
+point and normalization) and `runtime/src/__tests__/light-source-streak.dawn.test.ts`
+(a grazing glossy floor: the point highlight aspect is 3.5, the tube streak 8 or more,
+Forward and Deferred, point and spot).
 
 ### Forward shadow receivers
 
@@ -4301,7 +4490,8 @@ Shadow views stay cached under ordinary motion:
   It uses the retained projection's bounds and instance-row resolvers, so this
   metadata upload proves an empty caster-change set and preserves static classes.
   Real source changes and resync retain their normal shadow invalidation.
-- A light view with a matrix selects caster LOD by the caster's footprint in
+- A light view with a matrix selects caster LOD per instance (each `Instances`
+  row from its own composed matrix) by the caster's footprint in
   that light projection (`lodViewCameraFromMatrix`), never coarser than
   `SHADOW_LOD_COARSEST` (LOD1), so a wide cascade cannot drop a caster to a
   proxy that no longer matches its lit silhouette. The GPU cull applies the cap
@@ -4863,7 +5053,8 @@ environment, while the Fog owner keeps its own accepted value and failure.
 ### VolumetricFog authoring, World time, and recovery
 
 Each `VolumetricFog` authors one local medium backed by a linear 3D
-`TextureAsset`; a view accepts up to eleven owners. The selected light must be a live same-World
+`TextureAsset`; a view integrates up to eleven owners (the most important when
+there are more, see the owner budget above). The selected light must be a live same-World
 `DirectionalLight`, `PointLight`, or `SpotLight`; Point/Spot selection also
 requires the corresponding `Transform`. Validate the authoring POD before
 spawning the component, then let the existing RenderSystem extract it. The
@@ -5438,6 +5629,17 @@ switch (spatial.status) {
 | `structural-only` | Spatial admission and graph topology exist, but no executable shader source is bound | Topology only |
 | `admitted` | Standard spatial path and shader manifest are bound | Inspect `history`, `passRoster`, `fallbackSource`, and coverage |
 
+A `scene-input-unavailable` failure names what withheld the inputs in
+`failure.detail.actual`: `withheld` (`no-renderable`, `no-receiver`,
+`writer-without-reflection-outputs`, `writer-not-gbuffer`) with the first
+`renderableIndex`, `entityKey`, `materialShader` and `surfaceModel`. A requesting camera
+whose view is `fallback-only` also logs one `[forgeax] ScreenSpaceReflection is not drawn`
+line with the same facts. The inline Forward trace needs one Standard or single-layer
+medium receiver; Terrain and other materials contribute depth and colour. Terrain sections
+write the early depth pass, so the depth pyramid that reflections and AO trace contains them.
+Only the separate Forward trace (no compute or storage textures) needs every Forward
+material to be a Standard surface.
+
 The SSR inspection reports the spatial pass roster and fallback source.
 Its history fields report `not-owned`. The View owns the accepted scene color
 used by reflection traces and the main temporal AA history.
@@ -5451,6 +5653,54 @@ used by reflection traces and the main temporal AA history.
 Opaque and water receivers keep full SSR roughness weight through half of
 `maxRoughness` (`0.30` by default), then fade linearly to zero at
 `maxRoughness`. Spatial descriptor admission allows 320 MiB.
+
+Under TAA or TSR the trace is stochastic and the temporal filters integrate
+it: receivers at roughness 0.1 and above draw a GGX visible-normal sample per
+pixel and temporal phase, and the march step offset is the pixel's
+interleaved gradient noise rotated each frame by the golden-ratio step of the
+phase. Every pixel's offsets therefore share one temporal mean, so a held
+camera converges without a fixed checker grain. Without a temporal filter the
+trace takes the mirror ray with unshifted steps. The trace is one sample per
+pixel, so where a reflection ends each pixel hits or misses by its step offset:
+a binary pattern whose per-frame contrast TSR rejects as shading change.
+Composition therefore resolves the single-level trace spatially first, as
+FidelityFX SSSR does before its temporal pass: a 3x3 tent over receivers whose
+normals agree averages confidence, so the edge reaches the temporal filter as
+a fractional fade. Mirror receivers (roughness below 0.1) keep their own hit
+radiance; a missed centre and rough receivers take the confidence-weighted
+radiance of the footprint. The Dawn gate `ssr-held-edge.dawn.test.ts` holds a
+TSR camera on a wet-floor shot and bounds the frame-to-frame deviation of the
+settled reflections.
+
+The march samples the furthest depth pyramid from level 0 (two-pixel cells)
+and climbs with roughness, as UE's SSR does. A step that crosses a surface,
+in the pyramid or in full-resolution depth, is then bisected six times on
+full-resolution depth (the inline Forward trace bisects on pyramid level 0,
+its finest input) and the hit lands on the secant crossing, as in UE's and
+FidelityFX SSSR's precise final level. The refined hit is accepted when the
+ray is behind the surface by at most `thickness` metres (or by the bisected
+interval). Hits therefore follow a reflected edge exactly instead of the step
+lattice or the pyramid cells: no stair steps along a near-mirror reflection,
+no columns a cell wide at thin occluders, and no per-pixel grain from the
+jittered step offset. A ray passing behind a thin object farther than
+`thickness` misses it. When a coarse crossing has no full-resolution crossing
+in its step, the coarse hit is kept under the same thickness test, so
+refinement never loses a hit the hierarchy reports and a ray passing behind a
+thin object does not pick up its colour from the object's furthest cell. The Dawn gate `ssr-wet-edge.dawn.test.ts` traces a thin
+pier over a wet floor and requires every row of the reflected edge within one
+pixel of the analytic mirror image.
+
+A water or single-layer-medium surface is drawn over the opaque depth it
+traces, so it cannot hit itself. Its inline trace starts at the surface
+instead of the first jittered sample, takes every step from in front of the
+depth to behind it as a crossing however deep, walks that step a pyramid cell
+at a time to the first crossing before bisecting it, and accepts a crossing
+up to one cell of ray depth behind the surface. A grazing mirror ray toward a
+far shore reaches the shore from over the lake bed (farther, seen through the
+water) already metres behind it, so a fixed `thickness` rejected it and the
+shore line read as a one-pixel line of sky. Opaque receivers keep the
+jittered start and the thickness test alone. The Dawn gate
+`ssr-shore-crossing.dawn.test.ts` traces such a shore.
 
 Use `inspect -> owner recovery -> matching submit -> reinspect` as the complete
 AI route. No returned field is a device, graph node, texture, buffer, encoder,
@@ -5495,13 +5745,14 @@ depth inputs.
 
 | Depth pyramid | Scene-depth version | Consumers |
 | --- | --- | --- |
-| `hzb` | The opaque scene depth for the view | Standard SSAO and GTAO, ordinary SSR, Screen Probe short-range AO, and Forward Water SSR when its opaque depth still matches |
-| `hzb-closest` | The Deferred opaque scene depth | Screen Probe hierarchical screen tracing and Deferred Water SSR when its opaque depth still matches |
+| `hzb` | The opaque scene depth for the view | Standard SSAO and GTAO, ordinary SSR, Screen Probe short-range AO, and Forward / Deferred Water SSR when its opaque depth still matches |
+| `hzb-closest` | The Deferred opaque scene depth | Screen Probe hierarchical screen tracing |
 | `occlusion-hzb` | The early depth before late geometry | GPU-driven late visibility and eligible shadow receiver culling |
-| `water-hzb` / `water-hzb-closest` | The matching opaque depth for Water after an intervening write or MSAA resolve | Forward / Deferred Water SSR |
-Deferred Water SSR instead traces the opaque closest hierarchy through the
-shared SSR surface traversal and quality budgets. Its displaced receiver comes
-from the Water visibility pass; source normals, material coverage and motion
+| `water-hzb` | The matching opaque depth for Water after an intervening write or MSAA resolve | Forward / Deferred Water SSR |
+Deferred Water SSR traces the opaque furthest hierarchy and refines against
+full-resolution opaque depth through the shared SSR surface traversal and
+quality budgets. Its displaced receiver comes from the Water visibility pass;
+source normals, material coverage and motion
 come from the matching opaque GBuffer. Compact and extended GBuffer producers
 retain their declared decoding layout. It can use accepted main AA scene color
 as hit radiance and falls back to current no-water HDR. The main AA resolves
@@ -6144,16 +6395,54 @@ irradiance sampled along `-N`. Energy is split, not added: the front diffuse lob
 `1 - factor` and the transmitted albedo is `factor · (1 - metallic) · tint`, so a leaf never outputs
 more than its incident light. No backdrop copy, refraction, or extra pass is involved; the lobe runs
 inline in the Forward and clustered Standard evaluators for directional, point, spot, rect-area, and
-IBL lighting, and each light's shadow visibility scales the transmitted term too. Like every physical
-layer it is Forward-only: the layer plan omits the `deferred` pass, so the Deferred resolve evaluates
-zero transmission and never sees these materials.
+IBL lighting, and each light's shadow visibility scales the transmitted term too; the directional
+shadow receiver flips to the lit face for a back-lit pixel.
 
-The layer is selected by the cooked root contract. `Materials.standard({ diffuseTransmission, ... })`
-authors the values, but the engine-owned `forgeax::default-standard-pbr` root is layer-free; bind the
-material to a cooked Standard alias whose module id contains `::standard-` and whose parameters declare
-the canonical five user-region textures plus the diffuse-transmission names. The alias compiles with
-`DIFFUSE_TRANSMISSION_AVAILABLE`, and its authored physical textures take the compacted bindings from
-68 upward. Author foliage with `renderState.cullMode: 'none'` so both sides rasterize.
+The scalar pair is evaluated by every Standard root, including the engine-owned
+`forgeax::default-standard-pbr` that `Materials.standard({ diffuseTransmission, diffuseTransmissionColor })`
+selects: its fixed row always carries both scalars, so the root compiles `DIFFUSE_TRANSMISSION_AVAILABLE`
+and branches on the factor (no shadow or lobe work for factor zero). It is not an optional static
+switch; authored values are kept unless `staticSwitches.diffuseTransmission` is explicitly `false`.
+Author foliage with `renderState.cullMode: 'none'` so both sides rasterize.
+
+Deferred uses Unreal's Two-Sided Foliage encoding and keeps the material on the G-buffer. A scalar-only
+layer keeps its `deferred` pass. The full layout stores the factor in `normal_roughness.y` bits
+24..31 (decals preserve them) and the square-root-coded tint in the custom-data word
+(`lighting_context.y`, subsurface weight byte zero). The word exists only while a bound Deferred
+material transmits or subsurface is active (`RenderPipelineTopology.deferredDiffuseTransmission`, the
+lighting context widens from `r32uint` to `rg32uint`, 4 bytes per pixel); other frames keep the
+24-byte layout. The compact Default GBuffer writes model 6 (Two-Sided Foliage) with tint and factor in
+D. The Deferred light pass decodes the same split and lobe as Forward, including the shadowed back-lit
+sun and local lights, and agrees with Forward to 8-bit quantization. One custom-data word exists per
+pixel, as in Unreal: a material with both active subsurface and diffuse transmission keeps subsurface
+on Deferred.
+
+### Occlusion of the transmitted environment
+
+The environment light transmitted along `-N` is occluded exactly like the front indirect diffuse:
+both are multiplied by the material occlusion (`occlusionTexture` with `occlusionStrength`) and the
+screen AO (SSAO/GTAO) on Forward and Deferred, as Unreal's `SkyLightDiffuse` scales its Two-Sided
+Foliage `SubsurfaceLighting` by the same `AmbientOcclusion`. Godot's `backlight` transmits only
+direct lights, and Three.js has no diffuse transmission. There is no volumetric sky visibility (no
+distance-field AO), and screen AO only sees occluders inside its screen radius, so a tree crown does
+not shade its own interior on its own: under a strong `Skylight`, every card transmits the full sky
+behind it and a crown reads flat. Vertex colours tint `baseColor` only (glTF `COLOR_0`), never the
+transmission tint, so occlusion baked into vertex colours leaves the transmitted lobe unoccluded.
+Author crown occlusion as occlusion instead (`occlusionTexture`; `coordinates.set` selects
+another UV set per slot), so both lobes receive it.
+
+The browser gate `runtime/src/__tests__/diffuse-transmission-output.browser.test.ts` checks that the
+transmitted sky scales with material occlusion on both paths.
+
+Layers the selected program cannot evaluate are never silent. Extraction routes one
+`material-layer-unsupported` warning per World and material publication
+(`RenderSystem.extract (material-layer-unsupported)`): `layer-free-root` names clearcoat, sheen,
+anisotropy, iridescence and physical textures (including `diffuseTransmissionTexture` and
+`diffuseTransmissionColorTexture`) on the engine-owned root, and `custom-data-owned-by-subsurface`
+names Deferred transmission dropped for an active subsurface profile. Textured or multi-layer roots
+use a cooked Standard alias whose module id contains `::standard-` and whose parameters declare
+the canonical five user-region textures plus the layer names; its authored physical textures take
+the compacted bindings from 68 upward, and such a physical root stays Forward-only.
 
 Authored physical Standard roots use the canonical material cooker. Storage variants
 publish direct and scene-index programs with reflected artifact receipts; skin roots
@@ -6612,6 +6901,84 @@ the bokeh draw must remove the ghosts while retaining Bloom. The paired
 intensity cases compare the bokeh image byte-for-byte. PNGs, the bokeh and
 Bloom Float32 inputs, tape, and work descriptions are saved under
 `artifacts/lens-flare/`.
+
+## Camera light shafts
+
+Add `LightShafts` to a camera for screen-space sun shafts (god rays): the low
+sun streams through foliage, past terrain silhouettes and around cloud edges.
+The model follows Unreal Engine's directional-light light shaft bloom and GPU
+Gems 3 "Volumetric Light Scattering as a Post-Process". The source is the
+view's elected directional light, the same light the View UBO publishes, so
+the component lives on the camera with the other post effects: per-view
+admission, parameters and cost stay with the view that pays for them, and no
+second sun authority exists. `VolumetricFog` remains the physical option for
+shadowed scattering inside a fog volume; `LensFlare` adds lens ghosts only.
+
+| Field | Default | Contract |
+|:--|--:|:--|
+| `intensity` | 2 | Finite `[0, 64]`; scales the added radiance. 0 is the exact zero-work path |
+| `threshold` | 0.1 | Finite `[0, 65504]` linear HDR scene luminance (Rec. 709) where an unoccluded pixel starts to emit; subtractive |
+| `maxBrightness` | 1 | Finite `[0, 65504]` cap of one mask pixel above the threshold. Near the sky level it keeps the sun disc from outshining the occluded sky around it; 0 declares no work |
+| `falloffRadius` | 0.6 | Finite `[0.05, 4]` screen heights from the projected sun (aspect-corrected) where the added radiance reaches zero, falling off as `(1 - distance / falloffRadius)²`. Pixels past it are unchanged and skip the radial taps |
+| `occlusionDepthRange` | 1000 | Finite `[1, 1e7]` meters. Sky (reverse-Z depth 0) always emits; geometry ramps from occluder to source between half this range and the full range |
+| `samples` | 16 | Integer `[4, 64]` taps per radial pass; two cascaded passes place `samples²` taps on each ray |
+| `tint` | `[1, 1, 1]` | Three finite `[0, 64]` linear channels multiplying the shafts |
+
+```ts
+import { Camera, LightShafts } from '@forgeax/engine/render';
+
+world.addComponent(camera, { component: LightShafts, data: {} }).unwrap();
+world.set(camera, LightShafts, { intensity: 3, tint: [1, 0.85, 0.6] }).unwrap();
+```
+
+The thresholds are scene-linear luminance before exposure, as for Bloom and
+`LensFlare`. Atmosphere skies near a low sun are typically 0.2 to 2 while the
+sun disc is thousands; raise `threshold` and `maxBrightness` together for
+scenes authored at a higher absolute scale.
+
+Each ray is the mean of the mask along its pixel-to-sun segment, so every
+pixel would otherwise receive about `sourceRadius / distance` of the bright
+sky around the sun: with a low sun in open sky that is a veil over the whole
+frame rather than rays. `falloffRadius` bounds the effect on screen, after
+Unreal's blur-origin distance mask `(1 - saturate(distance / radius))²`.
+GPU Gems' per-sample `decay` also attenuates along the ray, but
+exponentially, so it never leaves the far frame exactly unchanged. Inside the
+radius an open sky still receives a bloom halo around the sun; rays are the
+contrast that occluders cut into it. Raise the radius for longer rays, and
+`threshold` to shrink the halo.
+
+| Pass | Input and output |
+|:--|:--|
+| `standard-light-shafts-mask` | Scene color and visible depth at the internal extent. One bilinear color tap and the 2x2 depth footprint per ceil-half texel (all four samples under 4x MSAA). Pixels emit only within 0.2 screen heights (or `falloffRadius`, if smaller) of the projected sun; other texels write zero without taps. |
+| `standard-light-shafts-fine` | Radial mean toward the sun over one coarse step: `samples` taps spanning `1/samples` of the coarse pass's log-distance range. Texels past `falloffRadius` write zero without taps. |
+| `standard-light-shafts-blur` | Radial mean over the whole pixel-to-sun segment, times the radial falloff. Taps are spaced geometrically, so the fine windows tile the segment and the sun end is sampled densely; distance weights keep the plain linear mean. Texels past `falloffRadius` write zero without taps. |
+| `standard-light-shafts` | Adds the bilinear upsampled shafts, times `tint * intensity * fade`, to scene color at the internal extent and keeps alpha. |
+
+The stage runs in linear HDR after depth of field and before TAA/TSR, motion
+blur, Bloom, exposure and tone mapping, on Forward and Deferred alike. The
+temporal resolve integrates a per-pixel ray jitter that rotates with the
+temporal frame; without TAA/TSR the jitter is static. The mask variant follows
+the depth target: a 4-sample depth selects the multisampled program. Mask and
+both radial passes run at ceil-half internal resolution. The graph adds four
+fullscreen draws: three at a quarter of the internal pixels with `samples`
+taps each, and one composite at the internal extent.
+
+Each frame the renderer projects the light into the view with the unjittered
+view-projection and packs one 64-byte block shared by all programs into a
+buffer retained per frame state. A sun inside the screen has full strength.
+Past the screen edge the shafts fade out over one NDC unit. The angle between
+the view forward and the sun fades them below a cosine of 0.34. A sun behind
+the camera, an orthographic camera and a frame without a directional light
+have fade 0; the mask and radial passes then early-out per texel. Absent components, zero
+intensity, zero `maxBrightness`, a black tint, `postProcessing: false` or an
+LDR camera (no tone mapping, temporal AA or Bloom) declare no passes or
+targets. The stage requires `rgba16floatRenderable`. Invalid fields fail
+before graph admission with `light-shafts-invalid-parameter` and structured
+field/value/bounds detail. Capture views drop the component.
+
+Screen-space shafts need the light near the frame: occluders off-screen cast
+no shafts, and shafts weaken as the sun leaves the view. Shafts are additive
+bloom; Unreal's light shaft occlusion term is not implemented.
 
 > [!IMPORTANT]
 > Render consumes the effective MaterialAsset snapshot produced by extract. Each texture slot carries its own coordinate set and transform into the built-in PBR binding layout; render records do not reinterpret authoring fields or manufacture shader artifacts. The effective `passes` are already validated.
@@ -8152,11 +8519,21 @@ transparent back-to-front sorting. This is a noisy coverage approximation.
 | Unlit color / shadow / temporal | One hash helper consumes the same position and effective alpha. |
 | Temporal metadata | Hash discard precedes motion output; fractional stochastic opacity alone does not mark surviving samples reactive. |
 
-The algorithm follows [Three.js r184 Alpha Hash](https://github.com/mrdoob/three.js/blob/r184/src/renderers/shaders/ShaderChunk/alphahash_pars_fragment.glsl.js):
+Without a temporal filter the algorithm follows [Three.js r184 Alpha Hash](https://github.com/mrdoob/three.js/blob/r184/src/renderers/shaders/ShaderChunk/alphahash_pars_fragment.glsl.js):
 object-space noise, derivative-selected adjacent logarithmic scales, CDF
 correction and scale `0.05`. Degenerate derivatives and exact octave boundaries
-remain finite. There is no frame seed. Camera TAA jitter changes the samples;
-`Camera.antialias = 3` enables the existing TAA resolver.
+remain finite, and the mask stays fixed on the surface, so nothing flickers.
+
+Under `Camera.antialias` TAA (`3`) or TSR (`5`) the display View selects the
+temporal regime, as Unreal's dithered opacity does: the threshold is
+interleaved gradient noise of the raster pixel, rotated every frame by a
+golden-ratio step (`View.surfaceMipBias.y`, flag `.z`). Each pixel walks a
+non-repeating, low-discrepancy threshold sequence and every 3x3 neighborhood
+stays stratified, so the resolver integrates fractional coverage within a few
+frames on a held camera. The former object-space hash repeated with the 8 TAA
+or 11 TSR jitter phases and left a fixed grain. Forward color, the depth
+prepass, the Deferred G-buffer and temporal coverage share the View sample;
+shadow, capture and ray evaluation keep the fixed object-space mask.
 
 > [!NOTE]
 > Color and shadow cameras generally have different projections and texel
@@ -8165,7 +8542,7 @@ remain finite. There is no frame seed. Camera TAA jitter changes the samples;
 > share noise; Alpha Hash is not exact order-independent alpha compositing.
 
 The permanent `alpha-hash.dawn.test.ts` fixture
-measures coverage and TAA through the Renderer. Dawn retains the v7 tape,
+measures coverage, TAA and Deferred TSR convergence through the Renderer. Dawn retains the v7 tape,
 work indices, fresh-device replay inspection and raw readbacks under
 `artifacts/alpha-hash/`. These targeted checks supplement the required core
 Browser, Dawn and 60-frame hello/learn smoke gates.
@@ -8884,14 +9261,15 @@ ordinary colors apply their tone and transfer operation before attachment blendi
 
 ## Canvas composition
 
-`surfaceAlphaMode` is chosen at construction: `'premultiplied'` (default) blends
-the canvas over the page with the alpha the frame wrote, and `'opaque'` makes the
-page ignore that alpha. A premultiplied request keeps its fallback to the one mode
-a surface advertises; an opaque request is never widened to a blending mode and
-fails surface configuration instead.
+`surfaceAlphaMode` is chosen at construction: `'opaque'` (default) makes the
+page ignore canvas alpha and admits packed `rg11b10ufloat` HDR when supported,
+and `'premultiplied'` blends the canvas over the page with the alpha the frame
+wrote. A premultiplied request keeps its fallback to the one mode a surface
+advertises; an opaque request is never widened to a blending mode and fails
+surface configuration instead.
 
 ```ts
-const renderer = await createRenderer(canvas, { surfaceAlphaMode: 'opaque' });
+const renderer = await createRenderer(canvas, { surfaceAlphaMode: 'premultiplied' });
 ```
 
 ## Display-P3 output colour space
@@ -10830,6 +11208,19 @@ ordinary frame graph, encoder and submission.
 | `resolutionScale` | Renderer-owned target size: `round(display drawing-buffer size × scale)`, at least 1×1, `rgba16float`; recreated on display resize or scale change and released with the component. Ignored with a game `target`. Finite and > 0 | `1` |
 | `generateMipmaps` | Build the mirror's GPU mip chain after each capture (frame-graph passes before any receiver samples it); receivers then sample trilinearly at `lod = roughness × (levels − 1)`. Renderer-owned target: full chain; game target: its own `mipLevels`, only when > 1 | `false` |
 
+**Fog in a planar capture.** The capture renders from the mirrored eye under
+the plane, but each capture pixel holds the light arriving at the mirror. The
+display view fogs the mirror surface itself (eye to mirror), so the capture
+fogs only the segment from the mirror to the reflected surface: its height
+fog starts where the mirrored eye's ray crosses the plane (the capture's
+oblique near plane, flagged by `View.surfaceMipBias.w = 1`), and `exp2` /
+`linear` laws measure depth along that segment. The two segments together are
+the real reflected path; the exponential law composes exactly, the Three.js
+`exp2` and `linear` laws approximately. Before, the medium on the far side of
+the plane (several times denser under height fog) veiled the mirror. Aerial
+perspective from an `Atmosphere` still comes from the capture's own view.
+Gate: `runtime/src/__tests__/planar-reflection-fog.dawn.test.ts`.
+
 Planar mip production retains the same linear-light bilinear filter and complete
 chain. Each pass declares exactly one preceding mip read and one next mip write;
 receivers depend on all generated levels before sampling the full-chain view.
@@ -10990,6 +11381,39 @@ RHI tape and producer-to-water resource evidence under
 `FORGEAX_SHARED_APP_INPUTS_MANIFEST`. These focused checks supplement the full
 Engine smoke, browser and Dawn gates.
 
+## Material domains
+
+Import `Materials` from `@forgeax/engine/render`. The consumer determines which outputs can be used.
+
+| Factory | Consumer | Authored data |
+| --- | --- | --- |
+| `Materials.surface({ shadingModel, ... })` | Mesh material slot | Surface response, shading model and its parameters |
+| `Materials.decal({ roughness: 0.08 })` | `ProjectedDecal.material` | Writes only roughness. Color, normal and roughness can also use textures. |
+| `Materials.volume.cloud({ model, parameters })` | Cloud Pack cooker and `VolumetricCloudLayer.material` | A uniform participating medium or a programmable medium sample in meters |
+| `Materials.postProcess({ module })` | `Camera.postEffects` | A cooked fullscreen shader that samples the current color after tone mapping |
+
+```ts
+// In a Pack build, publish a shader module with a fullscreen vertex entry and a fragment entry.
+const edges = Materials.postProcess({ module: 'filters::depth_edges', reads: ['color', 'depth'] });
+const grade = Materials.postProcess({ module: 'filters::grade' });
+
+// After loading the two material handles, run them in order for this camera.
+world.set(camera, Camera, { postEffects: [edgesHandle, gradeHandle] }).unwrap();
+```
+
+Each filter receives the preceding filter's output. A camera with an empty list skips this chain.
+The after-tonemap input is display-encoded RGBA16float. A color-only module binds View, current color
+and pass inputs at group 0 bindings 0, 1 and 3. Declaring depth adds the single-sample output-depth
+texture at binding 2. Material parameters use group 1. Use `Camera.postProcessing` to bypass optional camera effects.
+The existing pipeline configuration accepts registered renderer effect IDs. Camera material handles can be loaded
+and replaced by the World in both local and Worker rendering.
+
+For an existing projector, convert its Standard material to `Materials.decal` and retain the same
+color, normal and roughness values, textures and sampler references. Write explicit defaults for
+channels the old projector affected. Keep shared mesh materials in their mesh slots and assign a
+separate decal to the projector. Rebuild the Pack to publish the changed declarations. Existing cloud
+Pack declarations use the same cooker and payload format as the cloud factory.
+
 ## Projected decals
 
 `ProjectedDecal` is an optional render component installed by `renderPlugin`.
@@ -11002,7 +11426,7 @@ receiver mesh scan nor a coplanar overlay mesh.
 import { ProjectedDecal, Materials } from '@forgeax/engine/render';
 import { Transform } from '@forgeax/engine/scene';
 
-const paint = assets.create(Materials.standard({
+const paint = assets.create(Materials.decal({
   baseColor: [0.8, 0.05, 0.02, 1],
   roughness: 0.7,
 })).unwrap();
@@ -11015,7 +11439,7 @@ renderer.setProfile({ ...renderer.inspect().profile, renderPath: 'deferred' }).u
 
 | Field | Contract |
 |:--|:--|
-| `material` | Loaded base Standard MaterialAsset; ordinary asset parent/texture/sampler resolution applies. |
+| `material` | Loaded decal-domain MaterialAsset; omitted output channels keep the receiver intact. Ordinary asset parent/texture/sampler resolution applies. |
 | `order` | Ascending integer; later decals cover earlier ones. Equal order sorts by attached World order, then entity identity. |
 | `opacity` | Global blend weight `[0,1]`, default `1`; multiplied by base-color alpha. |
 | `colorOpacity`, `normalOpacity`, `roughnessOpacity` | Independent channel weights `[0,1]`, default `1`; set unused channels to `0`. Normal has no effect without a normal texture. |
@@ -11025,7 +11449,7 @@ Supported inputs are baseColor/baseColorTexture, normalTexture/normalScale,
 roughness/roughnessTexture/roughnessChannel and alphaCutoff. Static filterable
 2D TextureAssets, authored SamplerAssets and per-slot UV transforms use the
 existing asset contract. Projection supplies UV set 0; authored other UV sets,
-video/render-target sources, alphaHash and other texture slots are rejected.
+scrolling transforms (`transform.scroll`), video/render-target sources, alphaHash and other texture slots are rejected.
 The receiver retains metallic fraction, dielectric reflectance, occlusion and
 emissive. Custom Surface programs and physical layered receivers are outside
 this projected decal contract. This lane currently applies to display
@@ -13019,8 +13443,9 @@ These are CPU lifecycle limits, not proof of GPU residency, FrameReceipt complet
 ## Ordinary MeshAsset / LOD Composition
 
 The root mesh is LOD0. Each `lods` entry references a prepared lower-detail mesh
-through a managed Mesh handle; `screenCoverage` is an absolute projected-height
-threshold strictly decreasing from near to far. Levels must share vertex layout,
+through a managed Mesh handle; `screenSize` is the absolute screen size
+(sphere diameter over view height, Unreal `ScreenSize`, may exceed 1) below
+which the level is drawn, strictly decreasing from near to far. Levels must share vertex layout,
 index mode, submesh count and each submesh's `materialSlot`/`topology`. Producers create these ordinary MeshAssets; Renderer does not interpret their source data or generation strategy.
 
 ```ts
@@ -13031,8 +13456,8 @@ const lod2Handle = assets.create(lod2).unwrap();
 const mesh: MeshAsset = {
   ...rootLod0,
   lods: [
-    { mesh: lod1Handle, screenCoverage: 0.5 },
-    { mesh: lod2Handle, screenCoverage: 0.2 },
+    { mesh: lod1Handle, screenSize: 0.25 },
+    { mesh: lod2Handle, screenSize: 0.1 },
   ],
   lodHysteresis: 0.08,
 };

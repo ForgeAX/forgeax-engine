@@ -260,6 +260,29 @@ import { RenderGraph } from '../graph.js';
   }
 
   describe('per-frame pass order', () => {
+    it('keeps the compiled order while callbacks insert earlier declarations', () => {
+      const graph = new RenderGraph<string[]>();
+      const pass = (name: string) => ({
+        reads: [],
+        writes: [],
+        execute: (calls: string[]) => calls.push(name),
+      });
+      graph.addPass('first', pass('first'));
+      graph.addPass('last', pass('last'));
+      graph.compile({ caps: mockCaps() }).unwrap();
+      graph._addPassBefore('middle', 'last', pass('middle'));
+      const calls: string[] = [];
+      graph.execute(calls, (name, run) => {
+        if (name === 'first') graph._addPassBefore('new', 'first', pass('new'));
+        run();
+      });
+      expect(calls).toEqual(['first', 'last']);
+      graph.compile({ caps: mockCaps() }).unwrap();
+      const updated: string[] = [];
+      graph.execute(updated);
+      expect(updated).toEqual(['new', 'first', 'middle', 'last']);
+    });
+
     it('executes compiled pass closures in declaration order', () => {
       const calls: string[] = [];
       const g = new RenderGraph<{ readonly frame: number }>();

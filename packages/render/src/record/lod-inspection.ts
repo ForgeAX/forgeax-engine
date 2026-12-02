@@ -36,18 +36,20 @@ interface LodVisibility {
   readonly projection: { readonly renderables: FrameList<RenderableSnapshot> };
 }
 
-const resolvedCell = (inspection: LodOcclusionInspection): LodOcclusionInspectionCell => ({
-  view: inspection.view,
-  submit: inspection.submit,
-  value: () => inspection,
-});
+type SubmitReceipt = { readonly frameId: number; readonly deviceGeneration: number };
+function sameSubmit(a: SubmitReceipt, b: SubmitReceipt): boolean {
+  return a.frameId === b.frameId && a.deviceGeneration === b.deviceGeneration;
+}
+function sameInspectionView(a: LodOcclusionInspection, b: LodOcclusionInspection): boolean {
+  return (
+    sameSubmit(a.submit, b.submit) &&
+    a.view.cameraEntity === b.view.cameraEntity &&
+    a.view.viewGeneration === b.view.viewGeneration &&
+    a.view.attachmentId === b.view.attachmentId
+  );
+}
 
 const ZERO_LOD_LEVEL = (_renderable: RenderableSnapshot): number => 0;
-function sampledSlotLookup(
-  slots: ReadonlyMap<number, { readonly slot: number; readonly generation: number }>,
-): LodSampleSlotLookup {
-  return (entityKey) => slots.get(entityKey);
-}
 
 /** Only this admitted row projection proves a fixed identity lookup. */
 function capturedSlotRoot(renderables: FrameList<RenderableSnapshot>): SceneSlotFrame | undefined {
@@ -64,16 +66,6 @@ function hasLod(renderable: RenderableSnapshot): boolean {
   return (renderable.lods?.length ?? 0) > 0;
 }
 
-function captureSampleSlot(
-  slots: Map<number, { readonly slot: number; readonly generation: number }>,
-  scene: PersistentRenderScene,
-  renderable: RenderableSnapshot,
-): void {
-  const key = renderable.entityKey;
-  const slot = scene.compositionSlot(renderable.entityKey);
-  if (slot !== undefined) slots.set(key, slot);
-}
-
 /** Observe borrowed rows once for their current count and detached diagnostic samples. */
 function captureSampleSlots(
   renderables: FrameList<RenderableSnapshot>,
@@ -87,23 +79,16 @@ function captureSampleSlots(
   let candidateCount = knownCount ?? 0;
   for (const renderable of renderables) {
     if (knownCount !== undefined && open === 0) break;
-    const rows = sampledRows;
-    const lods = sampledLods;
-    const lodCandidate = (knownCount === undefined || lods < 64) && hasLod(renderable);
+    const lodCandidate = (knownCount === undefined || sampledLods < 64) && hasLod(renderable);
     if (knownCount === undefined && lodCandidate) candidateCount++;
-    const lod = lods < 64 && lodCandidate;
-    if (rows >= 64 && !lod) continue;
-    if (rows < 64) {
-      sampledRows = rows + 1;
-      if (rows + 1 === 64) open--;
-    }
-    if (lod) {
-      sampledLods = lods + 1;
-      if (lods + 1 === 64) open--;
-    }
-    captureSampleSlot(sampleSlots, scene, renderable);
+    const lod = sampledLods < 64 && lodCandidate;
+    if (sampledRows >= 64 && !lod) continue;
+    if (sampledRows < 64 && ++sampledRows === 64) open--;
+    if (lod && ++sampledLods === 64) open--;
+    const slot = scene.compositionSlot(renderable.entityKey);
+    if (slot !== undefined) sampleSlots.set(renderable.entityKey, slot);
   }
-  return { candidateCount, lookup: sampledSlotLookup(sampleSlots) };
+  return { candidateCount, lookup: (entityKey) => sampleSlots.get(entityKey) };
 }
 
 /**
@@ -290,44 +275,33 @@ export class LodInspectionOwner {
             }
           : { status: 'same-submit', submit: inspection.submit },
     });
-    this.cell = resolvedCell(observed);
+    this.cell = { view: observed.view, submit: observed.submit, value: () => observed };
     return observed;
   }
 
   async observe(
     production: { readLodSelection(): Promise<GpuDrivenLodSelectionInspection | undefined> },
     surface: SurfaceSubmissionObservationOwner,
-    receipt?: { readonly frameId: number; readonly deviceGeneration: number },
+    receipt?: SubmitReceipt,
   ): Promise<LodOcclusionInspection | undefined> {
     const capturedCell = this.cell;
     const capturedInspection = capturedCell?.value();
     if (capturedInspection === undefined) return undefined;
-    const sameSubmit = (submit: { readonly frameId: number; readonly deviceGeneration: number }) =>
-      submit.frameId === capturedInspection.submit.frameId &&
-      submit.deviceGeneration === capturedInspection.submit.deviceGeneration;
-    const matchesReceipt = (submit: {
-      readonly frameId: number;
-      readonly deviceGeneration: number;
-    }) =>
-      receipt === undefined ||
-      (submit.frameId === receipt.frameId && submit.deviceGeneration === receipt.deviceGeneration);
-    if (!matchesReceipt(capturedInspection.submit)) return undefined;
+    if (receipt !== undefined && !sameSubmit(capturedInspection.submit, receipt)) return undefined;
     const selection = await production.readLodSelection();
     if (this.cell !== capturedCell || selection === undefined) return undefined;
-    if (selection.submit !== undefined && !sameSubmit(selection.submit)) return undefined;
+    if (selection.submit !== undefined && !sameSubmit(selection.submit, capturedInspection.submit))
+      return undefined;
     if (
       receipt !== undefined &&
-      (selection.submit === undefined || !matchesReceipt(selection.submit))
+      (selection.submit === undefined || !sameSubmit(selection.submit, receipt))
     )
       return undefined;
     const inspection = this.applySelection(selection, capturedInspection);
     if (
       inspection === undefined ||
       this.cell?.value() !== inspection ||
-      !sameSubmit(inspection.submit) ||
-      inspection.view.cameraEntity !== capturedInspection.view.cameraEntity ||
-      inspection.view.viewGeneration !== capturedInspection.view.viewGeneration ||
-      inspection.view.attachmentId !== capturedInspection.view.attachmentId
+      !sameInspectionView(inspection, capturedInspection)
     )
       return undefined;
     if (

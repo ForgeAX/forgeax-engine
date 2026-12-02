@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { KTX2Loader } from '../addons/loaders/KTX2Loader';
 
 /** Minimal valid Basis Universal KTX2 header + DFD (UASTC LDR sRGB, 16x16, 1 mip). */
-function makeMinimalBasisKtx2Bytes(width = 16, height = 16): Uint8Array {
+function makeMinimalBasisKtx2Bytes(width = 16, height = 16): Uint8Array<ArrayBuffer> {
   const dfdOffset = 80 + 24; // header(80) + 1 levelIndex(24)
   const dfdTotalSize = 4 + 24 + 16; // totalSize + basic block + 1 sample = 44
   const buf = new ArrayBuffer(dfdOffset + dfdTotalSize + 16);

@@ -10,11 +10,13 @@ import type {
   PreparedGpuDrivenFrame,
 } from '../../gpu-driven/production-raster';
 import type { GpuDrivenLaneReason } from '../../inspection-types';
+import { MaterialResource } from '../../material-resource';
 import { worldRenderResources } from '../../publication/resource-scope';
 import { updateGpuDrivenShadowViews } from '../../record/frame-gpu-driven';
 import type { FrameGpuDrivenSources } from '../../record/frame-gpu-driven-input';
 import type { RenderSystemInternals } from '../../record/render-context';
-import { MaterialFrame } from '../../scene/material-dispatch';
+import { defaultMaterialSnapshot, type RenderableSnapshot } from '../../render-system-extract';
+import { MaterialDispatch, MaterialFrame } from '../../scene/material-dispatch';
 import type { PersistentGpuDrivenState } from '../../scene/render-scene';
 import type { SsrDependenciesInspection } from '../../ssr/admission';
 import { RenderSkinDemandOrder } from '../../system-order';
@@ -50,6 +52,7 @@ const dependencies = {
 function input(
   probeFallbackDemand: boolean,
   gpuDrivenScene?: PersistentGpuDrivenState,
+  overrides: Partial<PassPlanInput> = {},
 ): PassPlanInput {
   return {
     ...(gpuDrivenScene === undefined ? {} : { gpuDrivenScene }),
@@ -71,13 +74,26 @@ function input(
       capabilities: { compute: true, storageTexture: true, rgba16floatRenderable: true },
     },
     subsurface: {} as PassPlanInput['subsurface'],
+    ...overrides,
   };
+}
+
+/** One renderable per material, with the accepted material frame that carries them. */
+function sceneOf(...materials: Partial<ReturnType<typeof defaultMaterialSnapshot>>[]) {
+  let frame = new MaterialDispatch().materials();
+  const renderables = materials.map((value, index) => {
+    const material = new MaterialResource({ ...defaultMaterialSnapshot(index + 1), ...value });
+    frame = frame.with(material);
+    return { entityKey: index, material, materials: [material] } as unknown as RenderableSnapshot;
+  });
+  return { renderables, materials: frame };
 }
 
 function setup(
   renderPath: 'forward' | 'deferred' | 'none',
   probeFallbackDemand: boolean,
   gpuDrivenScene?: PersistentGpuDrivenState,
+  overrides: Partial<PassPlanInput> = {},
 ) {
   const world = createRenderWorld();
   registerPassPlanSystems(world);
@@ -94,7 +110,7 @@ function setup(
     const state = world.allocUniqueRef('ViewStandardLighting', { frame: 1, outcome });
     world.addComponent(view, { component: ViewStandardLighting, data: { state } }).unwrap();
   }
-  viewPassPlanQueue(world, view).stage(input(probeFallbackDemand, gpuDrivenScene));
+  viewPassPlanQueue(world, view).stage(input(probeFallbackDemand, gpuDrivenScene, overrides));
   const internals = {
     renderWorld: world,
     viewEntity: view,
@@ -192,6 +208,67 @@ describe('render-gpu-driven-prepare system', () => {
       selected: undefined,
       reasons: ['reflection-fallback-mrt'],
     });
+  });
+
+  it('keeps the forward GPU lane when the admitted trace is inline and carries no fallback MRT', () => {
+    const { world, view, internals } = setup('forward', true, undefined, {
+      ...sceneOf({ surfaceModel: 'standard' }, { surfaceModel: 'single-layer-medium' }),
+      ssr: {
+        camera: {
+          ...camera,
+          screenSpaceReflection: { maxDistance: 40, thickness: 0.35, maxRoughness: 0.45 },
+        },
+        dependencies,
+        probeFallbackDemand: true,
+        capabilities: { compute: true, storageTexture: true, rgba16floatRenderable: true },
+        sampledTextureLimit: 64,
+      },
+    });
+    expect(world.run(RenderQueue).ok).toBe(true);
+    expect(viewGpuDrivenOf(world, view)).toEqual({
+      kind: 'selected',
+      gpuLane: true,
+      laneReason: undefined,
+      scene: undefined,
+    });
+    expect(consume(internals)).toEqual({ selected: lane, reasons: [undefined] });
+  });
+
+  it('prepares the direct lane for a single-layer medium when the forward raster is declined', () => {
+    // A reflection probe keeps the fallback MRT; the medium still needs its Surface frame.
+    const context = setup(
+      'forward',
+      true,
+      undefined,
+      sceneOf({ surfaceModel: 'single-layer-medium' }),
+    );
+    const staged = stagePreparation(context);
+    expect(context.world.run(RenderQueue).ok).toBe(true);
+    expect(viewGpuDrivenOf(context.world, context.view)).toMatchObject({
+      kind: 'selected',
+      gpuLane: false,
+      directSurface: true,
+      laneReason: 'reflection-fallback-mrt',
+    });
+    expect(staged.prepare).toHaveBeenCalledTimes(1);
+    expect(staged.prepare.mock.calls[0]?.[0].geometryLane).toBe('direct');
+    const reasons: (GpuDrivenLaneReason | undefined)[] = [];
+    const consumed = consumeViewGpuDriven(context.internals, staged.sources.gpuDriven, (reason) =>
+      reasons.push(reason),
+    );
+    expect(consumed.frame?.geometryLane).toBe('direct');
+    expect(consumed.preparation?.input.request).toBe(staged.prepare.mock.calls[0]?.[0]);
+    expect(reasons).toEqual(['reflection-fallback-mrt']);
+  });
+
+  it('prepares nothing for a declined forward raster without a single-layer medium', () => {
+    const context = setup('forward', true, undefined, sceneOf({ surfaceModel: 'standard' }));
+    const staged = stagePreparation(context);
+    expect(context.world.run(RenderQueue).ok).toBe(true);
+    expect(staged.prepare).not.toHaveBeenCalled();
+    expect(
+      consumeViewGpuDriven(context.internals, staged.sources.gpuDriven, () => {}).frame,
+    ).toBeUndefined();
   });
 
   it('keeps the deferred GPU lane, whose lighting pass writes the fallback', () => {

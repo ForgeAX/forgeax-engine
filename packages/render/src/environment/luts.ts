@@ -1,6 +1,7 @@
 import type {
   GraphAccess,
   GraphBuffer,
+  GraphResourceResolver,
   GraphTexture,
   GraphTextureView,
   RenderGraphBuilder,
@@ -9,19 +10,28 @@ import type {
 import {
   type BindGroupLayout,
   type ComputePipeline,
-  type RenderPipeline,
   RhiError,
+  type RhiRenderPassEncoder,
   type Sampler,
 } from '@forgeax/engine-rhi';
-import { ok, type Result, shaderSourceDescriptor } from '@forgeax/engine-types';
+import { type Result, shaderSourceDescriptor } from '@forgeax/engine-types';
+import { createFullscreenRenderPipeline } from '../assembly/bgl-helpers';
 import { stockUtilityShaderFactory } from '../assembly/utility-shader-prewarm';
-import { AtmosphereLutPass } from '../record/gpu-pass-timing/sky-pass-names';
+import { GraphPassBindings } from '../compute-graph-state';
+import { tryResult } from '../gpu-resource';
+import type { PipelineBuilderShaderModuleFactory } from '../pipeline-builder';
+import type { RasterState } from '../raster-graph-state';
+import {
+  AtmosphereLutPass,
+  AtmosphereRasterLutPass,
+} from '../record/gpu-pass-timing/sky-pass-names';
 import type { _InternalRenderPipelineContext } from '../record/render-context';
 import { VIEW_UNIFORM_BYTES } from '../record/view-ubo';
 import type { RenderPipelineFrame } from '../render-pipeline';
 import {
   atmosphereMediumDirty,
   atmosphereStorage,
+  atmosphereViewKey,
   stageAtmosphereMedium,
   stageAtmospherePublish,
 } from './storage';
@@ -29,9 +39,271 @@ import {
   type AtmosphereVisibility,
   atmosphereVisibilityAccesses,
   atmosphereVisibilityDirty,
-  atmosphereVisibilityGroup,
   atmosphereVisibilityLayout,
+  bindAtmosphereVisibility,
 } from './visibility';
+
+export function requireAtmosphereShader<T>(
+  runtime: RenderPipelineFrame['runtime'],
+  source: T | undefined,
+  expected: string,
+  hint = 'rebuild the engine shader manifest',
+): { readonly source: T; readonly factory: PipelineBuilderShaderModuleFactory } {
+  const factory = stockUtilityShaderFactory(runtime);
+  if (source === undefined || factory === undefined)
+    throw new RhiError({ code: 'shader-compile-failed', expected, hint });
+  return { source, factory };
+}
+
+export function importAtmosphereViewUniform(
+  graph: RenderGraphBuilder<RenderPipelineFrame>,
+  label: string,
+): Result<GraphBuffer, RenderGraphError> {
+  return graph.importBuffer(
+    label,
+    { size: VIEW_UNIFORM_BYTES, usage: 0x48 },
+    (frame) => frame.pipelineState.viewUniformBuffer,
+  );
+}
+
+export function importAtmosphere2dTable(
+  graph: RenderGraphBuilder<RenderPipelineFrame>,
+  label: string,
+  width: number,
+  height: number,
+  resolve: (frame: RenderPipelineFrame) => import('@forgeax/engine-rhi').Texture,
+): Result<GraphTextureView, RenderGraphError> {
+  const texture = graph.importTexture(
+    label,
+    { format: 'rgba16float', size: { width, height }, usage: 0x14 },
+    resolve,
+  );
+  return texture.ok ? graph.view(texture.value, { dimension: '2d' }) : texture;
+}
+
+/** One graph stage owns the physical raster pipeline and bindings for a table writer. */
+export function atmosphereRasterWriter(
+  parameters: GraphBuffer,
+  inputs: readonly GraphTextureView[],
+  options: {
+    readonly entry: string;
+    readonly label?: string;
+    readonly format: GPUTextureFormat;
+    readonly sampler: boolean;
+    readonly visibility?: AtmosphereVisibility | undefined;
+    readonly expected: string;
+    readonly hint?: string;
+  },
+) {
+  const bindings = new GraphPassBindings([
+    {
+      binding: 0,
+      buffer: parameters,
+      size: VIEW_UNIFORM_BYTES,
+      minBindingSize: VIEW_UNIFORM_BYTES,
+    },
+    ...inputs.map((view, i) => ({
+      binding: i === 2 ? 4 : i + 1,
+      view,
+      sampleType: 'float' as const,
+    })),
+    ...(options.sampler ? [{ binding: 3, sampler: true as const }] : []),
+  ]);
+  let state: (RasterState & { readonly sampler?: Sampler | undefined }) | undefined;
+  return {
+    accesses: bindings.accesses(),
+    bind(pass: RhiRenderPassEncoder, frame: RenderPipelineFrame, resources: GraphResourceResolver) {
+      const device = frame.runtime.device;
+      if (state === undefined) {
+        const { source, factory } = requireAtmosphereShader(
+          frame.runtime,
+          frame.atmosphereShaders?.lutsFragment,
+          options.expected,
+          options.hint,
+        );
+        const module = factory
+          .createShaderModule(shaderSourceDescriptor(source, 'atmosphere_luts_fragment'))
+          .unwrap();
+        const layout = device.createBindGroupLayout({ entries: bindings.layout(2) }).unwrap();
+        const label = options.label ?? options.entry;
+        const pipeline = createFullscreenRenderPipeline(device, {
+          label,
+          layout: device
+            .createPipelineLayout({
+              bindGroupLayouts: options.visibility
+                ? [layout, atmosphereVisibilityLayout(device)]
+                : [layout],
+            })
+            .unwrap(),
+          module,
+          vertexEntry: 'atmosphere_tables_vs',
+          fragmentEntry: options.entry,
+          targets: [{ format: options.format }],
+        }).unwrap();
+        const sampler = options.sampler
+          ? device.createSampler({ minFilter: 'linear', magFilter: 'linear' }).unwrap()
+          : undefined;
+        state = { label, layout, pipeline, sampler, bindGroups: new WeakMap() };
+      }
+      pass.setPipeline(state.pipeline);
+      pass.setBindGroup(0, bindings.bind(frame, resources, state, state.sampler));
+      if (options.visibility)
+        bindAtmosphereVisibility(pass, frame, resources, parameters, options.visibility);
+    },
+  };
+}
+
+export function addAtmosphereRasterPass(
+  graph: RenderGraphBuilder<RenderPipelineFrame>,
+  name: string,
+  target: GraphTextureView,
+  writer: ReturnType<typeof atmosphereRasterWriter>,
+  localVisibility: AtmosphereVisibility,
+  options: {
+    readonly loadOp?: 'clear' | 'load' | undefined;
+    readonly executeIf: (frame: RenderPipelineFrame) => boolean;
+    readonly afterBind?:
+      | ((pass: RhiRenderPassEncoder, frame: RenderPipelineFrame) => void)
+      | undefined;
+    readonly afterDraw?: ((frame: RenderPipelineFrame) => void) | undefined;
+  },
+): Result<void, RenderGraphError> {
+  return graph.addRasterPass(name, {
+    accesses: [
+      ...atmosphereVisibilityAccesses(localVisibility),
+      ...writer.accesses,
+      { resource: target, usage: 'color-attachment' },
+    ],
+    colorAttachments: [{ view: target, loadOp: options.loadOp ?? 'clear', storeOp: 'store' }],
+    executeIf: options.executeIf,
+    encodeDirect: (pass, frame, resources) => {
+      writer.bind(pass, frame, resources);
+      options.afterBind?.(pass, frame);
+      pass.draw(3);
+      options.afterDraw?.(frame);
+    },
+  });
+}
+
+/** Two-dimensional atmosphere tables share the optical kernels and generation owner. */
+export function addAtmosphereSkyLuts(
+  graph: RenderGraphBuilder<RenderPipelineFrame>,
+  captureInput?: {
+    readonly parameters: GraphBuffer;
+    readonly dirty: (frame: RenderPipelineFrame) => boolean;
+  },
+  visibility: AtmosphereVisibility = {},
+): Result<GraphAtmosphereTables, RenderGraphError> {
+  return tryResult<GraphAtmosphereTables, RenderGraphError>((u) => {
+    const view = u(importAtmosphereViewUniform(graph, 'atmosphere-sky-view-parameters'));
+    const transView = u(
+      importAtmosphere2dTable(
+        graph,
+        'atmosphere-sky-transmittance',
+        256,
+        64,
+        (frame) => atmosphereStorage(frame).transmittance,
+      ),
+    );
+    const multiView = u(
+      importAtmosphere2dTable(
+        graph,
+        'atmosphere-sky-multiple-scattering',
+        32,
+        32,
+        (frame) => atmosphereStorage(frame).multipleScattering,
+      ),
+    );
+    const sky = u(
+      graph.createTexture('atmosphere-sky-background-table', {
+        format: 'rgba16float',
+        size: { width: 192, height: 208 },
+        usage: 0x14,
+      }),
+    );
+    const skyView = u(graph.view(sky, { dimension: '2d' }));
+    const captureView =
+      captureInput === undefined
+        ? undefined
+        : u(
+            importAtmosphere2dTable(
+              graph,
+              'atmosphere-capture-sky',
+              192,
+              208,
+              (frame) => atmosphereStorage(frame).captureSky,
+            ),
+          );
+    const stages = [
+      { name: 'transmittance' as const, target: transView, inputs: [], captured: false, vis: {} },
+      {
+        name: 'multiple_scattering' as const,
+        target: multiView,
+        inputs: [transView],
+        captured: false,
+        vis: {},
+      },
+      {
+        name: 'sky_view' as const,
+        target: skyView,
+        inputs: [transView, multiView],
+        captured: false,
+        vis: visibility,
+      },
+      ...(captureView === undefined
+        ? []
+        : [
+            {
+              name: 'sky_view' as const,
+              target: captureView,
+              inputs: [transView, multiView],
+              captured: true,
+              vis: {},
+            },
+          ]),
+    ];
+    for (const stage of stages) {
+      let submittedSkyKey: string | undefined;
+      const parameters =
+        stage.captured && captureInput !== undefined ? captureInput.parameters : view;
+      const passName = AtmosphereRasterLutPass[stage.captured ? 'capture_sky_view' : stage.name];
+      const writer = atmosphereRasterWriter(parameters, stage.inputs, {
+        entry: `atmosphere_${stage.name}_fragment`,
+        format: 'rgba16float',
+        sampler: stage.inputs.length > 0,
+        visibility: stage.name === 'sky_view' ? stage.vis : undefined,
+        expected: 'published atmosphere fragment tables',
+      });
+      u(
+        addAtmosphereRasterPass(graph, passName, stage.target, writer, stage.vis, {
+          executeIf:
+            stage.captured && captureInput !== undefined
+              ? captureInput.dirty
+              : stage.name === 'sky_view'
+                ? (frame) =>
+                    atmosphereVisibilityDirty(frame, stage.vis) ||
+                    submittedSkyKey !== atmosphereViewKey(frame, 'sky')
+                : atmosphereMediumDirty,
+          afterDraw: (frame) => {
+            if (stage.name === 'sky_view' && !stage.captured) {
+              const key = atmosphereViewKey(frame, 'sky');
+              stageAtmospherePublish((frame as _InternalRenderPipelineContext).frameState, () => {
+                submittedSkyKey = key;
+              });
+            }
+            if (stage.name === 'multiple_scattering') stageAtmosphereMedium(frame);
+          },
+        }),
+      );
+    }
+    return {
+      transmittance: transView,
+      multipleScattering: multiView,
+      skyView,
+      captureSky: captureView ?? skyView,
+    };
+  });
+}
 
 export interface GraphAtmosphereTables {
   readonly transmittance: GraphTextureView;
@@ -131,31 +403,35 @@ function addAerialLutTargets(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   fast: boolean,
   ue5: boolean,
-): Result<
-  {
-    aerialView: GraphTextureView;
-    extinctionView?: GraphTextureView;
-    aerialDepth: number;
-  },
-  RenderGraphError
-> {
-  const aerialDepth = fast || ue5 ? 16 : 32;
-  const addVolume = (name: string) => {
-    const texture = graph.createTexture(name, {
-      format: 'rgba16float',
-      size: { width: 32, height: 32, depthOrArrayLayers: aerialDepth },
-      dimension: '3d',
-      usage: ue5 ? 0x0d : 0x0c,
-    });
-    return texture.ok ? graph.view(texture.value, { dimension: '3d' }) : texture;
-  };
-  const aerial = addVolume('atmosphere-aerial-perspective');
-  if (!aerial.ok) return aerial;
-  if (fast || ue5) return ok({ aerialView: aerial.value, aerialDepth });
-  const extinction = addVolume('atmosphere-aerial-transmittance');
-  return extinction.ok
-    ? ok({ aerialView: aerial.value, extinctionView: extinction.value, aerialDepth })
-    : extinction;
+) {
+  return tryResult<
+    { aerialView: GraphTextureView; extinctionView?: GraphTextureView; aerialDepth: number },
+    RenderGraphError
+  >((u) => {
+    const aerialDepth = fast || ue5 ? 16 : 32;
+    const addVolume = (name: string) =>
+      u(
+        graph.view(
+          u(
+            graph.createTexture(name, {
+              format: 'rgba16float',
+              size: { width: 32, height: 32, depthOrArrayLayers: aerialDepth },
+              dimension: '3d',
+              usage: ue5 ? 0x0d : 0x0c,
+            }),
+          ),
+          { dimension: '3d' },
+        ),
+      );
+    const aerialView = addVolume('atmosphere-aerial-perspective');
+    return fast || ue5
+      ? { aerialView, aerialDepth }
+      : {
+          aerialView,
+          extinctionView: addVolume('atmosphere-aerial-transmittance'),
+          aerialDepth,
+        };
+  });
 }
 
 function atmosphereLutEntryPoint(name: keyof typeof AtmosphereLutPass, fast: boolean): string {
@@ -163,89 +439,80 @@ function atmosphereLutEntryPoint(name: keyof typeof AtmosphereLutPass, fast: boo
   return `atmosphere_${name === 'capture_sky_view' ? 'sky_view' : name}`;
 }
 
+const UE5_LUT_KEYS = {
+  transmittance: 'ue5Transmittance',
+  multipleScattering: 'ue5MultipleScattering',
+  captureSky: 'ue5CaptureSky',
+} as const;
+
 function declareAtmosphereLutTargets(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   fastAerialPerspective: boolean,
   ue5: boolean,
   realtimeSkyCapture: boolean,
 ) {
-  const lutFormat = ue5 ? 'rg11b10ufloat' : 'rgba16float';
-  const lutUsage = ue5 ? 0x15 : 0x0c;
-  const skyHeight = ue5 ? 104 : 208;
-  const table = (
-    name: 'transmittance' | 'multipleScattering' | 'captureSky' | 'distantSkyLight',
-    width: number,
-    height: number,
-  ) => {
-    const texture = graph.importTexture(
-      `atmosphere-${name}`,
-      { format: lutFormat, size: { width, height }, usage: lutUsage },
-      (frame) => {
-        const storage = atmosphereStorage(frame);
-        if (!ue5) return storage[name];
-        switch (name) {
-          case 'transmittance':
-            return storage.ue5Transmittance;
-          case 'multipleScattering':
-            return storage.ue5MultipleScattering;
-          case 'captureSky':
-            return storage.ue5CaptureSky;
-          case 'distantSkyLight':
-            throw new Error('UE distant sky is a buffer');
-        }
-      },
+  return tryResult((u: <V>(result: Result<V, RenderGraphError>) => V) => {
+    const lutFormat = ue5 ? 'rg11b10ufloat' : 'rgba16float';
+    const lutUsage = ue5 ? 0x15 : 0x0c;
+    const skyHeight = ue5 ? 104 : 208;
+    const table = (
+      name: 'transmittance' | 'multipleScattering' | 'captureSky' | 'distantSkyLight',
+      width: number,
+      height: number,
+    ) => {
+      const texture = u(
+        graph.importTexture(
+          `atmosphere-${name}`,
+          { format: lutFormat, size: { width, height }, usage: lutUsage },
+          (frame) => {
+            const storage = atmosphereStorage(frame);
+            if (!ue5) return storage[name];
+            if (name === 'distantSkyLight') throw new Error('UE distant sky is a buffer');
+            return storage[UE5_LUT_KEYS[name]];
+          },
+        ),
+      );
+      return { texture, view: u(graph.view(texture, { dimension: '2d' })) };
+    };
+    const transmittance = table('transmittance', 256, 64);
+    const multiple = table('multipleScattering', 32, 32);
+    // Legacy bindings use an already available typed view in UE mode. The UE
+    // shader selects its buffer and never reads this view as distant skylight.
+    const distant = ue5 ? transmittance : table('distantSkyLight', 1, 1);
+    const distantBuffer = ue5
+      ? u(
+          graph.importBuffer(
+            'atmosphere-distant-sky-light',
+            { size: 16, usage: 0x84 },
+            (frame) => atmosphereStorage(frame).distantSkyBuffer,
+          ),
+        )
+      : undefined;
+    const captureSky = !ue5 || realtimeSkyCapture ? table('captureSky', 192, skyHeight) : undefined;
+    const sky = u(
+      graph.createTexture('atmosphere-sky-view', {
+        format: lutFormat,
+        size: { width: 192, height: skyHeight },
+        usage: lutUsage,
+      }),
     );
-    if (!texture.ok) return texture;
-    const view = graph.view(texture.value, { dimension: '2d' });
-    if (!view.ok) return view;
-    return ok({ texture: texture.value, view: view.value });
-  };
-  const transmittance = table('transmittance', 256, 64);
-  if (!transmittance.ok) return transmittance;
-  const multiple = table('multipleScattering', 32, 32);
-  if (!multiple.ok) return multiple;
-  // Legacy bindings use an already available typed view in UE mode. The UE
-  // shader selects its buffer and never reads this view as distant skylight.
-  const distant = ue5 ? transmittance : table('distantSkyLight', 1, 1);
-  if (!distant.ok) return distant;
-  const distantBuffer = ue5
-    ? graph.importBuffer(
-        'atmosphere-distant-sky-light',
-        { size: 16, usage: 0x84 },
-        (frame) => atmosphereStorage(frame).distantSkyBuffer,
-      )
-    : undefined;
-  if (distantBuffer !== undefined && !distantBuffer.ok) return distantBuffer;
-  const captureSky = !ue5 || realtimeSkyCapture ? table('captureSky', 192, skyHeight) : undefined;
-  if (captureSky !== undefined && !captureSky.ok) return captureSky;
-  const sky = graph.createTexture('atmosphere-sky-view', {
-    format: lutFormat,
-    size: { width: 192, height: skyHeight },
-    usage: lutUsage,
-  });
-  if (!sky.ok) return sky;
-  const skyView = graph.view(sky.value, { dimension: '2d' });
-  if (!skyView.ok) return skyView;
-  const volumes = addAerialLutTargets(graph, fastAerialPerspective, ue5);
-  if (!volumes.ok) return volumes;
-  const { aerialView, extinctionView, aerialDepth } = volumes.value;
-  const view = graph.importBuffer(
-    'atmosphere-lut-view',
-    { size: VIEW_UNIFORM_BYTES, usage: 0x48 },
-    (frame) => frame.pipelineState.viewUniformBuffer,
-  );
-  if (!view.ok) return view;
-  return ok({
-    transmittance: transmittance.value,
-    multiple: multiple.value,
-    distant: distant.value,
-    distantBuffer: distantBuffer?.value,
-    captureSky: captureSky?.value.view,
-    skyView: skyView.value,
-    view: view.value,
-    aerialView,
-    extinctionView,
-    aerialDepth,
+    const skyView = u(graph.view(sky, { dimension: '2d' }));
+    const { aerialView, extinctionView, aerialDepth } = u(
+      addAerialLutTargets(graph, fastAerialPerspective, ue5),
+    );
+    const view = u(importAtmosphereViewUniform(graph, 'atmosphere-lut-view'));
+    return {
+      transmittance,
+      multiple,
+      distant,
+      distantBuffer,
+      captureSky: captureSky?.view,
+      skyView,
+      view,
+      aerialView,
+      extinctionView,
+      aerialDepth,
+    };
   });
 }
 
@@ -259,103 +526,107 @@ export function addAtmosphereLuts(
   ue5 = false,
   realtimeSkyCapture = false,
 ): Result<GraphAtmosphere, RenderGraphError> {
-  const targets = declareAtmosphereLutTargets(
-    graph,
-    fastAerialPerspective,
-    ue5,
-    realtimeSkyCapture,
-  );
-  if (!targets.ok) return targets;
-  const {
-    transmittance,
-    multiple,
-    distant,
-    distantBuffer,
-    skyView,
-    captureSky,
-    view,
-    aerialView,
-    extinctionView,
-    aerialDepth,
-  } = targets.value;
-  const stages: readonly AtmosphereLutStage[] = [
-    {
-      name: 'transmittance',
-      target: transmittance.view,
-      inputs: [],
-      groups: [32, 8, 1],
-      shared: true,
-    },
-    {
-      name: 'multiple_scattering',
-      target: multiple.view,
-      inputs: [transmittance.view],
-      groups: [4, 4, 1],
-      shared: true,
-    },
-    {
-      name: 'distant_sky_light',
-      target: distant.view,
-      inputs: [transmittance.view, multiple.view],
-      groups: [1, 1, 1],
-      shared: false,
-    },
-    {
-      name: 'capture_sky_view',
-      target: captureSky ?? skyView,
-      inputs: [transmittance.view, multiple.view],
-      groups: [24, 26, 1],
-      shared: false,
-    },
-    {
-      name: 'sky_view',
-      target: skyView,
-      inputs: [transmittance.view, multiple.view],
-      groups: [24, 26, 1],
-      shared: false,
-    },
-    {
-      name: 'aerial_perspective',
-      target: aerialView,
-      inputs: [transmittance.view, multiple.view],
-      groups: [8, 8, aerialDepth / 4],
-      shared: false,
-    },
-  ];
-  for (const stage of stages) {
-    if (stage.name === 'capture_sky_view' && captureSky === undefined) continue;
-    const pass =
-      ue5 && !isVolumeOrDistantLut(stage.name)
-        ? addUeAtmosphereRasterLut(graph, stage, view, captureParameters, captureDirty, visibility)
-        : addAtmosphereComputeLut(graph, stage, {
-            view,
-            captureParameters,
-            captureDirty,
-            visibility,
-            extinctionView,
-            distantBuffer,
-            fastAerialPerspective,
-            ue5,
-          });
-    if (!pass.ok) return pass;
-  }
-  return ok({
-    execution: 'compute-volume',
-    cloudSources: { transmittance: transmittance, distantSkyLight: distant },
-    ...(distantBuffer === undefined ? {} : { ue5: true as const, distantSkyBuffer: distantBuffer }),
-    visibility,
-    transmittance: transmittance.view,
-    multipleScattering: multiple.view,
-    skyView: skyView,
-    captureSky: captureSky ?? skyView,
-    distantSkyLight: distant.view,
-    aerialPerspective: aerialView,
-    fastAerialPerspective: fastAerialPerspective && !ue5,
-    ...(ue5
-      ? { aerialTransmittance: aerialView }
-      : extinctionView === undefined
+  return tryResult<GraphAtmosphere, RenderGraphError>((u) => {
+    const {
+      transmittance,
+      multiple,
+      distant,
+      distantBuffer,
+      skyView,
+      captureSky,
+      view,
+      aerialView,
+      extinctionView,
+      aerialDepth,
+    } = u(declareAtmosphereLutTargets(graph, fastAerialPerspective, ue5, realtimeSkyCapture));
+    const stages: readonly AtmosphereLutStage[] = [
+      {
+        name: 'transmittance',
+        target: transmittance.view,
+        inputs: [],
+        groups: [32, 8, 1],
+        shared: true,
+      },
+      {
+        name: 'multiple_scattering',
+        target: multiple.view,
+        inputs: [transmittance.view],
+        groups: [4, 4, 1],
+        shared: true,
+      },
+      {
+        name: 'distant_sky_light',
+        target: distant.view,
+        inputs: [transmittance.view, multiple.view],
+        groups: [1, 1, 1],
+        shared: false,
+      },
+      {
+        name: 'capture_sky_view',
+        target: captureSky ?? skyView,
+        inputs: [transmittance.view, multiple.view],
+        groups: [24, 26, 1],
+        shared: false,
+      },
+      {
+        name: 'sky_view',
+        target: skyView,
+        inputs: [transmittance.view, multiple.view],
+        groups: [24, 26, 1],
+        shared: false,
+      },
+      {
+        name: 'aerial_perspective',
+        target: aerialView,
+        inputs: [transmittance.view, multiple.view],
+        groups: [8, 8, aerialDepth / 4],
+        shared: false,
+      },
+    ];
+    for (const stage of stages) {
+      if (stage.name === 'capture_sky_view' && captureSky === undefined) continue;
+      u(
+        ue5 && !isVolumeOrDistantLut(stage.name)
+          ? addUeAtmosphereRasterLut(
+              graph,
+              stage,
+              view,
+              captureParameters,
+              captureDirty,
+              visibility,
+            )
+          : addAtmosphereComputeLut(graph, stage, {
+              view,
+              captureParameters,
+              captureDirty,
+              visibility,
+              extinctionView,
+              distantBuffer,
+              fastAerialPerspective,
+              ue5,
+            }),
+      );
+    }
+    return {
+      execution: 'compute-volume',
+      cloudSources: { transmittance, distantSkyLight: distant },
+      ...(distantBuffer === undefined
         ? {}
-        : { aerialTransmittance: extinctionView }),
+        : { ue5: true as const, distantSkyBuffer: distantBuffer }),
+      visibility,
+      transmittance: transmittance.view,
+      multipleScattering: multiple.view,
+      skyView,
+      captureSky: captureSky ?? skyView,
+      distantSkyLight: distant.view,
+      aerialPerspective: aerialView,
+      fastAerialPerspective: fastAerialPerspective && !ue5,
+      ...(ue5
+        ? { aerialTransmittance: aerialView }
+        : extinctionView === undefined
+          ? {}
+          : { aerialTransmittance: extinctionView }),
+    };
   });
 }
 
@@ -388,7 +659,15 @@ function addUeAtmosphereRasterLut(
   const localVisibility = skyStage ? visibility : {};
   const params = isCapture ? captureParameters : view;
   const name = isCapture ? 'sky_view' : stage.name;
-  let state: { layout: BindGroupLayout; pipeline: RenderPipeline; sampler: Sampler } | undefined;
+  const writer = atmosphereRasterWriter(params, stage.inputs, {
+    entry: `atmosphere_ue5_${name}_fragment`,
+    label: `atmosphere-ue5-${stage.name}`,
+    format: 'rg11b10ufloat',
+    sampler: stage.inputs.length > 0,
+    visibility: stage.shared ? undefined : localVisibility,
+    expected: 'UE atmosphere raster LUT writers',
+    hint: 'rebuild the Engine shader manifest',
+  });
   let submittedSky: string | undefined;
   const key = (frame: RenderPipelineFrame) => {
     const env = atmosphereStorage(frame).environment;
@@ -397,137 +676,36 @@ function addUeAtmosphereRasterLut(
           captureMediumKey(frame),
           env.source.kind === 'atmosphere' ? env.source.atmosphere.multipleScattering : 0,
         ])
-      : JSON.stringify([env.environmentSignature, Array.from(frame.camera.position)]);
+      : atmosphereViewKey(frame, 'sky');
   };
-  return graph.addRasterPass(AtmosphereLutPass[stage.name], {
-    accesses: [
-      ...atmosphereVisibilityAccesses(localVisibility),
-      { resource: params, usage: 'uniform-read' },
-      ...stage.inputs.map((resource) => ({ resource, usage: 'sampled-read' as const })),
-      { resource: stage.target, usage: 'color-attachment' },
-    ],
-    colorAttachments: [{ view: stage.target, loadOp: 'clear', storeOp: 'store' }],
-    executeIf: (frame) => {
-      const storage = atmosphereStorage(frame);
-      if (stage.shared)
-        return (
-          storage.ue5SubmittedMedium !== key(frame) &&
-          storage.ue5RecordedMediumEncoder !== frame.encoder
-        );
-      if (isCapture) return captureDirty(frame);
-      return atmosphereVisibilityDirty(frame, localVisibility) || submittedSky !== key(frame);
+  return addAtmosphereRasterPass(
+    graph,
+    AtmosphereLutPass[stage.name],
+    stage.target,
+    writer,
+    localVisibility,
+    {
+      executeIf: (frame) => {
+        const storage = atmosphereStorage(frame);
+        if (stage.shared)
+          return (
+            storage.ue5SubmittedMedium !== key(frame) &&
+            storage.ue5RecordedMediumEncoder !== frame.encoder
+          );
+        if (isCapture) return captureDirty(frame);
+        return atmosphereVisibilityDirty(frame, localVisibility) || submittedSky !== key(frame);
+      },
+      afterDraw: (frame) => {
+        const identity = key(frame);
+        const storage = atmosphereStorage(frame);
+        if (stage.name === 'multiple_scattering') storage.ue5RecordedMediumEncoder = frame.encoder;
+        stageAtmospherePublish((frame as _InternalRenderPipelineContext).frameState, () => {
+          if (stage.name === 'multiple_scattering') storage.ue5SubmittedMedium = identity;
+          if (skyStage) submittedSky = identity;
+        });
+      },
     },
-    encodeDirect: (pass, frame, resources) => {
-      const device = frame.runtime.device;
-      if (state === undefined) {
-        const source = frame.atmosphereShaders?.lutsFragment;
-        const factory = stockUtilityShaderFactory(frame.runtime);
-        if (source === undefined || factory === undefined)
-          throw new RhiError({
-            code: 'shader-compile-failed',
-            expected: 'UE atmosphere raster LUT writers',
-            hint: 'rebuild the Engine shader manifest',
-          });
-        const module = factory
-          .createShaderModule(shaderSourceDescriptor(source, 'atmosphere_luts_fragment'))
-          .unwrap();
-        const layout = device
-          .createBindGroupLayout({
-            entries: [
-              {
-                binding: 0,
-                visibility: 2,
-                buffer: { type: 'uniform', minBindingSize: VIEW_UNIFORM_BYTES },
-              },
-              ...stage.inputs.map((_, i) => ({
-                binding: i + 1,
-                visibility: 2,
-                texture: { sampleType: 'float' as const, viewDimension: '2d' as const },
-              })),
-              ...(stage.inputs.length === 0
-                ? []
-                : [{ binding: 3, visibility: 2, sampler: { type: 'filtering' as const } }]),
-            ],
-          })
-          .unwrap();
-        const pipeline = device
-          .createRenderPipeline({
-            label: `atmosphere-ue5-${stage.name}`,
-            layout: device
-              .createPipelineLayout({
-                bindGroupLayouts: [
-                  layout,
-                  ...(stage.shared ? [] : [atmosphereVisibilityLayout(device)]),
-                ],
-              })
-              .unwrap(),
-            vertex: { module, entryPoint: 'atmosphere_tables_vs', buffers: [] },
-            fragment: {
-              module,
-              entryPoint: `atmosphere_ue5_${name}_fragment`,
-              targets: [{ format: 'rg11b10ufloat' }],
-            },
-            primitive: { topology: 'triangle-list' },
-          })
-          .unwrap();
-        state = {
-          layout,
-          pipeline,
-          sampler: device.createSampler({ minFilter: 'linear', magFilter: 'linear' }).unwrap(),
-        };
-      }
-      const parameterBuffer = resources.buffer(params).unwrap();
-      const group = device
-        .createBindGroup({
-          layout: state.layout,
-          entries: [
-            {
-              binding: 0,
-              resource: {
-                kind: 'buffer',
-                value: { buffer: parameterBuffer, size: VIEW_UNIFORM_BYTES },
-              },
-            },
-            ...stage.inputs.map((input, i) => ({
-              binding: i + 1,
-              resource: {
-                kind: 'textureView' as const,
-                value: resources.textureView(input).unwrap(),
-              },
-            })),
-            ...(stage.inputs.length === 0
-              ? []
-              : [{ binding: 3, resource: { kind: 'sampler' as const, value: state.sampler } }]),
-          ],
-        })
-        .unwrap();
-      pass.setPipeline(state.pipeline);
-      pass.setBindGroup(0, group);
-      if (!stage.shared)
-        pass.setBindGroup(
-          1,
-          atmosphereVisibilityGroup(
-            frame,
-            parameterBuffer,
-            0,
-            localVisibility.directional === undefined
-              ? undefined
-              : resources.textureView(localVisibility.directional).unwrap(),
-            localVisibility.cloud === undefined
-              ? undefined
-              : resources.textureView(localVisibility.cloud).unwrap(),
-          ),
-        );
-      pass.draw(3);
-      const identity = key(frame);
-      const storage = atmosphereStorage(frame);
-      if (stage.name === 'multiple_scattering') storage.ue5RecordedMediumEncoder = frame.encoder;
-      stageAtmospherePublish((frame as _InternalRenderPipelineContext).frameState, () => {
-        if (stage.name === 'multiple_scattering') storage.ue5SubmittedMedium = identity;
-        if (skyStage) submittedSky = identity;
-      });
-    },
-  });
+  );
 }
 
 interface AtmosphereComputeInputs {
@@ -558,30 +736,9 @@ function addAtmosphereComputeLut(
   } = inputs;
   let state: { layout: BindGroupLayout; pipeline: ComputePipeline; sampler: Sampler } | undefined;
   let submittedViewKey: string | undefined;
-  const viewKey = (frame: RenderPipelineFrame) => {
-    const camera = frame.camera;
-    return JSON.stringify([
-      atmosphereStorage(frame).environment.environmentSignature,
-      stage.name === 'sky_view'
-        ? Array.from(camera.position)
-        : [
-            Array.from(camera.world),
-            camera.captureProjection === undefined ? null : Array.from(camera.captureProjection),
-            camera.fov,
-            camera.aspect,
-            ...(camera.projectionOffset ?? [0, 0]),
-            camera.near,
-            camera.far,
-            camera.projection,
-            camera.orthoLeft,
-            camera.orthoRight,
-            camera.orthoBottom,
-            camera.orthoTop,
-            camera.temporal?.currentJitterUv,
-          ],
-    ]);
-  };
   const volume = stage.name === 'aerial_perspective';
+  const viewKey = (frame: RenderPipelineFrame) =>
+    atmosphereViewKey(frame, volume ? 'aerial' : 'sky');
   const extinctionOutput = volume ? extinctionView : undefined;
   const entryPoint = ue5
     ? `atmosphere_ue5_${stage.name === 'capture_sky_view' ? 'sky_view' : stage.name}`
@@ -593,6 +750,40 @@ function addAtmosphereComputeLut(
     stage.name === 'capture_sky_view' || stage.name === 'distant_sky_light'
       ? captureParameters
       : view;
+  const bindings = new GraphPassBindings([
+    {
+      binding: 0,
+      buffer: parameters,
+      size: VIEW_UNIFORM_BYTES,
+      minBindingSize: VIEW_UNIFORM_BYTES,
+    },
+    ...stage.inputs.map((view, i) => ({ binding: i + 1, view, sampleType: 'float' as const })),
+    ...(stage.inputs.length ? [{ binding: 3, sampler: true as const }] : []),
+    bufferTarget === undefined
+      ? {
+          binding: volume ? 5 : 4,
+          view: stage.target,
+          storageFormat: 'rgba16float',
+          dimension: volume ? '3d' : '2d',
+        }
+      : {
+          binding: 7,
+          buffer: bufferTarget,
+          size: 16,
+          minBindingSize: 16,
+          storageAccess: 'storage-write',
+        },
+    ...(extinctionOutput === undefined
+      ? []
+      : [
+          {
+            binding: 6,
+            view: extinctionOutput,
+            storageFormat: 'rgba16float' as const,
+            dimension: '3d' as const,
+          },
+        ]),
+  ]);
   const recordSubmission = (frame: RenderPipelineFrame) => {
     if (bufferTarget !== undefined) {
       const storage = atmosphereStorage(frame);
@@ -610,17 +801,7 @@ function addAtmosphereComputeLut(
     if (stage.name === 'multiple_scattering') stageAtmosphereMedium(frame);
   };
   return graph.addComputePass(AtmosphereLutPass[stage.name], {
-    accesses: [
-      ...atmosphereVisibilityAccesses(localVisibility),
-      { resource: parameters, usage: 'uniform-read' },
-      ...stage.inputs.map((resource) => ({ resource, usage: 'sampled-read' as const })),
-      bufferTarget === undefined
-        ? { resource: stage.target, usage: 'storage-write' }
-        : { resource: bufferTarget, usage: 'storage-write' },
-      ...(extinctionOutput === undefined
-        ? []
-        : [{ resource: extinctionOutput, usage: 'storage-write' as const }]),
-    ],
+    accesses: [...atmosphereVisibilityAccesses(localVisibility), ...bindings.accesses()],
     ...(stage.shared
       ? {
           executeIf: atmosphereMediumDirty,
@@ -641,65 +822,16 @@ function addAtmosphereComputeLut(
           }),
     encodeDirect: (pass, frame, resources) => {
       if (state === undefined) {
-        const source = frame.atmosphereShaders?.luts;
-        const factory = stockUtilityShaderFactory(frame.runtime);
-        if (source === undefined || factory === undefined)
-          throw new RhiError({
-            code: 'shader-compile-failed',
-            expected: 'compiled atmosphere LUT kernels',
-            hint: 'rebuild the engine shader manifest',
-          });
+        const { source, factory } = requireAtmosphereShader(
+          frame.runtime,
+          frame.atmosphereShaders?.luts,
+          'compiled atmosphere LUT kernels',
+        );
         const device = frame.runtime.device;
         const module = factory
           .createShaderModule(shaderSourceDescriptor(source, 'atmosphere_luts'))
           .unwrap();
-        const layout = device
-          .createBindGroupLayout({
-            entries: [
-              {
-                binding: 0,
-                visibility: 4,
-                buffer: { type: 'uniform', minBindingSize: VIEW_UNIFORM_BYTES },
-              },
-              ...stage.inputs.map((_, i) => ({
-                binding: i + 1,
-                visibility: 4,
-                texture: { sampleType: 'float' as const, viewDimension: '2d' as const },
-              })),
-              ...(stage.inputs.length
-                ? [{ binding: 3, visibility: 4, sampler: { type: 'filtering' as const } }]
-                : []),
-              bufferTarget !== undefined
-                ? {
-                    binding: 7,
-                    visibility: 4,
-                    buffer: { type: 'storage', minBindingSize: 16 },
-                  }
-                : {
-                    binding: volume ? 5 : 4,
-                    visibility: 4,
-                    storageTexture: {
-                      access: 'write-only',
-                      format: 'rgba16float',
-                      viewDimension: volume ? '3d' : '2d',
-                    },
-                  },
-              ...(extinctionOutput !== undefined
-                ? [
-                    {
-                      binding: 6,
-                      visibility: 4,
-                      storageTexture: {
-                        access: 'write-only' as const,
-                        format: 'rgba16float' as const,
-                        viewDimension: '3d' as const,
-                      },
-                    },
-                  ]
-                : []),
-            ],
-          })
-          .unwrap();
+        const layout = device.createBindGroupLayout({ entries: bindings.layout(4) }).unwrap();
         const pipeline = device
           .createComputePipeline({
             label: `atmosphere_${stage.name}`,
@@ -711,10 +843,7 @@ function addAtmosphereComputeLut(
                 ],
               })
               .unwrap(),
-            compute: {
-              module,
-              entryPoint,
-            },
+            compute: { module, entryPoint },
           })
           .unwrap();
         state = {
@@ -726,73 +855,13 @@ function addAtmosphereComputeLut(
       const group = frame.runtime.device
         .createBindGroup({
           layout: state.layout,
-          entries: [
-            {
-              binding: 0,
-              resource: {
-                kind: 'buffer',
-                value: {
-                  buffer: resources.buffer(parameters).unwrap(),
-                  size: VIEW_UNIFORM_BYTES,
-                },
-              },
-            },
-            ...stage.inputs.map((input, i) => ({
-              binding: i + 1,
-              resource: {
-                kind: 'textureView' as const,
-                value: resources.textureView(input).unwrap(),
-              },
-            })),
-            ...(stage.inputs.length
-              ? [{ binding: 3, resource: { kind: 'sampler' as const, value: state.sampler } }]
-              : []),
-            bufferTarget === undefined
-              ? {
-                  binding: volume ? 5 : 4,
-                  resource: {
-                    kind: 'textureView',
-                    value: resources.textureView(stage.target).unwrap(),
-                  },
-                }
-              : {
-                  binding: 7,
-                  resource: {
-                    kind: 'buffer',
-                    value: { buffer: resources.buffer(bufferTarget).unwrap(), size: 16 },
-                  },
-                },
-            ...(extinctionOutput !== undefined
-              ? [
-                  {
-                    binding: 6,
-                    resource: {
-                      kind: 'textureView' as const,
-                      value: resources.textureView(extinctionOutput).unwrap(),
-                    },
-                  },
-                ]
-              : []),
-          ],
+          entries: bindings.entries(resources, entryPoint, state.sampler),
         })
         .unwrap();
       pass.setPipeline(state.pipeline);
       pass.setBindGroup(0, group);
       if (usesVisibility)
-        pass.setBindGroup(
-          1,
-          atmosphereVisibilityGroup(
-            frame,
-            resources.buffer(parameters).unwrap(),
-            0,
-            localVisibility.directional === undefined
-              ? undefined
-              : resources.textureView(localVisibility.directional).unwrap(),
-            localVisibility.cloud === undefined
-              ? undefined
-              : resources.textureView(localVisibility.cloud).unwrap(),
-          ),
-        );
+        bindAtmosphereVisibility(pass, frame, resources, parameters, localVisibility);
       pass.dispatchWorkgroups(stage.groups[0], stage.groups[1], stage.groups[2]);
       recordSubmission(frame);
     },

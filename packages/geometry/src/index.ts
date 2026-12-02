@@ -12,23 +12,24 @@
 // by the primitive finalizer / PROCEDURAL_FLOATS_PER_VERTEX.
 
 export type { VertexAttributePackDetail } from '@forgeax/engine-types';
-export { MeshBinAssetError } from './assets/mesh-bin-error';
 export { decodeMeshBinary, normalizeMeshPayload } from './assets/mesh-binary';
 export { meshAssetContribution, meshAssetDecoder, meshAssetKind } from './assets/mesh-decoder';
 export * from './assets/primitive-mesh';
-export { type UnpackedMeshBin, unpackMeshBin } from './assets/unpack-mesh-bin';
+export { MeshBinAssetError, type UnpackedMeshBin, unpackMeshBin } from './assets/unpack-mesh-bin';
 export {
   createBoxGeometry,
   meshFromInterleaved,
   PROCEDURAL_FLOATS_PER_VERTEX,
 } from './box';
-export { createCapsuleGeometry } from './capsule';
 export { bakeClothSurface, clothAssetContribution, clothNodeFrame } from './cloth';
-export { createConeGeometry } from './cone';
 export type { PolygonShape } from './contour';
-export { createCylinderGeometry } from './cylinder';
+export {
+  createCapsuleGeometry,
+  createConeGeometry,
+  createCylinderGeometry,
+  createTorusGeometry,
+} from './cylinder';
 export { createDecalGeometry, type DecalGeometryOptions } from './decal';
-export { deformationMeshSignature } from './deformation-mesh-signature';
 export * from './dim2';
 export type {
   DistanceFieldError,
@@ -55,18 +56,7 @@ export { distanceFieldTexel } from './distance-field-bricks';
 export { createEdgesGeometry, createWireframeGeometry } from './edges';
 export { createExtrusionGeometry, type ExtrusionOptions } from './extrusion';
 export { isFiniteAabb, withMeshAabb } from './mesh-aabb.js';
-export {
-  createMeshBuilder,
-  createStagingMeshBuilder,
-  type MeshBuilder,
-  type MeshBuilderOptions,
-  type MeshBuilderSection,
-  type MeshBuilderSectionsOptions,
-  type MeshBuilderSubmesh,
-  type StagingMeshBuilder,
-  type StagingMeshBuilderOptions,
-  type StagingMeshBuildOptions,
-} from './mesh-builder';
+export * from './mesh-builder';
 export * from './mesh-card-artifact';
 export {
   buildMeshCardLayout,
@@ -75,13 +65,14 @@ export {
   meshCardSidednessDigest,
 } from './mesh-card-layout';
 export { buildMeshCollision, validateMeshCollisionAttachment } from './mesh-collision';
-export * from './mesh-data.js';
+export { type MeshBinEncodeError, packMeshBin, prepareMeshData } from './mesh-data.js';
 export * from './mesh-distance-field-product';
 export * from './mesh-draw-description';
 export * from './mesh-material-slots';
 export type { ReadonlyMeshAttributeWindow } from './mesh-storage';
 export {
   copyMeshAttribute,
+  deformationMeshSignature,
   interleavedMesh,
   interleavedMeshFiniteFailure,
   invalidMeshAttributeDeclaration,
@@ -103,7 +94,6 @@ export { computeTangentVec4, writeNormalPlaneTangent } from './tangent';
 export { decodeTangentFrame32, encodeTangentFrame32 } from './tangent-frame32';
 export * from './teapot';
 export { createTerrainGrids } from './terrain-grid.js';
-export { createTorusGeometry } from './torus';
 export {
   buildMeshAttributeMapForUvSets,
   captureVertexLayoutProjection,

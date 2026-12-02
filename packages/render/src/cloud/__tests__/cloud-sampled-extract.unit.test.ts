@@ -17,7 +17,7 @@ import {
   type CloudParameter,
 } from '../contracts';
 import { extractStandardCloudLayer } from '../extract';
-import { prepareCloudShadowView } from '../lighting/shadow-view';
+import { prepareCloudShadowView } from '../lighting/shadow';
 import { captureCloudAdoption } from '../reconstruction/adoption';
 
 afterEach(() => vi.restoreAllMocks());

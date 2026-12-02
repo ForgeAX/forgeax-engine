@@ -2621,6 +2621,9 @@ describe('water Scene lifecycle plugin', () => {
       try {
         for (let tick = 0; tick < 20; tick++) reconcileWaterSceneCollisions(world, water, status);
         expect(collisionSourceReads).toBe(0);
+        expect(
+          snapshotSpy.mock.calls.filter(([guid]) => guid === `scene-entity:${entity}`).length,
+        ).toBeLessThanOrEqual(20);
         expect(physics.getDerivedCollisionReceipt?.(entity)).toEqual(live);
 
         assert(physics.prepareDerivedShapeCandidate);

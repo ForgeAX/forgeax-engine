@@ -6,7 +6,8 @@
 // Deterministic: arcs are visited in input order and ties never depend on hashing.
 
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { type ModelingError, modelingError } from '../errors';
+import { DistanceQueue } from '../distance-queue';
+import { type ModelingError, modelingError, modelingFailure } from '../errors';
 
 /** Largest capacity or cost accepted; keeps every path cost and potential an exact double. */
 export const FLOW_VALUE_LIMIT = 1 << 30;
@@ -74,65 +75,6 @@ function validate(p: FlowProblem): ModelingError | undefined {
       return bad('flow-supply-value', { node: v });
   }
   return undefined;
-}
-
-/** Binary min-heap over (key, node) pairs with lazy deletion. */
-class Heap {
-  keys: number[] = [];
-  nodes: number[] = [];
-  get size(): number {
-    return this.keys.length;
-  }
-  clear(): void {
-    this.keys.length = 0;
-    this.nodes.length = 0;
-  }
-  push(key: number, node: number): void {
-    let i = this.keys.length;
-    this.keys.push(key);
-    this.nodes.push(node);
-    while (i > 0) {
-      const p = (i - 1) >> 1;
-      if (this.less(p, i)) break;
-      this.swap(p, i);
-      i = p;
-    }
-  }
-  popNode(): number {
-    const top = this.nodes[0] as number;
-    const lastKey = this.keys.pop() as number;
-    const lastNode = this.nodes.pop() as number;
-    const n = this.keys.length;
-    if (n > 0) {
-      this.keys[0] = lastKey;
-      this.nodes[0] = lastNode;
-      let i = 0;
-      for (;;) {
-        const l = 2 * i + 1;
-        const r = l + 1;
-        let m = i;
-        if (l < n && this.less(l, m)) m = l;
-        if (r < n && this.less(r, m)) m = r;
-        if (m === i) break;
-        this.swap(i, m);
-        i = m;
-      }
-    }
-    return top;
-  }
-  private less(a: number, b: number): boolean {
-    const ka = this.keys[a] as number;
-    const kb = this.keys[b] as number;
-    return ka < kb || (ka === kb && (this.nodes[a] as number) < (this.nodes[b] as number));
-  }
-  private swap(a: number, b: number): void {
-    const k = this.keys[a] as number;
-    this.keys[a] = this.keys[b] as number;
-    this.keys[b] = k;
-    const v = this.nodes[a] as number;
-    this.nodes[a] = this.nodes[b] as number;
-    this.nodes[b] = v;
-  }
 }
 
 /**
@@ -210,7 +152,7 @@ export function minCostFlow(
   const cursor = new Int32Array(n);
   const queue = new Int32Array(n);
   const stackArc = new Int32Array(n);
-  const heap = new Heap();
+  const heap = new DistanceQueue();
   const maxPhases = options.maxPhases ?? 10_000_000;
   let phases = 0;
   let rounds = 0;
@@ -221,20 +163,18 @@ export function minCostFlow(
 
   while (shipped < required) {
     if (++phases > maxPhases)
-      return err(
-        modelingError('model-work-budget', 'a flow solve within maxPhases', {
-          reason: 'flow-phase-budget',
-          maxPhases,
-        }),
-      );
+      return modelingFailure('model-work-budget', 'a flow solve within maxPhases', {
+        reason: 'flow-phase-budget',
+        maxPhases,
+      });
     // Dijkstra on reduced costs, then clamp every distance at the sink distance.
     dist.fill(INF);
     dist[source] = 0;
     heap.clear();
     heap.push(0, source);
     while (heap.size > 0) {
-      const dTop = heap.keys[0] as number;
-      const u = heap.popNode();
+      const dTop = heap.minimum;
+      const u = heap.pop();
       if (dTop > (dist[u] as number)) continue;
       for (let i = adjStart[u] as number; i < (adjStart[u + 1] as number); i++) {
         const a = adj[i] as number;
@@ -255,12 +195,10 @@ export function minCostFlow(
     // Blocking flows over admissible (zero reduced cost) residual arcs, level by level.
     for (;;) {
       if (++phases > maxPhases)
-        return err(
-          modelingError('model-work-budget', 'a flow solve within maxPhases', {
-            reason: 'flow-phase-budget',
-            maxPhases,
-          }),
-        );
+        return modelingFailure('model-work-budget', 'a flow solve within maxPhases', {
+          reason: 'flow-phase-budget',
+          maxPhases,
+        });
       level.fill(-1);
       level[source] = 0;
       let qh = 0;

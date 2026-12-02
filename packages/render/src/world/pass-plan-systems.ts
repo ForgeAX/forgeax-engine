@@ -1,8 +1,8 @@
 import {
   defineComponent,
   defineResource,
-  defineSystem,
   type EntityHandle,
+  type SystemSet,
   type World,
 } from '@forgeax/engine-ecs';
 import { err, ok, type Result } from '@forgeax/engine-rhi';
@@ -25,7 +25,7 @@ import { registerQueueSystems } from './queue-systems';
 import { RenderCleanup, RenderQueue, renderWorldFor } from './render-world';
 import type { SsrAdmissionInput } from './ssr-admission-systems';
 import type { SubsurfaceAdmissionInput } from './subsurface-admission-systems';
-import { requireViewField } from './view-field';
+import { addViewEachSystem, attachViewState, requireViewState } from './view-field';
 
 /*
  * Per-view pass plans. A recording stages what its families read before the
@@ -47,6 +47,7 @@ export interface PassPlanInput {
   /** The view camera's requested composition; a missing Camera requests `sorted`. */
   readonly requested: Transparency;
   readonly rgba16floatRenderable: boolean;
+  readonly directOutput?: boolean;
   /** The view's visible renderables; empty for a Camera-less frame. */
   readonly renderables: FrameList<RenderableSnapshot>;
   /**
@@ -55,7 +56,6 @@ export interface PassPlanInput {
    */
   readonly dispatch: DispatchList;
   readonly materialSceneDepth?: true;
-  readonly forwardColorWritesDepth?: true;
   readonly forwardShadowCoverage?: true;
   /** Whether this view staged `dispatch` for `render-phase-sort` this attempt. */
   readonly phaseSorted: boolean;
@@ -106,10 +106,11 @@ export interface ViewPassPlan {
   readonly requestedLateOcclusion?: boolean;
   /** The accepted material frame has opaque draws that opt out of analytic fog. */
   readonly unfoggedOpaque: boolean;
+  /** A bound Deferred material writes Two-Sided Foliage custom data. */
+  readonly deferredDiffuseTransmission?: true;
   readonly coloredSubsurface?: true;
   /** A visible material samples the renderer-owned scene depth. */
   readonly materialSceneDepth?: true;
-  readonly forwardColorWritesDepth?: true;
   readonly forwardShadowCoverage?: true;
   readonly transparent: TransparencyViewResolution;
   readonly transmission: TransmissionPassPlan;
@@ -194,11 +195,8 @@ export class ViewPassPlanQueue {
 
   /** Stage this attempt's input; a previous attempt's plan is dropped. */
   stage(input: PassPlanInput): void {
+    this.clear();
     this.staged = input;
-    this.transparent = undefined;
-    this.transmission = undefined;
-    this.opaque = undefined;
-    this.requestedLateOcclusion = undefined;
   }
 
   /**
@@ -219,9 +217,11 @@ export class ViewPassPlanQueue {
         ? {}
         : { requestedLateOcclusion: this.requestedLateOcclusion }),
       unfoggedOpaque: staged.materials.hasUnfoggedOpaque,
+      ...(staged.materials.hasDeferredDiffuseTransmission
+        ? { deferredDiffuseTransmission: true }
+        : {}),
       ...(staged.materials.hasColoredSubsurface ? { coloredSubsurface: true as const } : {}),
       ...(staged.materialSceneDepth === true ? { materialSceneDepth: true } : {}),
-      ...(staged.forwardColorWritesDepth === true ? { forwardColorWritesDepth: true } : {}),
       ...(staged.forwardShadowCoverage === true ? { forwardShadowCoverage: true } : {}),
     });
   }
@@ -239,11 +239,7 @@ export class ViewPassPlanQueue {
   take(): ViewPassPlan {
     const read = this.read();
     if (!read.ok) throw new Error(passPlanMissingMessage(read.error));
-    this.staged = undefined;
-    this.transparent = undefined;
-    this.transmission = undefined;
-    this.opaque = undefined;
-    this.requestedLateOcclusion = undefined;
+    this.clear();
     return read.value;
   }
 }
@@ -255,12 +251,9 @@ export const ViewPassPlans = defineComponent('ViewPassPlans', {
 /** A view entity's pass-plan queue, created on first use. */
 export function viewPassPlanQueue(world: World, entity: EntityHandle): ViewPassPlanQueue {
   if (!world.hasComponent(entity, ViewPassPlans)) {
-    const state = world.allocUniqueRef('ViewPassPlanQueue', new ViewPassPlanQueue());
-    world.addComponent(entity, { component: ViewPassPlans, data: { state } }).unwrap();
+    attachViewState(world, entity, ViewPassPlans, new ViewPassPlanQueue(), 'ViewPassPlanQueue');
   }
-  return world
-    .resolveUniqueRef<ViewPassPlanQueue>(requireViewField(world, entity, ViewPassPlans, 'state'))
-    .unwrap();
+  return requireViewState<ViewPassPlanQueue>(world, entity, ViewPassPlans);
 }
 
 /** Borrow the current plan without ending its frame; graph compile reads the same product. */
@@ -269,10 +262,7 @@ export function readViewPassPlan(
   entity: EntityHandle,
 ): Result<ViewPassPlan, PassPlanMissing> {
   if (!world.hasComponent(entity, ViewPassPlans)) return missingPassPlan(PASS_PLAN_INPUT_STAGE);
-  return world
-    .resolveUniqueRef<ViewPassPlanQueue>(requireViewField(world, entity, ViewPassPlans, 'state'))
-    .unwrap()
-    .read();
+  return requireViewState<ViewPassPlanQueue>(world, entity, ViewPassPlans).read();
 }
 
 /**
@@ -325,6 +315,9 @@ export function planSourcePasses(
 ): ViewPassPlan {
   return {
     unfoggedOpaque: input.materials.hasUnfoggedOpaque,
+    ...(input.materials.hasDeferredDiffuseTransmission
+      ? { deferredDiffuseTransmission: true }
+      : {}),
     ...(input.materials.hasColoredSubsurface ? { coloredSubsurface: true as const } : {}),
     ...(input.forwardShadowCoverage === true ? { forwardShadowCoverage: true } : {}),
     opaque: planOpaque({ ...input, clearOnly: false }),
@@ -347,97 +340,47 @@ export function planSourcePasses(
  */
 export function registerPassPlanSystems(world: World): void {
   if (world.hasResource(PassPlanSystems)) return;
-  const systemToken1 = defineSystem({
-    commands: 'none',
+  addViewEachSystem(world, RenderCleanup, {
     name: 'render-pass-plan-release',
-    queries: [{ read: [ViewPassPlans] }],
-    fn: (world, [rows]) => {
-      rows.forEach((row) => {
-        const entity = row.entity;
-        world
-          .resolveUniqueRef<ViewPassPlanQueue>(
-            requireViewField(world, entity, ViewPassPlans, 'state'),
-          )
-          .unwrap()
-          .clear();
-      });
-    },
+    read: [ViewPassPlans],
+    each: (w, entity) => requireViewState<ViewPassPlanQueue>(w, entity, ViewPassPlans).clear(),
   });
-  world.addSystem(RenderCleanup, systemToken1).unwrap();
   world.insertResource(PassPlanSystems, true);
   registerQueueSystems(world);
-  const systemToken2 = defineSystem({
-    sets: [RenderTransparentPlanOrder],
-    commands: 'none',
-    name: RENDER_TRANSPARENT_PLAN_SYSTEM,
-    queries: [{ read: [ViewPassPlans] }],
-    after: [RenderPhaseSortOrder],
-    fn: (world, [views]) => {
-      views.forEach((row) => {
-        const entity = row.entity;
-
-        const queue = world
-          .resolveUniqueRef<ViewPassPlanQueue>(
-            requireViewField(world, entity, ViewPassPlans, 'state'),
-          )
-          .unwrap();
-        const input = queue.staged;
-        if (input === undefined || queue.transparent !== undefined) return;
-        queue.transparent = resolveTransparencyView({
-          requested: input.requested,
-          rgba16floatRenderable: input.rgba16floatRenderable,
-          renderables: input.renderables,
-          materialFrame: input.materials,
-          dispatch: input.dispatch,
-        });
-      });
-    },
-  });
-  world.addSystem(RenderQueue, systemToken2).unwrap();
-  const systemToken3 = defineSystem({
-    sets: [RenderTransmissionPlanOrder],
-    commands: 'none',
-    name: RENDER_TRANSMISSION_PLAN_SYSTEM,
-    queries: [{ read: [ViewPassPlans] }],
-    after: [RenderPhaseSortOrder],
-    fn: (world, [views]) => {
-      views.forEach((row) => {
-        const entity = row.entity;
-
-        const queue = world
-          .resolveUniqueRef<ViewPassPlanQueue>(
-            requireViewField(world, entity, ViewPassPlans, 'state'),
-          )
-          .unwrap();
-        const input = queue.staged;
-        if (input === undefined || queue.transmission !== undefined) return;
-        queue.transmission = planTransmission(input);
-      });
-    },
-  });
-  world.addSystem(RenderQueue, systemToken3).unwrap();
-  const systemToken4 = defineSystem({
-    sets: [RenderOpaquePlanOrder],
-    commands: 'none',
-    name: RENDER_OPAQUE_PLAN_SYSTEM,
-    queries: [{ read: [ViewPassPlans] }],
-    after: [RenderPhaseSortOrder],
-    fn: (world, [views]) => {
-      views.forEach((row) => {
-        const entity = row.entity;
-
-        const queue = world
-          .resolveUniqueRef<ViewPassPlanQueue>(
-            requireViewField(world, entity, ViewPassPlans, 'state'),
-          )
-          .unwrap();
-        const input = queue.staged;
-        if (input === undefined || queue.opaque !== undefined) return;
-        queue.opaque = planOpaque(input);
-      });
-    },
-  });
-  world.addSystem(RenderQueue, systemToken4).unwrap();
+  const addPlan = <K extends 'transparent' | 'transmission' | 'opaque'>(
+    set: SystemSet,
+    name: string,
+    key: K,
+    build: (input: PassPlanInput) => NonNullable<ViewPassPlanQueue[K]>,
+  ) =>
+    addViewEachSystem(world, RenderQueue, {
+      set,
+      name,
+      read: [ViewPassPlans],
+      after: [RenderPhaseSortOrder],
+      each: (w, entity) => {
+        const queue = requireViewState<ViewPassPlanQueue>(w, entity, ViewPassPlans);
+        if (queue.staged !== undefined && queue[key] === undefined)
+          queue[key] = build(queue.staged);
+      },
+    });
+  addPlan(RenderTransparentPlanOrder, RENDER_TRANSPARENT_PLAN_SYSTEM, 'transparent', (input) =>
+    resolveTransparencyView({
+      requested: input.requested,
+      rgba16floatRenderable: input.rgba16floatRenderable,
+      ...(input.directOutput === true ? { directOutput: true } : {}),
+      renderables: input.renderables,
+      materialFrame: input.materials,
+      dispatch: input.dispatch,
+    }),
+  );
+  addPlan(
+    RenderTransmissionPlanOrder,
+    RENDER_TRANSMISSION_PLAN_SYSTEM,
+    'transmission',
+    planTransmission,
+  );
+  addPlan(RenderOpaquePlanOrder, RENDER_OPAQUE_PLAN_SYSTEM, 'opaque', planOpaque);
 }
 
 const PassPlanSystems = defineResource<boolean>('PassPlanSystems');

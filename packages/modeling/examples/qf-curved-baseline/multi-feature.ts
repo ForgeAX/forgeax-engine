@@ -1,7 +1,7 @@
 // One assembly that shows every iso layout together: a holed cylinder, torus, sphere and cone face plus a planar
 // plate with a through hole, each a closed solid laid out by quadrangulate in iso mode and set side by side. The
 // parts are separate B-reps (booleans do not yet produce holed curved faces), so the assembly is a bench of five.
-import { boxWithThroughHole } from '../../src/brep/boolean-hole.ts';
+import { boxWithThroughHole } from '../../src/brep/__tests__/boolean-hole-support.ts';
 import type { QuadResult } from '../../src/brep/quad.ts';
 import { quadrangulate } from '../../src/brep/quad.ts';
 import type { Shape } from '../../src/brep/types.ts';

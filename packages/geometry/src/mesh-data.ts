@@ -28,13 +28,12 @@ import {
   deriveVertexLayoutProjection,
   elementView,
   interleaveStaticMeshVertexStreams,
+  nativeLittleEndian,
   prepareStaticMeshVertexStreams,
   projectStaticMeshVertexStreams,
   type VertexLayoutProjection,
   vertexAttributeArrayType,
 } from './vertex-attribute-layout.js';
-
-const nativeLittleEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
 type MeshPayloadIn = { readonly [Key in keyof MeshAsset]?: MeshAsset[Key] | undefined } & {
   readonly vertexCount?: number;
@@ -62,6 +61,16 @@ function failure(sourceKey: string, expected: string, actual: string): MeshBinEn
   };
 }
 
+function caughtFailure(sourceKey: string, error: unknown): Result<never, MeshBinEncodeError> {
+  return err(
+    failure(
+      sourceKey,
+      'valid canonical mesh payload',
+      error instanceof Error ? error.message : String(error),
+    ),
+  );
+}
+
 function asAttributeMap(value: unknown): VertexAttributeMap {
   return (value ?? {}) as VertexAttributeMap;
 }
@@ -76,6 +85,14 @@ function jsonValue(value: unknown): unknown {
     );
   }
   return value;
+}
+
+export function isValidLodCoverage(value: unknown, previous: number): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value < previous;
+}
+
+export function isValidLodHysteresis(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value < 1;
 }
 
 function validateMeshMetadata(payload: MeshPayloadIn): void {
@@ -98,10 +115,14 @@ function validateMeshMetadata(payload: MeshPayloadIn): void {
     const valid = validateMeshCollisionAttachment(payload as MeshAsset, payload.collision);
     if (!valid.ok) throw valid.error;
   }
+  validateMeshLods(payload);
+}
 
+/** One LOD chain contract: unique references and strictly decreasing screen sizes. */
+function validateMeshLods(payload: MeshPayloadIn): void {
   if ((payload.lods?.length ?? 0) > 7)
     throw new TypeError('MeshAsset LOD chain supports at most seven lower-detail levels');
-  let previous = 1;
+  let previous = Number.POSITIVE_INFINITY;
   const seen = new Set<string | number>();
   for (const lod of payload.lods ?? []) {
     if (
@@ -114,23 +135,30 @@ function validateMeshMetadata(payload: MeshPayloadIn): void {
       typeof lod.mesh === 'number' ? lod.mesh : AssetGuid.format(lod.mesh).toLowerCase();
     if (seen.has(identity)) throw new TypeError('MeshAsset LOD references must be unique');
     seen.add(identity);
-    if (
-      !Number.isFinite(lod.screenCoverage) ||
-      lod.screenCoverage <= 0 ||
-      lod.screenCoverage >= previous
-    )
+    if ('screenCoverage' in lod)
       throw new TypeError(
-        'LOD screenCoverage must be finite, positive and strictly decreasing below one',
+        'MeshAsset LOD screenCoverage was replaced by screenSize (sphere diameter over view height, half the old value)',
       );
-    previous = lod.screenCoverage;
+    if (!Number.isFinite(lod.screenSize) || lod.screenSize <= 0 || lod.screenSize >= previous)
+      throw new TypeError('LOD screenSize must be finite, positive and strictly decreasing');
+    previous = lod.screenSize;
   }
-  if (
-    payload.lodHysteresis !== undefined &&
-    (!Number.isFinite(payload.lodHysteresis) ||
-      payload.lodHysteresis < 0 ||
-      payload.lodHysteresis >= 1)
-  )
+  if (payload.lodHysteresis !== undefined && !isValidLodHysteresis(payload.lodHysteresis))
     throw new TypeError('lodHysteresis must be finite and in [0, 1)');
+}
+
+function resolvePackGuidRef(
+  refValue: AssetGuid | number,
+  refs: readonly string[],
+  kindLabel: string,
+  missingLabel: string,
+): number {
+  if (typeof refValue === 'number')
+    throw new TypeError(`Pack Mesh ${kindLabel} references require source GUIDs`);
+  const guid = AssetGuid.format(refValue).toLowerCase();
+  const refIndex = refs.findIndex((candidate) => candidate.toLowerCase() === guid);
+  if (refIndex < 0) throw new Error(`${missingLabel} ${guid} is absent from refs`);
+  return refIndex;
 }
 
 function refsMeta(
@@ -140,19 +168,15 @@ function refsMeta(
 ): Record<string, unknown> {
   const materialSlots = (payload.materialSlots ?? [{ slotName: 'Default' }]).map(
     (slot, slotIndex) => {
-      const defaultMaterial = slot.defaultMaterial;
-      let defaultMaterialRef: number | undefined;
-      if (defaultMaterial !== undefined) {
-        if (typeof defaultMaterial === 'number')
-          throw new TypeError('Pack Mesh material references require source GUIDs');
-        const guid = AssetGuid.format(defaultMaterial);
-        defaultMaterialRef = refs.findIndex((candidate) => candidate.toLowerCase() === guid);
-        if (defaultMaterialRef < 0) {
-          throw new Error(
-            `material slot ${slotIndex} default material ${guid} is absent from refs`,
-          );
-        }
-      }
+      const defaultMaterialRef =
+        slot.defaultMaterial === undefined
+          ? undefined
+          : resolvePackGuidRef(
+              slot.defaultMaterial,
+              refs,
+              'material',
+              `material slot ${slotIndex} default material`,
+            );
       return {
         slotName: slot.slotName,
         ...(slot.sourceKey === undefined ? {} : { sourceKey: slot.sourceKey }),
@@ -160,14 +184,10 @@ function refsMeta(
       };
     },
   );
-  const lods = payload.lods?.map((lod, lodIndex) => {
-    if (typeof lod.mesh === 'number')
-      throw new TypeError('Pack Mesh LOD references require source GUIDs');
-    const guid = AssetGuid.format(lod.mesh).toLowerCase();
-    const meshRef = refs.findIndex((candidate) => candidate.toLowerCase() === guid);
-    if (meshRef < 0) throw new Error(`LOD ${lodIndex} mesh ${guid} is absent from refs`);
-    return { meshRef, screenCoverage: lod.screenCoverage };
-  });
+  const lods = payload.lods?.map((lod, lodIndex) => ({
+    meshRef: resolvePackGuidRef(lod.mesh, refs, 'LOD', `LOD ${lodIndex} mesh`),
+    screenSize: lod.screenSize,
+  }));
   return {
     submeshes:
       payload.submeshes === undefined || payload.submeshes.length === 0
@@ -223,26 +243,28 @@ function validateMeshInterleaving(
     if (attribute.format === 'unorm8x4') {
       if (!(value instanceof Uint8Array)) throw new TypeError('invalid skinWeight storage');
       const target = new Uint8Array(vertices.buffer, vertices.byteOffset, vertices.byteLength);
-      for (let row = 0; row < value.length / 4; row++)
-        for (let lane = 0; lane < 4; lane++)
-          if (
-            value[row * 4 + lane] !== target[row * projection.arrayStride + attribute.offset + lane]
-          )
-            throw new TypeError('inconsistent skinWeight interleaving');
+      if (!sameStridedChannel(target, value, attribute.offset, projection.arrayStride, 4))
+        throw new TypeError('inconsistent skinWeight interleaving');
       continue;
     }
     if (attribute.format === 'uint16x4' || attribute.format === 'unorm16x4') {
       if (!(value instanceof Uint16Array)) throw new TypeError(`invalid ${attribute.key} storage`);
-      const stride = projection.arrayStride / 2;
-      if (!sameShortChannel(shorts, value, attribute.offset / 2, stride, attribute.byteLength / 2))
+      if (
+        !sameStridedChannel(
+          shorts,
+          value,
+          attribute.offset / 2,
+          projection.arrayStride / 2,
+          attribute.byteLength / 2,
+        )
+      )
         throw new TypeError(`inconsistent ${attribute.key} interleaving`);
       continue;
     }
     const source = new Uint32Array(value.buffer, value.byteOffset, value.byteLength / 4);
     if (attribute.format === 'uint32') {
-      for (let i = 0; i < source.length; i++)
-        if (source[i] !== floats[attribute.offset / 4 + (i * projection.arrayStride) / 4])
-          throw new TypeError('inconsistent tangentFrame interleaving');
+      if (!sameStridedChannel(floats, source, attribute.offset / 4, projection.arrayStride / 4, 1))
+        throw new TypeError('inconsistent tangentFrame interleaving');
       continue;
     }
     const failure = floatChannelFailure(
@@ -327,9 +349,9 @@ function floatChannelFailure(
   return 0;
 }
 
-function sameShortChannel(
-  target: Uint16Array,
-  source: Uint16Array,
+function sameStridedChannel(
+  target: ArrayLike<number>,
+  source: ArrayLike<number>,
   base: number,
   stride: number,
   components: number,
@@ -421,55 +443,33 @@ export function prepareMeshData(
   sourceKey: string,
 ): Result<PreparedMeshData, MeshBinEncodeError> {
   try {
+    const fail = (expected: string, actual: string) => err(failure(sourceKey, expected, actual));
     const vertices = payload.vertices;
     const indices = payload.indices;
-    if (!(vertices instanceof Float32Array)) {
-      return err(
-        failure(sourceKey, 'Float32Array interleaved vertices', 'vertices is not Float32Array'),
-      );
-    }
+    if (!(vertices instanceof Float32Array))
+      return fail('Float32Array interleaved vertices', 'vertices is not Float32Array');
     if (
       indices !== undefined &&
       !(indices instanceof Uint16Array || indices instanceof Uint32Array)
-    ) {
-      return err(
-        failure(sourceKey, 'Uint16Array or Uint32Array indices', 'indices has an unsupported type'),
-      );
-    }
+    )
+      return fail('Uint16Array or Uint32Array indices', 'indices has an unsupported type');
     const attributes = asAttributeMap(payload.attributes);
     if (hasConflictingDirectionChannels(attributes))
-      return err(
-        failure(
-          sourceKey,
-          'one canonical tangent-frame representation',
-          'packed and float direction channels coexist',
-        ),
+      return fail(
+        'one canonical tangent-frame representation',
+        'packed and float direction channels coexist',
       );
     const projection = deriveVertexLayoutProjection(attributes);
-    if (projection.attributes.length === 0 || projection.arrayStride === 0) {
-      return err(
-        failure(
-          sourceKey,
-          'a non-empty canonical geometry projection',
-          'projection has no attributes',
-        ),
-      );
-    }
+    if (projection.attributes.length === 0 || projection.arrayStride === 0)
+      return fail('a non-empty canonical geometry projection', 'projection has no attributes');
     const vertexCount = payload.vertexCount ?? vertices.byteLength / projection.arrayStride;
-    if (!Number.isSafeInteger(vertexCount) || vertexCount < 0) {
-      return err(
-        failure(sourceKey, 'a non-negative safe vertex cardinality', `vertexCount=${vertexCount}`),
+    if (!Number.isSafeInteger(vertexCount) || vertexCount < 0)
+      return fail('a non-negative safe vertex cardinality', `vertexCount=${vertexCount}`);
+    if (vertices.byteLength !== vertexCount * projection.arrayStride)
+      return fail(
+        `vertices.byteLength=${vertexCount * projection.arrayStride}`,
+        `vertices.byteLength=${vertices.byteLength}; stride=${projection.arrayStride}`,
       );
-    }
-    if (vertices.byteLength !== vertexCount * projection.arrayStride) {
-      return err(
-        failure(
-          sourceKey,
-          `vertices.byteLength=${vertexCount * projection.arrayStride}`,
-          `vertices.byteLength=${vertices.byteLength}; stride=${projection.arrayStride}`,
-        ),
-      );
-    }
     const storage = validateVertexStorage(
       payload,
       vertices,
@@ -483,9 +483,8 @@ export function prepareMeshData(
     const indexCount = indices?.length ?? 0;
     const indexWidth = indices === undefined || indexCount === 0 ? 0 : indices.BYTES_PER_ELEMENT;
     const indexBytes = indexCount * indexWidth;
-    if (!Number.isSafeInteger(indexBytes) || indexBytes > 0xffffffff) {
-      return err(failure(sourceKey, 'safe index payload byte length', `indexBytes=${indexBytes}`));
-    }
+    if (!Number.isSafeInteger(indexBytes) || indexBytes > 0xffffffff)
+      return fail('safe index payload byte length', `indexBytes=${indexBytes}`);
     const streams: Float32Array[] = [];
     let morphBytes = 0;
     if (
@@ -542,13 +541,7 @@ export function prepareMeshData(
       morphTargetMasks,
     });
   } catch (error) {
-    return err(
-      failure(
-        sourceKey,
-        'valid canonical mesh payload',
-        error instanceof Error ? error.message : String(error),
-      ),
-    );
+    return caughtFailure(sourceKey, error);
   }
 }
 
@@ -709,12 +702,6 @@ export function packMeshBin(
     out.set(meta, offset);
     return ok(out);
   } catch (error) {
-    return err(
-      failure(
-        sourceKey,
-        'valid canonical mesh payload',
-        error instanceof Error ? error.message : String(error),
-      ),
-    );
+    return caughtFailure(sourceKey, error);
   }
 }

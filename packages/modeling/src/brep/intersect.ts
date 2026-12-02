@@ -1,8 +1,7 @@
 import { ok, type Result } from '@forgeax/engine-types';
 import type { ModelingError } from '../errors';
 import { curvePoint, pcurveFor, pcurvePoint } from './curves';
-import { nurbsAnalyticSection } from './intersect-nurbs-analytic';
-import { nurbsNurbsSection } from './intersect-nurbs-nurbs';
+import { nurbsAnalyticSection, nurbsNurbsSection } from './intersect-nurbs-analytic';
 import { type IntersectionWindow, planeSection, type RawBranch } from './intersect-plane';
 import { quadricSection } from './intersect-quadric';
 import type { SsiReason } from './ssi/types';

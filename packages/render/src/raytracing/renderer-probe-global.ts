@@ -11,9 +11,10 @@ import {
   GLOBAL_SDF_COMPOSE_WGSL,
   type GlobalSdfCompositionInputs,
   type GlobalSdfGrid,
-  packGlobalSdfComposition,
+  planGlobalSdfComposition,
   prepareGlobalSdfCompositionRecorder,
 } from './global-sdf';
+import { createRayBuffer, rayBufferSize } from './global-sdf-buffers.js';
 import {
   createGlobalSdfQueryRecorder,
   GLOBAL_SDF_QUERY_WGSL,
@@ -234,7 +235,7 @@ export async function prepareProbeGlobalRegion(
   const rows = editable ? Math.max(count, Math.min(1024, profile.maxInstances)) : count;
   const device = runtime.device;
   const sourceEpoch = sceneFieldSourceEpoch(fieldRevision).unwrap();
-  const packed = packGlobalSdfComposition(projected.instances, profile.grid, {
+  const packed = planGlobalSdfComposition(projected.instances, profile.grid, {
     sourceEpoch,
     capacity: rows,
     // Spare rows do not make the admitted roster stale. Placement edits can
@@ -280,22 +281,15 @@ export async function prepareProbeGlobalRegion(
   try {
     const input = Object.fromEntries(
       Object.entries(packed.data).map(([name, data]) => {
-        const size = Math.max(data.byteLength, sizes[name as keyof typeof packed.data] ?? 0);
-        const buffer = device
-          .createBuffer({
-            label: `probe-global.${name}`,
-            size,
-            usage: (name === 'settings' ? 64 : 128) | 12,
-          })
-          .unwrap();
+        const size = Math.max(rayBufferSize(data), sizes[name as keyof typeof packed.data] ?? 0);
+        const buffer = createRayBuffer(
+          device,
+          `probe-global.${name}`,
+          data,
+          (name === 'settings' ? 64 : 128) | 12,
+          size,
+        ).unwrap();
         owned.push(buffer);
-        // Headroom rows stay zero: mask 0 skips them in every instance loop.
-        let bytes = data;
-        if (size > data.byteLength) {
-          bytes = new Uint8Array(size);
-          bytes.set(data);
-        }
-        device.queue.writeBuffer(buffer, 0, bytes).unwrap();
         return [name, { buffer, size }];
       }),
     ) as unknown as GlobalSdfCompositionInputs;

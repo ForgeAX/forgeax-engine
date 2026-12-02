@@ -1,6 +1,5 @@
-import { defineComponent, defineSystem, type EntityHandle, type World } from '@forgeax/engine-ecs';
+import { defineComponent, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import { materialProgramContextKey } from '@forgeax/engine-pack';
-import type { Handle } from '@forgeax/engine-types';
 import {
   snapshotWaterBakedQueryLineage,
   WATER_BAKED_DESCRIPTOR_STRIDE_BYTES,
@@ -30,7 +29,13 @@ import { MaterialDrawReceipt } from './material-draw-receipt';
 import { ViewRecorder, ViewSubmission, viewAccepted } from './render-views';
 import { RenderCleanup, RenderCommit, RenderPrepare, renderSubmission } from './render-world';
 
-import { readViewState, requireViewField } from './view-field';
+import {
+  addSimpleSystem,
+  attachViewState,
+  readViewState,
+  requireViewField,
+  requireViewState,
+} from './view-field';
 import { stagedViewInputs, ViewFrame, type ViewFrameState } from './view-frame-systems';
 
 /** The terrain sections a view's frame could draw, with the world keys their draws are named by. */
@@ -476,8 +481,7 @@ export const TERRAIN_DISCARD_SYSTEM = 'terrain-receipt-discard';
 /** Give a view entity its receipt; idempotent. */
 export function adoptViewDraws(world: World, entity: EntityHandle): void {
   if (world.hasComponent(entity, ViewDraws)) return;
-  const state = world.allocUniqueRef('ViewDrawReceipt', new ViewDrawReceipt());
-  world.addComponent(entity, { component: ViewDraws, data: { state } }).unwrap();
+  attachViewState(world, entity, ViewDraws, new ViewDrawReceipt(), 'ViewDrawReceipt');
 }
 
 /** The receipt of a view entity, or undefined when it has none (no view, or retired). */
@@ -494,141 +498,89 @@ export function viewDrawReceipt(
  * keeps the receipt of its last attempt.
  */
 export function registerViewDrawSystems(world: World): void {
-  world
-    .addSystem(
-      RenderCommit,
-      defineSystem({
-        sets: [DynamicGeometryCommitOrder],
-        commands: 'none',
-        name: DYNAMIC_GEOMETRY_COMMIT_SYSTEM,
-        queries: [{ read: [ViewSubmission, ViewDraws] }],
-        fn: (world, [views]) => {
-          const frame = renderSubmission(world).frame;
-
-          views.forEach((row) => {
-            const entity = row.entity;
-
-            if (
-              !requireViewField(world, entity, ViewSubmission, 'accepted') ||
-              requireViewField(world, entity, ViewSubmission, 'attempt') !== frame
-            )
-              return;
-            const receipt = draws(world, requireViewField(world, entity, ViewDraws, 'state'));
-            receipt.dynamicGeometry.commit();
-            receipt.commitWaterBakedDraws(frame);
-            receipt.materials.commit(frame);
-          });
-        },
-      }),
-    )
-    .unwrap();
-  world
-    .addSystem(
-      RenderPrepare,
-      defineSystem({
-        sets: [ViewTerrainCandidateOrder],
-        commands: 'none',
-        name: VIEW_TERRAIN_CANDIDATE_SYSTEM,
-        after: [RenderViewFrameOrder],
-        queries: [{ read: [ViewRecorder, ViewFrame, ViewDraws] }],
-        fn: (world, [views]) => {
-          const frame = renderSubmission(world).frame;
-
-          views.forEach((row) => {
-            const entity = row.entity;
-
-            const staged = world
-              .resolveUniqueRef<ViewFrameState>(requireViewField(world, entity, ViewFrame, 'state'))
-              .unwrap();
-            // A held view records nothing; a failed frame is its recording's recovery.
-            if (staged.frame !== frame || staged.result?.ok !== true || staged.mode === false)
-              return;
-            draws(world, requireViewField(world, entity, ViewDraws, 'state')).stageTerrainCandidate(
-              frame,
-              captureTerrain(world, staged),
-            );
-          });
-        },
-      }),
-    )
-    .unwrap();
-  world
-    .addSystem(
-      RenderCommit,
-      defineSystem({
-        sets: [TerrainReceiptCommitOrder],
-        commands: 'none',
-        name: TERRAIN_COMMIT_SYSTEM,
-        queries: [{ read: [ViewSubmission, ViewDraws] }],
-        after: [RenderRecordCommitOrder],
-        fn: (world, [views]) => {
-          const frame = renderSubmission(world).frame;
-
-          views.forEach((row) => {
-            const entity = row.entity;
-
-            if (!viewAccepted(world, entity)) return;
-            draws(world, requireViewField(world, entity, ViewDraws, 'state')).commitTerrain(frame);
-          });
-        },
-      }),
-    )
-    .unwrap();
-  world
-    .addSystem(
-      RenderCleanup,
-      defineSystem({
-        sets: [TerrainReceiptDiscardOrder],
-        commands: 'none',
-        name: TERRAIN_DISCARD_SYSTEM,
-        queries: [{ read: [ViewSubmission, ViewDraws] }],
-        fn: (world, [views]) => {
-          const frame = renderSubmission(world).frame;
-
-          views.forEach((row) => {
-            const entity = row.entity;
-
-            if (
-              requireViewField(world, entity, ViewSubmission, 'accepted') ||
-              requireViewField(world, entity, ViewSubmission, 'attempt') !== frame
-            )
-              return;
-            draws(world, requireViewField(world, entity, ViewDraws, 'state')).discardTerrain();
-          });
-        },
-      }),
-    )
-    .unwrap();
-  world
-    .addSystem(
-      RenderCleanup,
-      defineSystem({
-        sets: [DynamicGeometryResetOrder],
-        commands: 'none',
-        name: DYNAMIC_GEOMETRY_RESET_SYSTEM,
-        queries: [{ read: [ViewSubmission, ViewDraws] }],
-        fn: (world, [views]) => {
-          const frame = renderSubmission(world).frame;
-
-          views.forEach((row) => {
-            const entity = row.entity;
-
-            if (
-              requireViewField(world, entity, ViewSubmission, 'accepted') ||
-              requireViewField(world, entity, ViewSubmission, 'attempt') !== frame
-            )
-              return;
-            const receipt = draws(world, requireViewField(world, entity, ViewDraws, 'state'));
-            receipt.dynamicGeometry.clear();
-            receipt.discardWaterBakedDraws();
-            receipt.materials.discard();
-          });
-        },
-      }),
-    )
-    .unwrap();
-}
-
-function draws(world: World, state: Handle<string, 'unique'>): ViewDrawReceipt {
-  return world.resolveUniqueRef<ViewDrawReceipt>(state).unwrap();
+  const onDrawAttempt = (
+    schedule: typeof RenderCommit | typeof RenderCleanup,
+    name: string,
+    set:
+      | typeof DynamicGeometryCommitOrder
+      | typeof TerrainReceiptDiscardOrder
+      | typeof DynamicGeometryResetOrder,
+    accepted: boolean,
+    apply: (receipt: ViewDrawReceipt, frame: number) => void,
+  ) =>
+    addSimpleSystem(world, schedule, {
+      name,
+      set,
+      queries: [{ read: [ViewSubmission, ViewDraws] }],
+      fn: (world, [views]) => {
+        const frame = renderSubmission(world).frame;
+        views.forEach(({ entity }) => {
+          if (
+            requireViewField(world, entity, ViewSubmission, 'accepted') !== accepted ||
+            requireViewField(world, entity, ViewSubmission, 'attempt') !== frame
+          )
+            return;
+          apply(requireViewState<ViewDrawReceipt>(world, entity, ViewDraws), frame);
+        });
+      },
+    });
+  onDrawAttempt(
+    RenderCommit,
+    DYNAMIC_GEOMETRY_COMMIT_SYSTEM,
+    DynamicGeometryCommitOrder,
+    true,
+    (receipt, frame) => {
+      receipt.dynamicGeometry.commit();
+      receipt.commitWaterBakedDraws(frame);
+      receipt.materials.commit(frame);
+    },
+  );
+  addSimpleSystem(world, RenderPrepare, {
+    name: VIEW_TERRAIN_CANDIDATE_SYSTEM,
+    set: ViewTerrainCandidateOrder,
+    after: [RenderViewFrameOrder],
+    queries: [{ read: [ViewRecorder, ViewFrame, ViewDraws] }],
+    fn: (world, [views]) => {
+      const frame = renderSubmission(world).frame;
+      views.forEach(({ entity }) => {
+        const staged = requireViewState<ViewFrameState>(world, entity, ViewFrame);
+        if (staged.frame !== frame || staged.result?.ok !== true || staged.mode === false) return;
+        requireViewState<ViewDrawReceipt>(world, entity, ViewDraws).stageTerrainCandidate(
+          frame,
+          captureTerrain(world, staged),
+        );
+      });
+    },
+  });
+  addSimpleSystem(world, RenderCommit, {
+    name: TERRAIN_COMMIT_SYSTEM,
+    set: TerrainReceiptCommitOrder,
+    after: [RenderRecordCommitOrder],
+    queries: [{ read: [ViewSubmission, ViewDraws] }],
+    fn: (world, [views]) => {
+      const frame = renderSubmission(world).frame;
+      views.forEach(({ entity }) => {
+        if (viewAccepted(world, entity))
+          requireViewState<ViewDrawReceipt>(world, entity, ViewDraws).commitTerrain(frame);
+      });
+    },
+  });
+  onDrawAttempt(
+    RenderCleanup,
+    TERRAIN_DISCARD_SYSTEM,
+    TerrainReceiptDiscardOrder,
+    false,
+    (receipt) => receipt.discardTerrain(),
+  );
+  onDrawAttempt(
+    RenderCleanup,
+    DYNAMIC_GEOMETRY_RESET_SYSTEM,
+    DynamicGeometryResetOrder,
+    false,
+    (receipt) => {
+      receipt.dynamicGeometry.clear();
+      receipt.discardWaterBakedDraws();
+      receipt.materials.discard();
+    },
+  );
 }

@@ -166,9 +166,13 @@ export function attachBrowserGamepadFeedback(doc: Document | undefined, win: Win
   function onHidden() {
     if (doc?.visibilityState === 'hidden') release();
   }
-  win?.addEventListener?.('gamepaddisconnected', onConnection);
-  win?.addEventListener?.('gamepadconnected', onConnection);
-  doc?.addEventListener?.('visibilitychange', onHidden);
+  function setListeners(attach: boolean) {
+    const fn = attach ? 'addEventListener' : 'removeEventListener';
+    win?.[fn]?.('gamepaddisconnected', onConnection);
+    win?.[fn]?.('gamepadconnected', onConnection);
+    doc?.[fn]?.('visibilitychange', onHidden);
+  }
+  setListeners(true);
 
   function observe(pads: readonly RawGamepadStub[]) {
     const present = new Set(pads.map((pad) => pad.index));
@@ -193,9 +197,24 @@ export function attachBrowserGamepadFeedback(doc: Document | undefined, win: Win
     if (!connection || detached) return undefined;
     return Object.freeze({ attachment, index, generation: connection.generation });
   }
+  function rejectReason(
+    connection: Connection | undefined,
+    t: GamepadFeedbackTarget,
+  ): GamepadFeedbackStatus | undefined {
+    if (!connection) return 'disconnected';
+    if (connection.generation !== t.generation) return 'stale';
+    if (doc?.visibilityState === 'hidden') return 'hidden';
+    if (!supports(connection.pad)) return 'unsupported';
+    if (
+      connection.resetting ||
+      shared.pending >= GAMEPAD_FEEDBACK_CAPACITY ||
+      connection.pending >= MAX_TARGET_PENDING
+    )
+      return 'busy';
+    return undefined;
+  }
   function dispatch(intents: readonly GamepadFeedbackIntent[]) {
     if (detached) return;
-    // An oversized transport batch is rejected as one bounded loss observation.
     if (intents.length > GAMEPAD_FEEDBACK_CAPACITY) {
       lost += intents.length;
       return;
@@ -206,7 +225,7 @@ export function attachBrowserGamepadFeedback(doc: Document | undefined, win: Win
         publish({ id: intent.id, status: 'stale' });
         continue;
       }
-      if (intent.id <= lastCommand) continue; // Duplicate/late transport never replays native work.
+      if (intent.id <= lastCommand) continue;
       lastCommand = intent.id;
       let finished = false;
       const finish: ActiveEffect['finish'] = (status, detail) => {
@@ -215,28 +234,9 @@ export function attachBrowserGamepadFeedback(doc: Document | undefined, win: Win
         publish({ id: intent.id, status, ...(detail === undefined ? {} : { detail }) });
       };
       const connection = shared.connections.get(intent.target.index);
-      if (!connection) {
-        finish('disconnected');
-        continue;
-      }
-      if (connection.generation !== intent.target.generation) {
-        finish('stale');
-        continue;
-      }
-      if (doc?.visibilityState === 'hidden') {
-        finish('hidden');
-        continue;
-      }
-      if (!supports(connection.pad)) {
-        finish('unsupported');
-        continue;
-      }
-      if (
-        connection.resetting ||
-        shared.pending >= GAMEPAD_FEEDBACK_CAPACITY ||
-        connection.pending >= MAX_TARGET_PENDING
-      ) {
-        finish('busy');
+      const rejected = rejectReason(connection, intent.target);
+      if (rejected || !connection) {
+        finish(rejected ?? 'disconnected');
         continue;
       }
       const actuator = connection.pad.vibrationActuator as Actuator;
@@ -249,7 +249,6 @@ export function attachBrowserGamepadFeedback(doc: Document | undefined, win: Win
         delete connection.active;
         run(connection, true, 0, () => actuator.reset(), finish);
       } else if (intent.kind === 'play' && validGamepadRumble(intent.effect)) {
-        // Reserve one reset slot for every active connection, including this play.
         let activeCount = 0;
         for (const item of shared.connections.values()) if (item.active) activeCount++;
         if (
@@ -261,22 +260,21 @@ export function attachBrowserGamepadFeedback(doc: Document | undefined, win: Win
         }
         connection.active?.finish('preempted');
         connection.active = { owner: attachment, finish, actuator };
+        const { durationMs, strongMagnitude, weakMagnitude } = intent.effect;
         run(
           connection,
           false,
-          intent.effect.durationMs,
+          durationMs,
           () =>
             actuator.playEffect('dual-rumble', {
-              duration: intent.effect.durationMs,
+              duration: durationMs,
               startDelay: 0,
-              strongMagnitude: intent.effect.strongMagnitude,
-              weakMagnitude: intent.effect.weakMagnitude,
+              strongMagnitude,
+              weakMagnitude,
             }),
           finish,
         );
-      } else {
-        finish('invalid');
-      }
+      } else finish('invalid');
     }
   }
   return {
@@ -309,9 +307,7 @@ export function attachBrowserGamepadFeedback(doc: Document | undefined, win: Win
       feedback.dispose();
       if (--shared.owners === 0) shared.connections.clear();
       results = [];
-      win?.removeEventListener?.('gamepaddisconnected', onConnection);
-      win?.removeEventListener?.('gamepadconnected', onConnection);
-      doc?.removeEventListener?.('visibilitychange', onHidden);
+      setListeners(false);
     },
   };
 }

@@ -8,8 +8,8 @@ import {
   type Segment2,
 } from './drawing';
 import { pieces } from './drawing-explode';
-import { type ModelingError, modelingError } from './errors';
-import { dot, faceNormal, type Tuple3, triangulateLoop } from './geom';
+import { type ModelingError, modelingError, modelingFailure } from './errors';
+import { dot, faceNormal, facePoints, type Tuple3, triangulateLoop } from './geom';
 import { EDGE_SHARP, type EditMesh, NONE } from './mesh';
 import type { Point2 } from './primitives';
 import { isOrthoView, ORTHO_VIEWS, type OrthoView, toView, type ViewFrame } from './views';
@@ -75,7 +75,7 @@ function frameOf(view: OrthoView | ViewFrame): ViewFrame | undefined {
 function triangles(mesh: EditMesh, frame: ViewFrame): Tri[] {
   const out: Tri[] = [];
   for (const f of mesh.faces()) {
-    const loop = mesh.faceVertices(f).map((v) => mesh.position(v));
+    const loop = facePoints(mesh, f);
     const tri = loop.length >= 3 ? (triangulateLoop(loop) ?? fan(loop.length)) : [];
     const view = loop.map((p) => toView(frame, p));
     for (let i = 0; i < tri.length; i += 3) {
@@ -343,12 +343,10 @@ export function meshViewLines(
         for (const piece of pieces(line)) {
           total += piece.points.length;
           if (total > DRAWING_POINT_LIMIT) {
-            return err(
-              modelingError(
-                'model-work-budget',
-                'the view lines stay within the drawing point limit',
-                { limit: DRAWING_POINT_LIMIT },
-              ),
+            return modelingFailure(
+              'model-work-budget',
+              'the view lines stay within the drawing point limit',
+              { limit: DRAWING_POINT_LIMIT },
             );
           }
           out.push({
@@ -372,12 +370,10 @@ function budget(
   mesh: EditMesh,
   triangles: number,
 ): Result<DrawnLine[], ModelingError> {
-  return err(
-    modelingError(
-      'model-work-budget',
-      `hidden-line removal stays within ${limit} grid cells and edge-triangle tests`,
-      { limit, edges: mesh.edges().length, triangles },
-    ),
+  return modelingFailure(
+    'model-work-budget',
+    `hidden-line removal stays within ${limit} grid cells and edge-triangle tests`,
+    { limit, edges: mesh.edges().length, triangles },
   );
 }
 

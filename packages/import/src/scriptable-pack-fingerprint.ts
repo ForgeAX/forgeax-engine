@@ -1,5 +1,4 @@
-import { sha256 } from '@noble/hashes/sha2.js';
-import { bytesToHex } from '@noble/hashes/utils.js';
+import { sha256, sha256Async } from '@forgeax/engine-types';
 
 /** Binary leaves are content-addressed. Tree hashing never concatenates geometry buffers. */
 function encodeFingerprint(
@@ -31,19 +30,19 @@ function leaf(value: ArrayBufferView | ArrayBuffer, digest: string): string {
 }
 
 export function scriptablePackFingerprint(value: unknown): string {
-  const encoded = encodeFingerprint(value, (array) =>
-    leaf(array, bytesToHex(sha256(bytes(array)))),
-  );
-  return `sha256:${bytesToHex(sha256(new TextEncoder().encode(encoded)))}`;
+  const encoded = encodeFingerprint(value, (array) => leaf(array, sha256(bytes(array))));
+  return `sha256:${sha256(encoded)}`;
+}
+
+export async function sha256BytesDigest(bytes: Uint8Array): Promise<string> {
+  return `sha256:${globalThis.crypto?.subtle ? await sha256Async(bytes) : sha256(bytes)}`;
 }
 
 /** One immutable candidate scope may reuse binary-leaf hashes; never cache caller-owned input. */
 export function createScriptablePackFingerprinter(): (value: unknown) => Promise<string> {
   const buffers = new WeakMap<ArrayBuffer, Map<string, Promise<string>>>();
   const digest = async (value: Uint8Array<ArrayBuffer>): Promise<string> =>
-    globalThis.crypto?.subtle
-      ? bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', value)))
-      : bytesToHex(sha256(value));
+    globalThis.crypto?.subtle ? sha256Async(value) : sha256(value);
   return async (value) => {
     const leaves: Promise<string>[] = [];
     // Capture metadata and start every binary read before the first await.

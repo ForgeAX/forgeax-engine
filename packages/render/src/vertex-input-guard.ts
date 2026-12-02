@@ -27,10 +27,9 @@ export function validateVertexInputLayout(
   if (missing.length === 0) return ok(undefined);
   const names = missing.map((input) => `@location(${input.location}) ${input.name}`).join(', ');
   return err(
-    new RhiError({
-      code: 'rhi-descriptor-invalid',
-      expected: `mesh vertex layout supplies every input of material shader '${materialShaderId}' entry '${entry}'; missing ${names}; mesh provides locations [${[...provided].sort((a, b) => a - b).join(', ')}]`,
-      hint: 'the draw pairing this mesh with this material is skipped; author the missing mesh attribute (createMeshBuilder completes normal/uv/tangent for triangle-list meshes) or pick a material whose vertex stage does not read it',
-    }),
+    RhiError.invalidDescriptor(
+      `mesh vertex layout supplies every input of material shader '${materialShaderId}' entry '${entry}'; missing ${names}; mesh provides locations [${[...provided].sort((a, b) => a - b).join(', ')}]`,
+      'the draw pairing this mesh with this material is skipped; author the missing mesh attribute (createMeshBuilder completes normal/uv/tangent for triangle-list meshes) or pick a material whose vertex stage does not read it',
+    ),
   );
 }

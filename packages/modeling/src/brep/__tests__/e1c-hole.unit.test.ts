@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { boxWithThroughHole } from '../boolean-hole';
 import { tessellate } from '../tessellate';
 import type { Shape } from '../types';
 import { validate } from '../validate';
+import { boxWithThroughHole } from './boolean-hole-support';
 
 const SIZE: [number, number, number] = [2.6, 1, 1];
 const R = 0.3;

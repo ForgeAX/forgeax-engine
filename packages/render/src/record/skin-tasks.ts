@@ -1,5 +1,6 @@
 import { mat4 } from '@forgeax/engine-math';
 import { type Buffer, type RhiDevice, RhiError } from '@forgeax/engine-rhi';
+import { getOrInit } from '../assembly/bgl-helpers';
 import type { CapsuleShadowSnapshot } from '../capsule-shadow/world-capsules';
 import {
   GPU_BUFFER_USAGE_COPY_DST,
@@ -12,11 +13,10 @@ import type { SkinInputFrame } from '../scene/skin-inputs';
 import type { SkinSceneFrame } from '../scene/skin-scene-inputs';
 
 function invalid(expected: string): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
+  return RhiError.invalidDescriptor(
     expected,
-    hint: 'request Skin data only while recording the accepted fixed Scene/root pair',
-  });
+    'request Skin data only while recording the accepted fixed Scene/root pair',
+  );
 }
 function limit(expected: string): never {
   throw new RhiError({
@@ -96,20 +96,13 @@ class TaskBuffer {
       if (buffers.length === 0) return;
       this.retired = [];
     }
-    if (buffers.length === 0 && current === undefined) return;
+    if (current !== undefined) buffers.push(current);
+    if (buffers.length === 0) return;
     const release = () => {
       let failures: unknown[] | undefined;
       for (const buffer of buffers) {
         try {
           device.destroyBuffer(buffer).unwrap();
-        } catch (cause) {
-          failures ??= [];
-          failures.push(cause);
-        }
-      }
-      if (current !== undefined) {
-        try {
-          device.destroyBuffer(current).unwrap();
         } catch (cause) {
           failures ??= [];
           failures.push(cause);
@@ -234,11 +227,12 @@ export class SkinTasks {
   }
 
   private workFor(slot: number): SlotWork {
-    let work = this.slots.get(slot);
-    if (work === undefined) {
-      work = { touched: false, demand: 0, capsules: undefined, palette: undefined };
-      this.slots.set(slot, work);
-    }
+    const work = getOrInit(this.slots, slot, () => ({
+      touched: false,
+      demand: 0,
+      capsules: undefined,
+      palette: undefined,
+    }));
     work.touched = true;
     return work;
   }

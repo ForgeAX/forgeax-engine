@@ -6,7 +6,7 @@ export interface TextureFormatBlock {
 }
 
 function block(blockWidth: number, blockHeight: number, bytesPerBlock: number): TextureFormatBlock {
-  return { blockWidth, blockHeight, bytesPerBlock };
+  return Object.freeze({ blockWidth, blockHeight, bytesPerBlock });
 }
 
 export type CompressedTextureFormat = Extract<
@@ -14,35 +14,87 @@ export type CompressedTextureFormat = Extract<
   `bc${string}` | `etc2-${string}` | `eac-${string}` | `astc-${string}`
 >;
 
+const TEXEL_1 = block(1, 1, 1);
+const TEXEL_2 = block(1, 1, 2);
+const TEXEL_4 = block(1, 1, 4);
+const TEXEL_8 = block(1, 1, 8);
+const TEXEL_16 = block(1, 1, 16);
 const BLOCK_4X4_8 = block(4, 4, 8);
 const BLOCK_4X4_16 = block(4, 4, 16);
 
-// WebGPU "Compressed Texture Formats". Keyed by every compressed member of
-// GPUTextureFormat, so a new platform format fails typecheck instead of
-// silently falling back to a 1x1 texel layout.
-const COMPRESSED_BLOCKS: Readonly<Record<CompressedTextureFormat, TextureFormatBlock>> = {
+// One exhaustive table in diagnostic order. Unknown JS inputs retain the four-byte estimate.
+const FORMAT_BLOCKS = {
+  r8unorm: TEXEL_1,
+  r8snorm: TEXEL_1,
+  r8uint: TEXEL_1,
+  r8sint: TEXEL_1,
+  r16unorm: TEXEL_2,
+  r16snorm: TEXEL_2,
+  r16uint: TEXEL_2,
+  r16sint: TEXEL_2,
+  r16float: TEXEL_2,
+  rg8unorm: TEXEL_2,
+  rg8snorm: TEXEL_2,
+  rg8uint: TEXEL_2,
+  rg8sint: TEXEL_2,
+  r32uint: TEXEL_4,
+  r32sint: TEXEL_4,
+  r32float: TEXEL_4,
+  rg16unorm: TEXEL_4,
+  rg16snorm: TEXEL_4,
+  rg16uint: TEXEL_4,
+  rg16sint: TEXEL_4,
+  rg16float: TEXEL_4,
+  rgba8unorm: TEXEL_4,
+  'rgba8unorm-srgb': TEXEL_4,
+  rgba8snorm: TEXEL_4,
+  rgba8uint: TEXEL_4,
+  rgba8sint: TEXEL_4,
+  bgra8unorm: TEXEL_4,
+  'bgra8unorm-srgb': TEXEL_4,
+  rgb9e5ufloat: TEXEL_4,
+  rgb10a2uint: TEXEL_4,
+  rgb10a2unorm: TEXEL_4,
+  rg11b10ufloat: TEXEL_4,
+  rg32uint: TEXEL_8,
+  rg32sint: TEXEL_8,
+  rg32float: TEXEL_8,
+  rgba16unorm: TEXEL_8,
+  rgba16snorm: TEXEL_8,
+  rgba16uint: TEXEL_8,
+  rgba16sint: TEXEL_8,
+  rgba16float: TEXEL_8,
+  rgba32uint: TEXEL_16,
+  rgba32sint: TEXEL_16,
+  rgba32float: TEXEL_16,
+  stencil8: TEXEL_4,
+  depth16unorm: TEXEL_4,
+  depth24plus: TEXEL_4,
+  'depth24plus-stencil8': TEXEL_4,
+  depth32float: TEXEL_4,
+  'depth32float-stencil8': TEXEL_4,
   'bc1-rgba-unorm': BLOCK_4X4_8,
   'bc1-rgba-unorm-srgb': BLOCK_4X4_8,
-  'bc4-r-unorm': BLOCK_4X4_8,
-  'bc4-r-snorm': BLOCK_4X4_8,
-  'etc2-rgb8unorm': BLOCK_4X4_8,
-  'etc2-rgb8unorm-srgb': BLOCK_4X4_8,
-  'etc2-rgb8a1unorm': BLOCK_4X4_8,
-  'etc2-rgb8a1unorm-srgb': BLOCK_4X4_8,
-  'eac-r11unorm': BLOCK_4X4_8,
-  'eac-r11snorm': BLOCK_4X4_8,
   'bc2-rgba-unorm': BLOCK_4X4_16,
   'bc2-rgba-unorm-srgb': BLOCK_4X4_16,
   'bc3-rgba-unorm': BLOCK_4X4_16,
   'bc3-rgba-unorm-srgb': BLOCK_4X4_16,
+  'bc4-r-unorm': BLOCK_4X4_8,
+  'bc4-r-snorm': BLOCK_4X4_8,
   'bc5-rg-unorm': BLOCK_4X4_16,
   'bc5-rg-snorm': BLOCK_4X4_16,
   'bc6h-rgb-ufloat': BLOCK_4X4_16,
   'bc6h-rgb-float': BLOCK_4X4_16,
   'bc7-rgba-unorm': BLOCK_4X4_16,
   'bc7-rgba-unorm-srgb': BLOCK_4X4_16,
+  'etc2-rgb8unorm': BLOCK_4X4_8,
+  'etc2-rgb8unorm-srgb': BLOCK_4X4_8,
+  'etc2-rgb8a1unorm': BLOCK_4X4_8,
+  'etc2-rgb8a1unorm-srgb': BLOCK_4X4_8,
   'etc2-rgba8unorm': BLOCK_4X4_16,
   'etc2-rgba8unorm-srgb': BLOCK_4X4_16,
+  'eac-r11unorm': BLOCK_4X4_8,
+  'eac-r11snorm': BLOCK_4X4_8,
   'eac-rg11unorm': BLOCK_4X4_16,
   'eac-rg11snorm': BLOCK_4X4_16,
   'astc-4x4-unorm': block(4, 4, 16),
@@ -73,48 +125,23 @@ const COMPRESSED_BLOCKS: Readonly<Record<CompressedTextureFormat, TextureFormatB
   'astc-12x10-unorm-srgb': block(12, 10, 16),
   'astc-12x12-unorm': block(12, 12, 16),
   'astc-12x12-unorm-srgb': block(12, 12, 16),
-};
+} satisfies Record<GPUTextureFormat, TextureFormatBlock>;
+Object.setPrototypeOf(FORMAT_BLOCKS, null);
+const FORMAT_NAMES = Object.keys(FORMAT_BLOCKS) as GPUTextureFormat[];
+
+/** WebGPU descriptor vocabulary in diagnostic order. */
+export function textureFormatNames(): readonly GPUTextureFormat[] {
+  return FORMAT_NAMES.slice();
+}
 
 /** True iff `format` is a WebGPU block-compressed format. */
 export function isCompressedFormat(format: GPUTextureFormat): format is CompressedTextureFormat {
-  return Object.hasOwn(COMPRESSED_BLOCKS, format);
+  return (FORMAT_BLOCKS[format]?.blockWidth ?? 1) > 1;
 }
 
 /** Texel block footprint and byte size of one `format` block. */
 export function textureFormatBlock(format: GPUTextureFormat): TextureFormatBlock {
-  if (isCompressedFormat(format)) return COMPRESSED_BLOCKS[format];
-  switch (format) {
-    case 'r8unorm':
-    case 'r8snorm':
-    case 'r8uint':
-    case 'r8sint':
-      return block(1, 1, 1);
-    case 'rg8unorm':
-    case 'rg8snorm':
-    case 'rg8uint':
-    case 'rg8sint':
-    case 'r16uint':
-    case 'r16sint':
-    case 'r16float':
-    case 'r16unorm':
-    case 'r16snorm':
-      return block(1, 1, 2);
-    case 'rgba16uint':
-    case 'rgba16sint':
-    case 'rgba16float':
-    case 'rgba16unorm':
-    case 'rgba16snorm':
-    case 'rg32uint':
-    case 'rg32sint':
-    case 'rg32float':
-      return block(1, 1, 8);
-    case 'rgba32uint':
-    case 'rgba32sint':
-    case 'rgba32float':
-      return block(1, 1, 16);
-    default:
-      return block(1, 1, 4);
-  }
+  return FORMAT_BLOCKS[format] ?? TEXEL_4;
 }
 
 /** Optional device feature required by a supported block-compressed format. */

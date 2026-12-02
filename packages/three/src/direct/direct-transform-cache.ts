@@ -5,10 +5,17 @@
 
 import type { Object3D } from 'three/src/Three.Core.js';
 
-const MAX_DENSE_NODE_ID = 262_144;
 const TRS_STRIDE = 10;
-// Interleaved Int32 metadata per slot: [epoch, parentId, parentWorldVer, worldVer] (16 bytes = 1 cache line)
 const META_STRIDE = 4;
+const PAGE_SHIFT = 6;
+const PAGE_SIZE = 1 << PAGE_SHIFT;
+const PAGE_MASK = PAGE_SIZE - 1;
+
+class TransformPage {
+  readonly trs = new Float64Array(PAGE_SIZE * TRS_STRIDE);
+  readonly meta = new Int32Array(PAGE_SIZE * META_STRIDE);
+  readonly ids: number[] = [];
+}
 
 interface RawQuaternionFields {
   /** @internal */
@@ -21,62 +28,32 @@ interface RawQuaternionFields {
   readonly _w: number;
 }
 
+const MAX_DENSE_NODE_ID = 262_144;
+
 export class DirectTransformCache {
-  private readonly slotById: Int32Array = new Int32Array(MAX_DENSE_NODE_ID).fill(-1);
+  private readonly slotById: (number | undefined)[] = [];
   private readonly overflowSlots = new Map<number, number>();
 
-  private capacity = 1024;
-  private nextSlot = 0;
-  private readonly freeSlots: number[] = [];
-
-  private nodeTrs = new Float64Array(this.capacity * TRS_STRIDE);
-  private nodeMeta = new Int32Array(this.capacity * META_STRIDE);
-  private nodeThreeId = new Int32Array(this.capacity);
-  private liveSlots = new Int32Array(this.capacity);
-  private liveCount = 0;
+  private readonly pages: TransformPage[] = [];
+  private size = 0;
 
   private worldVerCounter = 1;
   /** World-matrix version of the most recently synced node. */
   lastWorldVer = 0;
 
-  private ensureCapacity(slot: number): void {
-    if (slot < this.capacity) return;
-    const nextCap = this.capacity * 2;
-
-    const nextTrs = new Float64Array(nextCap * TRS_STRIDE);
-    nextTrs.set(this.nodeTrs);
-    this.nodeTrs = nextTrs;
-
-    const nextMeta = new Int32Array(nextCap * META_STRIDE);
-    nextMeta.set(this.nodeMeta);
-    this.nodeMeta = nextMeta;
-
-    const nextThreeId = new Int32Array(nextCap);
-    nextThreeId.set(this.nodeThreeId);
-    this.nodeThreeId = nextThreeId;
-
-    const nextLive = new Int32Array(nextCap);
-    nextLive.set(this.liveSlots);
-    this.liveSlots = nextLive;
-
-    this.capacity = nextCap;
+  private indexSlot(id: number, slot: number | undefined): void {
+    if (id >= 0 && id < MAX_DENSE_NODE_ID) this.slotById[id] = slot;
+    else if (slot === undefined) this.overflowSlots.delete(id);
+    else this.overflowSlots.set(id, slot);
   }
 
-  private allocSlot(threeId: number, epoch: number): number {
-    const slot = this.freeSlots.length > 0 ? (this.freeSlots.pop() as number) : this.nextSlot++;
-    this.ensureCapacity(slot);
-    if (threeId >= 0 && threeId < MAX_DENSE_NODE_ID) {
-      this.slotById[threeId] = slot;
-    } else {
-      this.overflowSlots.set(threeId, slot);
-    }
-    this.nodeThreeId[slot] = threeId;
-    const mBase = slot << 2;
-    this.nodeMeta[mBase] = epoch;
-    this.nodeMeta[mBase + 1] = -2;
-    this.nodeMeta[mBase + 2] = 0;
-    this.nodeMeta[mBase + 3] = 0;
-    this.liveSlots[this.liveCount++] = slot;
+  private allocSlot(id: number): number {
+    const slot = this.size++;
+    const local = slot & PAGE_MASK;
+    if (local === 0) this.pages.push(new TransformPage());
+    const page = this.pages[slot >>> PAGE_SHIFT] as TransformPage;
+    page.ids[local] = id;
+    this.indexSlot(id, slot);
     return slot;
   }
 
@@ -94,41 +71,29 @@ export class DirectTransformCache {
    */
   syncNode(obj: Object3D, parent: Object3D | null, parentWorldVer: number, epoch: number): boolean {
     const id = obj.id;
-    let slot =
-      id >= 0 && id < MAX_DENSE_NODE_ID
-        ? (this.slotById[id] as number)
-        : (this.overflowSlots.get(id) ?? -1);
-    let isNew = false;
-    if (slot < 0) {
-      slot = this.allocSlot(id, epoch);
-      isNew = true;
-    }
-    const meta = this.nodeMeta;
-    const mBase = slot << 2;
+    const previous =
+      id >= 0 && id < MAX_DENSE_NODE_ID ? this.slotById[id] : this.overflowSlots.get(id);
+    const isNew = previous === undefined;
+    const slot = previous ?? this.allocSlot(id);
+    const page = this.pages[slot >>> PAGE_SHIFT] as TransformPage;
+    const local = slot & PAGE_MASK;
+    const meta = page.meta;
+    const mBase = local * META_STRIDE;
     meta[mBase] = epoch;
 
     const parentId = parent !== null ? parent.id : -1;
     const parentChanged =
       isNew || meta[mBase + 1] !== parentId || meta[mBase + 2] !== parentWorldVer;
 
-    if (obj.matrixAutoUpdate) {
-      return this.syncAutoUpdateNode(
-        obj,
-        parent,
-        slot,
-        mBase,
-        parentId,
-        parentWorldVer,
-        parentChanged,
-        isNew,
-      );
-    }
-
-    if (!parentChanged && !obj.matrixWorldNeedsUpdate) {
+    const autoUpdate = obj.matrixAutoUpdate;
+    // A manually authored local matrix replaces the previously composed TRS.
+    if (!autoUpdate) page.trs[local * TRS_STRIDE] = Number.NaN;
+    const trsChanged = autoUpdate && this.updateTrs(obj, page.trs, local * TRS_STRIDE, isNew);
+    if (!trsChanged && !parentChanged && !obj.matrixWorldNeedsUpdate) {
       this.lastWorldVer = meta[mBase + 3] as number;
       return false;
     }
-
+    if (autoUpdate) obj.updateMatrix();
     if (obj.matrixWorldAutoUpdate !== false) {
       if (parent === null) {
         obj.matrixWorld.copy(obj.matrix);
@@ -145,21 +110,10 @@ export class DirectTransformCache {
     return true;
   }
 
-  private syncAutoUpdateNode(
-    obj: Object3D,
-    parent: Object3D | null,
-    slot: number,
-    mBase: number,
-    parentId: number,
-    parentWorldVer: number,
-    parentChanged: boolean,
-    isNew: boolean,
-  ): boolean {
+  private updateTrs(obj: Object3D, trs: Float64Array, base: number, isNew: boolean): boolean {
     const p = obj.position;
     const q = obj.quaternion as unknown as RawQuaternionFields;
     const s = obj.scale;
-    const base = slot * TRS_STRIDE;
-    const trs = this.nodeTrs;
     const trsChanged =
       isNew ||
       trs[base] !== p.x ||
@@ -173,12 +127,6 @@ export class DirectTransformCache {
       trs[base + 8] !== s.y ||
       trs[base + 9] !== s.z;
 
-    const meta = this.nodeMeta;
-    if (!trsChanged && !parentChanged && !obj.matrixWorldNeedsUpdate) {
-      this.lastWorldVer = meta[mBase + 3] as number;
-      return false;
-    }
-
     if (trsChanged) {
       trs[base] = p.x;
       trs[base + 1] = p.y;
@@ -191,21 +139,7 @@ export class DirectTransformCache {
       trs[base + 8] = s.y;
       trs[base + 9] = s.z;
     }
-    obj.updateMatrix();
-    if (obj.matrixWorldAutoUpdate !== false) {
-      if (parent === null) {
-        obj.matrixWorld.copy(obj.matrix);
-      } else {
-        obj.matrixWorld.multiplyMatrices(parent.matrixWorld, obj.matrix);
-      }
-    }
-    obj.matrixWorldNeedsUpdate = false;
-    meta[mBase + 1] = parentId;
-    meta[mBase + 2] = parentWorldVer;
-    const nextVer = this.nextWorldVer();
-    meta[mBase + 3] = nextVer;
-    this.lastWorldVer = nextVer;
-    return true;
+    return trsChanged;
   }
 
   /**
@@ -214,40 +148,31 @@ export class DirectTransformCache {
    * keep static subtrees warm without matrix recomputation.
    */
   sweepUnvisited(epoch: number, graceEpochs = 4): void {
-    const meta = this.nodeMeta;
-    const live = this.liveSlots;
-    const minKeepEpoch = epoch - graceEpochs;
-    let i = this.liveCount;
-    while (i > 0) {
-      i -= 1;
-      const slot = live[i] as number;
-      if ((meta[slot << 2] as number) < minKeepEpoch) {
-        const threeId = this.nodeThreeId[slot] as number;
-        if (threeId >= 0 && threeId < MAX_DENSE_NODE_ID) {
-          this.slotById[threeId] = -1;
-        } else {
-          this.overflowSlots.delete(threeId);
-        }
-        this.freeSlots.push(slot);
-        const lastIdx = --this.liveCount;
-        if (i !== lastIdx) {
-          live[i] = live[lastIdx] as number;
-        }
+    const minEpoch = epoch - graceEpochs;
+    for (let slot = this.size - 1; slot >= 0; slot--) {
+      const page = this.pages[slot >>> PAGE_SHIFT] as TransformPage;
+      const local = slot & PAGE_MASK;
+      if ((page.meta[local * META_STRIDE] as number) >= minEpoch) continue;
+      this.indexSlot(page.ids[local] as number, undefined);
+      const tail = --this.size;
+      const last = this.pages[tail >>> PAGE_SHIFT] as TransformPage;
+      const lastLocal = tail & PAGE_MASK;
+      if (tail !== slot) {
+        const id = last.ids[lastLocal] as number;
+        this.indexSlot(id, slot);
+        page.ids[local] = id;
+        for (let k = 0; k < META_STRIDE; k++)
+          page.meta[local * META_STRIDE + k] = last.meta[lastLocal * META_STRIDE + k] as number;
+        for (let k = 0; k < TRS_STRIDE; k++)
+          page.trs[local * TRS_STRIDE + k] = last.trs[lastLocal * TRS_STRIDE + k] as number;
       }
+      last.ids.pop();
+      if (lastLocal === 0) this.pages.pop();
     }
   }
 
   dispose(): void {
-    for (let i = 0; i < this.liveCount; i++) {
-      const slot = this.liveSlots[i] as number;
-      const threeId = this.nodeThreeId[slot] as number;
-      if (threeId >= 0 && threeId < MAX_DENSE_NODE_ID) {
-        this.slotById[threeId] = -1;
-      }
-    }
+    this.slotById.length = this.pages.length = this.size = 0;
     this.overflowSlots.clear();
-    this.freeSlots.length = 0;
-    this.liveCount = 0;
-    this.nextSlot = 0;
   }
 }

@@ -9,18 +9,48 @@ import {
   readMaterialTemplateSources,
   validateMaterialTemplatePublication,
 } from '@forgeax/engine-pack/material-cook';
-import type { MaterialAsset, MaterialRootAsset } from '@forgeax/engine-types';
+import { decodeBase64, type MaterialAsset, type MaterialRootAsset } from '@forgeax/engine-types';
 import { ThreeCompatibilityError } from './errors';
 import type { ThreeGlslMaterialProgram } from './glsl-material';
 import { TEXTURE_SLOTS } from './material';
 import { clearSurfaceProgramSelection, surfaceProgram } from './node-surface';
 import { readMaterialPublication } from './program-publication';
 
-function publicationBytes(text: string): Uint8Array {
-  const raw = atob(text);
-  const bytes = new Uint8Array(raw.length);
-  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-  return bytes;
+function nonTextureValues(
+  values: Record<string, unknown> | undefined,
+): NonNullable<MaterialAsset['values']> {
+  return Object.fromEntries(
+    Object.entries(values ?? {}).filter(
+      ([, value]) => value === null || typeof value !== 'object' || !('texture' in value),
+    ),
+  ) as NonNullable<MaterialAsset['values']>;
+}
+
+function bindMaterialPassProjection<M extends MaterialAsset>(
+  assets: AssetRegistry,
+  projection: ReturnType<typeof installMaterialReadyShaders>,
+  material: M,
+  sourcePassName: (name: string) => string,
+  missingLabel: string,
+): M {
+  const passProjection = {
+    ...projection,
+    passes: (material.passes ?? []).map((pass) => {
+      const source = projection.passes.find((entry) => entry.name === sourcePassName(pass.name));
+      if (source === undefined) throw new Error(`Missing ${missingLabel} pass ${pass.name}`);
+      return {
+        ...source,
+        name: pass.name,
+        ...(projection.sourceTemplate !== undefined && source.name !== pass.name
+          ? { templatePass: source.name }
+          : {}),
+        ...(pass.renderState === undefined ? {} : { renderState: pass.renderState }),
+      };
+    }),
+  };
+  assets.bindReceivedMaterialTemplate(passProjection);
+  assets.materialPayloadProjections.set(material, passProjection);
+  return material;
 }
 
 function installProgram(assets: AssetRegistry, record: CookedMaterialRecord) {
@@ -31,11 +61,7 @@ function installProgram(assets: AssetRegistry, record: CookedMaterialRecord) {
     ...record.resolved,
     passes: record.resolved.passes as NonNullable<MaterialAsset['passes']>,
     parameters: ready.record.parameterContract.parameters,
-    values: Object.fromEntries(
-      Object.entries(record.resolved.values).filter(
-        ([, value]) => value === null || typeof value !== 'object' || !('texture' in value),
-      ),
-    ),
+    values: nonTextureValues(record.resolved.values),
   };
   return {
     program,
@@ -81,14 +107,7 @@ function physicalSelector(assets: AssetRegistry, bytes: Uint8Array) {
       assets.shaderRegistry,
       assets.materialArtifactRegistry,
     );
-    const program: MaterialAsset = {
-      ...material,
-      values: Object.fromEntries(
-        Object.entries(material.values ?? {}).filter(
-          ([, value]) => value === null || typeof value !== 'object' || !('texture' in value),
-        ),
-      ),
-    };
+    const program: MaterialAsset = { ...material, values: nonTextureValues(material.values) };
     return {
       program,
       projection,
@@ -115,7 +134,7 @@ async function packagedPrograms(assets: AssetRegistry) {
   ]);
   compiler.unwrap();
   const unpack = (publication: string) => {
-    const result = decode(publicationBytes(publication));
+    const result = decode(decodeBase64(publication));
     if (!result.ok) throw result.error;
     return result.value;
   };
@@ -269,30 +288,13 @@ export async function prepareMaterialPrograms(
     );
     const projected = { ...material, parameters: program.parameters, values } as MaterialAsset;
     clearSurfaceProgramSelection(projected);
-    const passProjection = {
-      ...projection,
-      passes: (projected.passes ?? []).map((pass) => {
-        const source = projection.passes.find(
-          (entry) =>
-            entry.name ===
-            (pass.name === 'forward-back' || pass.name === 'transmission-back'
-              ? 'forward'
-              : pass.name),
-        );
-        if (source === undefined) throw new Error(`Missing cooked material pass ${pass.name}`);
-        return {
-          ...source,
-          name: pass.name,
-          ...(projection.sourceTemplate !== undefined && source.name !== pass.name
-            ? { templatePass: source.name }
-            : {}),
-          ...(pass.renderState === undefined ? {} : { renderState: pass.renderState }),
-        };
-      }),
-    };
-    assets.bindReceivedMaterialTemplate(passProjection);
-    assets.materialPayloadProjections.set(projected, passProjection);
-    return projected;
+    return bindMaterialPassProjection(
+      assets,
+      projection,
+      projected,
+      (name) => (name === 'forward-back' || name === 'transmission-back' ? 'forward' : name),
+      'cooked material',
+    );
   };
 }
 
@@ -335,25 +337,13 @@ export async function prepareGlslMaterialTemplate(
     assets.shaderRegistry,
     assets.materialArtifactRegistry,
   );
-  return (material) => {
-    const passProjection = {
-      ...projection,
-      passes: (material.passes ?? []).map((pass) => {
-        // The two faces of a double-sided blend share the forward program.
-        const source = projection.passes.find(
-          (entry) => entry.name === (pass.name === 'forward-back' ? 'forward' : pass.name),
-        );
-        if (source === undefined) throw new Error(`Missing GLSL material pass ${pass.name}`);
-        return {
-          ...source,
-          name: pass.name,
-          ...(source.name === pass.name ? {} : { templatePass: source.name }),
-          ...(pass.renderState === undefined ? {} : { renderState: pass.renderState }),
-        };
-      }),
-    };
-    assets.bindReceivedMaterialTemplate(passProjection);
-    assets.materialPayloadProjections.set(material, passProjection);
-    return material;
-  };
+  // The two faces of a double-sided blend share the forward program.
+  return (material) =>
+    bindMaterialPassProjection(
+      assets,
+      projection,
+      material,
+      (name) => (name === 'forward-back' ? 'forward' : name),
+      'GLSL material',
+    );
 }

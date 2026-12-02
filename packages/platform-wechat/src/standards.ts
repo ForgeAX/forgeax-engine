@@ -6,8 +6,13 @@ import clone from 'core-js-pure/actual/structured-clone.js';
 import URL from 'core-js-pure/actual/url/index.js';
 import URLSearchParams from 'core-js-pure/actual/url-search-params/index.js';
 import { Event, EventTarget } from 'event-target-shim';
-import { RealmAbortController, RealmAbortSignal } from './abort.js';
-import { RealmMessageChannel, RealmMessageEvent, RealmMessagePort } from './message-channel.js';
+import {
+  RealmAbortController,
+  RealmAbortSignal,
+  RealmMessageChannel,
+  RealmMessageEvent,
+  RealmMessagePort,
+} from './message-channel.js';
 
 export type StructuredClone = <T>(value: T, options?: { transfer?: object[] }) => T;
 

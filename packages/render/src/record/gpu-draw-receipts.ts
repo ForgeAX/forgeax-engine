@@ -1,19 +1,21 @@
+import type { RenderPipeline } from '@forgeax/engine-rhi';
 import { gpuDrivenSourceDrawItemIndex } from '../extract/gpu-driven';
 import { EMPTY_GPU_DRAW_SELECTION, type GpuDrawSelection } from '../gpu-driven/draw-selection';
 import type { MaterialSnapshot, RenderableSnapshot } from '../render-system-extract';
 import { type FrameList, rasterRowsOf } from '../scene/frame-list';
 import { hasRasterDemand } from '../scene/raster-demand';
+import type { WaterBakedDrawReceiptFact } from '../world/view-draw-receipt';
 import type { ValidatedRenderable } from './frame-snapshot';
 
 /** Immutable execution facts; each presentation callback supplies its own draw identity. */
 export interface RenderableDrawReceipt {
-  readonly pipeline?: import('@forgeax/engine-rhi').RenderPipeline;
+  readonly pipeline?: RenderPipeline;
   readonly programKey?: string;
   readonly material?: MaterialSnapshot;
   readonly passIndex?: number;
   readonly unsupportedLineage?: boolean;
   /** Exact Baked source closure selected by this actual Water geometry draw. */
-  readonly waterBaked?: import('../world/view-draw-receipt').WaterBakedDrawReceiptFact;
+  readonly waterBaked?: WaterBakedDrawReceiptFact;
   readonly lane: 'cpu' | 'gpu';
   readonly ready: boolean;
 }
@@ -58,6 +60,8 @@ export function selectSubmittedMaterialProgram(
   return match;
 }
 
+type DeformationReason = 'skin-bounds-missing' | 'skin-address-missing' | 'resource-not-ready';
+
 export interface GpuDrawSummary {
   gpuDraws: number;
   gpuEntities: number;
@@ -67,10 +71,7 @@ export interface GpuDrawSummary {
   semanticDraws: number;
   deformationDraws: number;
   blockedDraws: number;
-  readonly deformationReasons: ReadonlyMap<
-    'skin-bounds-missing' | 'skin-address-missing' | 'resource-not-ready',
-    number
-  >;
+  readonly deformationReasons: ReadonlyMap<DeformationReason, number>;
 }
 
 /** Emit the GPU receipts of the given rows' owned draws; CPU draws receipt themselves. */
@@ -105,10 +106,7 @@ export function summarizeGpuDrivenDraws(
   selection: GpuDrawSelection,
   admitsCpu: (source: RenderableSnapshot) => boolean = () => true,
 ): GpuDrawSummary {
-  const deformationReasons = new Map<
-    'skin-bounds-missing' | 'skin-address-missing' | 'resource-not-ready',
-    number
-  >();
+  const deformationReasons = new Map<DeformationReason, number>();
   const summary: GpuDrawSummary = {
     gpuDraws: 0,
     gpuEntities: 0,

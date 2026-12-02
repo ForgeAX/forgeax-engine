@@ -1,9 +1,45 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { maxOf } from './arrays';
-import { type ModelingError, modelingError } from './errors';
+import { degenerateGeometry, type ModelingError } from './errors';
 import { orient2d } from './predicates';
 
 type P2 = readonly [number, number];
+
+/** Unscaled signed shoelace sum, preserving subnormal winding tests. */
+export function twiceSignedArea(ring: readonly P2[]): number {
+  let sum = 0;
+  for (let i = 0; i < ring.length; i++) {
+    const a = ring[i] as P2;
+    const b = ring[(i + 1) % ring.length] as P2;
+    sum += a[0] * b[1] - b[0] * a[1];
+  }
+  return sum;
+}
+
+export function signedArea(ring: readonly P2[]): number {
+  return twiceSignedArea(ring) / 2;
+}
+
+export function polygonArea(ring: readonly P2[]): number {
+  return Math.abs(twiceSignedArea(ring)) / 2;
+}
+
+/** Even-odd crossings to the right of the query, using the current to previous edge.
+ * Callers that include boundary points must apply their own distance or orientation test.
+ */
+export function containsPoint(ring: readonly P2[], p: P2): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const a = ring[i] as P2;
+    const b = ring[j] as P2;
+    if (
+      a[1] > p[1] !== b[1] > p[1] &&
+      p[0] < ((b[0] - a[0]) * (p[1] - a[1])) / (b[1] - a[1]) + a[0]
+    )
+      inside = !inside;
+  }
+  return inside;
+}
 
 function turn(points: readonly P2[], a: number, b: number, c: number): number {
   const pa = points[a] as P2;
@@ -59,7 +95,7 @@ function bridgeHoles(
       candidate = a[0] >= b[0] ? i : (i + 1) % ring.length;
     }
     if (candidate < 0) {
-      return err(modelingError('model-degenerate', 'every hole sees the outline', { hole: at }));
+      return degenerateGeometry('every hole sees the outline', { hole: at });
     }
     // A reflex ring vertex inside the triangle (M, I, P) can hide P; take the one closest in angle.
     const p = points[ring[candidate] as number] as P2;
@@ -100,7 +136,7 @@ function bridgeHoles(
         .sort((a, b) => a.d - b.d || a.i - b.i);
       const found = order.find(({ i }) => bridgeable(points, ring, i, m, holes));
       if (found === undefined) {
-        return err(modelingError('model-degenerate', 'every hole sees the outline', { hole: at }));
+        return degenerateGeometry('every hole sees the outline', { hole: at });
       }
       chosen = found.i;
     }
@@ -227,11 +263,9 @@ function clipEars(
     }
     i = c;
     if (++stalled > alive) {
-      return err(
-        modelingError('model-degenerate', 'the outline with holes is a simple polygon', {
-          remaining: alive,
-        }),
-      );
+      return degenerateGeometry('the outline with holes is a simple polygon', {
+        remaining: alive,
+      });
     }
   }
   const a = prev[i] as number;

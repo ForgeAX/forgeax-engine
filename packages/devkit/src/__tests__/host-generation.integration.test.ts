@@ -2,8 +2,11 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer, type Plugin } from 'vite';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import * as cookers from '../build/cookers.js';
 import { createViteConfig } from '../host.js';
+import { preparedProjectSession } from '../host-binding.js';
+import * as importers from '../importers.js';
 import { readProjectFacts } from '../project.js';
 
 it('keeps live entry files unchanged while resource preview and build configure the same project', async () => {
@@ -57,6 +60,75 @@ it('keeps live entry files unchanged while resource preview and build configure 
     await expect(readFile(join(live.root, 'main.ts'))).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await readFile(join(resource.root, 'main.ts'), 'utf8')).toContain('resource-bootstrap');
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it.each([
+  'close',
+  'preparation failure',
+  'cooker disposal failure',
+  'importer disposal failure',
+] as const)('releases the project importer exactly once on %s', async (route) => {
+  const root = await mkdtemp(join(tmpdir(), 'forgeax-session-release-'));
+  const failure = new Error(route);
+  const disposeImporter = vi.fn<() => Promise<void>>();
+  const disposeCooker = vi.fn<() => Promise<void>>();
+  const createImporters = importers.createSessionImporters;
+  const loadCookers = cookers.loadProjectCookers;
+  vi.spyOn(importers, 'createSessionImporters').mockImplementation((...args) => {
+    const session = createImporters(...args);
+    return {
+      ...session,
+      dispose: disposeImporter.mockImplementation(async () => {
+        await session.dispose();
+        if (route === 'importer disposal failure') throw failure;
+      }),
+    };
+  });
+  vi.spyOn(cookers, 'loadProjectCookers').mockImplementation(async (...args) => {
+    const session = await loadCookers(...args);
+    return {
+      ...session,
+      get appOptions() {
+        if (route === 'preparation failure') throw failure;
+        return session.appOptions;
+      },
+      dispose: disposeCooker.mockImplementation(async () => {
+        await session.dispose();
+        if (route === 'cooker disposal failure') throw failure;
+      }),
+    };
+  });
+  try {
+    const facts = {
+      root,
+      id: 'release',
+      name: 'Release',
+      assetRoots: [],
+      assetLibraries: [],
+      roots: {},
+      packageJson: {},
+    };
+    const preparing = createViteConfig(facts, 'build');
+    if (route === 'preparation failure') {
+      await expect(preparing).rejects.toBe(failure);
+    } else {
+      const session = preparedProjectSession(await preparing);
+      if (!session || !('closeBundle' in session) || typeof session.closeBundle !== 'function')
+        throw new Error('Missing project shutdown hooks');
+      expect(disposeImporter).not.toHaveBeenCalled();
+      const closed = Promise.allSettled([session.disposeUnadopted(), session.closeBundle()]);
+      const outcome =
+        route === 'close'
+          ? { status: 'fulfilled', value: undefined }
+          : { status: 'rejected', reason: failure };
+      await expect(closed).resolves.toEqual([outcome, outcome]);
+    }
+    expect(disposeCooker).toHaveBeenCalledOnce();
+    expect(disposeImporter).toHaveBeenCalledOnce();
+  } finally {
+    vi.restoreAllMocks();
     await rm(root, { recursive: true, force: true });
   }
 });

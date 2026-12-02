@@ -20,6 +20,7 @@ export function instrumentFeaturePlanCensus(ts, file, source, options = {}) {
   if (options.enabled !== true) return { source, hooks: [], disabled: true };
   const selectedFiles = [
     '/features/host.ts',
+    '/features/graphics-projection.ts',
     '/features/prepared-gpu-work.ts',
     '/features/prepared-graphics-store.ts',
     '/features/native-resource-admission.ts',
@@ -33,7 +34,9 @@ export function instrumentFeaturePlanCensus(ts, file, source, options = {}) {
     hooks = [];
   const at = (pos, text) => edits.push({ pos, text });
   const host = file.endsWith('/features/host.ts');
-  const functions = file.endsWith('/features/prepared-gpu-work.ts')
+  const projection = file.endsWith('/features/graphics-projection.ts');
+  const gpuSession = file.endsWith('/features/prepared-gpu-work.ts');
+  const functions = gpuSession
     ? new Set([
         'prepareProgram',
         'prepareBuffer',
@@ -48,12 +51,11 @@ export function instrumentFeaturePlanCensus(ts, file, source, options = {}) {
       ? new Set(['resolve', 'resolvePipeline', 'resolveBindings', 'resolveBuffer', 'uploadBuffer'])
       : host
         ? new Set(['preparePlanResources', 'projectPlanPasses', 'resolveGraphicsSnapshot'])
-        : new Set();
-  const labelPrefix = host
-    ? 'host'
-    : file.endsWith('/features/prepared-gpu-work.ts')
-      ? 'gpu-session'
-      : 'graphics-resolver';
+        : projection
+          ? new Set(['resolveGraphicsSnapshot'])
+          : new Set();
+  const labelPrefix =
+    host || projection ? 'host' : gpuSession ? 'gpu-session' : 'graphics-resolver';
   const functionName = (n) =>
     n.name?.getText(sf) ??
     (ts.isVariableDeclaration(n.parent) || ts.isPropertyAssignment(n.parent)
@@ -98,10 +100,54 @@ export function instrumentFeaturePlanCensus(ts, file, source, options = {}) {
     returns(node.body);
     hooks.push(label);
   };
+  const observeDeviceMethod = (n) => {
+    const method = n.expression.name.text;
+    const upload = method === 'writeBuffer';
+    if (
+      !upload &&
+      (!file.endsWith('/prepare/prepared-graphics-resolver.ts') ||
+        !['resolvePipeline', 'resolveBindings', 'resolveGpuBuffer'].includes(method))
+    )
+      return;
+    const receiver = n.expression.expression.getText(sf);
+    if (
+      upload
+        ? receiver !== 'input.device.queue' && !(gpuSession && receiver === 'device.queue')
+        : receiver !== 'input'
+    )
+      return;
+    const category = upload ? 'upload' : 'provider';
+    // Replace only this call's receiver/method text, preserving all argument expressions.
+    edits.push({
+      pos: n.expression.getStart(sf),
+      end: n.expression.end,
+      text: `(__featureCensus()?.isActive()?__featureCensus().method(${receiver},${JSON.stringify(method)},${JSON.stringify(category)})`,
+    });
+    // The unobserved branch invokes the original expression, without wrapping.
+    at(n.end, `:${n.getText(sf)})`);
+    hooks.push(category === 'upload' ? 'physical/upload' : `provider/${method}`);
+  };
+  const observeNativeAdmission = (n, name) => {
+    if (name === 'prepareDomain') wrap(n, 'host.preparePlanResources');
+    if (ts.isMethodDeclaration(n) && n.parent.name?.text === 'PreparedResourceLookup' && name === 'get') {
+      const original =
+        'return super.get(name) ?? this.parent?.get(name) ?? this.fallback?.get(name);';
+      const pos = source.indexOf(original, n.body.pos);
+      if (pos < 0 || pos > n.end) throw new Error('Missing inherited lookup seam');
+      edits.push({
+        pos,
+        end: pos + original.length,
+        text: 'return __featureCensus()?.isActive()?(__featureCensus().lookup("local",name,super.get(name))??__featureCensus().lookup("inherited",name,this.parent?.get(name))??__featureCensus().lookup("fallback",name,this.fallback?.get(name))):(super.get(name)??this.parent?.get(name)??this.fallback?.get(name));',
+      });
+      hooks.push('resource-map/local-inherited-fallback');
+    }
+  };
   const visit = (n) => {
     if (ts.isFunctionLike(n) && n.body) {
       const name = functionName(n);
       if (functions.has(name)) wrap(n, `${labelPrefix}.${name}`);
+      if (file.endsWith('/features/native-resource-admission.ts'))
+        observeNativeAdmission(n, name);
       if (
         file.endsWith('/features/prepared-graphics-store.ts') &&
         ts.isMethodDeclaration(n) &&
@@ -109,6 +155,47 @@ export function instrumentFeaturePlanCensus(ts, file, source, options = {}) {
         ['prepare', 'lookup', 'validateGraphicsPass'].includes(name)
       )
         wrap(n, `graphics-store.${name}`);
+      if (
+        host &&
+        ts.isMethodDeclaration(n) &&
+        n.parent.name?.text === 'FeatureHostImpl' &&
+        name === 'prepareSlot'
+      ) {
+        // Dependency features prepare recursively. Open only after this slot
+        // joins, so producer work never falls into its consumer's observation.
+        const joined = n.body.statements.find(
+          (s) =>
+            ts.isExpressionStatement(s) &&
+            ts.isCallExpression(s.expression) &&
+            s.expression.expression.getText(sf) === 'batch.joined.add',
+        );
+        const transaction = n.body.statements.find(
+          (s) =>
+            ts.isVariableStatement(s) &&
+            s.declarationList.declarations.some(
+              (d) =>
+                d.name.getText(sf) === 'transaction' &&
+                d.initializer &&
+                ts.isCallExpression(d.initializer) &&
+                d.initializer.expression.getText(sf) === 'this.beginPreparedFrame',
+            ),
+        );
+        if (!joined || !transaction || joined.end > transaction.pos)
+          throw new Error('Missing feature slot transaction seam');
+        at(
+          joined.end,
+          'const __censusTransaction=__featureCensus()?.begin(batch.input,slot.feature.identity,batch.errors.length);let __censusEscaped=false;try{',
+        );
+        at(
+          transaction.end,
+          'if(transaction!==undefined)__featureCensus()?.transaction(transaction);',
+        );
+        at(
+          n.body.end - 1,
+          '}catch(__censusCause){__censusEscaped=true;throw __censusCause;}finally{__featureCensus()?.finish(__censusTransaction,batch.errors.length,__censusEscaped);}',
+        );
+        hooks.push('host/one-feature-transaction');
+      }
       if (host && name === 'runRenderFeatureFrame') {
         const text = '    const identity = feature.identity;';
         const begin = source.indexOf(text, n.body.pos),
@@ -140,47 +227,8 @@ export function instrumentFeaturePlanCensus(ts, file, source, options = {}) {
       at(statement.end, '__featureCensus()?.scope(scope);');
       hooks.push('host/work-scope');
     }
-    if (
-      ts.isCallExpression(n) &&
-      ts.isPropertyAccessExpression(n.expression) &&
-      ((n.expression.name.text === 'writeBuffer' &&
-        n.expression.expression.getText(sf) === 'input.device.queue') ||
-        (file.endsWith('/prepare/prepared-graphics-resolver.ts') &&
-          n.expression.expression.getText(sf) === 'input' &&
-          ['resolvePipeline', 'resolveBindings', 'resolveGpuBuffer'].includes(
-            n.expression.name.text,
-          )))
-    ) {
-      const receiver = n.expression.expression.getText(sf),
-        method = n.expression.name.text;
-      const category = method === 'writeBuffer' ? 'upload' : 'provider';
-      // Replace only this call's receiver/method text, preserving all argument expressions.
-      edits.push({
-        pos: n.expression.getStart(sf),
-        end: n.expression.end,
-        text: `(__featureCensus()?.isActive()?__featureCensus().method(${receiver},${JSON.stringify(method)},${JSON.stringify(category)})`,
-      });
-      // The unobserved branch invokes the original expression, without wrapping.
-      at(n.end, `:${n.getText(sf)})`);
-      hooks.push(category === 'upload' ? 'physical/upload' : `provider/${method}`);
-    }
-    if (
-      file.endsWith('/features/native-resource-admission.ts') &&
-      ts.isMethodDeclaration(n) &&
-      n.parent.name?.text === 'PreparedResourceLookup' &&
-      n.name.getText(sf) === 'get'
-    ) {
-      const original =
-        'return super.get(name) ?? this.parent?.get(name) ?? this.fallback?.get(name);';
-      const pos = source.indexOf(original, n.body.pos);
-      if (pos < 0 || pos > n.end) throw new Error('Missing inherited lookup seam');
-      edits.push({
-        pos,
-        end: pos + original.length,
-        text: 'return __featureCensus()?.isActive()?(__featureCensus().lookup("local",name,super.get(name))??__featureCensus().lookup("inherited",name,this.parent?.get(name))??__featureCensus().lookup("fallback",name,this.fallback?.get(name))):(super.get(name)??this.parent?.get(name)??this.fallback?.get(name));',
-      });
-      hooks.push('resource-map/local-inherited-fallback');
-    }
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression))
+      observeDeviceMethod(n);
     ts.forEachChild(n, visit);
   };
   visit(sf);

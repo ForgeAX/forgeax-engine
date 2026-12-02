@@ -1,6 +1,6 @@
 import type { MaterialResource } from '../material-resource';
 import type { RenderResourceScope } from '../publication/resource-scope';
-import type { FrameList } from './frame-list';
+import { type FrameList, getOrSet, growTypedArray } from './frame-list';
 import { MaterialFrame } from './material-dispatch';
 import { slotContent } from './mesh-draw';
 import { MeshFrame } from './mesh-frame';
@@ -124,23 +124,16 @@ class RowLinks {
   }
 
   #reserveSlot(slot: number): void {
-    if (slot < this.#heads.length) return;
-    const heads = new Int32Array(Math.max(slot + 1, this.#heads.length * 2, 64)).fill(-1);
-    heads.set(this.#heads);
-    this.#heads = heads;
+    if (slot >= this.#heads.length)
+      this.#heads = growTypedArray(this.#heads, Math.max(slot + 1, 64), -1);
   }
 
   #reserveLink(link: number): void {
     if (link < this.#slots.length) return;
-    const size = Math.max(link + 1, this.#slots.length * 2, 64);
-    const grow = (column: Int32Array) => {
-      const grown = new Int32Array(size);
-      grown.set(column);
-      return grown;
-    };
-    this.#slots = grow(this.#slots);
-    this.#positions = grow(this.#positions);
-    this.#next = grow(this.#next);
+    const min = Math.max(link + 1, 64);
+    this.#slots = growTypedArray(this.#slots, min);
+    this.#positions = growTypedArray(this.#positions, min);
+    this.#next = growTypedArray(this.#next, min);
   }
 }
 
@@ -151,8 +144,6 @@ const NOTHING: RowProjectionSync<never> = Object.freeze({
   after: Object.freeze([]),
   cold: false,
 });
-
-const meshKey = (handle: number) => handle;
 
 /**
  * A secondary consumer's per-row projection of the retained scene, kept
@@ -230,6 +221,15 @@ export class RowProjection<T> {
     }
   }
 
+  #clearReaders(): void {
+    this.#links = new RowLinks();
+    this.#meshReaders.clear();
+    this.#materialReaders.clear();
+    this.#handleResources.clear();
+    this.#assetReaders.clear();
+    this.#assetScope = undefined;
+  }
+
   /** Drop every derived entry; the next sync re-projects every row. */
   reset(): void {
     this.#rows = undefined;
@@ -237,12 +237,7 @@ export class RowProjection<T> {
     this.#size = 0;
     this.#versions = new Float64Array(0);
     this.#seen = new Uint32Array(0);
-    this.#links = new RowLinks();
-    this.#meshReaders.clear();
-    this.#materialReaders.clear();
-    this.#handleResources.clear();
-    this.#assetReaders.clear();
-    this.#assetScope = undefined;
+    this.#clearReaders();
     this.#revision++;
   }
 
@@ -256,14 +251,7 @@ export class RowProjection<T> {
         previous.revision === rows.revision)
     )
       return NOTHING;
-    if (previous !== undefined && previous.identity !== rows.identity) {
-      this.#links = new RowLinks();
-      this.#meshReaders.clear();
-      this.#materialReaders.clear();
-      this.#handleResources.clear();
-      this.#assetReaders.clear();
-      this.#assetScope = undefined;
-    }
+    if (previous !== undefined && previous.identity !== rows.identity) this.#clearReaders();
     const dirty = new Set<number>();
     const linked =
       previous !== undefined &&
@@ -275,6 +263,33 @@ export class RowProjection<T> {
     const records: (RenderSceneSlot | undefined)[] = [];
     const before: (T | undefined)[] = [],
       after: (T | undefined)[] = [];
+    const visit = (slot: number, record: RenderSceneSlot | undefined): void => {
+      this.#visits++;
+      const prior = this.#values[slot];
+      this.#links.unlink(slot);
+      let value: T | undefined;
+      if (record === undefined) {
+        if (slot < this.#versions.length) this.#versions[slot] = 0;
+      } else {
+        this.#reserve(slot);
+        this.#slot = slot;
+        value = this.project(record, rows, this.#read);
+        this.#link(record, rows);
+      }
+      if (value === undefined) {
+        if (prior === undefined) return;
+        this.#values[slot] = undefined;
+        this.#size--;
+      } else if (prior !== undefined && this.same(prior, value)) return;
+      else {
+        if (prior === undefined) this.#size++;
+        this.#values[slot] = value;
+      }
+      changed.push(slot);
+      records.push(record);
+      before.push(prior);
+      after.push(value);
+    };
     if (!linked) {
       // Cold: one ordered pass over every current row, then retire rows that left.
       const epoch = ++this.#epoch;
@@ -282,70 +297,28 @@ export class RowProjection<T> {
         const slot = record.slot;
         this.#reserve(slot);
         this.#seen[slot] = epoch;
-        this.#visit(slot, record, rows, changed, records, before, after);
+        visit(slot, record);
       }
       const values = this.#values;
       for (let slot = 0; slot < values.length; slot++)
-        if (values[slot] !== undefined && this.#seen[slot] !== epoch)
-          this.#visit(slot, undefined, rows, changed, records, before, after);
+        if (values[slot] !== undefined && this.#seen[slot] !== epoch) visit(slot, undefined);
     } else {
       const slots = rows.slots;
       const slotAt =
         slots instanceof SceneSlotFrame
           ? slots.slotAt
           : (slot: number) => slots.find((record) => record.slot === slot);
-      for (const slot of dirty)
-        this.#visit(slot, slotAt(slot), rows, changed, records, before, after);
+      for (const slot of dirty) visit(slot, slotAt(slot));
     }
     if (changed.length > 0) this.#revision++;
     return { changed, records, before, after, cold: !linked };
   }
 
-  #visit(
-    slot: number,
-    record: RenderSceneSlot | undefined,
-    rows: ProjectedRows,
-    changed: number[],
-    records: (RenderSceneSlot | undefined)[],
-    beforeValues: (T | undefined)[],
-    afterValues: (T | undefined)[],
-  ): void {
-    this.#visits++;
-    const before = this.#values[slot];
-    this.#links.unlink(slot);
-    let value: T | undefined;
-    if (record === undefined) {
-      if (slot < this.#versions.length) this.#versions[slot] = 0;
-    } else {
-      this.#reserve(slot);
-      this.#slot = slot;
-      value = this.project(record, rows, this.#read);
-      this.#link(record, rows);
-    }
-    if (value === undefined) {
-      if (before === undefined) return;
-      this.#values[slot] = undefined;
-      this.#size--;
-    } else if (before !== undefined && this.same(before, value)) return;
-    else {
-      if (before === undefined) this.#size++;
-      this.#values[slot] = value;
-    }
-    changed.push(slot);
-    records.push(record);
-    beforeValues.push(before);
-    afterValues.push(value);
-  }
-
   #reserve(slot: number): void {
     if (slot < this.#versions.length) return;
-    const size = Math.max(slot + 1, this.#versions.length * 2, 64);
-    const versions = new Float64Array(size);
-    versions.set(this.#versions);
-    this.#versions = versions;
-    const seen = new Uint32Array(size);
-    seen.set(this.#seen);
-    this.#seen = seen;
+    const min = Math.max(slot + 1, 64);
+    this.#versions = growTypedArray(this.#versions, min);
+    this.#seen = growTypedArray(this.#seen, min);
   }
 
   /**
@@ -376,7 +349,7 @@ export class RowProjection<T> {
     if (previous.meshes !== rows.meshes)
       rows.meshes.changesSince(previous.meshes, (before, after) => {
         const geometry = after ?? before;
-        if (geometry !== undefined) fireKey(this.#meshReaders, meshKey(geometry.handle));
+        if (geometry !== undefined) fireKey(this.#meshReaders, geometry.handle);
       });
     if (previous.materials !== rows.materials)
       rows.materials.changesSince(previous.materials, (before, after) => {
@@ -405,13 +378,9 @@ export class RowProjection<T> {
     this.#assetScope ??= scope;
     if (this.#assetScope !== scope)
       throw new Error('A row projection reads assets from its current source scope');
-    const handles = this.#assetReaders;
     const revision = scope.assetRevision(handle);
-    let readers = handles.get(handle);
-    if (readers === undefined) {
-      readers = readersOf(revision);
-      handles.set(handle, readers);
-    } else readers.revision = revision;
+    const readers = getOrSet(this.#assetReaders, handle, () => readersOf(revision));
+    readers.revision = revision;
     this.#links.link(this.#slot, readers);
   };
 
@@ -419,15 +388,8 @@ export class RowProjection<T> {
     const slot = record.slot;
     this.#versions[slot] = record.version;
     const source = slotContent(record);
-    if (source.assetHandle !== undefined) {
-      const key = meshKey(source.assetHandle);
-      let readers = this.#meshReaders.get(key);
-      if (readers === undefined) {
-        readers = readersOf();
-        this.#meshReaders.set(key, readers);
-      }
-      this.#links.link(slot, readers);
-    }
+    if (source.assetHandle !== undefined)
+      this.#links.link(slot, getOrSet(this.#meshReaders, source.assetHandle, readersOf));
     const materials = source.materials;
     for (let index = 0; index < materials.length; index++)
       this.#linkMaterial(materials[index], slot);
@@ -449,14 +411,8 @@ export class RowProjection<T> {
       readers = readersOf();
       this.#materialReaders.set(resource, readers);
       const handle = resource.snapshot.materialHandle;
-      if (handle !== undefined) {
-        let carriers = this.#handleResources.get(handle);
-        if (carriers === undefined) {
-          carriers = new Set();
-          this.#handleResources.set(handle, carriers);
-        }
-        carriers.add(resource);
-      }
+      if (handle !== undefined)
+        getOrSet(this.#handleResources, handle, () => new Set()).add(resource);
     }
     this.#links.link(slot, readers);
   }

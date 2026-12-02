@@ -3,20 +3,11 @@ import type { ParticleRendererSourceV3 } from '@forgeax/engine-vfx';
 import type { VfxArenaRange } from './instance-arena.js';
 import { ownVfxGraphicsProgram } from './shared-graphics-programs.js';
 
-/**
- * Stable per-owner plan records of the stock particle producer. Each value is
- * frozen and replaced only when its inputs change, so the Host and arena can
- * prove a steady view unchanged by identity. Caches live on their owner
- * (a renderer view row or a retained resource owner) and die with it.
- */
 export type BindingValues = Extract<
   RenderFeatureWorkPlan['resources'][number],
   { readonly kind: 'graphics-bindings' }
 >['values'];
-/**
- * Frozen graphics binding values. A steady view keeps one values object, so
- * the Host can prove it unchanged by identity instead of a structural walk.
- */
+
 export function particleBindingValues(
   cache: Map<string, BindingValues>,
   key: string,
@@ -41,7 +32,7 @@ export function particleBindingValues(
   cache.set(key, values);
   return values;
 }
-/** Frozen material binding values for one source world and material handle. */
+
 export function materialBindingValues(
   cache: Map<string, BindingValues>,
   handle: ParticleRendererSourceV3['material'],
@@ -56,10 +47,7 @@ export function materialBindingValues(
   cache.set(key, values);
   return values;
 }
-/**
- * Direct job-table ranges are fixed by their retained owner: an emitter or view
- * owner keeps one range list (and its projection entry list) for its lifetime.
- */
+
 export const directSimulationRanges = new WeakMap<object, readonly VfxArenaRange[]>();
 export const directProjectionRows = new WeakMap<
   object,
@@ -80,7 +68,7 @@ export type GraphicsProgramDescriptor = Extract<
   RenderFeatureWorkPlan['resources'][number],
   { readonly kind: 'graphics-program' }
 >['program'];
-/** Facts of one particle graphics program, compared before any descriptor is built. */
+
 export interface GraphicsProgramFacts {
   readonly shader: GraphicsProgramDescriptor['shader'];
   readonly preparePipelines: true | undefined;
@@ -94,12 +82,6 @@ export interface GraphicsProgramFacts {
   readonly renderState: GraphicsProgramDescriptor['renderState'];
 }
 
-/**
- * Reuse the previous immutable descriptor while every input is identical.
- * Render states are compared by identity: stock defaults are shared frozen
- * values, and any other state object yields a new descriptor when replaced.
- * No candidate descriptor is built for an unchanged view program.
- */
 export function graphicsProgramDescriptor(
   previous: GraphicsProgramDescriptor | undefined,
   next: GraphicsProgramFacts,
@@ -135,11 +117,6 @@ export function graphicsProgramDescriptor(
   });
 }
 
-/**
- * Simulation entry points of one immutable emitter, derived once per stage plan
- * and prepared entry-point set. Spawn counts only change workgroups, never the
- * selected entries, so one frozen list serves every tick of that program.
- */
 const simulationEntryCache = new WeakMap<
   object,
   {
@@ -165,7 +142,6 @@ export function simulationEntries<Stages extends object>(
   return entries;
 }
 
-/** Enabled dispatches, indirect draws and drawn subjects, counted without copying pass lists. */
 export function planObservation(
   frameNumber: number,
   lists: readonly (readonly PlanPass[])[],
@@ -196,7 +172,6 @@ export function planObservation(
   return Object.freeze({ frameNumber, dispatches, indirectDraws, subjectOutputs });
 }
 
-/** Shared immutable arguments of per-group arena and reset checks. */
 export const STORAGE_USAGE = Object.freeze(['storage'] as const);
 export const NO_COPIES: readonly Extract<PlanPass, { kind: 'copy' }>['copies'][number][] =
   Object.freeze([]);

@@ -2,17 +2,15 @@ import { err, ok, type Result } from '@forgeax/engine-types';
 import { fillBoundaryLoops, nonplanarCaps, traceBoundaryLoops } from './connect';
 import { type ModelingError, modelingError } from './errors';
 import { add, cross, dot, faceNormal, length, normalize, scale, sub, type Tuple3 } from './geom';
-import { type EditMesh, NONE } from './mesh';
+import type { EditMesh } from './mesh';
 import {
   type Attribution,
   deleteFaces,
   type OpDiagnostic,
   type RoleCounts,
   requireFinite,
-  requireSegments,
 } from './ops';
 import { type CornerSource, type FaceRewrite, rewriteFaces } from './rewrite';
-import { type Crossing, edgeRing } from './walk';
 
 /** Vertices inserted along an edge, ordered from hVert[2e] to hVert[2e + 1], with their parameters. */
 interface EdgeSplit {
@@ -71,97 +69,6 @@ function insertEdgeVertices(
 export interface LoopCutOptions {
   /** Number of parallel cuts (>= 1). */
   readonly cuts: number;
-}
-
-/**
- * Cut edge rings through the selected edges with `cuts` evenly spaced loops. The
- * ring crosses even-sided n-gons through their opposite edge and ends at odd-sided
- * faces or boundaries, which only gain the new vertices (an end face may gain them
- * from several rings, and a crossed face keeps the vertices other rings end at).
- * Split edges keep their intent; the new cut edges are smooth.
- */
-export function loopCut(
-  mesh: EditMesh,
-  seeds: readonly number[],
-  options: LoopCutOptions,
-): Result<RoleCounts, ModelingError> {
-  const cuts = requireSegments('cuts', options.cuts, 1);
-  if (!cuts.ok) return cuts;
-  const c = options.cuts;
-  const ringEdges = new Set<number>();
-  const crossings = new Map<number, Crossing>();
-  let rings = 0;
-  for (const seed of seeds) {
-    if (ringEdges.has(seed)) continue;
-    const ring = edgeRing(mesh, seed);
-    rings++;
-    for (const e of ring.edges) ringEdges.add(e);
-    for (const crossing of ring.crossings) {
-      if (crossings.has(crossing.face)) {
-        return err(
-          modelingError(
-            'model-precondition',
-            'each face is crossed by at most one cut ring',
-            { face: crossing.face },
-            'cut intersecting rings in separate loopCut calls',
-          ),
-        );
-      }
-      crossings.set(crossing.face, crossing);
-    }
-  }
-  if (crossings.size === 0) {
-    return err(
-      modelingError(
-        'model-op-no-effect',
-        'a cut ring crosses at least one face',
-        { rings, seeds: seeds.length },
-        'seed the ring with an edge of an even-sided face; odd-sided faces and boundaries end a ring',
-      ),
-    );
-  }
-  const touched = new Set<number>();
-  for (const e of ringEdges) {
-    for (const h of [e * 2, e * 2 + 1]) {
-      const f = mesh.hFace[h] as number;
-      if (f === NONE || crossings.has(f)) continue;
-      touched.add(f);
-    }
-  }
-  const t = Array.from({ length: c }, (_, k) => (k + 1) / (c + 1));
-  const parent = new Map<number, readonly [number, number]>();
-  const splits = new Map<number, EdgeSplit>();
-  for (const e of [...ringEdges].sort((a, b) => a - b)) {
-    splits.set(e, insertEdgeVertices(mesh, e, t, parent));
-  }
-  const rewrites: FaceRewrite[] = [];
-  for (const f of [...touched].sort((a, b) => a - b)) {
-    rewrites.push({ face: f, loops: [expandedLoop(mesh, f, splits).loop] });
-  }
-  for (const crossing of [...crossings.values()].sort((a, b) => a.face - b.face)) {
-    const { loop, runs } = expandedLoop(mesh, crossing.face, splits);
-    const e0 = runs.get(crossing.entry) as number;
-    const x0 = runs.get(crossing.exit) as number;
-    const at = (i: number) => loop[(i + loop.length) % loop.length] as CornerSource;
-    const span = (from: number, to: number) => {
-      const out: CornerSource[] = [];
-      for (let i = from; ; i++) {
-        out.push(at(i));
-        if ((i - to) % loop.length === 0) break;
-      }
-      return out;
-    };
-    const e = (k: number) => e0 + k - 1;
-    const x = (k: number) => x0 + k - 1;
-    const loops: CornerSource[][] = [span(x(c), e(1) + loop.length)];
-    for (let k = 1; k < c; k++)
-      loops.push([at(e(k)), at(e(k + 1)), at(x(c - k)), at(x(c - k + 1))]);
-    loops.push(span(e(c), x(1) < e(c) ? x(1) + loop.length : x(1)));
-    rewrites.push({ face: crossing.face, loops });
-  }
-  const done = rewriteFaces(mesh, rewrites, parent);
-  if (!done.ok) return done;
-  return ok({ rings, crossed: crossings.size });
 }
 
 // ---- plane cuts --------------------------------------------------------------------
@@ -286,27 +193,6 @@ export function bisectMesh(
   return ok({ distance, edges: splits.size, faces, rewritten });
 }
 
-/** Split faces along a plane, keeping both sides; the new section edges are smooth. */
-export function bisect(
-  mesh: EditMesh,
-  options: CutPlane,
-  tolerance: number,
-): Result<RoleCounts, ModelingError> {
-  const plane = readPlane(options);
-  if (!plane.ok) return plane;
-  const done = bisectMesh(mesh, plane.value, tolerance);
-  if (!done.ok) return done;
-  if (done.value.faces === 0) {
-    return err(
-      modelingError('model-op-no-effect', 'the plane crosses at least one face', {
-        point: options.point,
-        normal: options.normal,
-      }),
-    );
-  }
-  return ok({ splitEdges: done.value.edges, splitFaces: done.value.faces });
-}
-
 export interface PlaneCutOptions extends CutPlane {
   /** Which side of the plane survives; `positive` is the side `normal` points to. */
   readonly keep: 'positive' | 'negative';
@@ -387,134 +273,4 @@ export interface SupportLoopOptions {
    * 0.002 to 0.003; the second loop lies farther out).
    */
   readonly offset: number | readonly number[];
-}
-
-/**
- * Subdivision support loops: on both sides of the selected edges, one or
- * two edge loops at `offset` meters measured along the edges that leave the selection
- * (the rungs of its side faces), so subdivision keeps the selected edges crisp. Each side
- * face of a selected edge gains a strip per loop (tagged `support`); faces beyond it only
- * gain the rung vertices, like the ends of a loop cut. A side face holding two selected
- * edges (a corner or a strip one face wide) is `model-precondition`, as is an offset that
- * reaches half a rung.
- */
-export function supportLoops(
-  mesh: EditMesh,
-  selected: readonly number[],
-  options: SupportLoopOptions,
-): Result<RoleCounts, ModelingError> {
-  const offsets = typeof options.offset === 'number' ? [options.offset] : [...options.offset];
-  if (
-    offsets.length === 0 ||
-    offsets.length > 2 ||
-    !offsets.every((o) => Number.isFinite(o) && o > 0) ||
-    (offsets.length === 2 && !((offsets[0] as number) < (offsets[1] as number)))
-  )
-    return err(
-      modelingError('model-invalid-argument', 'offset is one or two rising positive distances', {
-        offset: options.offset as unknown,
-      }),
-    );
-  const chosen = new Set(selected);
-  // Side faces and, per rung edge, the selected vertex it is measured from.
-  const sides = new Map<number, number>();
-  const anchors = new Map<number, number>();
-  for (const e of [...chosen].sort((a, b) => a - b)) {
-    for (const h of [2 * e, 2 * e + 1]) {
-      const f = mesh.hFace[h] as number;
-      if (f === NONE) continue;
-      if (sides.has(f))
-        return err(
-          modelingError(
-            'model-precondition',
-            'each side face touches one selected edge',
-            { face: f },
-            'support corners and one-face strips with markSharp, or select one chain at a time',
-          ),
-        );
-      sides.set(f, h);
-      for (const [rung, anchor] of [
-        [mesh.hNext[h] as number, mesh.hVert[mesh.hNext[h] as number] as number],
-        [mesh.hPrev[h] as number, mesh.hVert[h] as number],
-      ] as const) {
-        const edge = rung >> 1;
-        if (chosen.has(edge))
-          return err(
-            modelingError('model-precondition', 'each side face touches one selected edge', {
-              face: f,
-            }),
-          );
-        const previous = anchors.get(edge);
-        if (previous !== undefined && previous !== anchor)
-          return err(
-            modelingError('model-precondition', 'a rung joins two selected edges', { edge }),
-          );
-        anchors.set(edge, anchor);
-      }
-    }
-  }
-  if (sides.size === 0)
-    return err(modelingError('model-op-no-effect', 'a selected edge has a face', {}));
-  const parent = new Map<number, readonly [number, number]>();
-  const splits = new Map<number, EdgeSplit>();
-  for (const [edge, anchor] of [...anchors].sort((a, b) => a[0] - b[0])) {
-    const [a, b] = mesh.edgeVertices(edge);
-    const rungLength = length(sub(mesh.position(b), mesh.position(a)));
-    const fractions = offsets.map((o) => o / rungLength);
-    if ((fractions[fractions.length - 1] as number) >= 0.5)
-      return err(
-        modelingError(
-          'model-precondition',
-          'every support offset stays below half of the rung it lies on',
-          { edge, rung: rungLength, offsets },
-          'lower the offset or add a loop cut first',
-        ),
-      );
-    const t = anchor === a ? fractions : fractions.map((x) => 1 - x).reverse();
-    splits.set(edge, insertEdgeVertices(mesh, edge, t, parent));
-  }
-  const rewrites: FaceRewrite[] = [];
-  const strips: number[] = [];
-  const touched = new Set<number>();
-  for (const edge of anchors.keys())
-    for (const h of [2 * edge, 2 * edge + 1]) {
-      const f = mesh.hFace[h] as number;
-      if (f !== NONE && !sides.has(f)) touched.add(f);
-    }
-  for (const f of [...touched].sort((a, b) => a - b))
-    rewrites.push({ face: f, loops: [expandedLoop(mesh, f, splits).loop] });
-  const count = offsets.length;
-  for (const [f, h] of [...sides].sort((a, b) => a[0] - b[0])) {
-    const { loop, runs } = expandedLoop(mesh, f, splits);
-    const n = loop.length;
-    const at = (i: number) => loop[((i % n) + n) % n] as CornerSource;
-    const start = loop.findIndex((c) => 'corner' in c && c.corner === h);
-    // Rung after the selected edge runs outward from b; the one before it ends at a.
-    const out = runs.get(mesh.hNext[h] as number) as number;
-    const back = (runs.get(mesh.hPrev[h] as number) as number) + count - 1;
-    const p = (k: number) => at(out + k);
-    const q = (k: number) => at(back - k);
-    const loops: CornerSource[][] = [[at(start), at(start + 1), p(0), q(0)]];
-    for (let k = 1; k < count; k++) loops.push([q(k - 1), p(k - 1), p(k), q(k)]);
-    const rest: CornerSource[] = [];
-    for (let i = out + count - 1; ; i++) {
-      rest.push(at(i));
-      if ((((i - (back - count + 1)) % n) + n) % n === 0) break;
-    }
-    loops.push(rest);
-    rewrites.push({ face: f, loops });
-    strips.push(rewrites.length - 1);
-  }
-  const done = rewriteFaces(mesh, rewrites, parent);
-  if (!done.ok) return done;
-  const tag = mesh.tagIndex('support', true);
-  let support = 0;
-  for (const index of strips) {
-    const faces = done.value[index] as number[];
-    for (const face of faces.slice(0, count)) {
-      mesh.addTag(face, tag);
-      support++;
-    }
-  }
-  return ok({ support });
 }

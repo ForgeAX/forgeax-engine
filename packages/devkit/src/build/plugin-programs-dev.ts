@@ -1,8 +1,9 @@
+import { preparePackProgramSelections } from '@forgeax/engine-pack/runtime';
 import { sha256 } from '@forgeax/engine-types';
 import type { Plugin, ViteDevServer } from 'vite';
 import { type EngineCapabilityMeta, engineCapabilityMeta } from './execution-workers.js';
 import { projectModuleSpecifiers, readModuleSpecifiers } from './module-specifiers.js';
-import { packProgramImportIdentities, sealPluginProgramGraph } from './plugin-program-artifacts.js';
+import { packProgramImportIdentities } from './pack-program-imports.js';
 
 /** Freeze the same final Vite modules consumed by page and plugin imports. */
 export async function captureDevPluginPrograms(
@@ -115,7 +116,11 @@ export async function captureDevPluginPrograms(
   for (const url of capabilities) await protect(url);
   const sealed = unsupported
     ? undefined
-    : sealPluginProgramGraph(modules, packProgramImportIdentities(imports), entries);
+    : preparePackProgramSelections(
+        { modules, imports: packProgramImportIdentities(imports) },
+        entries,
+        'default',
+      ).unwrap();
   return {
     responses,
     moduleIds,

@@ -121,14 +121,13 @@ export async function runCarrierPreviewRoute<T>(
 }
 
 export const runPreviewHost: PreviewHostRunner = async (request, context) => {
-  if (context.snapshot === undefined) {
+  if (context.snapshot === undefined)
     return carrierRouteFailure(
       'tool-snapshot-missing',
       'ToolExecutionContext.snapshot before Browser or Renderer creation',
       'Start the operation with an authority snapshot and retry the lexical ToolRun.',
       { phase: 'snapshot' },
     );
-  }
   const snapshot = context.snapshot;
   const recipe = createToolPreviewRecipe(request.recipe);
   return runCarrierPreviewRoute(
@@ -136,14 +135,13 @@ export const runPreviewHost: PreviewHostRunner = async (request, context) => {
     request.carrier,
     async () => {
       if (typeof document === 'undefined') {
-        if (request.projectRoot === undefined) {
+        if (request.projectRoot === undefined)
           return carrierRouteFailure(
             'tool-preview-project-root-missing',
             'the Browser Host to receive a real ForgeAX project root',
             'Create the ToolClient with projectRoot or pass projectRoot in the preview request.',
             { phase: 'project-authority' },
           );
-        }
         return runBrowserPreviewHost(
           request.projectRoot,
           recipe,
@@ -167,14 +165,13 @@ export const runPreviewHost: PreviewHostRunner = async (request, context) => {
     },
     async (leaseId) => {
       const carrier = request.carrier;
-      if (carrier === undefined) {
+      if (carrier === undefined)
         return carrierRouteFailure(
           'tool-preview-carrier-unavailable',
           'a leased Consumer provider',
           'Retry the ordinary private visible carrier.',
           { phase: 'consumer-execute' },
         );
-      }
       const { carrier: _carrier, ...consumerRequest } = request;
       return carrier.execute(leaseId, consumerRequest, context);
     },

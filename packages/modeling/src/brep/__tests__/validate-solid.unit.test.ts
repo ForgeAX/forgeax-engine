@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { measure } from '../measure';
-import { measureVolume } from '../measure-volume';
+import { measure, measureVolume } from '../measure';
 import type { Shape } from '../types';
 import { validate } from '../validate';
 import { primitives } from './support';

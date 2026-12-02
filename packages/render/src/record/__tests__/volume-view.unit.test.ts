@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { CameraSnapshot } from '../../render-contract';
 import type { ExtractedVolumetricFog } from '../../render-system-extract';
 import type { VolumeBounds } from '../../volume/component';
-import { volumetricFogForView } from '../volume-view';
+import { volumetricFogForView } from '../view-topology';
 
 const camera = {
   position: new Float32Array([0, 0, 0]),

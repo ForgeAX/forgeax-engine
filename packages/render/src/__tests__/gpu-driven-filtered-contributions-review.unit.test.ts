@@ -89,9 +89,9 @@ it('captures direct-lane LOD before source edits and preserves its window on GPU
   const f = createFilterPlanFixture();
   const native = f.source.batches.at(0);
   if (native === undefined) throw Error('missing source');
-  const coverages = [0.5, 0.1];
+  const screenSizes = [0.5, 0.1];
   const range = { first: 3, count: 3, baseVertex: 0 };
-  const source = { ...native, lod: { coverages, ranges: [range], hysteresis: 0.1 } };
+  const source = { ...native, lod: { screenSizes, ranges: [range], hysteresis: 0.1 } };
   const prepare = () =>
     assemblePreparedPlan({ ...f.source, batches: [source] }, [
       prepareBatchRows(source, {
@@ -104,12 +104,12 @@ it('captures direct-lane LOD before source edits and preserves its window on GPU
   const old = first.plan.batches.at(0);
   expect(old?.lod).not.toBe(source.lod);
   expect(first.projectionSource).toBe(first.plan);
-  coverages[1] = 0.2;
+  screenSizes[1] = 0.2;
   range.count = 6;
   const next = owner.update(prepare()).active;
-  expect(old?.lod?.coverages).toEqual([0.5, 0.1]);
+  expect(old?.lod?.screenSizes).toEqual([0.5, 0.1]);
   expect(old?.lod?.ranges?.[0]?.count).toBe(3);
-  expect(next.plan.batches.at(0)?.lod?.coverages).toEqual([0.5, 0.2]);
+  expect(next.plan.batches.at(0)?.lod?.screenSizes).toEqual([0.5, 0.2]);
   const restored = owner.update(f.prepare({ ...f.source, batches: [source] })).active;
   expect(restored.batches).toHaveLength(1);
   expect(restored.plan.batches.at(0)?.visibleBase).toBe(old?.visibleBase);

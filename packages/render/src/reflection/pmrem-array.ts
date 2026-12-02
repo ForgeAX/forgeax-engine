@@ -7,7 +7,8 @@ import type {
   TextureFormat,
   TextureView,
 } from '@forgeax/engine-rhi';
-import { ok, type Result, textureFormatBlock } from '@forgeax/engine-types';
+import { type Result, textureFormatBlock } from '@forgeax/engine-types';
+import { tryResult } from '../gpu-resource';
 import { createPmremAtlas, type PmremAtlas, pmremExtent } from '../ibl/pmrem';
 import type { RenderPipelineFrame } from '../render-pipeline';
 
@@ -114,6 +115,24 @@ export class PmremArrayPool {
     };
   }
 
+  private failAdmission(
+    reason: NonNullable<PmremArrayPoolInspection['admissionFailure']>,
+    error?: RhiError,
+  ): undefined {
+    if (error !== undefined) this.onError(error);
+    this.admissionFailure = reason;
+    return undefined;
+  }
+
+  private forEachClassStorage(
+    state: ClassState,
+    action: (storage: Pick<Storage, 'texture' | 'bytes'>) => void,
+  ): void {
+    action(state.current);
+    if (state.growth !== undefined) action(state.growth.ticket.target);
+    action({ texture: state.scratch.texture, bytes: state.layerBytes });
+  }
+
   acquire(
     key: string,
     size: number,
@@ -128,17 +147,13 @@ export class PmremArrayPool {
       !Number.isSafeInteger(capacity) ||
       capacity < 1 ||
       capacity > this.device.limits.maxTextureArrayLayers
-    ) {
-      this.admissionFailure = 'layer-limit';
-      return undefined;
-    }
+    )
+      return this.failAdmission('layer-limit');
     const extent = pmremExtent(size);
     const layerBytes = extent.width * extent.height * textureFormatBlock(format).bytesPerBlock;
     if (state === undefined) {
-      if (this.inspect().totalBytes + layerBytes * (capacity + 1) > budgetBytes) {
-        this.admissionFailure = 'byte-budget';
-        return undefined;
-      }
+      if (this.inspect().totalBytes + layerBytes * (capacity + 1) > budgetBytes)
+        return this.failAdmission('byte-budget');
       const current = this.createStorage(
         classKey,
         size,
@@ -156,9 +171,7 @@ export class PmremArrayPool {
       );
       if (!scratch.ok) {
         this.destroy(current);
-        this.onError(scratch.error);
-        this.admissionFailure = 'native-resource-failed';
-        return undefined;
+        return this.failAdmission('native-resource-failed', scratch.error);
       }
       state = {
         key: classKey,
@@ -173,10 +186,8 @@ export class PmremArrayPool {
     }
     if (capacity > state.current.capacity && state.growth === undefined) {
       // Old, new, scratch and not-yet-retired arrays all count during growth.
-      if (this.inspect().totalBytes + layerBytes * capacity > budgetBytes) {
-        this.admissionFailure = 'byte-budget';
-        return undefined;
-      }
+      if (this.inspect().totalBytes + layerBytes * capacity > budgetBytes)
+        return this.failAdmission('byte-budget');
       const target = this.createStorage(
         classKey,
         size,
@@ -280,20 +291,17 @@ export class PmremArrayPool {
     for (const [key, state] of this.classes) {
       if (state.leases.size !== 0) continue;
       this.classes.delete(key);
-      this.retire(state.current);
-      if (state.growth !== undefined) this.retire(state.growth.ticket.target);
-      this.retire({ texture: state.scratch.texture, bytes: state.layerBytes });
+      this.forEachClassStorage(state, (storage) => this.retire(storage));
     }
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    for (const state of this.classes.values()) {
-      this.destroy(state.current);
-      if (state.growth !== undefined) this.destroy(state.growth.ticket.target);
-      this.destroy({ texture: state.scratch.texture, bytes: state.layerBytes });
-    }
+    for (const state of this.classes.values())
+      this.forEachClassStorage(state, (storage) => {
+        this.destroy(storage);
+      });
     for (const storage of this.retiring) this.destroy(storage);
     this.retiring.clear();
     this.classes.clear();
@@ -314,20 +322,14 @@ export class PmremArrayPool {
       textureBindingViewDimension: '2d-array',
       usage: 0x17,
     });
-    if (!texture.ok) {
-      this.onError(texture.error);
-      this.admissionFailure = 'native-resource-failed';
-      return undefined;
-    }
+    if (!texture.ok) return this.failAdmission('native-resource-failed', texture.error);
     const view = this.device.createTextureView(texture.value, {
       dimension: '2d-array',
       arrayLayerCount: capacity,
     });
     if (!view.ok) {
       this.destroy({ texture: texture.value, bytes: capacity * layerBytes });
-      this.onError(view.error);
-      this.admissionFailure = 'native-resource-failed';
-      return undefined;
+      return this.failAdmission('native-resource-failed', view.error);
     }
     return {
       texture: texture.value,
@@ -380,51 +382,47 @@ export function addPmremArrayMigrations(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   migrations: readonly PmremArrayMigration[],
 ): Result<void, RenderGraphError> {
-  for (const migration of migrations) {
-    const targets = [migration.source, migration.target].map((storage, index) =>
-      graph.importTexture(
-        `reflection-pmrem.${migration.key}.migration-${migration.target.generation}-${index}`,
-        {
-          format: migration.format,
-          size: { ...pmremExtent(migration.size), depthOrArrayLayers: storage.capacity },
-          usage: 0x17,
-        },
-        () => storage.texture,
-      ),
-    );
-    const source = targets[0],
-      target = targets[1];
-    if (source === undefined || target === undefined)
-      throw new Error('PMREM migration requires source and target');
-    if (!source.ok) return source;
-    if (!target.ok) return target;
-    const sourceView = graph.importView(
-      source.value,
-      { dimension: '2d-array', arrayLayerCount: migration.source.capacity },
-      () => migration.source.view,
-    );
-    const targetView = graph.importView(
-      target.value,
-      { dimension: '2d-array', arrayLayerCount: migration.target.capacity },
-      () => migration.target.view,
-    );
-    if (!sourceView.ok) return sourceView;
-    if (!targetView.ok) return targetView;
-    const added = graph.addCopyPass(pmremMigrationName(migration), {
-      accesses: [
-        { resource: sourceView.value, usage: 'copy-src' },
-        { resource: targetView.value, usage: 'copy-dst' },
-      ],
-      encodeDirect: (encoder, _frame, resources) => {
-        copyPmremLayers(
-          encoder,
-          migration,
-          resources.texture(source.value).unwrap(),
-          resources.texture(target.value).unwrap(),
+  return tryResult<void, RenderGraphError>((u) => {
+    for (const migration of migrations) {
+      const importSide = (storage: Storage, index: number) => {
+        const tex = u(
+          graph.importTexture(
+            `reflection-pmrem.${migration.key}.migration-${migration.target.generation}-${index}`,
+            {
+              format: migration.format,
+              size: { ...pmremExtent(migration.size), depthOrArrayLayers: storage.capacity },
+              usage: 0x17,
+            },
+            () => storage.texture,
+          ),
         );
-      },
-    });
-    if (!added.ok) return added;
-  }
-  return ok(undefined);
+        const view = u(
+          graph.importView(
+            tex,
+            { dimension: '2d-array', arrayLayerCount: storage.capacity },
+            () => storage.view,
+          ),
+        );
+        return { tex, view };
+      };
+      const source = importSide(migration.source, 0);
+      const target = importSide(migration.target, 1);
+      u(
+        graph.addCopyPass(pmremMigrationName(migration), {
+          accesses: [
+            { resource: source.view, usage: 'copy-src' },
+            { resource: target.view, usage: 'copy-dst' },
+          ],
+          encodeDirect: (encoder, _frame, resources) => {
+            copyPmremLayers(
+              encoder,
+              migration,
+              resources.texture(source.tex).unwrap(),
+              resources.texture(target.tex).unwrap(),
+            );
+          },
+        }),
+      );
+    }
+  });
 }

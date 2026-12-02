@@ -10,6 +10,7 @@ import {
   SINGLE_LAYER_MEDIUM_RAW_DEPTH_WGSL,
 } from '@forgeax/engine-shader';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import type { GraphEnvironment } from '../environment/ibl';
 import type {
   RenderPipelineFrame,
   RenderPipelineGpuDrivenProjection,
@@ -32,8 +33,7 @@ struct VertexOutput { @builtin(position) position: vec4<f32> };
   return VertexOutput(vec4<f32>(positions[vertex], 0.0, 1.0));
 }`;
 
-function selectedColorSource(fallback: boolean): string {
-  return `${MSAA_FULLSCREEN_VERTEX}
+const selectedColorSource = (fallback: boolean): string => `${MSAA_FULLSCREEN_VERTEX}
 @group(1) @binding(0) var color: texture_multisampled_2d<f32>;
 @group(1) @binding(1) var colorSampler: sampler;
 @group(1) @binding(2) var selectedSample: texture_2d<u32>;
@@ -43,19 +43,17 @@ ${fallback ? '@group(1) @binding(3) var fallback: texture_multisampled_2d<f32>;\
   let sampleIndex = i32(textureLoad(selectedSample, pixel, 0).r);
   ${fallback ? 'return Output(textureLoad(color, pixel, sampleIndex), textureLoad(fallback, pixel, sampleIndex));' : 'return textureLoad(color, pixel, sampleIndex);'}
 }`;
-}
 
-function surfaceResolveProgram(motion: boolean) {
-  return {
-    name: motion ? MSAA_SURFACE_RESOLVE : MSAA_DEPTH_RESOLVE,
-    kind: 'fullscreen' as const,
-    depthOutput: 'depth32float-stencil8' as const,
-    reads: [
-      { key: 'input', sampleType: 'multisampled-float' as const },
-      { key: 'depth', sampleType: 'depth' as const },
-      ...(motion ? [{ key: 'temporal', sampleType: 'multisampled-float' as const }] : []),
-    ],
-    source: `${MSAA_FULLSCREEN_VERTEX}
+const surfaceResolveProgram = (motion: boolean) => ({
+  name: motion ? MSAA_SURFACE_RESOLVE : MSAA_DEPTH_RESOLVE,
+  kind: 'fullscreen' as const,
+  depthOutput: 'depth32float-stencil8' as const,
+  reads: [
+    { key: 'input', sampleType: 'multisampled-float' as const },
+    { key: 'depth', sampleType: 'depth' as const },
+    ...(motion ? [{ key: 'temporal', sampleType: 'multisampled-float' as const }] : []),
+  ],
+  source: `${MSAA_FULLSCREEN_VERTEX}
 @group(1) @binding(0) var color: texture_multisampled_2d<f32>;
 @group(1) @binding(1) var colorSampler: sampler;
 @group(1) @binding(3) var depth: texture_depth_multisampled_2d;
@@ -77,8 +75,7 @@ struct Output {
   }
   return Output(u32(selected), ${motion ? 'textureLoad(temporal, pixel, selected), ' : ''}nearest, nearest);
 }`,
-  };
-}
+});
 
 export const SINGLE_LAYER_MEDIUM_MSAA_SURFACE_PROGRAMS = [
   surfaceResolveProgram(true),
@@ -104,7 +101,23 @@ export const SINGLE_LAYER_MEDIUM_MSAA_SURFACE_PROGRAMS = [
   surfaceResolveProgram(false),
 ];
 
-/** Fixed opaque sample identity survives later color writers, including underwater translucency. */
+const invalidMediumDescriptor = (
+  resourceLabel: string,
+  field: string,
+  expected: string,
+  actual: string,
+  expectedMsg: string,
+  hint: string,
+) =>
+  err(
+    new RenderGraphError({
+      code: 'resource-descriptor-invalid',
+      expected: expectedMsg,
+      hint,
+      detail: { resourceLabel, field, expected, actual },
+    }),
+  );
+
 export function addSingleLayerMediumMsaaSurfaceProducer(input: {
   readonly graph: RenderGraphBuilder<RenderPipelineFrame>;
   readonly sourceColor: RenderPipelineTarget;
@@ -130,19 +143,14 @@ export function addSingleLayerMediumMsaaSurfaceProducer(input: {
     ...(input.sourceTemporal === undefined ? [] : [input.sourceTemporal]),
     ...(input.sourceFallback === undefined ? [] : [input.sourceFallback]),
   ];
-  if (sources.some((target) => target.sampleCount !== 4))
-    return err(
-      new RenderGraphError({
-        code: 'resource-descriptor-invalid',
-        expected: 'matched 4x opaque color, depth and temporal inputs',
-        hint: 'produce all opaque surface facts at four samples before resolving them',
-        detail: {
-          resourceLabel: 'single-layer-medium-msaa-surface',
-          field: 'source.sampleCount',
-          expected: '4',
-          actual: sources.map((source) => source.sampleCount).join(','),
-        },
-      }),
+  if (sources.some((t) => t.sampleCount !== 4))
+    return invalidMediumDescriptor(
+      'single-layer-medium-msaa-surface',
+      'source.sampleCount',
+      '4',
+      sources.map((s) => s.sampleCount).join(','),
+      'matched 4x opaque color, depth and temporal inputs',
+      'produce all opaque surface facts at four samples before resolving them',
     );
   const make = (label: string, format: RenderPipelineTarget['format']) =>
     createRenderPipelineTarget(input.graph, label, { format, size: input.size, sampleCount: 1 });
@@ -201,7 +209,6 @@ export function addSingleLayerMediumMsaaSurfaceProducer(input: {
   });
 }
 
-/** Stable renderer-owned post-process identity for the independent depth copy. */
 export const SINGLE_LAYER_MEDIUM_RAW_DEPTH_POST_PROCESS_ID =
   'forgeax.single-layer-medium-raw-depth' as const;
 const SINGLE_LAYER_MEDIUM_MSAA_PAIRED_POST_PROCESS_ID =
@@ -230,54 +237,29 @@ export interface SingleLayerMediumMsaaPair {
   readonly depth: RenderPipelineTarget;
 }
 
-interface SingleLayerMediumRawDepthProducerInput {
+export function addSingleLayerMediumRawDepthProducer(input: {
   readonly graph: RenderGraphBuilder<RenderPipelineFrame>;
-  /** Resource/pass prefix; defaults to the opaque scene producer identity. */
   readonly label?: string | undefined;
-  /** The already-resolved opaque color keeps the fullscreen primitive's input ABI complete. */
   readonly sourceColor: RenderPipelineTarget;
-  /** The opaque depth pass output. It is sampled only by the copy producer. */
   readonly sourceDepth: RenderPipelineTarget;
-  /** Must match the Standard scene depth extent (surface or internal resolution). */
   readonly size: GraphTextureDescriptor['size'];
-}
-
-/**
- * Produce an independent, single-sample raw-depth texture for Surface media.
- *
- * The graph source is the completed opaque depth pass and the destination is
- * an r32float color target. This intermediate is the only place that samples
- * the hardware depth view; medium materials bind the independent result while
- * writing the scene depth attachment. MSAA is rejected at the producer seam
- * until the backend has an explicit depth resolve policy.
- */
-export function addSingleLayerMediumRawDepthProducer(
-  input: SingleLayerMediumRawDepthProducerInput,
-): Result<RenderPipelineTarget, RenderGraphError> {
+}): Result<RenderPipelineTarget, RenderGraphError> {
   const label = input.label ?? 'single-layer-medium-raw-depth';
-  if (input.sourceDepth.sampleCount !== 1) {
-    return err(
-      new RenderGraphError({
-        code: 'resource-descriptor-invalid',
-        expected: 'single-layer medium raw-depth producer has a single-sample source depth',
-        hint: 'select a resolved 1x depth producer; MSAA depth resolve is not admitted yet',
-        detail: {
-          resourceLabel: label,
-          field: 'sourceDepth.sampleCount',
-          expected: '1',
-          actual: String(input.sourceDepth.sampleCount),
-        },
-      }),
+  if (input.sourceDepth.sampleCount !== 1)
+    return invalidMediumDescriptor(
+      label,
+      'sourceDepth.sampleCount',
+      '1',
+      String(input.sourceDepth.sampleCount),
+      'single-layer medium raw-depth producer has a single-sample source depth',
+      'select a resolved 1x depth producer; MSAA depth resolve is not admitted yet',
     );
-  }
-
   const rawDepth = createRenderPipelineTarget(input.graph, label, {
     format: 'r32float',
     size: input.size,
     sampleCount: 1,
   });
   if (!rawDepth.ok) return rawDepth;
-
   const producer = addTypedFullscreenPass(input.graph, {
     name: `${label}-producer`,
     shader: SINGLE_LAYER_MEDIUM_RAW_DEPTH_POST_PROCESS_ID,
@@ -285,16 +267,9 @@ export function addSingleLayerMediumRawDepthProducer(
     outputs: [rawDepth.value],
     depth: input.sourceDepth,
   });
-  if (!producer.ok) return producer;
-  return ok(rawDepth.value);
+  return producer.ok ? rawDepth : producer;
 }
 
-/**
- * Resolve a four-sample color/depth pair by selecting the nearest depth sample
- * and the color at that exact sample index. This is deliberately separate
- * from WebGPU's averaging color resolve, which cannot preserve the opaque or
- * nearest-water sample associated with the selected depth.
- */
 export function addSingleLayerMediumMsaaPairProducer(input: {
   readonly graph: RenderGraphBuilder<RenderPipelineFrame>;
   readonly label: string;
@@ -302,21 +277,15 @@ export function addSingleLayerMediumMsaaPairProducer(input: {
   readonly sourceDepth: RenderPipelineTarget;
   readonly size: GraphTextureDescriptor['size'];
 }): Result<SingleLayerMediumMsaaPair, RenderGraphError> {
-  if (input.sourceColor.sampleCount !== 4 || input.sourceDepth.sampleCount !== 4) {
-    return err(
-      new RenderGraphError({
-        code: 'resource-descriptor-invalid',
-        expected: 'single-layer medium paired MSAA producer has 4x color and depth inputs',
-        hint: 'route 1x inputs through the single-sample raw-depth producer',
-        detail: {
-          resourceLabel: input.label,
-          field: 'source.sampleCount',
-          expected: 'color=4,depth=4',
-          actual: `color=${input.sourceColor.sampleCount},depth=${input.sourceDepth.sampleCount}`,
-        },
-      }),
+  if (input.sourceColor.sampleCount !== 4 || input.sourceDepth.sampleCount !== 4)
+    return invalidMediumDescriptor(
+      input.label,
+      'source.sampleCount',
+      'color=4,depth=4',
+      `color=${input.sourceColor.sampleCount},depth=${input.sourceDepth.sampleCount}`,
+      'single-layer medium paired MSAA producer has 4x color and depth inputs',
+      'route 1x inputs through the single-sample raw-depth producer',
     );
-  }
   const color = createRenderPipelineTarget(input.graph, `${input.label}-color`, {
     format: input.sourceColor.format,
     size: input.size,
@@ -340,7 +309,6 @@ export function addSingleLayerMediumMsaaPairProducer(input: {
   return resolve.ok ? ok({ color: color.value, depth: depth.value }) : resolve;
 }
 
-/** Inputs shared by the two graph passes owned by the Surface model. */
 export interface SingleLayerMediumNearestTargets {
   readonly nearestLayer: RenderPipelineTarget;
   readonly nearestDepth: RenderPipelineTarget;
@@ -351,7 +319,6 @@ export function declareSingleLayerMediumTargets(
   size: GraphTextureDescriptor['size'],
   sampleCount: 1 | 4,
 ): Result<SingleLayerMediumNearestTargets, RenderGraphError> {
-  // R carries the admitted fragment's center depth and A carries coverage.
   const nearestLayer = createRenderPipelineTarget(graph, 'single-layer-medium-nearest-layer', {
     format: 'rgba16float',
     size,
@@ -368,10 +335,6 @@ export function declareSingleLayerMediumTargets(
     : nearestDepth;
 }
 
-/**
- * A lane that admits the medium must already own its nearest targets and the
- * shared opaque backdrop copy; either missing is a graph construction bug.
- */
 export function requireSingleLayerMediumInputs(
   nearestTargets: SingleLayerMediumNearestTargets | undefined,
   backdrop: GraphTextureView | undefined,
@@ -379,21 +342,15 @@ export function requireSingleLayerMediumInputs(
   { readonly nearestTargets: SingleLayerMediumNearestTargets; readonly backdrop: GraphTextureView },
   RenderGraphError
 > {
-  if (nearestTargets === undefined || backdrop === undefined) {
-    return err(
-      new RenderGraphError({
-        code: 'resource-descriptor-invalid',
-        expected: 'single-layer medium graph has nearest targets and an opaque backdrop',
-        hint: 'keep the shared transmission backdrop copy ahead of the Surface passes',
-        detail: {
-          resourceLabel: 'single-layer-medium',
-          field: 'backdrop',
-          expected: 'resolved graph texture view',
-          actual: 'missing',
-        },
-      }),
+  if (nearestTargets === undefined || backdrop === undefined)
+    return invalidMediumDescriptor(
+      'single-layer-medium',
+      'backdrop',
+      'resolved graph texture view',
+      'missing',
+      'single-layer medium graph has nearest targets and an opaque backdrop',
+      'keep the shared transmission backdrop copy ahead of the Surface passes',
     );
-  }
   return ok({ nearestTargets, backdrop });
 }
 
@@ -408,141 +365,122 @@ export interface SingleLayerMediumPassInput {
   readonly sampled?: readonly RenderPipelineTarget[] | undefined;
   readonly directionalShadow?: RenderPipelineTarget | undefined;
   readonly spotShadow?: RenderPipelineTarget | undefined;
-  /** Optional producer-owned cloud shadow bound through the Standard frame group. */
   readonly cloudShadow?: RenderPipelineTarget | undefined;
   readonly ssao?: RenderPipelineTarget | undefined;
   readonly extraAccesses?: readonly GraphAccess[] | undefined;
-  /** Producer-owned pair of opaque color and sampled raw-depth facts. */
   readonly surfacePair: RenderPipelineSurfaceMediumPair;
   readonly gpuDriven?: RenderPipelineGpuDrivenProjection | undefined;
   readonly waterInfoTargets?: WaterInfoGraphTargets | undefined;
   readonly temporal?: RenderPipelineTarget | undefined;
+  /**
+   * The frame's environment. The colour pass fogs and reflects through the same
+   * atmosphere tables and prefiltered sky as every other forward receiver.
+   */
+  readonly environment?: GraphEnvironment | undefined;
+  /**
+   * The opaque depth pyramid of an admitted SSR view. The colour pass traces it for
+   * screen-space reflections and reads each hit from `surfacePair.opaqueColor`.
+   */
+  readonly reflectionDepthPyramid?: GraphTextureView | undefined;
 }
 
-/**
- * Admit the nearest-layer and color Surface submissions to the existing
- * Standard graph only when the producer supplied a paired sampled raw depth.
- * The pair is deliberately an input: this helper does not invent a backdrop,
- * copy depth, or turn an unavailable fact into a graph resource.
- */
 export function addSingleLayerMediumPasses(
   input: SingleLayerMediumPassInput,
 ): Result<void, RenderGraphError> {
   const pair = input.surfacePair;
-  if (pair.rawDepth.status === 'unavailable') {
-    return err(
-      new RenderGraphError({
-        code: 'resource-descriptor-invalid',
-        expected: 'single-layer medium consumes a graph-paired sampled raw depth',
-        hint: 'enable an owner-approved depth-copy producer before admitting the Surface passes',
-        detail: {
-          resourceLabel: 'single-layer-medium',
-          field: 'surfacePair.rawDepth',
-          expected: 'available sampled depth view',
-          actual: pair.rawDepth.reason,
-        },
-      }),
+  if (pair.rawDepth.status === 'unavailable')
+    return invalidMediumDescriptor(
+      'single-layer-medium',
+      'surfacePair.rawDepth',
+      'available sampled depth view',
+      pair.rawDepth.reason,
+      'single-layer medium consumes a graph-paired sampled raw depth',
+      'enable an owner-approved depth-copy producer before admitting the Surface passes',
     );
-  }
   const sampled = input.sampled ?? [];
-  const addNearestLayerPass = () => {
-    const nearest = addTypedScenePass(input.graph, {
-      name: 'single-layer-medium-nearest-layer',
-      color: input.nearestLayer,
-      depth: input.nearestDepth,
-      sampled,
-      ...(input.directionalShadow === undefined
-        ? {}
-        : { directionalShadow: input.directionalShadow }),
-      ...(input.spotShadow === undefined ? {} : { spotShadow: input.spotShadow }),
-      ...(input.cloudShadow === undefined ? {} : { cloudShadow: input.cloudShadow }),
-      ...(input.ssao === undefined ? {} : { ssao: input.ssao }),
-      selector: FORWARD_PASS_SELECTOR,
-      colorLoadOp: 'clear',
-      depthLoadOp: 'clear',
-      recordMode: 'single-layer-medium-nearest-layer',
-      transmissionBackdrop: pair.opaqueColor,
-      surfacePair: pair,
-      gpuDrivenFilter: 'single-layer-medium',
-      ...(input.extraAccesses === undefined ? {} : { extraAccesses: input.extraAccesses }),
-      ...(input.gpuDriven === undefined ? {} : { gpuDriven: input.gpuDriven }),
-      ...(input.waterInfoTargets === undefined ? {} : { waterInfoTargets: input.waterInfoTargets }),
-    });
-    if (!nearest.ok) return nearest;
-    return undefined;
+  const shared = {
+    selector: FORWARD_PASS_SELECTOR,
+    transmissionBackdrop: pair.opaqueColor,
+    surfacePair: pair,
+    ...(input.extraAccesses === undefined ? {} : { extraAccesses: input.extraAccesses }),
+    ...(input.waterInfoTargets === undefined ? {} : { waterInfoTargets: input.waterInfoTargets }),
   };
-  const addNearestLayerPassFailure = addNearestLayerPass();
-  if (addNearestLayerPassFailure !== undefined) return addNearestLayerPassFailure;
+  const sharedLit = {
+    ...shared,
+    gpuDrivenFilter: 'single-layer-medium' as const,
+    ...(input.environment === undefined ? {} : { environment: input.environment }),
+    ...(input.directionalShadow === undefined
+      ? {}
+      : { directionalShadow: input.directionalShadow }),
+    ...(input.spotShadow === undefined ? {} : { spotShadow: input.spotShadow }),
+    ...(input.cloudShadow === undefined ? {} : { cloudShadow: input.cloudShadow }),
+    ...(input.ssao === undefined ? {} : { ssao: input.ssao }),
+    ...(input.gpuDriven === undefined ? {} : { gpuDriven: input.gpuDriven }),
+  };
+  const nearest = addTypedScenePass(input.graph, {
+    ...sharedLit,
+    name: 'single-layer-medium-nearest-layer',
+    color: input.nearestLayer,
+    depth: input.nearestDepth,
+    sampled,
+    colorLoadOp: 'clear',
+    depthLoadOp: 'clear',
+    recordMode: 'single-layer-medium-nearest-layer',
+  });
+  if (!nearest.ok) return nearest;
 
-  const nearestPair =
-    input.nearestLayer.sampleCount === 4
-      ? addSingleLayerMediumMsaaPairProducer({
-          graph: input.graph,
-          label: 'single-layer-medium-nearest-resolve',
-          sourceColor: input.nearestLayer,
-          sourceDepth: input.nearestDepth,
-          size: input.size,
-        })
-      : (() => {
-          const depth = addSingleLayerMediumRawDepthProducer({
-            graph: input.graph,
-            label: 'single-layer-medium-nearest-depth-sampled',
-            sourceColor: input.nearestLayer,
-            sourceDepth: input.nearestDepth,
-            size: input.size,
-          });
-          return depth.ok ? ok({ color: input.nearestLayer, depth: depth.value }) : depth;
-        })();
+  let nearestPair: Result<SingleLayerMediumMsaaPair, RenderGraphError>;
+  if (input.nearestLayer.sampleCount === 4) {
+    nearestPair = addSingleLayerMediumMsaaPairProducer({
+      graph: input.graph,
+      label: 'single-layer-medium-nearest-resolve',
+      sourceColor: input.nearestLayer,
+      sourceDepth: input.nearestDepth,
+      size: input.size,
+    });
+  } else {
+    const depth = addSingleLayerMediumRawDepthProducer({
+      graph: input.graph,
+      label: 'single-layer-medium-nearest-depth-sampled',
+      sourceColor: input.nearestLayer,
+      sourceDepth: input.nearestDepth,
+      size: input.size,
+    });
+    nearestPair = depth.ok ? ok({ color: input.nearestLayer, depth: depth.value }) : depth;
+  }
   if (!nearestPair.ok) return nearestPair;
 
-  const addMediumColorPass = (checkedPair: Extract<typeof nearestPair, { ok: true }>) => {
-    const colorSampled = [...sampled, checkedPair.value.color];
-    const color = addTypedScenePass(input.graph, {
-      name: 'single-layer-medium-color',
-      color: input.color,
-      ...(input.colorResolve === undefined ? {} : { resolve: input.colorResolve }),
-      depth: input.depth,
-      sampled: colorSampled,
-      ...(input.directionalShadow === undefined
-        ? {}
-        : { directionalShadow: input.directionalShadow }),
-      ...(input.spotShadow === undefined ? {} : { spotShadow: input.spotShadow }),
-      ...(input.cloudShadow === undefined ? {} : { cloudShadow: input.cloudShadow }),
-      ...(input.ssao === undefined ? {} : { ssao: input.ssao }),
-      selector: FORWARD_PASS_SELECTOR,
-      colorLoadOp: 'load',
-      depthLoadOp: 'load',
-      recordMode: 'single-layer-medium-color',
-      transmissionBackdrop: pair.opaqueColor,
-      surfacePair: pair,
-      surfaceNearestLayer: checkedPair.value.color.view,
-      surfaceNearestDepth: checkedPair.value.depth.view,
-      gpuDrivenFilter: 'single-layer-medium',
-      ...(input.extraAccesses === undefined ? {} : { extraAccesses: input.extraAccesses }),
-      ...(input.gpuDriven === undefined ? {} : { gpuDriven: input.gpuDriven }),
-      ...(input.waterInfoTargets === undefined ? {} : { waterInfoTargets: input.waterInfoTargets }),
-    });
-    if (!color.ok) return color;
-    return undefined;
+  const nearestViews = {
+    surfaceNearestLayer: nearestPair.value.color.view,
+    surfaceNearestDepth: nearestPair.value.depth.view,
   };
-  const addMediumColorPassFailure = addMediumColorPass(nearestPair);
-  if (addMediumColorPassFailure !== undefined) return addMediumColorPassFailure;
+  const color = addTypedScenePass(input.graph, {
+    ...sharedLit,
+    ...nearestViews,
+    name: 'single-layer-medium-color',
+    color: input.color,
+    ...(input.colorResolve === undefined ? {} : { resolve: input.colorResolve }),
+    depth: input.depth,
+    sampled: [...sampled, nearestPair.value.color],
+    colorLoadOp: 'load',
+    depthLoadOp: 'load',
+    recordMode: 'single-layer-medium-color',
+    ...(input.reflectionDepthPyramid === undefined
+      ? {}
+      : { ssrSource: { hiZ: input.reflectionDepthPyramid, color: pair.opaqueColor } }),
+  });
+  if (!color.ok) return color;
   if (input.temporal !== undefined) {
     const velocity = addTypedScenePass(input.graph, {
+      ...shared,
+      ...nearestViews,
       name: 'single-layer-medium-velocity',
       color: input.temporal,
       depth: input.depth,
-      selector: FORWARD_PASS_SELECTOR,
       recordMode: 'single-layer-medium-color',
       passKind: 'temporal',
       colorLoadOp: 'load',
       depthLoadOp: 'load',
-      transmissionBackdrop: pair.opaqueColor,
-      surfacePair: pair,
-      surfaceNearestLayer: nearestPair.value.color.view,
-      surfaceNearestDepth: nearestPair.value.depth.view,
-      ...(input.extraAccesses === undefined ? {} : { extraAccesses: input.extraAccesses }),
-      ...(input.waterInfoTargets === undefined ? {} : { waterInfoTargets: input.waterInfoTargets }),
     });
     if (!velocity.ok) return velocity;
   }

@@ -2,7 +2,7 @@ import { err, ok, type Result } from '@forgeax/engine-types';
 import { pushAll } from '../../arrays';
 import type { ModelingError } from '../../errors';
 import { faceLoops } from '../faces';
-import { brepError, type Coedge, type Shape } from '../types';
+import { brepError, brepFail, type Coedge, type Shape } from '../types';
 import type { P3 } from '../vec';
 import { closedShells, insideAt } from './inside';
 import { obbDistance } from './obb';
@@ -216,11 +216,9 @@ export function signedDistance(
   options?: SearchOptions,
 ): Result<SignedDistance, ModelingError> {
   if (!closedShells(shape))
-    return err(
-      brepError('brep-tol-exceeded', 'a closed shape (every edge used by two faces)', {
-        reason: 'containment-open-shape',
-      }),
-    );
+    return brepFail('brep-tol-exceeded', 'a closed shape (every edge used by two faces)', {
+      reason: 'containment-open-shape',
+    });
   const near = closestOnShape(shape, p, options);
   if (!near.ok) return near;
   const n = near.value;

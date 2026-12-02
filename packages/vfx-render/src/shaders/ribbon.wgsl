@@ -1,6 +1,7 @@
 #define_import_path forgeax::vfx-render.particles.ribbon
 #pragma variant_axis ATMOSPHERE_AVAILABLE
 #pragma variant_axis STORAGE_BUFFER_AVAILABLE
+#import forgeax_vfx::strip_geometry::{stripCorner, segmentPosition}
 #import forgeax_view::common::{View, view}
 #import forgeax_view::fog::{forward_fog, vertex_height_fog, ndc_world}
 
@@ -19,15 +20,8 @@ struct VertexOutput {
 
 @vertex
 fn vs_main(input: SegmentInput, @builtin(vertex_index) vertexIndex: u32) -> VertexOutput {
-  let corners = array<vec2<f32>, 6>(
-    vec2<f32>(0.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
-    vec2<f32>(0.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0)
-  );
-  let corner = corners[vertexIndex];
-  let delta = input.endpoint.xy - input.start.xy;
-  let normal = normalize(vec2<f32>(-delta.y, delta.x) + vec2<f32>(0.000001, 0.0));
-  let point = mix(input.start, input.endpoint, corner.x);
-  let clipPosition = vec3<f32>(point.xy + normal * corner.y * input.properties.x, point.z);
+  let corner = stripCorner(vertexIndex);
+  let clipPosition = segmentPosition(input.start, input.endpoint, corner, input.properties.x);
   var output: VertexOutput;
   output.position = vec4<f32>(clipPosition, 1.0);
   output.color = input.color;

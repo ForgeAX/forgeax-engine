@@ -33,11 +33,7 @@ interface FbxMetaError {
   readonly hint: string;
   readonly detail: {
     readonly key: string;
-    readonly entries: readonly {
-      readonly kind: string;
-      readonly sourceIndex: number;
-      readonly name?: string;
-    }[];
+    readonly entries: readonly FbxMetaSourceItem[];
   };
 }
 
@@ -54,37 +50,27 @@ function displayName(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim().length > 0 ? value : undefined;
 }
 
+function pushNamedItems(
+  items: FbxMetaSourceItem[],
+  kind: string,
+  entries: readonly { readonly name?: unknown }[] | undefined,
+): void {
+  for (const [sourceIndex, entry] of (entries ?? []).entries()) {
+    const name = displayName(entry?.name);
+    items.push({ kind, sourceIndex, ...(name === undefined ? {} : { name }) });
+  }
+}
+
 /**
- * Project exactly the FBX outputs that `toAssetPack` can emit.  The CLI uses
+ * Project exactly the FBX outputs that `toAssetPack` can emit. The CLI uses
  * this same topology to author GUID-bearing Meta before the shared import
- * runner is invoked; it does not infer a scene from node names or source
- * paths.
+ * runner is invoked; it does not infer a scene from node names or source paths.
  */
 function fbxMetaSourceItems(doc: FbxMetaSourceDocument): readonly FbxMetaSourceItem[] {
   const items: FbxMetaSourceItem[] = [];
-
-  for (const [sourceIndex, mesh] of (doc.meshes ?? []).entries()) {
-    const name = displayName(mesh?.name);
-    items.push({
-      kind: 'mesh',
-      sourceIndex,
-      ...(name === undefined ? {} : { name }),
-    });
-  }
-
-  const materials = doc.materials ?? [];
-  if (materials.length === 0) {
-    items.push({ kind: 'material', sourceIndex: 0 });
-  } else {
-    for (const [sourceIndex, material] of materials.entries()) {
-      const name = displayName(material?.name);
-      items.push({
-        kind: 'material',
-        sourceIndex,
-        ...(name === undefined ? {} : { name }),
-      });
-    }
-  }
+  pushNamedItems(items, 'mesh', doc.meshes);
+  if ((doc.materials ?? []).length === 0) items.push({ kind: 'material', sourceIndex: 0 });
+  else pushNamedItems(items, 'material', doc.materials);
 
   for (const [index, texture] of (doc.textures ?? []).entries()) {
     const sourceIndex =
@@ -97,21 +83,9 @@ function fbxMetaSourceItems(doc: FbxMetaSourceDocument): readonly FbxMetaSourceI
     items.push({ kind: 'texture', sourceIndex, ...(name === undefined ? {} : { name }) });
   }
 
-  if ((doc.skeletons?.[0]?.jointCount ?? 0) > 0) {
-    items.push({ kind: 'skeleton', sourceIndex: 0 });
-  }
-  if ((doc.skins?.[0]?.vertexCount ?? 0) > 0) {
-    items.push({ kind: 'skin', sourceIndex: 0 });
-  }
-
-  for (const [sourceIndex, clip] of (doc.clips ?? []).entries()) {
-    const name = displayName(clip?.name);
-    items.push({
-      kind: 'animation-clip',
-      sourceIndex,
-      ...(name === undefined ? {} : { name }),
-    });
-  }
+  if ((doc.skeletons?.[0]?.jointCount ?? 0) > 0) items.push({ kind: 'skeleton', sourceIndex: 0 });
+  if ((doc.skins?.[0]?.vertexCount ?? 0) > 0) items.push({ kind: 'skin', sourceIndex: 0 });
+  pushNamedItems(items, 'animation-clip', doc.clips);
 
   // `toAssetPack` always publishes one scene, including an empty source.
   items.push({ kind: 'scene', sourceIndex: 0 });
@@ -123,34 +97,40 @@ function sourceKeys(
 ):
   | { readonly ok: true; readonly keys: readonly string[] }
   | { readonly ok: false; readonly error: FbxMetaError } {
-  const bases = items.map((item) => sourceKeyForFbxOutput(item));
+  const conflict = (
+    expected: string,
+    hint: string,
+    key: string,
+    entries: readonly FbxMetaSourceItem[],
+  ) => ({
+    ok: false as const,
+    error: {
+      code: 'fbx-meta-source-key-conflict' as const,
+      expected,
+      hint,
+      detail: { key, entries },
+    },
+  });
   const keys: string[] = [];
   const seen = new Map<string, FbxMetaSourceItem>();
-  for (const [index, item] of items.entries()) {
-    const base = bases[index];
+  for (const item of items) {
+    const base = sourceKeyForFbxOutput(item);
     if (base === undefined) {
-      return {
-        ok: false,
-        error: {
-          code: 'fbx-meta-source-key-conflict',
-          expected: 'every FBX output to have a stable semantic source key',
-          hint: 'name the FBX output or repair the producer topology before importing',
-          detail: { key: '', entries: [item] },
-        },
-      };
+      return conflict(
+        'every FBX output to have a stable semantic source key',
+        'name the FBX output or repair the producer topology before importing',
+        '',
+        [item],
+      );
     }
-
     const prior = seen.get(base);
     if (prior !== undefined) {
-      return {
-        ok: false,
-        error: {
-          code: 'fbx-meta-source-key-conflict',
-          expected: 'FBX output source keys to be unique within one source package',
-          hint: 'name each otherwise anonymous FBX output; sourceIndex is only a locator',
-          detail: { key: base, entries: [prior, item] },
-        },
-      };
+      return conflict(
+        'FBX output source keys to be unique within one source package',
+        'name each otherwise anonymous FBX output; sourceIndex is only a locator',
+        base,
+        [prior, item],
+      );
     }
     seen.set(base, item);
     keys.push(base);
@@ -166,40 +146,24 @@ export interface FbxMetaPreviousDocument {
   readonly sourceOverrideDescriptors?: readonly Readonly<Record<string, unknown>>[];
 }
 
-function existingEntry(value: unknown): value is FbxMetaPreviousDocument {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const candidate = value as Record<string, unknown>;
-  const subAssets = candidate.subAssets;
-  if (!Array.isArray(subAssets) || !subAssets.every(isFbxMetaSubAsset)) return false;
-  return (
-    candidate.importer === 'fbx' &&
-    candidate.importSettings !== null &&
-    typeof candidate.importSettings === 'object' &&
-    !Array.isArray(candidate.importSettings)
-  );
-}
-
 function isFbxMetaSubAsset(value: unknown): value is ImportSubAsset {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const candidate = value as Record<string, unknown>;
+  const c = value as Record<string, unknown>;
   return (
-    isValidAssetGuidString(candidate.guid) &&
-    typeof candidate.sourceIndex === 'number' &&
-    Number.isInteger(candidate.sourceIndex) &&
-    candidate.sourceIndex >= 0 &&
-    typeof candidate.kind === 'string' &&
-    candidate.kind.length > 0 &&
-    (candidate.sourceKey === undefined ||
-      (typeof candidate.sourceKey === 'string' && candidate.sourceKey.length > 0)) &&
-    (candidate.name === undefined || typeof candidate.name === 'string')
+    isValidAssetGuidString(c.guid) &&
+    typeof c.sourceIndex === 'number' &&
+    Number.isInteger(c.sourceIndex) &&
+    c.sourceIndex >= 0 &&
+    typeof c.kind === 'string' &&
+    c.kind.length > 0 &&
+    (c.sourceKey === undefined || (typeof c.sourceKey === 'string' && c.sourceKey.length > 0)) &&
+    (c.name === undefined || typeof c.name === 'string')
   );
 }
 
 /**
  * Create a stable FBX Meta document from parsed source facts. Existing GUIDs
- * are matched first by producer sourceKey and then by `(kind, sourceIndex)`;
- * legacy FBX sidecars keep their old sourceKey on the locator fallback so
- * authored sourceOverrides remain attached during the first automatic import.
+ * are matched first by producer sourceKey and then by `(kind, sourceIndex)`.
  */
 export function createFbxMeta(
   doc: FbxMetaSourceDocument,
@@ -220,20 +184,18 @@ export function createFbxMeta(
     byLocator.set(`${entry.kind}:${entry.sourceIndex}`, entry);
   }
 
-  const subAssets = items.map((item, index) => {
+  const subAssets = items.map((item, index): ImportSubAsset => {
     const key = keys.keys[index] as string;
     const reused = byKey.get(key) ?? byLocator.get(`${item.kind}:${item.sourceIndex}`);
-    const sourceKey = reused?.sourceKey ?? key;
     return {
       guid: reused?.guid ?? AssetGuid.format(AssetGuid.random()),
       sourceIndex: item.sourceIndex,
       kind: item.kind,
-      sourceKey,
+      sourceKey: reused?.sourceKey ?? key,
       ...(item.name === undefined ? {} : { name: item.name }),
-    } satisfies ImportSubAsset;
+    };
   });
 
-  const importSettings = previous?.importSettings ?? {};
   return {
     ok: true,
     value: {
@@ -241,7 +203,7 @@ export function createFbxMeta(
       kind: 'external-asset-package',
       importer: 'fbx',
       source,
-      importSettings,
+      importSettings: previous?.importSettings ?? {},
       subAssets,
       ...(previous?.sourceOverrides === undefined
         ? {}
@@ -254,5 +216,14 @@ export function createFbxMeta(
 }
 
 export function isFbxMetaDocument(value: unknown): value is FbxMetaPreviousDocument {
-  return existingEntry(value);
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const c = value as Record<string, unknown>;
+  return (
+    c.importer === 'fbx' &&
+    Array.isArray(c.subAssets) &&
+    c.subAssets.every(isFbxMetaSubAsset) &&
+    c.importSettings !== null &&
+    typeof c.importSettings === 'object' &&
+    !Array.isArray(c.importSettings)
+  );
 }

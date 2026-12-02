@@ -119,11 +119,9 @@ function projectLocalDependencies(packageJson: Record<string, unknown>): string[
   ]) {
     const entries = packageJson[section];
     if (entries === null || typeof entries !== 'object') continue;
-    for (const [name, specifier] of Object.entries(entries)) {
-      if (typeof specifier === 'string' && localDependencyProtocol(specifier) !== undefined) {
+    for (const [name, specifier] of Object.entries(entries))
+      if (typeof specifier === 'string' && localDependencyProtocol(specifier) !== undefined)
         dependencies.add(name);
-      }
-    }
   }
   return [...dependencies].sort();
 }
@@ -144,22 +142,20 @@ export async function doctorCommand(
       { reason: cause instanceof Error ? cause.message : String(cause) },
     );
   }
-  if (!nodeSupported()) {
+  if (!nodeSupported())
     return failCommand(
       'node-version-unsupported',
       'Node.js >=22.13.0',
       'Select a supported Node.js installation and retry.',
       { actual: process.versions.node },
     );
-  }
-  if (!pnpmVersionAtLeast(pnpm, MINIMUM_SUPPORTED_PNPM)) {
+  if (!pnpmVersionAtLeast(pnpm, MINIMUM_SUPPORTED_PNPM))
     return failCommand(
       'pnpm-version-unsupported',
       `pnpm ${sdkPnpmRequirement(MINIMUM_SUPPORTED_PNPM)}`,
       'Enable the packageManager-declared pnpm version with Corepack and retry.',
       { actual: pnpm },
     );
-  }
   const localDependencies = projectLocalDependencies(facts.value.packageJson);
   const binding = await readEngineBinding(facts.value.root);
   if (!binding.ok) return binding;
@@ -193,6 +189,13 @@ export async function doctorCommand(
   }
   return finishDoctor(facts.value, pnpm, localDependencies);
 }
+
+const runPnpmInstall = (cwd: string, args: readonly string[]) =>
+  execFileCommand('pnpm', args, {
+    cwd,
+    env: { ...process.env, CI: 'true' },
+    maxBuffer: 16 * 1024 * 1024,
+  });
 
 async function registerInitializedProject(
   root: string,
@@ -231,9 +234,8 @@ export async function initCommand(options: InitOptions = {}): Promise<CommandRes
   try {
     const sdk = await findSdkContext();
     const root = await canonicalProspectivePath(options.root ?? process.cwd());
-    if (sdk !== undefined && !sdk.embedded && root === (await canonicalProspectivePath(sdk.root))) {
+    if (sdk !== undefined && !sdk.embedded && root === (await canonicalProspectivePath(sdk.root)))
       return sdkInitCommand(sdk, options);
-    }
     const facts = await readProjectFacts(root);
     if (!facts.ok) return facts;
     const plan = createInitPlan(facts.value, sdk?.manifest, sdk?.embedded);
@@ -245,22 +247,15 @@ export async function initCommand(options: InitOptions = {}): Promise<CommandRes
     const applied = await applyInitPlan(facts.value, plan.value, options);
     if (!applied.ok || options.dryRun === true) return applied;
     if (sdk !== undefined) await prepareInitializedProject(sdk, facts.value.root);
-    if (options.install === false) {
+    if (options.install === false)
       return await registerInitializedProject(facts.value.root, applied);
-    }
-    const store =
-      sdk === undefined || sdk.store === undefined
-        ? undefined
-        : await canonicalProspectivePath(sdk.store);
-    const installArgs =
+    const store = sdk?.store === undefined ? undefined : await canonicalProspectivePath(sdk.store);
+    await runPnpmInstall(
+      facts.value.root,
       sdk === undefined
         ? ['install', '--no-frozen-lockfile']
-        : sdkProjectInstallArgs(store, sdk.embedded === true);
-    await execFileCommand('pnpm', installArgs, {
-      cwd: facts.value.root,
-      env: { ...process.env, CI: 'true' },
-      maxBuffer: 16 * 1024 * 1024,
-    });
+        : sdkProjectInstallArgs(store, sdk.embedded === true),
+    );
     return await registerInitializedProject(facts.value.root, applied);
   } catch (cause) {
     return { ok: false, error: commandError(cause, 'project-init-failed') };
@@ -268,75 +263,68 @@ export async function initCommand(options: InitOptions = {}): Promise<CommandRes
 }
 
 async function selectInstalledTemplate(sdk: SdkContext, requested: NewOptions['template']) {
-  if (requested === undefined) {
-    const available = [...sdk.templates.keys()].sort();
+  const available = [...sdk.templates.keys()].sort();
+  if (requested === undefined)
     return failCommand(
       'sdk-template-required',
       'forgeax project new to select exactly one template with --template',
       `Choose one of: ${available.join(', ')}.`,
       { templates: available },
     );
-  }
-  const templateId = requested;
-  const template = sdk.templates.get(templateId);
-  if (template === undefined) {
+  const template = sdk.templates.get(requested);
+  if (template === undefined)
     return failCommand(
       'sdk-template-not-found',
       'a template ID provided by the installed Engine',
-      `Choose one of: ${[...sdk.templates.keys()].sort().join(', ')}.`,
-      { template: templateId },
+      `Choose one of: ${available.join(', ')}.`,
+      { template: requested },
     );
-  }
   const descriptor = await readTemplateDescriptor(template);
   if (!descriptor.ok) return descriptor;
-  if (descriptor.value.id !== templateId) {
+  if (descriptor.value.id !== requested)
     return failCommand(
       'template-invalid',
-      `template.json#id to match the selected template ${templateId}`,
+      `template.json#id to match the selected template ${requested}`,
       'Repair the descriptor identity or refresh the Engine before creating a project.',
       { id: descriptor.value.id },
     );
-  }
-  return completeCommand({ templateId, template, descriptor: descriptor.value });
+  return completeCommand({ templateId: requested, template, descriptor: descriptor.value });
 }
 
 export async function newCommand(options: NewOptions = {}): Promise<CommandResult<unknown>> {
   try {
     const sdk = await findSdkContext();
-    if (sdk === undefined) {
+    if (sdk === undefined)
       return failCommand(
         'sdk-context-missing',
         'a packaged ForgeAX Engine with project templates',
         'Install @forgeax/engine globally and rerun forgeax project new. For a previous offline release use its bin/forgeax.mjs entry.',
         {},
       );
-    }
     const root = resolve(options.root ?? process.cwd());
     if (
       isFilesystemPathWithin(
         await canonicalProspectivePath(sdk.embedded ? dirname(sdk.root) : sdk.root),
         await canonicalProspectivePath(root),
       )
-    ) {
+    )
       return failCommand(
         'project-target-inside-sdk',
         'forgeax project new target to be outside the Engine installation',
         'Choose a sibling directory or an absolute path outside the Engine installation.',
         { root, sdkRoot: sdk.root },
       );
-    }
     const selected = await selectInstalledTemplate(sdk, options.template);
     if (!selected.ok) return selected;
     const { templateId, template, descriptor } = selected.value;
     const occupancy = await directoryOccupancy(root);
-    if (occupancy === 'occupied') {
+    if (occupancy === 'occupied')
       return failCommand(
         'project-target-not-empty',
         'forgeax project new target to be absent or empty',
         'Choose an empty directory so existing files cannot be overwritten.',
         { root },
       );
-    }
     const identity = resolveProjectIdentity({
       targetBasename: basename(root),
       descriptor,
@@ -347,7 +335,7 @@ export async function newCommand(options: NewOptions = {}): Promise<CommandResul
       },
     });
     if (!identity.ok) return identity;
-    if (options.dryRun === true) {
+    if (options.dryRun === true)
       return completeCommand({
         root,
         template: templateId,
@@ -356,7 +344,6 @@ export async function newCommand(options: NewOptions = {}): Promise<CommandResul
           ? { engineVersion: sdk.manifest.sdkVersion }
           : { sdkVersion: sdk.manifest.sdkVersion }),
       });
-    }
     if (!sdk.embedded) {
       const initialized = await requireSdkInitialization(sdk);
       if (!initialized.ok) return initialized;
@@ -365,13 +352,12 @@ export async function newCommand(options: NewOptions = {}): Promise<CommandResul
     await mkdir(parent, { recursive: true });
     const staging = await mkdtemp(resolve(parent, `.${basename(root)}.forgeax-staging-`));
     try {
-      for (const name of await readdir(template)) {
+      for (const name of await readdir(template))
         await cp(resolve(template, name), resolve(staging, name), {
           recursive: true,
           errorOnExist: true,
           force: false,
         });
-      }
       await writeProjectIdentity(staging, identity.value);
       await copySdkSkills(sdk, staging);
       await configureSdkBuildCache(sdk.root, staging);
@@ -384,11 +370,7 @@ export async function newCommand(options: NewOptions = {}): Promise<CommandResul
         async () => {
           // Create junctions and install packages only at the final project path.
           await installProjectSkills(root, sdk.manifest);
-          await execFileCommand('pnpm', sdkProjectInstallArgs(store, sdk.embedded === true), {
-            cwd: root,
-            env: { ...process.env, CI: 'true' },
-            maxBuffer: 16 * 1024 * 1024,
-          });
+          await runPnpmInstall(root, sdkProjectInstallArgs(store, sdk.embedded === true));
           const update = await checkSdkUpdate(sdk.manifest.sdkVersion, sdk.embedded === true);
           return registerInitializedProject(
             root,

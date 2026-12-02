@@ -81,36 +81,26 @@ export function isWorkEvent(kind: EventKind): kind is (typeof workEventKinds)[nu
   return (workEventKinds as readonly string[]).includes(kind);
 }
 
+const RESOURCE_KIND_FOR_EVENT: Partial<Record<EventKind, ResourceKind>> = {
+  createBuffer: 'buffer',
+  createTexture: 'texture',
+  createQuerySet: 'query-set',
+  createBlas: 'acceleration-structure',
+  createTlas: 'acceleration-structure',
+  createTextureView: 'texture-view',
+  createSampler: 'sampler',
+  createShaderModule: 'shader-module',
+  createRenderPipeline: 'pipeline',
+  createComputePipeline: 'pipeline',
+  createBindGroup: 'binding',
+  createBindGroupLayout: 'binding',
+  getBindGroupLayout: 'binding',
+  createPipelineLayout: 'binding',
+  createCommandEncoder: 'encoder',
+};
+
 export function resourceKindForEvent(kind: EventKind): ResourceKind | undefined {
-  switch (kind) {
-    case 'createBuffer':
-      return 'buffer';
-    case 'createTexture':
-      return 'texture';
-    case 'createQuerySet':
-      return 'query-set';
-    case 'createBlas':
-    case 'createTlas':
-      return 'acceleration-structure';
-    case 'createTextureView':
-      return 'texture-view';
-    case 'createSampler':
-      return 'sampler';
-    case 'createShaderModule':
-      return 'shader-module';
-    case 'createRenderPipeline':
-    case 'createComputePipeline':
-      return 'pipeline';
-    case 'createBindGroup':
-    case 'createBindGroupLayout':
-    case 'getBindGroupLayout':
-    case 'createPipelineLayout':
-      return 'binding';
-    case 'createCommandEncoder':
-      return 'encoder';
-    default:
-      return undefined;
-  }
+  return RESOURCE_KIND_FOR_EVENT[kind];
 }
 
 export function categoryFor(kind: EventKind): EventCategory {

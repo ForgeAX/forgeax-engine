@@ -32,10 +32,19 @@ import type {
 import { AssetError, err, ImportError, materialGuidText, ok } from '@forgeax/engine-types';
 import {
   createImportProduct,
+  flattenAssetArtifacts,
   type ImportAssetProduct,
   type TerminalImportProduct,
 } from './import-product.js';
-import { orderedPackPreparation, orderedPackProduction } from './ordered-pack-preparation.js';
+import {
+  defined,
+  errorMessage,
+  guidKey,
+  isRecord,
+  lowerGuidSet,
+  lowerKindMap,
+  mergeUniqueRefs,
+} from './pack-value.js';
 import type {
   AssetOutputProducer,
   AssetOutputProducerRegistry,
@@ -48,25 +57,100 @@ import type {
 } from './scriptable-pack.js';
 import { scriptablePackFingerprintAsync as digest } from './scriptable-pack-fingerprint.js';
 import {
+  collectWaterReferences,
   materialAssetOutputProducer,
   projectNativeMaterial,
 } from './scriptable-pack-output-producers.js';
 
-export interface ScriptablePackBuildOptions {
+/** Refill idle lanes while retaining at most two windows of unpublished products. */
+async function* orderedPackPreparation<T, R>(
+  inputs: readonly T[],
+  concurrency: number,
+  prepare: (input: T) => Promise<R>,
+  fatal: (value: R) => boolean,
+): AsyncGenerator<PromiseSettledResult<R>> {
+  const pending = new Map<number, Promise<PromiseSettledResult<R>>>();
+  let next = 0;
+  let consumed = 0;
+  let active = 0;
+  let stopped = false;
+  const window = concurrency === 1 ? 1 : 2 * concurrency;
+  const fill = (): void => {
+    while (!stopped && active < concurrency && next < inputs.length && next - consumed < window) {
+      const index = next++;
+      active++;
+      pending.set(
+        index,
+        Promise.resolve()
+          .then(() => prepare(inputs[index] as T))
+          .then(
+            (value): PromiseSettledResult<R> => {
+              if (fatal(value)) stopped = true;
+              return { status: 'fulfilled', value };
+            },
+            (reason: unknown): PromiseSettledResult<R> => {
+              stopped = true;
+              return { status: 'rejected', reason };
+            },
+          )
+          .finally(() => {
+            active--;
+            fill();
+          }),
+      );
+    }
+  };
+  fill();
+  try {
+    while (consumed < next) {
+      const task = pending.get(consumed);
+      if (task === undefined) throw new Error('missing admitted Pack preparation');
+      yield await task;
+      pending.delete(consumed++);
+      fill();
+    }
+  } finally {
+    stopped = true;
+    await Promise.all(pending.values());
+  }
+}
+
+/** A serial producer is a barrier between bounded runs of parallel producers. */
+export async function* orderedPackProduction<T, R>(
+  inputs: readonly T[],
+  parallel: (input: T) => boolean,
+  produce: (input: T) => Promise<R>,
+  failed: (result: R) => boolean,
+): AsyncGenerator<PromiseSettledResult<R>> {
+  for (let start = 0; start < inputs.length; ) {
+    let end = start + 1;
+    const overlaps = parallel(inputs[start] as T);
+    if (overlaps) while (end < inputs.length && parallel(inputs[end] as T)) end++;
+    yield* orderedPackPreparation(inputs.slice(start, end), overlaps ? 4 : 1, produce, failed);
+    start = end;
+  }
+}
+
+export interface ScriptablePackBuildWorkItem {
   readonly definition: AnyScriptablePackDefinition;
   readonly sourcePath: string;
-  readonly projectRoot?: string;
   /** Instance identity. Omitted for a root source and defaults to definition.packageId. */
   readonly subjectPackageId?: PackageId;
   /** Sparse instance values; defaults are applied before build. */
   readonly values?: Readonly<Record<string, unknown>>;
   /** Effective parent values supplied by the inheritance resolver. */
   readonly inheritedValues?: Readonly<Record<string, PackParameterValue>>;
+  readonly sourceClosure?: readonly ScriptablePackSourceClosureEntry[];
+  /** Producer-owned generation shared with every cooked output receipt. */
+  readonly publicationGeneration?: number;
+}
+
+export interface ScriptablePackBuildOptions extends ScriptablePackBuildWorkItem {
+  readonly projectRoot?: string;
   readonly assetSource?: ScriptablePackAssetSnapshotSource;
   readonly outputs: AssetOutputProducerRegistry;
   /** Optional build-time cookers for authored producer outputs that need artifacts. */
   readonly cookers?: Pick<NativeCookerRegistry, 'get' | 'runDraft'>;
-  readonly sourceClosure?: readonly ScriptablePackSourceClosureEntry[];
   readonly authoringContractVersion?: string;
   /** Known published GUIDs used for the optional global reference gate. */
   readonly availableGuids?: ReadonlySet<string>;
@@ -75,8 +159,6 @@ export interface ScriptablePackBuildOptions {
   /** Worklist mode defers reference closure until every subject is materialized. */
   readonly deferReferenceValidation?: boolean;
   readonly publication?: AssetPublicationEnvelope;
-  /** Producer-owned generation shared with every cooked output receipt. */
-  readonly publicationGeneration?: number;
 }
 
 type PackOutputPlanOptions = Omit<
@@ -106,74 +188,64 @@ interface ObservedRead {
   readonly digest: string;
 }
 
-function record(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
 function isAsset(value: unknown): value is Asset | PluginAssetSource | ParticleEffectAssetSource {
-  return record(value) && typeof value.kind === 'string' && isScriptablePackAssetKind(value.kind);
+  return isRecord(value) && typeof value.kind === 'string' && isScriptablePackAssetKind(value.kind);
 }
 
-function clone<T>(value: T): T {
-  return structuredClone(value);
-}
-
-function observedReader(source: ScriptablePackAssetSnapshotSource | undefined): {
-  readonly reader: {
-    readByGuid<TAsset extends PackOutput = Asset>(
-      guid: AssetGuidType,
-    ): Promise<Result<TAsset, unknown>>;
-  };
-  readonly reads: ReadonlyMap<string, ObservedRead>;
-} {
+function observedReader(source: ScriptablePackAssetSnapshotSource | undefined) {
   const reads = new Map<string, ObservedRead>();
-  const reader = {
-    async readByGuid<TAsset extends PackOutput = Asset>(
-      guid: AssetGuidType,
-    ): Promise<Result<TAsset, unknown>> {
-      const key = AssetGuid.format(guid).toLowerCase();
-      const cached = reads.get(key);
-      if (cached !== undefined) return ok(clone(cached.asset) as TAsset);
-      if (source === undefined) {
-        return err(
-          new AssetError({
-            code: 'asset-not-found',
-            expected: `a published Asset snapshot for content dependency ${key}`,
-            hint: 'publish the dependency or remove the content read from the Pack build',
-            detail: { sourcePath: key },
-          }),
-        );
-      }
-      const result = await source.readByGuid(guid);
-      if (!result.ok) return result;
-      const asset = clone(result.value.asset);
-      reads.set(key, {
-        guid: key,
-        asset,
-        generation: result.value.generation,
-        digest: result.value.digest,
-      });
-      return ok(clone(asset) as TAsset);
+  return {
+    reads,
+    reader: {
+      async readByGuid<TAsset extends PackOutput = Asset>(
+        guid: AssetGuidType,
+      ): Promise<Result<TAsset, unknown>> {
+        const key = guidKey(guid);
+        const cached = reads.get(key);
+        if (cached !== undefined) return ok(structuredClone(cached.asset) as TAsset);
+        if (source === undefined)
+          return err(
+            new AssetError({
+              code: 'asset-not-found',
+              expected: `a published Asset snapshot for content dependency ${key}`,
+              hint: 'publish the dependency or remove the content read from the Pack build',
+              detail: { sourcePath: key },
+            }),
+          );
+        const result = await source.readByGuid(guid);
+        if (!result.ok) return result;
+        const asset = structuredClone(result.value.asset);
+        reads.set(key, {
+          guid: key,
+          asset,
+          generation: result.value.generation,
+          digest: result.value.digest,
+        });
+        return ok(structuredClone(asset) as TAsset);
+      },
     },
   };
-  return { reader, reads };
 }
 
 function buildContext(
   packageId: PackageId,
   values: Readonly<Record<string, PackParameterValue>> | undefined,
   reader: ReturnType<typeof observedReader>['reader'],
-):
-  | PackBuildContextWithParameters<readonly [PackParameterDefinition, ...PackParameterDefinition[]]>
-  | PackBuildContextWithoutParameters {
-  if (values === undefined) return { packageId, readByGuid: reader.readByGuid };
+) {
+  if (values === undefined)
+    return { packageId, readByGuid: reader.readByGuid } as PackBuildContextWithoutParameters;
   return { packageId, values, readByGuid: reader.readByGuid } as PackBuildContextWithParameters<
     readonly [PackParameterDefinition, ...PackParameterDefinition[]]
   >;
 }
 
-function sourceKeyFailure(sourcePath: string, sourceKey: unknown): PackAuthoringError {
-  return packSourceKeyFailure(sourceKey, { sourcePath });
+export function packError<C extends PackAuthoringError['code']>(
+  code: C,
+  expected: string,
+  hint: string,
+  detail: Record<string, unknown>,
+): PackAuthoringError {
+  return { code, expected, hint, detail } as PackAuthoringError;
 }
 
 function outputValueError(
@@ -182,140 +254,60 @@ function outputValueError(
   expected: string,
   actual: unknown,
 ): PackAuthoringError {
-  return {
-    code: 'pack-parameter-invalid',
+  return packError(
+    'pack-parameter-invalid',
     expected,
-    hint: 'repair the build output and rebuild the Pack from a fresh generation',
-    detail: { sourcePath, sourceKey, actual: typeof actual === 'string' ? actual : typeof actual },
-  };
+    'repair the build output and rebuild the Pack from a fresh generation',
+    { sourcePath, sourceKey, actual: typeof actual === 'string' ? actual : typeof actual },
+  );
 }
 
-function referenceError(
+export function referenceError(
   code: 'pack-output-reference-missing' | 'pack-output-reference-conflict',
   sourcePath: string,
   guids: readonly string[],
 ): PackAuthoringError {
-  return {
+  const missing = code === 'pack-output-reference-missing';
+  return packError(
     code,
-    expected:
-      code === 'pack-output-reference-missing'
-        ? 'every output reference to resolve to a local or published AssetGuid'
-        : 'removed output GUIDs to have no incoming references',
-    hint:
-      code === 'pack-output-reference-missing'
-        ? 'build or publish the referenced Pack before verifying this output'
-        : 'migrate incoming references before publishing the topology change',
-    detail: { sourcePath, guids: [...guids].sort() },
-  };
-}
-
-function localWaterReferenceError(
-  sourcePath: string,
-  sourceKey: string,
-  guid: string,
-  field: string,
-  expectedKind: string,
-  actualKind: string,
-): PackAuthoringError {
-  return {
-    code: 'pack-output-reference-kind-invalid',
-    expected: `${field} to reference a ${expectedKind} output in the available published or staged closure`,
-    hint: 'repair the Water source reference kind before publishing this Pack',
-    detail: { sourcePath, sourceKey, guid, field, expectedKind, actualKind },
-  };
-}
-
-function waterReferenceExpectations(
-  asset: PackOutput,
-): readonly (readonly [string, string, string])[] {
-  if (!record(asset)) return [];
-  const value = asset as Record<string, unknown>;
-  const references: (readonly [string, string, string])[] = [];
-  const add = (guid: unknown, expectedKind: string, field: string) => {
-    if (typeof guid === 'string') references.push([guid, expectedKind, field]);
-  };
-  if (value.kind === 'water-body') {
-    const appendWaterBodyReferences = (value: Record<string, unknown>) => {
-      add(value.surfaceMaterialGuid, 'material', 'surfaceMaterialGuid');
-      add(value.zoneGuid, 'water-zone', 'zoneGuid');
-      add(value.waveSetGuid, 'water-wave-set', 'waveSetGuid');
-      add(value.customMeshOverrideGuid, 'mesh', 'customMeshOverrideGuid');
-      add(
-        record(value.collision) ? value.collision.meshGuid : undefined,
-        'mesh',
-        'collision.meshGuid',
-      );
-      for (const field of [
-        'visibleMeshGuid',
-        'waterInfoMeshGuid',
-        'dilatedWaterInfoMeshGuid',
-        'brushShapeMeshGuid',
-        'collisionMeshGuid',
-      ])
-        add(value[field], 'mesh', field);
-      if (Array.isArray(value.riverSegmentMeshGuids))
-        for (const guid of value.riverSegmentMeshGuids) add(guid, 'mesh', 'riverSegmentMeshGuids');
-      for (const field of [
-        'riverToLakeTransitionMaterialGuid',
-        'riverToOceanTransitionMaterialGuid',
-        'waterInfoMaterialGuid',
-        'lodMaterialGuid',
-        'underwaterPostProcessMaterialGuid',
-      ])
-        add(value[field], 'material', field);
-    };
-    appendWaterBodyReferences(value);
-  } else if (value.kind === 'water-zone') {
-    add(value.farMaterialGuid, 'material', 'farMaterialGuid');
-  } else if (value.kind === 'water-brush-recipe') {
-    add(value.baseTerrainGuid, 'terrain', 'baseTerrainGuid');
-    if (Array.isArray(value.sourceBodyGuids))
-      for (const guid of value.sourceBodyGuids) add(guid, 'water-body', 'sourceBodyGuids');
-    if (Array.isArray(value.curves))
-      for (const guid of value.curves) add(guid, 'texture', 'curves');
-    if (Array.isArray(value.textures))
-      for (const guid of value.textures) add(guid, 'texture', 'textures');
-  } else if (value.kind === 'water-simulation-recipe') {
-    const appendSimulationReferences = (value: Record<string, unknown>) => {
-      if (Array.isArray(value.materialGuids))
-        for (const guid of value.materialGuids) add(guid, 'material', 'materialGuids');
-      if (Array.isArray(value.textureGuids))
-        for (const guid of value.textureGuids) add(guid, 'texture', 'textureGuids');
-      if (record(value.shallowStageConfig) && Array.isArray(value.shallowStageConfig.materialGuids))
-        for (const guid of value.shallowStageConfig.materialGuids)
-          add(guid, 'material', 'shallowStageConfig.materialGuids');
-      if (record(value.riverBakeConfig))
-        add(value.riverBakeConfig.sourceBodyGuid, 'water-body', 'riverBakeConfig.sourceBodyGuid');
-      if (record(value.oceanPatchConfig))
-        add(
-          value.oceanPatchConfig.noiseTextureGuid,
-          'texture',
-          'oceanPatchConfig.noiseTextureGuid',
-        );
-    };
-    appendSimulationReferences(value);
-  }
-  return references;
+    missing
+      ? 'every output reference to resolve to a local or published AssetGuid'
+      : 'removed output GUIDs to have no incoming references',
+    missing
+      ? 'build or publish the referenced Pack before verifying this output'
+      : 'migrate incoming references before publishing the topology change',
+    { sourcePath, guids: [...guids].sort() },
+  );
 }
 
 export function waterPackReferenceKindFailure(
   sourcePath: string,
   sourceKey: string,
-  asset: PackOutput,
+  asset: unknown,
   knownKinds: ReadonlyMap<string, string>,
 ): PackAuthoringError | undefined {
-  for (const [reference, expectedKind, field] of waterReferenceExpectations(asset)) {
+  for (const [reference, expectedKind, field] of collectWaterReferences(asset)) {
     const normalized = reference.toLowerCase();
     const actualKind = knownKinds.get(normalized);
     if (actualKind !== undefined && actualKind !== expectedKind)
-      return localWaterReferenceError(
-        sourcePath,
-        sourceKey,
-        normalized,
-        field,
-        expectedKind,
-        actualKind,
+      return packError(
+        'pack-output-reference-kind-invalid',
+        `${field} to reference a ${expectedKind} output in the available published or staged closure`,
+        'repair the Water source reference kind before publishing this Pack',
+        { sourcePath, sourceKey, guid: normalized, field, expectedKind, actualKind },
       );
+  }
+  return undefined;
+}
+
+export function validateWaterReferenceKinds(
+  sourcePath: string,
+  items: Iterable<{ readonly sourceKey: string; readonly asset: unknown }>,
+  knownKinds: ReadonlyMap<string, string>,
+): PackAuthoringError | undefined {
+  for (const { sourceKey, asset } of items) {
+    const failure = waterPackReferenceKindFailure(sourcePath, sourceKey, asset, knownKinds);
+    if (failure !== undefined) return failure;
   }
   return undefined;
 }
@@ -326,48 +318,19 @@ function productError(
   producer: Pick<AssetOutputProducer, 'kind'>,
   product: unknown,
 ): PackAuthoringError | undefined {
-  if (!record(product)) {
-    return outputValueError(
-      sourcePath,
-      sourceKey,
-      `producer ${producer.kind} to return an asset product object`,
-      product,
-    );
-  }
-  if (!Array.isArray(product.refs)) {
-    return outputValueError(
-      sourcePath,
-      sourceKey,
-      `producer ${producer.kind} to return a refs array`,
-      product.refs,
-    );
-  }
-  if (!record(product.artifacts)) {
-    return outputValueError(
-      sourcePath,
-      sourceKey,
-      `producer ${producer.kind} to return an artifacts object`,
-      product.artifacts,
-    );
-  }
-  const payload = product.payload;
-  if (!record(payload) || payload.kind !== producer.kind) {
-    return outputValueError(
-      sourcePath,
-      sourceKey,
-      `producer ${producer.kind} to return a matching payload kind`,
-      payload,
-    );
-  }
+  const fail = (expected: string, actual: unknown) =>
+    outputValueError(sourcePath, sourceKey, expected, actual);
+  if (!isRecord(product))
+    return fail(`producer ${producer.kind} to return an asset product object`, product);
+  if (!Array.isArray(product.refs))
+    return fail(`producer ${producer.kind} to return a refs array`, product.refs);
+  if (!isRecord(product.artifacts))
+    return fail(`producer ${producer.kind} to return an artifacts object`, product.artifacts);
+  if (!isRecord(product.payload) || product.payload.kind !== producer.kind)
+    return fail(`producer ${producer.kind} to return a matching payload kind`, product.payload);
   for (const ref of product.refs) {
-    if (!record(ref) || typeof ref.guid !== 'string' || !AssetGuid.parse(ref.guid).ok) {
-      return outputValueError(
-        sourcePath,
-        sourceKey,
-        'producer refs to contain valid AssetGuid values',
-        ref,
-      );
-    }
+    if (!isRecord(ref) || typeof ref.guid !== 'string' || !AssetGuid.parse(ref.guid).ok)
+      return fail('producer refs to contain valid AssetGuid values', ref);
   }
   for (const [key, artifact] of Object.entries(product.artifacts)) {
     if (
@@ -375,27 +338,37 @@ function productError(
       key.startsWith('/') ||
       key.includes('..') ||
       key.includes('\\') ||
-      !record(artifact) ||
+      !isRecord(artifact) ||
       typeof artifact.mediaType !== 'string' ||
       !(artifact.bytes instanceof Uint8Array)
-    ) {
-      return outputValueError(
-        sourcePath,
-        sourceKey,
-        'asset-local artifacts with safe keys and bytes',
-        key,
-      );
-    }
+    )
+      return fail('asset-local artifacts with safe keys and bytes', key);
   }
   return undefined;
 }
 
 function errorCode(value: unknown): string | undefined {
-  return record(value) && typeof value.code === 'string' ? value.code : undefined;
+  return isRecord(value) && typeof value.code === 'string' ? value.code : undefined;
 }
 
-function normalizedGuidSet(value: ReadonlySet<string> | undefined): Set<string> | undefined {
-  return value === undefined ? undefined : new Set([...value].map((guid) => guid.toLowerCase()));
+function admitStructuredResult<T>(
+  raw: unknown,
+  malformed: () => ScriptablePackBuildFailure,
+  unstructuredExpected: string,
+  reasonPrefix: string,
+): Result<T, ScriptablePackBuildFailure> {
+  if (!isRecord(raw) || typeof raw.ok !== 'boolean') return err(malformed());
+  if (!raw.ok)
+    return err(
+      errorCode(raw.error) !== undefined
+        ? (raw.error as ScriptablePackBuildFailure)
+        : ImportError.internal(
+            unstructuredExpected,
+            { reason: `${reasonPrefix}: ${String(raw.error)}` },
+            'return an error carrying code, expected, hint and detail',
+          ),
+    );
+  return ok(raw.value as T);
 }
 /** One authored output projected to its imported form and optional native cook fingerprint. */
 interface ProducedOutput {
@@ -405,18 +378,15 @@ interface ProducedOutput {
 }
 
 function effectiveParameterValues(
-  options: ScriptablePackBuildOptions,
+  options: ScriptablePackBuildWorkItem,
 ): Result<Readonly<Record<string, PackParameterValue>> | undefined, ScriptablePackBuildFailure> {
-  if ('parameters' in options.definition) {
-    const resolved = resolvePackParameterValues(
+  if ('parameters' in options.definition)
+    return resolvePackParameterValues(
       options.definition,
       options.values ?? {},
       options.inheritedValues,
     );
-    if (!resolved.ok) return resolved;
-    return ok(resolved.value);
-  }
-  if (options.values !== undefined && Object.keys(options.values).length > 0) {
+  if (options.values !== undefined && Object.keys(options.values).length > 0)
     return err(
       outputValueError(
         options.sourcePath,
@@ -425,12 +395,11 @@ function effectiveParameterValues(
         options.values,
       ),
     );
-  }
   if (
     options.subjectPackageId !== undefined &&
     PackageId.format(options.subjectPackageId).toLowerCase() !==
       PackageId.format(options.definition.packageId).toLowerCase()
-  ) {
+  )
     return err({
       code: 'pack-parent-has-no-parameters',
       expected: 'a ScriptablePack source with parameters for an independent instance packageId',
@@ -441,7 +410,6 @@ function effectiveParameterValues(
         subjectPackageId: PackageId.format(options.subjectPackageId),
       },
     });
-  }
   return ok(undefined);
 }
 
@@ -462,71 +430,63 @@ function structuredThrow(cause: Record<string, unknown>): PropertyDescriptorMap 
 }
 
 function thrownBuildFailure(cause: unknown, sourcePath: string): ScriptablePackBuildFailure {
-  const fields = record(cause) ? structuredThrow(cause) : undefined;
+  const fields = isRecord(cause) ? structuredThrow(cause) : undefined;
   if (fields !== undefined) {
     if (fields.code?.value === 'pack-source-key-invalid') {
       const value: unknown = fields.detail?.value;
-      const detail = record(value) ? value : {};
+      const detail = isRecord(value) ? value : {};
       return packSourceKeyFailure(detail.sourceKey, { ...detail, sourcePath });
     }
     return cause as unknown as ScriptablePackDomainError;
   }
   return ImportError.internal(
     'Pack build to return a structured Result without throwing',
-    {
-      reason: `${sourcePath}: ${cause instanceof Error ? cause.message : String(cause)}`,
-    },
+    { reason: `${sourcePath}: ${errorMessage(cause)}` },
     'repair the authoring function and return err(...) for expected failures',
   );
 }
 
 async function runPackBuild(
-  options: ScriptablePackBuildOptions,
+  options: ScriptablePackBuildWorkItem,
   subjectPackageId: PackageId,
   effectiveValues: Readonly<Record<string, PackParameterValue>> | undefined,
   reader: ReturnType<typeof observedReader>['reader'],
 ): Promise<Result<PackOutputMap, ScriptablePackBuildFailure>> {
-  let built: Result<PackOutputMap, unknown>;
+  let built: unknown;
   try {
-    const context = buildContext(subjectPackageId, effectiveValues, reader);
-    built = await executePackBuild(options.definition, context);
+    built = await executePackBuild(
+      options.definition,
+      buildContext(subjectPackageId, effectiveValues, reader),
+    );
   } catch (cause) {
     return err(thrownBuildFailure(cause, options.sourcePath));
   }
-  if (!record(built) || typeof built.ok !== 'boolean') {
-    return err(
+  const admitted = admitStructuredResult<PackOutputMap>(
+    built,
+    () =>
       ImportError.internal(
         'Pack build to return a Result object',
         { reason: `${options.sourcePath}: malformed build result` },
         'return ok(sourceKeyToAsset) or err(structuredError) from the authoring function',
       ),
-    );
-  }
-  if (!built.ok) {
-    if (errorCode(built.error) !== undefined) return err(built.error as never);
-    return err(
-      ImportError.internal(
-        'a structured Pack build error',
-        { reason: `${options.sourcePath}: ${String(built.error)}` },
-        'return an error carrying code, expected, hint and detail',
-      ),
-    );
-  }
-  if (!record(built.value)) {
+    'a structured Pack build error',
+    options.sourcePath,
+  );
+  if (!admitted.ok) return admitted;
+  if (!isRecord(admitted.value))
     return err(
       outputValueError(
         options.sourcePath,
         '$',
         'build to return a sourceKey-to-Asset object',
-        built.value,
+        admitted.value,
       ),
     );
-  }
-  return ok(built.value);
+  return admitted;
 }
 
 function declaresCookedExecution(asset: PackOutput): asset is PackCookSource {
-  return record(asset) && 'execution' in asset && asset.execution === 'cooked';
+  return isRecord(asset) && 'execution' in asset && asset.execution === 'cooked';
 }
 
 /** Reject outputs whose shape no producer path can own, before any identity is derived. */
@@ -568,7 +528,7 @@ async function cookCustomOutput(
   guid: string,
   asset: PackCookSource,
   materialTable: MaterialTable,
-): Promise<Result<ProducedOutput, ScriptablePackBuildFailure>> {
+) {
   const cookerRegistry = options.cookers;
   if (cookerRegistry === undefined)
     return err(
@@ -589,7 +549,7 @@ async function cookCustomOutput(
   if (!cooked.ok) return err(cooked.error);
   if (cooked.value.guid.toLowerCase() !== guid.toLowerCase())
     return err({
-      code: 'pack-source-output-invalid',
+      code: 'pack-source-output-invalid' as const,
       expected: 'the custom cooker to preserve the derived AssetGuid',
       hint: 'remove cooker-owned identity generation and retain the host GUID',
       detail: {
@@ -604,28 +564,20 @@ async function cookCustomOutput(
     ? await produceOrdinaryOutput(options, sourceKey, guid, cookedAsset, materialTable)
     : undefined;
   if (produced !== undefined && !produced.ok) return produced;
-  const ordinary = produced?.ok === true ? produced.value : undefined;
+  const ordinary = produced?.ok ? produced.value : undefined;
   const kind = ordinary?.imported.kind ?? asset.kind;
-  const refs = cooked.value.refs.map((guid) => ({ guid }));
+  const refs = cooked.value.refs.map((g) => ({ guid: g }));
   const product =
     ordinary === undefined
       ? { payload: cookedAsset, refs, artifacts: cooked.value.artifacts }
       : {
           payload: ordinary.imported.payload,
-          refs: [
-            ...ordinary.imported.refs,
-            ...refs.filter(
-              (ref) =>
-                !ordinary.imported.refs.some(
-                  (own) => own.guid.toLowerCase() === ref.guid.toLowerCase(),
-                ),
-            ),
-          ],
+          refs: mergeUniqueRefs(ordinary.imported.refs, refs),
           artifacts: { ...cooked.value.artifacts, ...ordinary.imported.artifacts },
         };
   const invalid = productError(options.sourcePath, sourceKey, { kind }, product);
   if (invalid !== undefined) return err(invalid);
-  return ok({
+  return ok<ProducedOutput>({
     imported: { guid, kind, ...product },
     nativeFingerprint:
       ordinary?.nativeFingerprint === undefined
@@ -640,52 +592,40 @@ async function invokeOutputProducer(
   guid: string,
   asset: Asset | PluginAssetSource | ParticleEffectAssetSource,
   producer: AssetOutputProducer,
-): Promise<Result<AssetOutputProduct, ScriptablePackBuildFailure>> {
-  const cookerRegistry = options.cookers;
+) {
   let produced: unknown;
   try {
     produced = await producer.produce({
       guid,
       sourceKey,
       asset,
-      ...(cookerRegistry === undefined ? {} : { cookers: cookerRegistry }),
       sourcePath: options.sourcePath,
-      ...(options.projectRoot === undefined ? {} : { projectRoot: options.projectRoot }),
+      ...defined({ cookers: options.cookers, projectRoot: options.projectRoot }),
     });
   } catch (cause) {
     return err(
       ImportError.internal(
         `producer ${producer.kind} to return a structured Result without throwing`,
-        {
-          reason: `${options.sourcePath}:${sourceKey}: ${cause instanceof Error ? cause.message : String(cause)}`,
-        },
+        { reason: `${options.sourcePath}:${sourceKey}: ${errorMessage(cause)}` },
         'repair the output producer and return err(...) for expected failures',
       ),
     );
   }
-  if (!record(produced) || typeof produced.ok !== 'boolean') {
-    return err(
+  const admitted = admitStructuredResult<AssetOutputProduct>(
+    produced,
+    () =>
       outputValueError(
         options.sourcePath,
         sourceKey,
         `producer ${producer.kind} to return a Result`,
         produced,
       ),
-    );
-  }
-  if (!produced.ok) {
-    if (errorCode(produced.error) !== undefined) return err(produced.error as never);
-    return err(
-      ImportError.internal(
-        `producer ${producer.kind} to return a structured error`,
-        { reason: `${options.sourcePath}:${sourceKey}: ${String(produced.error)}` },
-        'return an error carrying code, expected, hint and detail',
-      ),
-    );
-  }
-  const invalidProduct = productError(options.sourcePath, sourceKey, producer, produced.value);
-  if (invalidProduct !== undefined) return err(invalidProduct);
-  return ok(produced.value as AssetOutputProduct);
+    `producer ${producer.kind} to return a structured error`,
+    `${options.sourcePath}:${sourceKey}`,
+  );
+  if (!admitted.ok) return admitted;
+  const invalid = productError(options.sourcePath, sourceKey, producer, admitted.value);
+  return invalid !== undefined ? err(invalid) : admitted;
 }
 
 async function cookAuthoredMaterial(
@@ -696,53 +636,45 @@ async function cookAuthoredMaterial(
   product: ImportAssetProduct<unknown>,
   cookerRegistry: Pick<NativeCookerRegistry, 'get' | 'runDraft'>,
   materialTable: MaterialTable,
-): Promise<Result<ProducedOutput, ScriptablePackBuildFailure>> {
+) {
   const cooked = await cookerRegistry.runDraft('material', {
     guid,
     source: asset,
     table: materialTable,
     sourceKey,
     sourcePath: options.sourcePath,
-    refs: product.refs.map((reference) => reference.guid),
+    refs: product.refs.map((r) => r.guid),
     publication: 'templates',
-    ...(options.publicationGeneration === undefined
-      ? {}
-      : { cookGeneration: options.publicationGeneration }),
+    ...defined({ cookGeneration: options.publicationGeneration }),
   });
   if (!cooked.ok) return err(cooked.error);
   const projected = await projectNativeMaterial(guid, sourceKey, cooked.value);
   if (!projected.ok) {
     if ('code' in projected.error) return err(projected.error);
     return err({
-      code: 'pack-source-output-invalid',
+      code: 'pack-source-output-invalid' as const,
       expected: projected.error.expected,
       hint: 'repair the native material cooker output and rebuild the Pack',
       detail: { sourcePath: options.sourcePath, sourceKey, expectedGuid: guid, ...projected.error },
     });
   }
-  const projectedInvalid = productError(
+  const invalid = productError(
     options.sourcePath,
     sourceKey,
     materialAssetOutputProducer,
     projected.value,
   );
-  if (projectedInvalid !== undefined) return err(projectedInvalid);
-  return ok({
+  if (invalid !== undefined) return err(invalid);
+  return ok<ProducedOutput>({
     imported: {
       guid,
       kind: asset.kind,
       payload: projected.value.payload,
       refs: projected.value.refs,
-      artifacts: {
-        ...product.artifacts,
-        ...cooked.value.artifacts,
-        ...projected.value.artifacts,
-      },
+      artifacts: { ...product.artifacts, ...cooked.value.artifacts, ...projected.value.artifacts },
     },
     nativeFingerprint: cooked.value.inputFingerprint,
-    ...(cooked.value.sourceDependencies === undefined
-      ? {}
-      : { sourceDependencies: cooked.value.sourceDependencies }),
+    ...defined({ sourceDependencies: cooked.value.sourceDependencies }),
   });
 }
 
@@ -757,7 +689,7 @@ async function produceOrdinaryOutput(
   if (!isAsset(asset))
     return err(outputValueError(options.sourcePath, sourceKey, 'an ordinary Asset', asset));
   const producer = options.outputs.get(asset.kind);
-  if (producer === undefined) {
+  if (producer === undefined)
     return err(
       outputValueError(
         options.sourcePath,
@@ -766,28 +698,23 @@ async function produceOrdinaryOutput(
         asset.kind,
       ),
     );
-  }
   const product = await invokeOutputProducer(options, sourceKey, guid, asset, producer);
   if (!product.ok) return product;
-  const cookerRegistry = options.cookers;
-  if (asset.kind === 'material' && cookerRegistry?.get('material') !== undefined) {
+  if (asset.kind === 'material' && options.cookers?.get('material') !== undefined)
     return cookAuthoredMaterial(
       options,
       sourceKey,
       guid,
       asset,
       product.value,
-      cookerRegistry,
+      options.cookers,
       materialTable,
     );
-  }
-  const { payload, refs, artifacts } = product.value;
+  const { payload, refs, artifacts, inputFingerprint, sourceDependencies } = product.value;
   return ok({
     imported: { guid, kind: asset.kind, payload, refs, artifacts },
-    nativeFingerprint: product.value.inputFingerprint,
-    ...(product.value.sourceDependencies === undefined
-      ? {}
-      : { sourceDependencies: product.value.sourceDependencies }),
+    nativeFingerprint: inputFingerprint,
+    ...defined({ sourceDependencies }),
   });
 }
 
@@ -799,10 +726,9 @@ async function collectMaterialCookTable(
 ): Promise<Result<MaterialTable, ScriptablePackBuildFailure>> {
   const table: Record<string, MaterialTable[string]> = {};
   if (options.cookers?.get('material') === undefined) return ok(table);
-  for (const [sourceKey, asset] of Object.entries(outputs)) {
+  for (const [sourceKey, asset] of Object.entries(outputs))
     if (isAsset(asset) && (asset.kind === 'material' || asset.kind === 'subsurface-profile'))
       table[AssetGuid.format(AssetGuid.derive(packageId, sourceKey))] = asset;
-  }
   const pending = Object.values(table);
   for (const entry of pending) {
     if (entry.kind !== 'material') continue;
@@ -836,14 +762,13 @@ async function collectMaterialCookTable(
 function externalReferences(
   imported: readonly ImportedAsset<unknown>[],
   localGuids: ReadonlySet<string>,
-): Set<string> {
+) {
   const referenced = new Set<string>();
-  for (const asset of imported) {
+  for (const asset of imported)
     for (const ref of asset.refs) {
       const guid = ref.guid.toLowerCase();
       if (!localGuids.has(guid)) referenced.add(guid);
     }
-  }
   return referenced;
 }
 
@@ -851,11 +776,9 @@ function missingReferenceFailure(
   options: PackOutputPlanOptions,
   availableGuids: ReadonlySet<string> | undefined,
   referenced: ReadonlySet<string>,
-): PackAuthoringError | undefined {
-  if (options.deferReferenceValidation === true) return undefined;
-  const missing = [...referenced].filter(
-    (guid) => availableGuids !== undefined && !availableGuids.has(guid),
-  );
+) {
+  if (options.deferReferenceValidation === true || availableGuids === undefined) return undefined;
+  const missing = [...referenced].filter((guid) => !availableGuids.has(guid));
   return missing.length > 0
     ? referenceError('pack-output-reference-missing', options.sourcePath, missing)
     : undefined;
@@ -866,17 +789,15 @@ function externalEvidenceFor(
   referenced: ReadonlySet<string>,
 ): AssetPublicationExternalEvidence[] {
   const evidence: AssetPublicationExternalEvidence[] = [...reads.values()].map(
-    (read): AssetPublicationExternalEvidence => ({
-      guid: read.guid,
-      usage: referenced.has(read.guid) ? 'both' : 'content',
-      generation: read.generation,
-      digest: read.digest,
+    ({ guid, generation, digest }) => ({
+      guid,
+      usage: referenced.has(guid) ? 'both' : 'content',
+      generation,
+      digest,
     }),
   );
-  for (const guid of referenced) {
-    if (!reads.has(guid)) evidence.push({ guid, usage: 'reference' });
-  }
-  return evidence.sort((left, right) => left.guid.localeCompare(right.guid));
+  for (const guid of referenced) if (!reads.has(guid)) evidence.push({ guid, usage: 'reference' });
+  return evidence.sort((a, b) => a.guid.localeCompare(b.guid));
 }
 
 async function packInputFingerprint(
@@ -913,17 +834,11 @@ function packImportProduct(
   inputFingerprint: string,
   sourceDependencies: readonly string[],
 ) {
-  const refs = imported.flatMap((asset) => asset.refs);
-  const artifacts = Object.fromEntries(
-    imported.flatMap((asset) =>
-      Object.entries(asset.artifacts).map(([key, artifact]) => [`${asset.guid}/${key}`, artifact]),
-    ),
-  );
   return createImportProduct({
     assets: imported,
     sourceDependencies: [...new Set(sourceDependencies)].sort(),
-    refs,
-    artifacts,
+    refs: imported.flatMap((asset) => asset.refs),
+    artifacts: flattenAssetArtifacts(imported),
     receipts: imported.map((asset) => ({
       guid: asset.guid,
       origin: 'authoredPack' as const,
@@ -936,29 +851,48 @@ function packImportProduct(
   });
 }
 
+interface WorklistIndex {
+  readonly visible: ReadonlyMap<string, ScriptablePackStagedOutput>;
+  readonly kinds: Map<string, string>;
+}
+
 /**
  * Execute a v2 Pack source and project its dynamic output map through the
  * existing importer producers. No output GUID or output manifest is read.
  */
-export async function buildScriptablePack(
+export function buildScriptablePack(
   options: ScriptablePackBuildOptions,
 ): Promise<ScriptablePackBuildResult> {
-  const subjectPackageId = options.subjectPackageId ?? options.definition.packageId;
+  return buildSubject(options, options);
+}
+
+async function buildSubject(
+  subject: ScriptablePackBuildWorkItem,
+  options: PackOutputPlanOptions & Pick<ScriptablePackBuildOptions, 'assetSource'>,
+  worklist?: WorklistIndex,
+): Promise<ScriptablePackBuildResult> {
+  const subjectPackageId = subject.subjectPackageId ?? subject.definition.packageId;
   const observed = observedReader(options.assetSource);
-  const values = effectiveParameterValues(options);
+  const values = effectiveParameterValues(subject);
   if (!values.ok) return values;
   const effectiveValues = values.value;
 
-  const built = await runPackBuild(options, subjectPackageId, effectiveValues, observed.reader);
+  // The worklist captures the selected declaration before its asynchronous build begins.
+  const source =
+    worklist === undefined
+      ? subject
+      : { definition: subject.definition, sourcePath: options.sourcePath };
+  const built = await runPackBuild(source, subjectPackageId, effectiveValues, observed.reader);
   if (!built.ok) return built;
 
   const plan = await planPackOutputMap(
     options,
     subjectPackageId,
     built.value,
-    options.definition.plugins,
+    source.definition.plugins,
     observed,
     effectiveValues,
+    worklist,
   );
   return plan.ok ? sealPackOutputPlan(options.sourcePath, plan.value, options.publication) : plan;
 }
@@ -982,11 +916,7 @@ export function sealPackOutputPlan(
     sourceDependencies,
   );
   return product.ok
-    ? ok({
-        ...facts,
-        product: product.value,
-        ...(publication === undefined ? {} : { publication }),
-      })
+    ? ok({ ...facts, product: product.value, ...defined({ publication }) })
     : err(product.error);
 }
 
@@ -998,11 +928,15 @@ export async function planPackOutputMap(
   plugins?: true,
   observed = observedReader(undefined),
   effectiveValues?: Readonly<Record<string, PackParameterValue>>,
+  worklist?: WorklistIndex,
 ): Promise<Result<PackOutputPlan, ScriptablePackBuildFailure>> {
-  const availableGuids = normalizedGuidSet(options.availableGuids);
+  const availableGuids =
+    worklist === undefined
+      ? options.availableGuids && lowerGuidSet(options.availableGuids)
+      : options.availableGuids;
   const imported: ImportedAsset<unknown>[] = [];
   const stagedOutputs: ScriptablePackStagedOutput[] = [];
-  const ownedOutputs = clone(built);
+  const ownedOutputs = structuredClone(built);
   const localGuids = new Set<string>();
   const nativeFingerprints = new Map<string, string>();
   const sourceDependencies = new Set<string>();
@@ -1028,9 +962,9 @@ export async function planPackOutputMap(
     const asset = ownedOutputs[sourceKey];
     const raw: unknown = asset;
     // Without the plugin capability, keep ordinary outputs and omit plugin siblings.
-    if (record(raw) && raw.kind === 'plugin' && plugins !== true) return ok(undefined);
+    if (isRecord(raw) && raw.kind === 'plugin' && plugins !== true) return ok(undefined);
     if (!isValidPackSourceKey(sourceKey))
-      return err(sourceKeyFailure(options.sourcePath, sourceKey));
+      return err(packSourceKeyFailure(sourceKey, { sourcePath: options.sourcePath }));
     if (asset === undefined)
       return err(
         outputValueError(
@@ -1042,17 +976,17 @@ export async function planPackOutputMap(
       );
     const shapeFailure = outputShapeFailure(options, sourceKey, asset);
     if (shapeFailure !== undefined) return err(shapeFailure);
-    const guid = AssetGuid.format(AssetGuid.derive(subjectPackageId, sourceKey));
-    const normalizedGuid = guid.toLowerCase();
-    if (localGuids.has(normalizedGuid) || availableGuids?.has(normalizedGuid)) {
-      return err({
-        code: 'pack-guid-collision',
-        expected: 'derived output GUIDs to be unique in the global source index',
-        hint: 'change the colliding packageId or repair the source index before publishing',
-        detail: { sourcePath: options.sourcePath, guid },
-      });
-    }
-    localGuids.add(normalizedGuid);
+    // Flatten the formatted UUID before the product and lookup tables retain it.
+    const guid = guidKey(AssetGuid.derive(subjectPackageId, sourceKey));
+    if (localGuids.has(guid) || availableGuids?.has(guid) || worklist?.visible.has(guid))
+      return err(
+        guidCollisionError(
+          'derived output GUIDs to be unique in the global source index',
+          { sourcePath: options.sourcePath, guid },
+          'change the colliding packageId or repair the source index before publishing',
+        ),
+      );
+    localGuids.add(guid);
     const produced = declaresCookedExecution(asset)
       ? await cookCustomOutput(options, sourceKey, guid, asset, materialTable.value)
       : await produceOrdinaryOutput(options, sourceKey, guid, asset, materialTable.value);
@@ -1068,21 +1002,6 @@ export async function planPackOutputMap(
       },
     });
   };
-  const acceptProducedOutput = (
-    settled: PromiseSettledResult<Awaited<ReturnType<typeof produce>>>,
-  ) => {
-    if (settled.status === 'rejected') throw settled.reason;
-    const result = settled.value;
-    if (!result.ok) return result;
-    if (result.value === undefined) return undefined;
-    const { sourceKey, produced, staged } = result.value;
-    imported.push(produced.imported);
-    for (const path of produced.sourceDependencies ?? []) sourceDependencies.add(path);
-    if (produced.nativeFingerprint !== undefined)
-      nativeFingerprints.set(sourceKey, produced.nativeFingerprint);
-    stagedOutputs.push(staged);
-    return undefined;
-  };
   // Preserve serial barriers and canonical acceptance. Parallel outputs refill
   // idle lanes through the same bounded owner as source-package preparation;
   // failures stop admission and drain every accepted sibling before returning.
@@ -1092,28 +1011,24 @@ export async function planPackOutputMap(
     produce,
     (result) => !result.ok,
   )) {
-    const failure = acceptProducedOutput(settled);
-    if (failure !== undefined) return failure;
+    if (settled.status === 'rejected') throw settled.reason;
+    if (!settled.value.ok) return settled.value;
+    if (settled.value.value === undefined) continue;
+    const { sourceKey, produced, staged } = settled.value.value;
+    imported.push(produced.imported);
+    for (const path of produced.sourceDependencies ?? []) sourceDependencies.add(path);
+    if (produced.nativeFingerprint !== undefined)
+      nativeFingerprints.set(sourceKey, produced.nativeFingerprint);
+    stagedOutputs.push(staged);
   }
 
   const referenced = externalReferences(imported, localGuids);
-  const knownKinds = new Map(
-    [...(options.availableKinds ?? [])].map(([guid, kind]) => [guid.toLowerCase(), kind]),
+  const knownKinds = addStagedKinds(
+    worklist?.kinds ?? lowerKindMap(options.availableKinds),
+    stagedOutputs,
   );
-  for (const output of stagedOutputs)
-    knownKinds.set(
-      AssetGuid.format(output.guid).toLowerCase(),
-      String((output.asset as { kind?: unknown }).kind ?? 'unknown'),
-    );
-  for (const output of stagedOutputs) {
-    const kindFailure = waterPackReferenceKindFailure(
-      options.sourcePath,
-      output.sourceKey,
-      output.asset,
-      knownKinds,
-    );
-    if (kindFailure !== undefined) return err(kindFailure);
-  }
+  const kindFailure = validateWaterReferenceKinds(options.sourcePath, stagedOutputs, knownKinds);
+  if (kindFailure !== undefined) return err(kindFailure);
   const missing = missingReferenceFailure(options, availableGuids, referenced);
   if (missing !== undefined) return err(missing);
 
@@ -1172,16 +1087,6 @@ function packRelativeIdentity(
         : entry,
     ),
   };
-}
-
-export interface ScriptablePackBuildWorkItem {
-  readonly definition: AnyScriptablePackDefinition;
-  readonly sourcePath: string;
-  readonly subjectPackageId?: PackageId;
-  readonly values?: Readonly<Record<string, unknown>>;
-  readonly inheritedValues?: Readonly<Record<string, PackParameterValue>>;
-  readonly sourceClosure?: readonly ScriptablePackSourceClosureEntry[];
-  readonly publicationGeneration?: number;
 }
 
 /** Identity and captured files shared by every Pack producer's existing DDC. */
@@ -1245,24 +1150,22 @@ function stagedSource(
 ): ScriptablePackAssetSnapshotSource {
   return {
     async readByGuid(guid) {
-      const key = AssetGuid.format(guid).toLowerCase();
+      const key = guidKey(guid);
       const local = staged.get(key);
-      if (local !== undefined) {
+      if (local !== undefined)
         return ok({
-          asset: clone(local.asset),
+          asset: structuredClone(local.asset),
           generation: 1,
           digest: local.digest ?? 'sha256:staged',
         });
-      }
-      if (fallback === undefined) {
-        return err({
-          code: 'asset-not-found',
-          expected: 'a staged or published content dependency',
-          hint: 'wait for the dependency subject to materialize',
-          detail: { guid: key },
-        });
-      }
-      return fallback.readByGuid(guid);
+      return fallback !== undefined
+        ? fallback.readByGuid(guid)
+        : err({
+            code: 'asset-not-found',
+            expected: 'a staged or published content dependency',
+            hint: 'wait for the dependency subject to materialize',
+            detail: { guid: key },
+          });
     },
   };
 }
@@ -1272,62 +1175,49 @@ async function orderSubjectsByCachedDependencies(
   cache: ScriptablePackBuildProductCache | undefined,
   contentReads: Map<ScriptablePackBuildWorkItem, readonly string[]>,
 ): Promise<ScriptablePackBuildWorkItem[]> {
-  let orderedSubjects = [...subjects].sort((left, right) =>
-    left.sourcePath.localeCompare(right.sourcePath),
-  );
+  const ordered = [...subjects].sort((a, b) => a.sourcePath.localeCompare(b.sourcePath));
   const cachedDependencies = cache?.dependencies?.bind(cache);
-  if (cachedDependencies !== undefined) {
-    const metadata = await Promise.all(
-      orderedSubjects.map(async (subject) => {
-        try {
-          return await cachedDependencies(subject);
-        } catch {
-          return undefined;
-        }
+  if (cachedDependencies === undefined) return ordered;
+  const metadata = await Promise.all(
+    ordered.map((subject) => cachedDependencies(subject).catch(() => undefined)),
+  );
+  const owners = new Map<string, number>();
+  const ambiguous = new Set<string>();
+  for (const [index, row] of metadata.entries()) {
+    const subject = ordered[index];
+    if (subject !== undefined && row !== undefined) {
+      const ownOutputs = lowerGuidSet(row.outputs);
+      contentReads.set(
+        subject,
+        row.reads.map((guid) => guid.toLowerCase()).filter((guid) => !ownOutputs.has(guid)),
+      );
+    }
+    for (const guid of row?.outputs ?? []) {
+      if (owners.has(guid)) ambiguous.add(guid);
+      else owners.set(guid, index);
+    }
+  }
+  for (const guid of ambiguous) owners.delete(guid);
+  const remaining = new Set(ordered.map((_, index) => index));
+  const order: number[] = [];
+  while (remaining.size) {
+    const ready = [...remaining].filter((index) =>
+      (metadata[index]?.reads ?? []).every((guid) => {
+        const owner = owners.get(guid);
+        return owner === undefined || owner === index || !remaining.has(owner);
       }),
     );
-    const owners = new Map<string, number>();
-    const ambiguous = new Set<string>();
-    for (const [index, row] of metadata.entries()) {
-      const subject = orderedSubjects[index];
-      if (subject !== undefined && row !== undefined) {
-        const ownOutputs = new Set(row.outputs.map((guid) => guid.toLowerCase()));
-        contentReads.set(
-          subject,
-          row.reads.map((guid) => guid.toLowerCase()).filter((guid) => !ownOutputs.has(guid)),
-        );
-      }
-      for (const guid of row?.outputs ?? []) {
-        if (owners.has(guid)) ambiguous.add(guid);
-        else owners.set(guid, index);
-      }
+    // Stale or cyclic hints never block the ordinary bounded dependency worklist.
+    if (!ready.length) {
+      order.push(...remaining);
+      break;
     }
-    for (const guid of ambiguous) owners.delete(guid);
-    const remaining = new Set(orderedSubjects.map((_, index) => index));
-    const order: number[] = [];
-    while (remaining.size) {
-      const ready = [...remaining].filter((index) =>
-        (metadata[index]?.reads ?? []).every((guid) => {
-          const owner = owners.get(guid);
-          return owner === undefined || owner === index || !remaining.has(owner);
-        }),
-      );
-      // Stale or cyclic hints never block the ordinary bounded dependency worklist.
-      if (!ready.length) {
-        order.push(...remaining);
-        break;
-      }
-      for (const index of ready) {
-        remaining.delete(index);
-        order.push(index);
-      }
+    for (const index of ready) {
+      remaining.delete(index);
+      order.push(index);
     }
-    orderedSubjects = order.flatMap((index) => {
-      const subject = orderedSubjects[index];
-      return subject === undefined ? [] : [subject];
-    });
   }
-  return orderedSubjects;
+  return order.flatMap((index) => (ordered[index] === undefined ? [] : [ordered[index]]));
 }
 
 function admitPublishedContentReaders(
@@ -1369,8 +1259,47 @@ async function* preparePublishedContentReaders<R>(
 }
 
 function missingContentGuid(error: unknown): string | undefined {
-  const detail = record(error) && record(error.detail) ? error.detail : undefined;
+  const detail = isRecord(error) && isRecord(error.detail) ? error.detail : undefined;
   return detail !== undefined && typeof detail.guid === 'string' ? detail.guid : undefined;
+}
+
+function stalledError(
+  expected: string,
+  hint: string,
+  pending: ReadonlyMap<string, ScriptablePackBuildWorkItem>,
+  waitingGuids: readonly string[],
+  iterations: number,
+) {
+  return err<ScriptablePackBuildFailure>({
+    code: 'pack-content-dependency-stalled',
+    expected,
+    hint,
+    detail: {
+      waitingGuids,
+      pendingSubjects: [...pending.values()].map((subject) => subject.sourcePath).sort(),
+      iterations,
+    },
+  });
+}
+
+function guidCollisionError(
+  expected: string,
+  detail: Record<string, string>,
+  hint = 'give the colliding asset source its own packageId or source key',
+): PackAuthoringError {
+  return { code: 'pack-guid-collision', expected, hint, detail };
+}
+
+function addStagedKinds(
+  target: Map<string, string>,
+  outputs: Iterable<ScriptablePackStagedOutput>,
+) {
+  for (const output of outputs)
+    target.set(
+      guidKey(output.guid),
+      String((output.asset as { kind?: unknown }).kind ?? 'unknown'),
+    );
+  return target;
 }
 
 function collectDeclaredRuntimeKinds(
@@ -1385,14 +1314,14 @@ function collectDeclaredRuntimeKinds(
     for (const { guid, sourceKey, kind } of projectScriptablePackRuntimeOutputs(
       subject.definition,
     )) {
-      if (builtGuids.has(guid) || kinds.has(guid)) {
-        return err({
-          code: 'pack-guid-collision',
-          expected: 'globally distinct built and runtime declared GUIDs',
-          hint: 'give the colliding asset source its own packageId or source key',
-          detail: { sourcePath: subject.sourcePath, sourceKey, guid },
-        });
-      }
+      if (builtGuids.has(guid) || kinds.has(guid))
+        return err(
+          guidCollisionError('globally distinct built and runtime declared GUIDs', {
+            sourcePath: subject.sourcePath,
+            sourceKey,
+            guid,
+          }),
+        );
       kinds.set(guid, kind);
     }
   }
@@ -1403,7 +1332,7 @@ function removedWorklistReferenceFailure(
   incoming: ScriptablePackBuildWorklistOptions['incomingRefs'],
   staged: ReadonlyMap<string, ScriptablePackStagedOutput>,
   runtime: ReadonlyMap<string, string>,
-): Result<never, PackAuthoringError> | undefined {
+) {
   if (incoming === undefined) return undefined;
   const referencedRemoved = [...incoming].flatMap(([guid, references]) => {
     const normalized = guid.toLowerCase();
@@ -1414,6 +1343,23 @@ function removedWorklistReferenceFailure(
   return referencedRemoved.length === 0
     ? undefined
     : err(referenceError('pack-output-reference-conflict', 'worklist', referencedRemoved));
+}
+
+function waitForReplacedOutputs(
+  evidence: readonly AssetPublicationExternalEvidence[],
+  visible: ReadonlyMap<string, ScriptablePackStagedOutput>,
+  staged: ReadonlyMap<string, ScriptablePackStagedOutput>,
+  waiting: Set<string>,
+): boolean {
+  let stale = false;
+  for (const { guid } of evidence) {
+    const key = guid.toLowerCase();
+    if (staged.has(key) && staged.get(key) !== visible.get(key)) {
+      waiting.add(key);
+      stale = true;
+    }
+  }
+  return stale;
 }
 
 /** Build subjects in stable passes; content reads may wait for a later subject. */
@@ -1433,18 +1379,12 @@ export async function buildScriptablePackWorklist(
     orderedSubjects.map((subject, index) => [`${index}:${subject.sourcePath}`, subject]),
   );
   const staged = new Map<string, ScriptablePackStagedOutput>();
-  const results = new Map<string, ScriptablePackBuildProduct>();
-  const resultSourcePaths = new Map<string, string>();
-  const builtGuids = new Set(normalizedGuidSet(options.availableGuids) ?? []);
+  const results: { sourcePath: string; product: ScriptablePackBuildProduct }[] = [];
+  const builtGuids = lowerGuidSet(options.availableGuids);
   const runtimeKinds = collectDeclaredRuntimeKinds(options.subjects, builtGuids);
   if (!runtimeKinds.ok) return runtimeKinds;
   const availableGuids = new Set([...builtGuids, ...runtimeKinds.value.keys()]);
-  const availableKinds = new Map([
-    ...[...(options.availableKinds ?? [])].map(
-      ([guid, kind]) => [guid.toLowerCase(), kind] as const,
-    ),
-    ...runtimeKinds.value,
-  ]);
+  const availableKinds = new Map([...lowerKindMap(options.availableKinds), ...runtimeKinds.value]);
   const maxPasses = options.maxPasses ?? Math.max(1, options.subjects.length + 1);
   let iterations = 0;
   for (; iterations < maxPasses && pending.size > 0; iterations += 1) {
@@ -1457,55 +1397,45 @@ export async function buildScriptablePackWorklist(
         options.onProgress?.({
           phase,
           sourcePath: subject.sourcePath,
-          completed: results.size,
+          completed: results.length,
           total: orderedSubjects.length,
-          ...(cache === undefined ? {} : { cache }),
+          ...defined({ cache }),
         });
       report('cache');
       let cached = await options.cache?.read(subject, async (guid) => {
         const parsed = AssetGuid.parse(guid);
         if (!parsed.ok) return undefined;
-        const local = visible.get(AssetGuid.format(parsed.value).toLowerCase());
+        const local = visible.get(guidKey(parsed.value));
         if (local !== undefined) return local.digest ?? (await digest(local.asset));
         if (pending.size > 1) return undefined;
         const read = await options.assetSource?.readByGuid(parsed.value);
         return read?.ok ? read.value.digest : undefined;
       });
-      const cachedPluginsIgnored =
+      if (
         cached !== undefined &&
         subject.definition.plugins !== true &&
-        cached.product.assets.some((asset) => asset.kind === 'plugin');
-      // Rebuild a stale capability hit so its disabled plugin outputs are omitted.
-      if (cachedPluginsIgnored) cached = undefined;
+        cached.product.assets.some((asset) => asset.kind === 'plugin')
+      )
+        cached = undefined;
       if (cached === undefined) report('cook', 'miss');
       const result =
         cached === undefined
-          ? await buildScriptablePack({
-              definition: subject.definition,
-              sourcePath: subject.sourcePath,
-              ...(subject.subjectPackageId === undefined
-                ? {}
-                : { subjectPackageId: subject.subjectPackageId }),
-              ...(subject.values === undefined ? {} : { values: subject.values }),
-              ...(subject.inheritedValues === undefined
-                ? {}
-                : { inheritedValues: subject.inheritedValues }),
-              ...(subject.sourceClosure === undefined
-                ? {}
-                : { sourceClosure: subject.sourceClosure }),
-              ...(subject.publicationGeneration === undefined
-                ? {}
-                : { publicationGeneration: subject.publicationGeneration }),
-              outputs: options.outputs,
-              ...(options.cookers === undefined ? {} : { cookers: options.cookers }),
-              assetSource: stagedSource(visible, options.assetSource),
-              availableGuids: new Set([...availableGuids, ...visible.keys()]),
-              availableKinds: new Map([
-                ...availableKinds,
-                ...[...visible].map(([guid, output]) => [guid, String(output.asset.kind)] as const),
-              ]),
-              deferReferenceValidation: true,
-            })
+          ? await buildSubject(
+              subject,
+              {
+                sourcePath: subject.sourcePath,
+                outputs: options.outputs,
+                assetSource: stagedSource(visible, options.assetSource),
+                availableGuids,
+                deferReferenceValidation: true,
+                ...defined({
+                  sourceClosure: subject.sourceClosure,
+                  publicationGeneration: subject.publicationGeneration,
+                  cookers: options.cookers,
+                }),
+              },
+              { visible, kinds: addStagedKinds(new Map(availableKinds), visible.values()) },
+            )
           : ok(cached);
       return { key, subject, cached, result, report, visible };
     };
@@ -1527,28 +1457,15 @@ export async function buildScriptablePackWorklist(
       const { key, subject, cached, result, report, visible } = outcome.value;
       if (result.ok) {
         // Retry speculative content reads replaced by an earlier producer.
-        const captureStaleReads = () => {
-          const staleReads = result.value.externalEvidence.filter(({ guid }) => {
-            const key = guid.toLowerCase();
-            return staged.has(key) && staged.get(key) !== visible.get(key);
-          });
-          if (staleReads.length > 0) {
-            for (const { guid } of staleReads) waiting.add(guid.toLowerCase());
-            return true;
-          }
-
-          return false;
-        };
-        if (captureStaleReads()) continue;
+        if (waitForReplacedOutputs(result.value.externalEvidence, visible, staged, waiting))
+          continue;
         if (cached === undefined && options.cache !== undefined) {
           report('persist', 'miss');
           await options.cache.write(subject, result.value);
         }
-        results.set(key, result.value);
-        resultSourcePaths.set(key, subject.sourcePath);
+        results.push({ sourcePath: subject.sourcePath, product: result.value });
         report('ready', cached === undefined ? 'miss' : 'hit');
-        for (const output of result.value.stagedOutputs)
-          staged.set(AssetGuid.format(output.guid).toLowerCase(), output);
+        for (const output of result.value.stagedOutputs) staged.set(guidKey(output.guid), output);
         pending.delete(key);
         progress = true;
         continue;
@@ -1561,51 +1478,36 @@ export async function buildScriptablePackWorklist(
       return result;
     }
     if (pending.size === 0) break;
-    if (!progress) {
-      return err({
-        code: 'pack-content-dependency-stalled',
-        expected: 'the content dependency worklist to make progress',
-        hint: 'inspect waitingGuids and repair the missing output or content-read cycle, then rebuild',
-        detail: {
-          waitingGuids: [...waiting].sort(),
-          pendingSubjects: [...pending.values()].map((subject) => subject.sourcePath).sort(),
-          iterations: iterations + 1,
-        },
-      });
-    }
-  }
-  if (pending.size > 0) {
-    return err({
-      code: 'pack-content-dependency-stalled',
-      expected: 'the content dependency worklist to finish within its bounded retry budget',
-      hint: 'inspect pendingSubjects and waitingGuids, then repair the dependency graph',
-      detail: {
-        pendingSubjects: [...pending.values()].map((subject) => subject.sourcePath).sort(),
-        waitingGuids: [],
-        iterations,
-      },
-    });
-  }
-  const validateCompletedReferences = () => {
-    const knownKinds = new Map(availableKinds);
-    for (const output of staged.values())
-      knownKinds.set(
-        AssetGuid.format(output.guid).toLowerCase(),
-        String((output.asset as { kind?: unknown }).kind ?? 'unknown'),
+    if (!progress)
+      return stalledError(
+        'the content dependency worklist to make progress',
+        'inspect waitingGuids and repair the missing output or content-read cycle, then rebuild',
+        pending,
+        [...waiting].sort(),
+        iterations + 1,
       );
-    for (const [key, product] of results) {
-      const sourcePath = resultSourcePaths.get(key);
-      if (sourcePath === undefined) throw new Error('Completed Pack product has no source path');
+  }
+  if (pending.size > 0)
+    return stalledError(
+      'the content dependency worklist to finish within its bounded retry budget',
+      'inspect pendingSubjects and waitingGuids, then repair the dependency graph',
+      pending,
+      [],
+      iterations,
+    );
+  const validateCompletedReferences = () => {
+    const knownKinds = addStagedKinds(new Map(availableKinds), staged.values());
+    for (const { sourcePath, product } of results) {
       for (const output of product.stagedOutputs) {
-        const guid = AssetGuid.format(output.guid).toLowerCase();
-        if (runtimeKinds.value.has(guid)) {
-          return err({
-            code: 'pack-guid-collision',
-            expected: 'built output GUIDs distinct from declared runtime outputs',
-            hint: 'give the colliding asset source its own packageId or source key',
-            detail: { sourcePath, guid, sourceKey: output.sourceKey },
-          });
-        }
+        const guid = guidKey(output.guid);
+        if (runtimeKinds.value.has(guid))
+          return err(
+            guidCollisionError('built output GUIDs distinct from declared runtime outputs', {
+              sourcePath,
+              guid,
+              sourceKey: output.sourceKey,
+            }),
+          );
         const kindFailure = waterPackReferenceKindFailure(
           sourcePath,
           output.sourceKey,
@@ -1615,37 +1517,36 @@ export async function buildScriptablePackWorklist(
         if (kindFailure !== undefined) return err(kindFailure);
       }
     }
-    const knownGuids = new Set([...availableGuids, ...staged.keys()]);
+    const knownGuid = (guid: string) => staged.has(guid) || availableGuids.has(guid);
     const missingReferences = new Set<string>();
-    for (const product of results.values()) {
+    for (const { product } of results) {
       for (const read of product.externalEvidence) {
         const guid = read.guid.toLowerCase();
-        if (read.usage === 'reference' && !knownGuids.has(guid)) missingReferences.add(guid);
+        if (read.usage === 'reference' && !knownGuid(guid)) missingReferences.add(guid);
       }
       const contentReads = new Set(
         product.externalEvidence
           .filter((read) => read.usage !== 'reference')
           .map((read) => read.guid.toLowerCase()),
       );
-      for (const output of product.stagedOutputs) {
-        for (const [reference] of waterReferenceExpectations(output.asset)) {
+      for (const output of product.stagedOutputs)
+        for (const [reference] of collectWaterReferences(output.asset)) {
           const guid = reference.toLowerCase();
-          if (!knownGuids.has(guid) && !contentReads.has(guid)) missingReferences.add(guid);
+          if (!knownGuid(guid) && !contentReads.has(guid)) missingReferences.add(guid);
         }
-      }
     }
-    if (missingReferences.size > 0) {
+    if (missingReferences.size > 0)
       return err(
         referenceError('pack-output-reference-missing', 'worklist', [...missingReferences].sort()),
       );
-    }
     return removedWorklistReferenceFailure(options.incomingRefs, staged, runtimeKinds.value);
   };
   const referenceFailure = validateCompletedReferences();
   if (referenceFailure !== undefined) return referenceFailure;
+  const buildProducts = results.map(({ product }) => product);
   return ok({
-    products: [...results.values()].map((result) => result.product),
-    buildProducts: [...results.values()],
+    products: buildProducts.map((result) => result.product),
+    buildProducts,
     stagedOutputs: [...staged.values()],
     iterations: pending.size === 0 && options.subjects.length > 0 ? iterations + 1 : iterations,
   });

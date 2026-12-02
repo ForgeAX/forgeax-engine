@@ -9,7 +9,7 @@ import {
   startPluginAsset,
 } from '@forgeax/engine-plugin';
 import type { App } from './types';
-import { EngineWorkspaceError } from './workspace';
+import { EngineWorkspaceError, requireWorkspaceCapability } from './workspace';
 
 /** Serializable commands for the existing producer and native plugin lifecycle. */
 export type EngineWorkspaceRuntimePackRequest =
@@ -142,12 +142,11 @@ export async function executeWorkspaceRuntimePack(
     }
   }
   const runtime = app.pluginContext.get('runtimePacks');
-  if (!runtime)
-    throw new EngineWorkspaceError(
-      'engine-workspace-capability-unavailable',
-      'The target App runtime Pack producer',
-      'Enable runtimePacks in this App asset assembly.',
-    );
+  requireWorkspaceCapability(
+    runtime,
+    'The target App runtime Pack producer',
+    'Enable runtimePacks in this App asset assembly.',
+  );
   const producer = runtime.producer;
   switch (request.operation) {
     case 'inspect':

@@ -2,6 +2,7 @@ import {
   getModelingKernelWasm,
   type ModelingKernelWasmExports,
 } from '@forgeax/modeling-kernel-wasm';
+import type { RustEditMesh } from './edit-mesh';
 import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
 
 export type WorleyModeName = 'f1' | 'edge' | 'cellId';
@@ -14,6 +15,62 @@ export type SurfaceBlendModeName =
   | 'subtract'
   | 'min'
   | 'max';
+
+const BAKE_MAP_FLAGS = {
+  ao: 1 << 0,
+  curvature: 1 << 1,
+  normal: 1 << 2,
+  materialMask: 1 << 3,
+  position: 1 << 4,
+  worldNormal: 1 << 5,
+} as const;
+
+export interface BakeMeshMapsOptions {
+  readonly width: number;
+  readonly height: number;
+  readonly ao?: boolean;
+  readonly curvature?: boolean;
+  readonly normal?: boolean;
+  readonly materialMask?: boolean;
+  /** Object-space position per texel (3 channels): the input of `fbmAt` and height masks. */
+  readonly position?: boolean;
+  /** Object-space smooth normal per texel (3 channels): the input of facing masks. */
+  readonly worldNormal?: boolean;
+  /**
+   * Material slot ids whose faces are rasterized (default: every face). The whole mesh
+   * occludes either way. Faces laid out outside the unit square are always skipped.
+   */
+  readonly slots?: readonly number[];
+  readonly aoSamples?: number;
+  readonly aoMaxDistance?: number;
+  readonly aoBias?: number;
+  readonly curvatureGain?: number;
+  /**
+   * Distance from an edge, in mesh units, over which its curvature fades to flat (default
+   * 0.02). Curvature is 0.5 on flat surface, above near convex edges, below near concave ones.
+   */
+  readonly curvatureWidth?: number;
+  readonly gutterPadding?: number;
+  readonly materialSlot?: number;
+  /**
+   * Faces meeting at a vertex share its shading normal while their normals differ by at most
+   * this many degrees; a sharper edge stays hard (default 60).
+   */
+  readonly smoothAngle?: number;
+}
+
+export interface BakedMeshMapSet {
+  readonly width: number;
+  readonly height: number;
+  readonly coveredTexels: number;
+  readonly ao?: RustImageBuffer;
+  readonly curvature?: RustImageBuffer;
+  readonly normal?: RustImageBuffer;
+  readonly materialMask?: RustImageBuffer;
+  readonly position?: RustImageBuffer;
+  readonly worldNormal?: RustImageBuffer;
+  dispose(): void;
+}
 
 export function createRustImageBufferFromFloat32(
   width: number,
@@ -31,6 +88,8 @@ export function createRustImageBufferFromFloat32(
       ),
     );
   }
+  // Creating the destination may grow WASM and detach a view borrowed from another live image.
+  const sourceOffset = data.byteOffset;
   const img = createRustImageBuffer(width, height, channels, 0);
   if (!img.ok) return img;
   const view = img.value.dataView();
@@ -38,7 +97,9 @@ export function createRustImageBufferFromFloat32(
     img.value.dispose();
     return view;
   }
-  view.value.set(data);
+  view.value.set(
+    data.length === expected ? data : new Float32Array(view.value.buffer, sourceOffset, expected),
+  );
   return img;
 }
 
@@ -76,6 +137,24 @@ function readLastError(wasm: ModelingKernelWasmExports) {
   return err<KernelError>(readKernelError(wasm, 'kernel error'));
 }
 
+function imageResult(
+  wasm: ModelingKernelWasmExports,
+  handle: bigint,
+  width: number,
+  height: number,
+  channels: number,
+): KernelResult<RustImageBuffer> {
+  return handle === 0n
+    ? readLastError(wasm)
+    : ok(new RustImageBuffer(wasm, handle, width, height, channels));
+}
+
+function disposedImage(): KernelResult<never> {
+  return err(new KernelError('kernel-invalid-handle', 'image', 'RustImageBuffer is disposed'));
+}
+function disposedSurface(): KernelResult<never> {
+  return err(new KernelError('kernel-invalid-handle', 'surface', 'RustPbrSurface is disposed'));
+}
 function requireWasm(): KernelResult<ModelingKernelWasmExports> {
   const wasm = getModelingKernelWasm();
   if (wasm === undefined) {
@@ -162,9 +241,7 @@ export class RustImageBuffer {
 
   /** Zero-copy view into the live `f32` pixel buffer inside WASM linear memory. */
   dataView(): KernelResult<Float32Array> {
-    if (this.disposed) {
-      return err(new KernelError('kernel-invalid-handle', 'image', 'RustImageBuffer is disposed'));
-    }
+    if (this.disposed) return disposedImage();
     const metaPtr = this.wasm.mk_scratch_ensure(20);
     if (this.wasm.mk_img_meta(this.handle, metaPtr) !== 0) {
       return readLastError(this.wasm);
@@ -187,39 +264,84 @@ export class RustImageBuffer {
     outMin = 0.0,
     outMax = 1.0,
   ): KernelResult<RustImageBuffer> {
+    if (this.disposed) return disposedImage();
+    const h = this.wasm.mk_img_levels(this.handle, inMin, inMax, gamma, outMin, outMax);
+    return imageResult(this.wasm, h, this.width, this.height, this.channels);
+  }
+
+  /**
+   * fBm in `[0, 1]` sampled at the object-space point each texel of this position map holds:
+   * continuous across UV seams and islands. `frequency` is cycles per mesh unit, per axis when
+   * given as a triple (unequal values stretch the pattern into runs along the low-frequency axis).
+   */
+  fbmAt(options: {
+    readonly frequency: number | readonly [number, number, number];
+    readonly offset?: readonly [number, number, number];
+    readonly octaves?: number;
+    readonly persistence?: number;
+    readonly seed?: number;
+  }): KernelResult<RustImageBuffer> {
     if (this.disposed) {
       return err(new KernelError('kernel-invalid-handle', 'image', 'RustImageBuffer is disposed'));
     }
-    const h = this.wasm.mk_img_levels(this.handle, inMin, inMax, gamma, outMin, outMax);
+    const f = options.frequency;
+    const [fx, fy, fz] = typeof f === 'number' ? [f, f, f] : f;
+    const [ox, oy, oz] = options.offset ?? [0, 0, 0];
+    const h = this.wasm.mk_img_fbm_at(
+      this.handle,
+      fx,
+      fy,
+      fz,
+      ox,
+      oy,
+      oz,
+      options.octaves ?? 4,
+      options.persistence ?? 0.5,
+      options.seed ?? 1,
+    );
     if (h === 0n) return readLastError(this.wasm);
-    return ok(new RustImageBuffer(this.wasm, h, this.width, this.height, this.channels));
+    return ok(new RustImageBuffer(this.wasm, h, this.width, this.height, 1));
+  }
+
+  /**
+   * Dot product of this 3-channel map with `axis`, plus `bias`, as one unclamped channel: how
+   * far a normal map faces a direction, or a position map's coordinate along it.
+   */
+  project(axis: readonly [number, number, number], bias = 0): KernelResult<RustImageBuffer> {
+    if (this.disposed) {
+      return err(new KernelError('kernel-invalid-handle', 'image', 'RustImageBuffer is disposed'));
+    }
+    const h = this.wasm.mk_img_project(this.handle, axis[0], axis[1], axis[2], bias);
+    if (h === 0n) return readLastError(this.wasm);
+    return ok(new RustImageBuffer(this.wasm, h, this.width, this.height, 1));
+  }
+
+  /** Bilinear resample to `width` x `height`. */
+  resize(width: number, height: number): KernelResult<RustImageBuffer> {
+    if (this.disposed) {
+      return err(new KernelError('kernel-invalid-handle', 'image', 'RustImageBuffer is disposed'));
+    }
+    const h = this.wasm.mk_img_resize(this.handle, width, height);
+    if (h === 0n) return readLastError(this.wasm);
+    return ok(new RustImageBuffer(this.wasm, h, width, height, this.channels));
   }
 
   invert(): KernelResult<RustImageBuffer> {
-    if (this.disposed) {
-      return err(new KernelError('kernel-invalid-handle', 'image', 'RustImageBuffer is disposed'));
-    }
+    if (this.disposed) return disposedImage();
     const h = this.wasm.mk_img_invert(this.handle);
-    if (h === 0n) return readLastError(this.wasm);
-    return ok(new RustImageBuffer(this.wasm, h, this.width, this.height, this.channels));
+    return imageResult(this.wasm, h, this.width, this.height, this.channels);
   }
 
   blur(radius: number): KernelResult<RustImageBuffer> {
-    if (this.disposed) {
-      return err(new KernelError('kernel-invalid-handle', 'image', 'RustImageBuffer is disposed'));
-    }
+    if (this.disposed) return disposedImage();
     const h = this.wasm.mk_img_blur(this.handle, Math.max(0, Math.round(radius)));
-    if (h === 0n) return readLastError(this.wasm);
-    return ok(new RustImageBuffer(this.wasm, h, this.width, this.height, this.channels));
+    return imageResult(this.wasm, h, this.width, this.height, this.channels);
   }
 
   heightToNormal(strength = 2.0): KernelResult<RustImageBuffer> {
-    if (this.disposed) {
-      return err(new KernelError('kernel-invalid-handle', 'image', 'RustImageBuffer is disposed'));
-    }
+    if (this.disposed) return disposedImage();
     const h = this.wasm.mk_img_height_to_normal(this.handle, strength);
-    if (h === 0n) return readLastError(this.wasm);
-    return ok(new RustImageBuffer(this.wasm, h, this.width, this.height, 3));
+    return imageResult(this.wasm, h, this.width, this.height, 3);
   }
 
   blend(
@@ -250,8 +372,7 @@ export class RustImageBuffer {
       blendModeId(options?.mode ?? 'normal'),
       options?.opacity ?? 1.0,
     );
-    if (h === 0n) return readLastError(this.wasm);
-    return ok(new RustImageBuffer(this.wasm, h, this.width, this.height, this.channels));
+    return imageResult(this.wasm, h, this.width, this.height, this.channels);
   }
 
   dispose(): void {
@@ -275,8 +396,7 @@ export function createRustImageBuffer(
   const w = requireWasm();
   if (!w.ok) return w;
   const h = w.value.mk_img_create(width, height, channels, fill);
-  if (h === 0n) return readLastError(w.value);
-  return ok(new RustImageBuffer(w.value, h, width, height, channels));
+  return imageResult(w.value, h, width, height, channels);
 }
 
 export function generatePerlinFbm(options: {
@@ -299,8 +419,7 @@ export function generatePerlinFbm(options: {
     options.persistence ?? 0.5,
     options.seed ?? 1,
   );
-  if (h === 0n) return readLastError(w.value);
-  return ok(new RustImageBuffer(w.value, h, options.width, options.height, 1));
+  return imageResult(w.value, h, options.width, options.height, 1);
 }
 
 export function generateWorley(options: {
@@ -323,8 +442,7 @@ export function generateWorley(options: {
     worleyModeId(options.mode ?? 'f1'),
     options.seed ?? 1,
   );
-  if (h === 0n) return readLastError(w.value);
-  return ok(new RustImageBuffer(w.value, h, options.width, options.height, 1));
+  return imageResult(w.value, h, options.width, options.height, 1);
 }
 
 export function generateBrick(options: {
@@ -349,8 +467,7 @@ export function generateBrick(options: {
     options.stagger ?? 0.5,
     options.seed ?? 1,
   );
-  if (h === 0n) return readLastError(w.value);
-  return ok(new RustImageBuffer(w.value, h, options.width, options.height, 1));
+  return imageResult(w.value, h, options.width, options.height, 1);
 }
 
 export function generateBrushed(options: {
@@ -369,8 +486,7 @@ export function generateBrushed(options: {
     options.scaleV ?? 4,
     options.seed ?? 1,
   );
-  if (h === 0n) return readLastError(w.value);
-  return ok(new RustImageBuffer(w.value, h, options.width, options.height, 1));
+  return imageResult(w.value, h, options.width, options.height, 1);
 }
 
 export function generateWood(options: {
@@ -389,8 +505,29 @@ export function generateWood(options: {
     options.warp ?? 0.6,
     options.seed ?? 1,
   );
-  if (h === 0n) return readLastError(w.value);
-  return ok(new RustImageBuffer(w.value, h, options.width, options.height, 1));
+  return imageResult(w.value, h, options.width, options.height, 1);
+}
+
+function buildBakeMapFlags(options: BakeMeshMapsOptions): number {
+  let flags = 0;
+  if (options.ao ?? true) flags |= BAKE_MAP_FLAGS.ao;
+  if (options.curvature ?? true) flags |= BAKE_MAP_FLAGS.curvature;
+  if (options.normal ?? false) flags |= BAKE_MAP_FLAGS.normal;
+  if (options.materialMask ?? false) flags |= BAKE_MAP_FLAGS.materialMask;
+  if (options.position ?? false) flags |= BAKE_MAP_FLAGS.position;
+  if (options.worldNormal ?? false) flags |= BAKE_MAP_FLAGS.worldNormal;
+  return flags;
+}
+
+function wrapOptionalImage(
+  wasm: ModelingKernelWasmExports,
+  handle: bigint | undefined,
+  width: number,
+  height: number,
+  channels: number,
+): RustImageBuffer | undefined {
+  if (handle === undefined || handle === 0n) return undefined;
+  return new RustImageBuffer(wasm, handle, width, height, channels);
 }
 
 function sliceWasmBytes(
@@ -400,6 +537,73 @@ function sliceWasmBytes(
 ): Uint8Array {
   const start = ptr ?? 0;
   return mem.slice(start, start + (len ?? 0));
+}
+
+/**
+ * Bake a `RustEditMesh` onto its own `uv0` layout (AO, curvature, tangent-space smooth normal,
+ * material slot mask, object-space position and normal) over its triangle BVH, with automatic
+ * UV gutter dilation. High-to-low bakes onto another mesh go through `bakeCorrespondRust`.
+ */
+export function bakeMeshMaps(
+  mesh: RustEditMesh,
+  options: BakeMeshMapsOptions,
+): KernelResult<BakedMeshMapSet> {
+  const w = requireWasm();
+  if (!w.ok) return w;
+  if (mesh.isDisposed) {
+    return err(new KernelError('kernel-invalid-handle', 'mesh', 'RustEditMesh is disposed'));
+  }
+
+  const slots = options.slots ?? [];
+  const outPtr = w.value.mk_scratch_ensure(48 + slots.length * 4);
+  const slotsPtr = outPtr + 48;
+  new Int32Array(w.value.memory.buffer, slotsPtr, slots.length).set(slots);
+  const covered = w.value.mk_mesh_bake_maps(
+    mesh.rawHandle,
+    options.width,
+    options.height,
+    buildBakeMapFlags(options),
+    options.aoSamples ?? 16,
+    options.aoMaxDistance ?? 1.0,
+    options.aoBias ?? 1e-4,
+    options.curvatureGain ?? 1.5,
+    options.curvatureWidth ?? 0.02,
+    options.gutterPadding ?? 8,
+    options.materialSlot ?? 0,
+    options.smoothAngle ?? 60,
+    slotsPtr,
+    slots.length,
+    outPtr,
+  );
+  if (covered < 0) return err(readKernelError(w.value));
+
+  const handles = new BigUint64Array(w.value.memory.buffer, outPtr, 6);
+  const ao = wrapOptionalImage(w.value, handles[0], options.width, options.height, 1);
+  const curvature = wrapOptionalImage(w.value, handles[1], options.width, options.height, 1);
+  const normal = wrapOptionalImage(w.value, handles[2], options.width, options.height, 3);
+  const materialMask = wrapOptionalImage(w.value, handles[3], options.width, options.height, 1);
+  const position = wrapOptionalImage(w.value, handles[4], options.width, options.height, 3);
+  const worldNormal = wrapOptionalImage(w.value, handles[5], options.width, options.height, 3);
+
+  return ok({
+    width: options.width,
+    height: options.height,
+    coveredTexels: covered,
+    ...(ao === undefined ? {} : { ao }),
+    ...(curvature === undefined ? {} : { curvature }),
+    ...(normal === undefined ? {} : { normal }),
+    ...(materialMask === undefined ? {} : { materialMask }),
+    ...(position === undefined ? {} : { position }),
+    ...(worldNormal === undefined ? {} : { worldNormal }),
+    dispose(): void {
+      ao?.dispose();
+      curvature?.dispose();
+      normal?.dispose();
+      materialMask?.dispose();
+      position?.dispose();
+      worldNormal?.dispose();
+    },
+  });
 }
 
 /** Retained high-precision `f32` PBR layer stack in WASM that compiles down to standard 8-bit game PBR textures. */
@@ -421,9 +625,7 @@ export class RustPbrSurface {
   }
 
   addLayer(options: PbrLayerOptions): KernelResult<this> {
-    if (this.disposed) {
-      return err(new KernelError('kernel-invalid-handle', 'surface', 'RustPbrSurface is disposed'));
-    }
+    if (this.disposed) return disposedSurface();
     if (
       (options.mask && !options.mask.isLiveIn(this.wasm)) ||
       (options.heightMap && !options.heightMap.isLiveIn(this.wasm)) ||
@@ -498,9 +700,7 @@ export class RustPbrSurface {
     readonly heightNormalStrength?: number;
     readonly dispose?: boolean;
   }): KernelResult<StandardPbrTextureSet> {
-    if (this.disposed) {
-      return err(new KernelError('kernel-invalid-handle', 'surface', 'RustPbrSurface is disposed'));
-    }
+    if (this.disposed) return disposedSurface();
     const rc = this.wasm.mk_surface_export_pbr(this.handle, options?.heightNormalStrength ?? 2.0);
     if (rc !== 0) return readLastError(this.wasm);
 
@@ -563,70 +763,46 @@ export interface WebGpuBufferLike {
   destroy(): void;
 }
 
-export interface WebGpuDeviceLike {
+interface SurfaceDevice<Handle> {
   createShaderModule(desc: { code: string }): unknown;
-  createComputePipeline(desc: { layout: 'auto'; compute: { module: never; entryPoint: string } }): {
+  createComputePipeline(desc: {
+    layout: 'auto';
+    compute: { module: Handle; entryPoint: string };
+  }): {
     getBindGroupLayout(index: number): unknown;
   };
   createBuffer(desc: { size: number; usage: number }): WebGpuBufferLike;
   createBindGroup(desc: {
-    layout: never;
-    entries: { binding: number; resource: { buffer: never } }[];
+    layout: Handle;
+    entries: { binding: number; resource: { buffer: Handle } }[];
   }): unknown;
   createCommandEncoder(): {
     beginComputePass(): {
-      setPipeline(pipeline: never): void;
-      setBindGroup(index: number, group: never): void;
+      setPipeline(pipeline: Handle): void;
+      setBindGroup(index: number, group: Handle): void;
       dispatchWorkgroups(x: number, y?: number, z?: number): void;
       end(): void;
     };
     copyBufferToBuffer(
-      src: never,
+      src: Handle,
       srcOffset: number,
-      dst: never,
+      dst: Handle,
       dstOffset: number,
       size: number,
     ): void;
     finish(): unknown;
   };
   readonly queue: {
-    writeBuffer(buffer: never, bufferOffset: number, data: ArrayBufferView): void;
-    submit(commands: never[]): void;
+    writeBuffer(buffer: Handle, bufferOffset: number, data: ArrayBufferView): void;
+    submit(commands: Handle[]): void;
   };
 }
 
-interface InternalWebGpuDevice {
-  createShaderModule(desc: { code: string }): unknown;
-  createComputePipeline(desc: {
-    layout: 'auto';
-    compute: { module: unknown; entryPoint: string };
-  }): { getBindGroupLayout(index: number): unknown };
-  createBuffer(desc: { size: number; usage: number }): WebGpuBufferLike;
-  createBindGroup(desc: {
-    layout: unknown;
-    entries: readonly { binding: number; resource: { buffer: unknown } }[];
-  }): unknown;
-  createCommandEncoder(): {
-    beginComputePass(): {
-      setPipeline(pipeline: unknown): void;
-      setBindGroup(index: number, group: unknown): void;
-      dispatchWorkgroups(x: number, y?: number, z?: number): void;
-      end(): void;
-    };
-    copyBufferToBuffer(
-      src: unknown,
-      srcOffset: number,
-      dst: unknown,
-      dstOffset: number,
-      size: number,
-    ): void;
-    finish(): unknown;
-  };
-  readonly queue: {
-    writeBuffer(buffer: unknown, bufferOffset: number, data: ArrayBufferView): void;
-    submit(commands: readonly unknown[]): void;
-  };
-}
+export interface WebGpuDeviceLike extends SurfaceDevice<never> {}
+type InternalWebGpuDevice = SurfaceDevice<unknown>;
+type Pipeline = ReturnType<InternalWebGpuDevice['createComputePipeline']>;
+type Encoder = ReturnType<InternalWebGpuDevice['createCommandEncoder']>;
+type Binding = Parameters<InternalWebGpuDevice['createBindGroup']>[0]['entries'][number];
 
 const GPU_BUFFER_USAGE = {
   MAP_READ: 0x0001,
@@ -789,7 +965,41 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
-const WGSL_MIP_CHAIN = /* wgsl */ `
+const DECODE_MIP_RGBA8 = /* wgsl */ `fn decode_srgb(v: f32) -> f32 {
+  if (v <= 0.04045) { return v / 12.92; }
+  return pow((v + 0.055) / 1.055, 2.4);
+}
+
+fn unpack(w: u32, mode: u32) -> vec4<f32> {
+  let r = f32(w & 255u) / 255.0;
+  let g = f32((w >> 8u) & 255u) / 255.0;
+  let b = f32((w >> 16u) & 255u) / 255.0;
+  let a = f32((w >> 24u) & 255u) / 255.0;
+  if (mode == 1u) {
+    return vec4<f32>(decode_srgb(r), decode_srgb(g), decode_srgb(b), a);
+  } else if (mode == 2u) {
+    let raw = vec3<f32>(r * 2.0 - 1.0, g * 2.0 - 1.0, b * 2.0 - 1.0);
+    let len = length(raw);
+    let n = select(vec3<f32>(0.0, 0.0, 1.0), raw / len, len > 0.0);
+    return vec4<f32>(n, a);
+  } else {
+    return vec4<f32>(r, g, b, a);
+  }
+}`;
+
+/** The public float-input shader and the internal first pass share the filter and encoding. */
+function mipChainShader(packed: boolean): string {
+  function taps(source: 'rgba' | 'norm'): string {
+    return ['00', '10', '01', '11']
+      .map((id) => {
+        if (!packed) return `src_${source}[i${id}]`;
+        return source === 'rgba'
+          ? `unpack(packed_out[i${id}], params.mode)`
+          : `unpack(src_norm[i${id}], 2u)`;
+      })
+      .join(' + ');
+  }
+  return /* wgsl */ `
 struct MipParams {
   src_w: u32,
   src_h: u32,
@@ -802,13 +1012,13 @@ struct MipParams {
 };
 
 @group(0) @binding(0) var<uniform> params: MipParams;
-@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> src_norm: array<vec4<f32>>;
+${packed ? '' : '@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;'}
+@group(0) @binding(2) var<storage, read> src_norm: array<${packed ? 'u32' : 'vec4<f32>'}>;
 @group(0) @binding(3) var<storage, read_write> dst_rgba: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> dst_norm: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read_write> packed_out: array<u32>;
 
-fn encode_srgb(v: f32) -> f32 {
+${packed ? `${DECODE_MIP_RGBA8}\n\n` : ''}fn encode_srgb(v: f32) -> f32 {
   let c = clamp(v, 0.0, 1.0);
   if (c <= 0.0031308) { return 12.92 * c; }
   return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
@@ -842,7 +1052,7 @@ fn downsample(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i01 = sy1 * params.src_w + sx0;
   let i11 = sy1 * params.src_w + sx1;
 
-  let avg = 0.25 * (src_rgba[i00] + src_rgba[i10] + src_rgba[i01] + src_rgba[i11]);
+  let avg = 0.25 * (${taps('rgba')});
   let dst_i = gid.y * params.dst_w + gid.x;
   dst_rgba[dst_i] = avg;
 
@@ -854,52 +1064,22 @@ fn downsample(@builtin(global_invocation_id) gid: vec3<u32>) {
     let n = select(vec3<f32>(0.0, 0.0, 1.0), avg.xyz / l, l > 0.0);
     out_val = vec4<f32>(n * 0.5 + 0.5, avg.w);
   } else if (params.mode == 3u && params.has_normal != 0u) {
-    let n_avg = 0.25 * (src_norm[i00] + src_norm[i10] + src_norm[i01] + src_norm[i11]);
+    let n_avg = 0.25 * (${taps('norm')});
     dst_norm[dst_i] = n_avg;
     out_val = vec4<f32>(avg.x, toksvig(avg.y, length(n_avg.xyz)), avg.z, avg.w);
   }
   packed_out[params.dst_u32_offset + dst_i] = pack_u8x4(out_val);
 }
 `;
-
-const WGSL_UNPACK_LEVEL0 = /* wgsl */ `
-struct UnpackParams {
-  count: u32,
-  mode: u32, // 0=linear, 1=srgb, 2=normal
-  _p0: u32,
-  _p1: u32,
-};
-
-@group(0) @binding(0) var<uniform> params: UnpackParams;
-@group(0) @binding(1) var<storage, read> src_u32: array<u32>;
-@group(0) @binding(2) var<storage, read_write> dst_f32: array<vec4<f32>>;
-
-fn decode_srgb(v: f32) -> f32 {
-  if (v <= 0.04045) { return v / 12.92; }
-  return pow((v + 0.055) / 1.055, 2.4);
 }
 
-@compute @workgroup_size(256, 1, 1)
-fn unpack(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let i = gid.x;
-  if (i >= params.count) { return; }
-  let w = src_u32[i];
-  let r = f32(w & 255u) / 255.0;
-  let g = f32((w >> 8u) & 255u) / 255.0;
-  let b = f32((w >> 16u) & 255u) / 255.0;
-  let a = f32((w >> 24u) & 255u) / 255.0;
-  if (params.mode == 1u) {
-    dst_f32[i] = vec4<f32>(decode_srgb(r), decode_srgb(g), decode_srgb(b), a);
-  } else if (params.mode == 2u) {
-    let raw = vec3<f32>(r * 2.0 - 1.0, g * 2.0 - 1.0, b * 2.0 - 1.0);
-    let len = length(raw);
-    let n = select(vec3<f32>(0.0, 0.0, 1.0), raw / len, len > 0.0);
-    dst_f32[i] = vec4<f32>(n, a);
-  } else {
-    dst_f32[i] = vec4<f32>(r, g, b, a);
-  }
-}
-`;
+const WGSL_MIP_CHAIN = mipChainShader(false);
+const PIPELINE_SHADERS = {
+  fbm: WGSL_PERLIN_FBM,
+  levels: WGSL_LEVELS,
+  normal: WGSL_HEIGHT_TO_NORMAL,
+  mip: WGSL_MIP_CHAIN,
+} as const;
 
 export interface WebGpuMipChainOptions {
   readonly layout: 'color' | 'normal' | 'ormh';
@@ -917,6 +1097,30 @@ export interface WebGpuMipChainResult {
   readonly packed: Uint8Array;
 }
 
+interface MipLevel {
+  width: number;
+  height: number;
+  offset: number;
+  texels: number;
+}
+function mipLayout(width: number, height: number) {
+  const levels: MipLevel[] = [];
+  let offset = 0;
+  for (;;) {
+    const texels = width * height;
+    levels.push({ width, height, offset, texels });
+    offset += texels;
+    if (!(width > 1 || height > 1)) return { levels, totalBytes: offset * 4 };
+    width = Math.max(1, width >> 1);
+    height = Math.max(1, height >> 1);
+  }
+}
+function mipEncoding(options: WebGpuMipChainOptions): number {
+  if (options.layout === 'normal') return 2;
+  if (options.layout === 'ormh' && options.roughnessFromNormal !== undefined) return 3;
+  return options.srgb ? 1 : 0;
+}
+
 /**
  * Optional host-injected WebGPU Compute accelerator for high-resolution (1K–4K)
  * procedural texture generation, filters, and mipmap generation. Bundles zero `wgpu`
@@ -924,69 +1128,97 @@ export interface WebGpuMipChainResult {
  */
 export class WebGpuSurfaceAccelerator {
   private readonly device: InternalWebGpuDevice;
-  private fbmPipelineCache?: { getBindGroupLayout(index: number): unknown };
-  private levelsPipelineCache?: { getBindGroupLayout(index: number): unknown };
-  private heightToNormalPipelineCache?: { getBindGroupLayout(index: number): unknown };
-  private unpackPipelineCache?: { getBindGroupLayout(index: number): unknown };
-  private mipPipelineCache?: { getBindGroupLayout(index: number): unknown };
+  private readonly pipelines: Partial<
+    Record<'fbm' | 'levels' | 'normal' | 'packedMip' | 'mip', Pipeline>
+  > = {};
 
   constructor(device: WebGpuDeviceLike) {
-    this.device = device as unknown as InternalWebGpuDevice;
+    this.device = device as InternalWebGpuDevice;
   }
 
-  private get fbmPipeline() {
-    this.fbmPipelineCache ??= this.device.createComputePipeline({
+  private pipeline(kind: 'fbm' | 'levels' | 'normal' | 'packedMip' | 'mip'): Pipeline {
+    const cached = this.pipelines[kind];
+    if (cached) return cached;
+    const mip = kind === 'mip' || kind === 'packedMip';
+    const code = kind === 'packedMip' ? mipChainShader(true) : PIPELINE_SHADERS[kind];
+    const pipeline = this.device.createComputePipeline({
       layout: 'auto',
       compute: {
-        module: this.device.createShaderModule({ code: WGSL_PERLIN_FBM }),
-        entryPoint: 'main',
+        module: this.device.createShaderModule({ code }),
+        entryPoint: mip ? 'downsample' : 'main',
       },
     });
-    return this.fbmPipelineCache;
+    this.pipelines[kind] = pipeline;
+    return pipeline;
   }
 
-  private get levelsPipeline() {
-    this.levelsPipelineCache ??= this.device.createComputePipeline({
-      layout: 'auto',
-      compute: {
-        module: this.device.createShaderModule({ code: WGSL_LEVELS }),
-        entryPoint: 'main',
-      },
-    });
-    return this.levelsPipelineCache;
+  private dispatch(
+    enc: Encoder,
+    pipeline: Pipeline,
+    entries: Binding[],
+    x: number,
+    y: number,
+  ): void {
+    const group = this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries });
+    const pass = enc.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(x, y, 1);
+    pass.end();
   }
 
-  private get heightToNormalPipeline() {
-    this.heightToNormalPipelineCache ??= this.device.createComputePipeline({
-      layout: 'auto',
-      compute: {
-        module: this.device.createShaderModule({ code: WGSL_HEIGHT_TO_NORMAL }),
-        entryPoint: 'main',
-      },
+  private async filter(
+    kind: 'fbm' | 'levels' | 'normal',
+    params: ArrayBuffer,
+    input: Float32Array | undefined,
+    byteLength: number,
+    x: number,
+    y: number,
+  ): Promise<Float32Array> {
+    const { device } = this;
+    const uniform = device.createBuffer({
+      size: params.byteLength,
+      usage: GPU_BUFFER_USAGE.UNIFORM | GPU_BUFFER_USAGE.COPY_DST,
     });
-    return this.heightToNormalPipelineCache;
-  }
-
-  private get unpackPipeline() {
-    this.unpackPipelineCache ??= this.device.createComputePipeline({
-      layout: 'auto',
-      compute: {
-        module: this.device.createShaderModule({ code: WGSL_UNPACK_LEVEL0 }),
-        entryPoint: 'unpack',
-      },
-    });
-    return this.unpackPipelineCache;
-  }
-
-  private get mipPipeline() {
-    this.mipPipelineCache ??= this.device.createComputePipeline({
-      layout: 'auto',
-      compute: {
-        module: this.device.createShaderModule({ code: WGSL_MIP_CHAIN }),
-        entryPoint: 'downsample',
-      },
-    });
-    return this.mipPipelineCache;
+    let source: WebGpuBufferLike | undefined,
+      output: WebGpuBufferLike | undefined,
+      readback: WebGpuBufferLike | undefined;
+    try {
+      if (input)
+        source = device.createBuffer({
+          size: input.byteLength,
+          usage: GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_DST,
+        });
+      output = device.createBuffer({
+        size: byteLength,
+        usage: GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_SRC,
+      });
+      readback = device.createBuffer({
+        size: byteLength,
+        usage: GPU_BUFFER_USAGE.MAP_READ | GPU_BUFFER_USAGE.COPY_DST,
+      });
+      device.queue.writeBuffer(uniform, 0, new Uint8Array(params));
+      const entries: Binding[] = [{ binding: 0, resource: { buffer: uniform } }];
+      if (input && source) {
+        device.queue.writeBuffer(source, 0, input);
+        entries.push({ binding: 1, resource: { buffer: source } });
+      }
+      entries.push({ binding: entries.length, resource: { buffer: output } });
+      const pipeline = this.pipeline(kind);
+      const enc = device.createCommandEncoder();
+      this.dispatch(enc, pipeline, entries, x, y);
+      enc.copyBufferToBuffer(output, 0, readback, 0, byteLength);
+      device.queue.submit([enc.finish()]);
+      await readback.mapAsync(GPU_BUFFER_USAGE.MAP_READ);
+      const out = new Float32Array(readback.getMappedRange().slice(0));
+      readback.unmap();
+      return out;
+    } finally {
+      uniform.destroy();
+      source?.destroy();
+      output?.destroy();
+      readback?.destroy();
+    }
   }
 
   /** WGSL source exposed for host inspection/caching. */
@@ -1017,46 +1249,14 @@ export class WebGpuSurfaceAccelerator {
     f32[6] = options.persistence ?? 0.5;
     f32[7] = 0;
 
-    const uniformBuf = this.device.createBuffer({
-      size: 32,
-      usage: GPU_BUFFER_USAGE.UNIFORM | GPU_BUFFER_USAGE.COPY_DST,
-    });
-    const storageBuf = this.device.createBuffer({
-      size: byteLength,
-      usage: GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_SRC,
-    });
-    const readbackBuf = this.device.createBuffer({
-      size: byteLength,
-      usage: GPU_BUFFER_USAGE.MAP_READ | GPU_BUFFER_USAGE.COPY_DST,
-    });
-
-    try {
-      this.device.queue.writeBuffer(uniformBuf, 0, new Uint8Array(uniformData));
-      const bindGroup = this.device.createBindGroup({
-        layout: this.fbmPipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: uniformBuf } },
-          { binding: 1, resource: { buffer: storageBuf } },
-        ],
-      });
-      const enc = this.device.createCommandEncoder();
-      const pass = enc.beginComputePass();
-      pass.setPipeline(this.fbmPipeline);
-      pass.setBindGroup(0, bindGroup);
-      pass.dispatchWorkgroups(Math.ceil(options.width / 8), Math.ceil(options.height / 8), 1);
-      pass.end();
-      enc.copyBufferToBuffer(storageBuf, 0, readbackBuf, 0, byteLength);
-      this.device.queue.submit([enc.finish()]);
-
-      await readbackBuf.mapAsync(GPU_BUFFER_USAGE.MAP_READ);
-      const out = new Float32Array(readbackBuf.getMappedRange().slice(0));
-      readbackBuf.unmap();
-      return out;
-    } finally {
-      uniformBuf.destroy();
-      storageBuf.destroy();
-      readbackBuf.destroy();
-    }
+    return this.filter(
+      'fbm',
+      uniformData,
+      undefined,
+      byteLength,
+      Math.ceil(options.width / 8),
+      Math.ceil(options.height / 8),
+    );
   }
 
   /** Dispatch scalar/multi-channel `levels` adjustment on GPU. */
@@ -1078,51 +1278,7 @@ export class WebGpuSurfaceAccelerator {
     f32[4] = outMin;
     f32[5] = outMax;
 
-    const uBuf = this.device.createBuffer({
-      size: 32,
-      usage: GPU_BUFFER_USAGE.UNIFORM | GPU_BUFFER_USAGE.COPY_DST,
-    });
-    const inBuf = this.device.createBuffer({
-      size: byteLength,
-      usage: GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_DST,
-    });
-    const outBuf = this.device.createBuffer({
-      size: byteLength,
-      usage: GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_SRC,
-    });
-    const readBuf = this.device.createBuffer({
-      size: byteLength,
-      usage: GPU_BUFFER_USAGE.MAP_READ | GPU_BUFFER_USAGE.COPY_DST,
-    });
-    try {
-      this.device.queue.writeBuffer(uBuf, 0, new Uint8Array(uniformData));
-      this.device.queue.writeBuffer(inBuf, 0, src);
-      const bg = this.device.createBindGroup({
-        layout: this.levelsPipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: uBuf } },
-          { binding: 1, resource: { buffer: inBuf } },
-          { binding: 2, resource: { buffer: outBuf } },
-        ],
-      });
-      const enc = this.device.createCommandEncoder();
-      const pass = enc.beginComputePass();
-      pass.setPipeline(this.levelsPipeline);
-      pass.setBindGroup(0, bg);
-      pass.dispatchWorkgroups(Math.ceil(src.length / 256), 1, 1);
-      pass.end();
-      enc.copyBufferToBuffer(outBuf, 0, readBuf, 0, byteLength);
-      this.device.queue.submit([enc.finish()]);
-      await readBuf.mapAsync(GPU_BUFFER_USAGE.MAP_READ);
-      const out = new Float32Array(readBuf.getMappedRange().slice(0));
-      readBuf.unmap();
-      return out;
-    } finally {
-      uBuf.destroy();
-      inBuf.destroy();
-      outBuf.destroy();
-      readBuf.destroy();
-    }
+    return this.filter('levels', uniformData, src, byteLength, Math.ceil(src.length / 256), 1);
   }
 
   /** Dispatch tileable 3x3 Scharr height-to-normal on GPU (returns RGB `f32` in `[-1, 1]`). */
@@ -1139,51 +1295,14 @@ export class WebGpuSurfaceAccelerator {
     u32[1] = height;
     new Float32Array(uniformData)[2] = strength;
 
-    const uBuf = this.device.createBuffer({
-      size: 16,
-      usage: GPU_BUFFER_USAGE.UNIFORM | GPU_BUFFER_USAGE.COPY_DST,
-    });
-    const inBuf = this.device.createBuffer({
-      size: heightField.byteLength,
-      usage: GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_DST,
-    });
-    const outBuf = this.device.createBuffer({
-      size: outBytes,
-      usage: GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_SRC,
-    });
-    const readBuf = this.device.createBuffer({
-      size: outBytes,
-      usage: GPU_BUFFER_USAGE.MAP_READ | GPU_BUFFER_USAGE.COPY_DST,
-    });
-    try {
-      this.device.queue.writeBuffer(uBuf, 0, new Uint8Array(uniformData));
-      this.device.queue.writeBuffer(inBuf, 0, heightField);
-      const bg = this.device.createBindGroup({
-        layout: this.heightToNormalPipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: uBuf } },
-          { binding: 1, resource: { buffer: inBuf } },
-          { binding: 2, resource: { buffer: outBuf } },
-        ],
-      });
-      const enc = this.device.createCommandEncoder();
-      const pass = enc.beginComputePass();
-      pass.setPipeline(this.heightToNormalPipeline);
-      pass.setBindGroup(0, bg);
-      pass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8), 1);
-      pass.end();
-      enc.copyBufferToBuffer(outBuf, 0, readBuf, 0, outBytes);
-      this.device.queue.submit([enc.finish()]);
-      await readBuf.mapAsync(GPU_BUFFER_USAGE.MAP_READ);
-      const out = new Float32Array(readBuf.getMappedRange().slice(0));
-      readBuf.unmap();
-      return out;
-    } finally {
-      uBuf.destroy();
-      inBuf.destroy();
-      outBuf.destroy();
-      readBuf.destroy();
-    }
+    return this.filter(
+      'normal',
+      uniformData,
+      heightField,
+      outBytes,
+      Math.ceil(width / 8),
+      Math.ceil(height / 8),
+    );
   }
 
   /**
@@ -1197,38 +1316,14 @@ export class WebGpuSurfaceAccelerator {
     height: number,
     options: WebGpuMipChainOptions,
   ): Promise<WebGpuMipChainResult> {
-    const sizes: [number, number][] = [[width, height]];
-    let cw = width;
-    let ch = height;
-    while (cw > 1 || ch > 1) {
-      cw = Math.max(1, cw >> 1);
-      ch = Math.max(1, ch >> 1);
-      sizes.push([cw, ch]);
-    }
-    const offsets: number[] = [];
-    let totalTexels = 0;
-    for (const [w, h] of sizes) {
-      offsets.push(totalTexels);
-      totalTexels += w * h;
-    }
     const level0Texels = width * height;
-    const totalBytes = totalTexels * 4;
-    if (sizes.length === 1) {
+    if (!(width > 1 || height > 1)) {
       const copy = level0.slice(0, level0Texels * 4);
       return { width, height, levelCount: 1, levels: [copy], packed: copy };
     }
-
-    const mode =
-      options.layout === 'normal'
-        ? 2
-        : options.layout === 'ormh' && options.roughnessFromNormal !== undefined
-          ? 3
-          : options.srgb
-            ? 1
-            : 0;
-    const unpackMode = mode === 1 ? 1 : mode === 2 ? 2 : 0;
-    const hasNormal = mode === 3 && options.roughnessFromNormal !== undefined;
-
+    const { levels, totalBytes } = mipLayout(width, height);
+    const mode = mipEncoding(options);
+    const hasNormal = mode === 3;
     const toDestroy: { destroy(): void }[] = [];
     const makeBuf = (size: number, usage: number) => {
       const b = this.device.createBuffer({ size: Math.max(16, size), usage });
@@ -1242,104 +1337,50 @@ export class WebGpuSurfaceAccelerator {
         GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_SRC | GPU_BUFFER_USAGE.COPY_DST,
       );
       const readback = makeBuf(totalBytes, GPU_BUFFER_USAGE.MAP_READ | GPU_BUFFER_USAGE.COPY_DST);
-      const srcU32 = makeBuf(
-        level0Texels * 4,
-        GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_DST,
-      );
-      const pingRgba = makeBuf(level0Texels * 16, GPU_BUFFER_USAGE.STORAGE);
-      const pongRgba = makeBuf(Math.max(1, level0Texels >> 2) * 16, GPU_BUFFER_USAGE.STORAGE);
-      const pingNorm = makeBuf(hasNormal ? level0Texels * 16 : 16, GPU_BUFFER_USAGE.STORAGE);
-      const pongNorm = makeBuf(
-        hasNormal ? Math.max(1, level0Texels >> 2) * 16 : 16,
-        GPU_BUFFER_USAGE.STORAGE,
-      );
-
-      const level0Slice = level0.subarray(0, level0Texels * 4);
-      this.device.queue.writeBuffer(srcU32, 0, level0Slice);
-      this.device.queue.writeBuffer(packedGpu, 0, level0Slice);
-
-      const enc = this.device.createCommandEncoder();
-
-      // 1. Unpack level 0 RGBA8 -> f32 linear / normal
-      const uUnpack = makeBuf(16, GPU_BUFFER_USAGE.UNIFORM | GPU_BUFFER_USAGE.COPY_DST);
-      this.device.queue.writeBuffer(uUnpack, 0, new Uint32Array([level0Texels, unpackMode, 0, 0]));
-      {
-        const bg = this.device.createBindGroup({
-          layout: this.unpackPipeline.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: uUnpack } },
-            { binding: 1, resource: { buffer: srcU32 } },
-            { binding: 2, resource: { buffer: pingRgba } },
-          ],
-        });
-        const pass = enc.beginComputePass();
-        pass.setPipeline(this.unpackPipeline);
-        pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(Math.ceil(level0Texels / 256), 1, 1);
-        pass.end();
-      }
-
-      if (hasNormal && options.roughnessFromNormal !== undefined) {
-        const normU32 = makeBuf(
-          level0Texels * 4,
-          GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_DST,
-        );
+      const firstBytes = (levels[1] as MipLevel).texels * 16,
+        secondBytes = (levels[2]?.texels ?? 1) * 16;
+      let nextRgba = makeBuf(firstBytes, GPU_BUFFER_USAGE.STORAGE);
+      let curRgba = makeBuf(secondBytes, GPU_BUFFER_USAGE.STORAGE);
+      let nextNorm = makeBuf(hasNormal ? firstBytes : 16, GPU_BUFFER_USAGE.STORAGE);
+      let curNorm = makeBuf(hasNormal ? secondBytes : 16, GPU_BUFFER_USAGE.STORAGE);
+      const packedNormal = hasNormal
+        ? makeBuf(level0Texels * 4, GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_DST)
+        : undefined;
+      this.device.queue.writeBuffer(packedGpu, 0, level0.subarray(0, level0Texels * 4));
+      if (packedNormal && options.roughnessFromNormal)
         this.device.queue.writeBuffer(
-          normU32,
+          packedNormal,
           0,
           options.roughnessFromNormal.subarray(0, level0Texels * 4),
         );
-        const uUnpackN = makeBuf(16, GPU_BUFFER_USAGE.UNIFORM | GPU_BUFFER_USAGE.COPY_DST);
-        this.device.queue.writeBuffer(uUnpackN, 0, new Uint32Array([level0Texels, 2, 0, 0]));
-        const bgN = this.device.createBindGroup({
-          layout: this.unpackPipeline.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: uUnpackN } },
-            { binding: 1, resource: { buffer: normU32 } },
-            { binding: 2, resource: { buffer: pingNorm } },
-          ],
-        });
-        const pass = enc.beginComputePass();
-        pass.setPipeline(this.unpackPipeline);
-        pass.setBindGroup(0, bgN);
-        pass.dispatchWorkgroups(Math.ceil(level0Texels / 256), 1, 1);
-        pass.end();
-      }
-
-      // 2. Cascade mip levels 1..N-1 in a single command buffer
-      let curRgba = pingRgba;
-      let nxtRgba = pongRgba;
-      let curNorm = pingNorm;
-      let nxtNorm = pongNorm;
-      for (let k = 1; k < sizes.length; k++) {
-        const [sw, sh] = sizes[k - 1] as [number, number];
-        const [dw, dh] = sizes[k] as [number, number];
-        const dstOffset = offsets[k] ?? 0;
+      const enc = this.device.createCommandEncoder();
+      // The first pass decodes level zero directly; only the two largest reduced levels need float storage.
+      for (let k = 1; k < levels.length; k++) {
+        const { width: sw, height: sh } = levels[k - 1] as MipLevel;
+        const { width: dw, height: dh, offset: dstOffset } = levels[k] as MipLevel;
         const uMip = makeBuf(32, GPU_BUFFER_USAGE.UNIFORM | GPU_BUFFER_USAGE.COPY_DST);
         this.device.queue.writeBuffer(
           uMip,
           0,
           new Uint32Array([sw, sh, dw, dh, mode, dstOffset, hasNormal ? 1 : 0, 0]),
         );
-        const bg = this.device.createBindGroup({
-          layout: this.mipPipeline.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: uMip } },
-            { binding: 1, resource: { buffer: curRgba } },
-            { binding: 2, resource: { buffer: curNorm } },
-            { binding: 3, resource: { buffer: nxtRgba } },
-            { binding: 4, resource: { buffer: nxtNorm } },
-            { binding: 5, resource: { buffer: packedGpu } },
-          ],
-        });
-        const pass = enc.beginComputePass();
-        pass.setPipeline(this.mipPipeline);
-        pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(Math.ceil(dw / 8), Math.ceil(dh / 8), 1);
-        pass.end();
-
-        [curRgba, nxtRgba] = [nxtRgba, curRgba];
-        [curNorm, nxtNorm] = [nxtNorm, curNorm];
+        const entries: Binding[] = [{ binding: 0, resource: { buffer: uMip } }];
+        if (k > 1) entries.push({ binding: 1, resource: { buffer: curRgba } });
+        entries.push(
+          { binding: 2, resource: { buffer: k === 1 ? (packedNormal ?? curNorm) : curNorm } },
+          { binding: 3, resource: { buffer: nextRgba } },
+          { binding: 4, resource: { buffer: nextNorm } },
+          { binding: 5, resource: { buffer: packedGpu } },
+        );
+        this.dispatch(
+          enc,
+          this.pipeline(k === 1 ? 'packedMip' : 'mip'),
+          entries,
+          Math.ceil(dw / 8),
+          Math.ceil(dh / 8),
+        );
+        [curRgba, nextRgba] = [nextRgba, curRgba];
+        [curNorm, nextNorm] = [nextNorm, curNorm];
       }
 
       enc.copyBufferToBuffer(packedGpu, 0, readback, 0, totalBytes);
@@ -1349,11 +1390,15 @@ export class WebGpuSurfaceAccelerator {
       const packed = new Uint8Array(readback.getMappedRange().slice(0));
       readback.unmap();
 
-      const levels = sizes.map(([w, h], k) => {
-        const start = (offsets[k] ?? 0) * 4;
-        return packed.subarray(start, start + w * h * 4);
-      });
-      return { width, height, levelCount: sizes.length, levels, packed };
+      return {
+        width,
+        height,
+        levelCount: levels.length,
+        levels: levels.map(({ offset, texels }) =>
+          packed.subarray(offset * 4, (offset + texels) * 4),
+        ),
+        packed,
+      };
     } finally {
       for (const b of toDestroy) b.destroy();
     }

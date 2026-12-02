@@ -57,7 +57,7 @@ export async function verifySubmittedTextures(fixture: RayPublicationFixture) {
       ),
     }),
   }).load({ guid: materialGuid, specializationKey: record.specializationKey ?? '' });
-  assert(ready.status === 'Ready', JSON.stringify(ready));
+  if (ready.status !== 'Ready') assert.fail(JSON.stringify(ready));
   const coverage = assets
     .create({
       kind: 'texture',

@@ -121,21 +121,19 @@ export class RecordingSkinTasks {
   private actual(): SkinTasks {
     const frame = this.host.roots.skinRecordingFrame();
     if (frame === undefined)
-      throw new RhiError({
-        code: 'rhi-not-available',
-        expected: 'a fixed Skin frame for the actual CPU draw',
-        hint: 'prepare the accepted Scene before recording Skin consumers',
-      });
+      throw RhiError.unavailable(
+        'a fixed Skin frame for the actual CPU draw',
+        'prepare the accepted Scene before recording Skin consumers',
+      );
     const device = this.host.device();
     let tasks = this.tasks;
     if (tasks === undefined || this.device !== device) {
       // The open recording's owner must still complete and retire its buffers.
       if (this.frame !== undefined)
-        throw new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'one device throughout a CPU Skin recording',
-          hint: 'finish the current recording before replacing the device',
-        });
+        throw RhiError.invalidDescriptor(
+          'one device throughout a CPU Skin recording',
+          'finish the current recording before replacing the device',
+        );
       this.observe(tasks?.dispose());
       tasks = new SkinTasks(device, device.caps.storageBuffer);
       this.tasks = tasks;
@@ -145,11 +143,10 @@ export class RecordingSkinTasks {
       tasks.begin(frame);
       this.frame = frame;
     } else if (this.frame !== frame)
-      throw new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'one fixed Skin root pair throughout CPU recording',
-        hint: 'finish the current recording before preparing another Scene frame',
-      });
+      throw RhiError.invalidDescriptor(
+        'one fixed Skin root pair throughout CPU recording',
+        'finish the current recording before preparing another Scene frame',
+      );
     return tasks;
   }
 

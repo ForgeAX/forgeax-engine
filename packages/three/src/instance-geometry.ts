@@ -22,39 +22,26 @@ interface Instance {
   readonly count?: number;
 }
 
-/** r187 source layout. Only source data is read; native Mesh owns GPU storage/draws. */
 interface BatchSource {
-  /** @internal Pinned upstream CPU visibility/sort roster, without GPU dispatch. */
+  /** @internal */
   _updateDrawParameters(camera: Camera, geometry: BufferGeometry, material: Material): void;
-  /** @internal Upstream draw roster. */
+  /** @internal */
   _multiDrawCount: number;
-  /** @internal Upstream draw offsets. */
+  /** @internal */
   _multiDrawStarts: Int32Array;
-  /** @internal Upstream draw sizes. */
+  /** @internal */
   _multiDrawCounts: Int32Array;
-  /** @internal Upstream instance lookup. */
+  /** @internal */
   _indirectTexture: { image: { data: Uint32Array } };
-  /** @internal Upstream transform version. */
+  /** @internal */
   _matricesTexture: { version: number };
-  /** @internal Upstream color version. */
+  /** @internal */
   _colorsTexture: { version: number } | null;
 }
 
-/** A Three pool slot can collapse every vertex to one finite point. */
 export function isCollapsedInstance(matrix: ArrayLike<number>, offset: number): boolean {
+  for (let i = 0; i < 12; i++) if (matrix[offset + i] !== 0) return false;
   return (
-    matrix[offset] === 0 &&
-    matrix[offset + 1] === 0 &&
-    matrix[offset + 2] === 0 &&
-    matrix[offset + 3] === 0 &&
-    matrix[offset + 4] === 0 &&
-    matrix[offset + 5] === 0 &&
-    matrix[offset + 6] === 0 &&
-    matrix[offset + 7] === 0 &&
-    matrix[offset + 8] === 0 &&
-    matrix[offset + 9] === 0 &&
-    matrix[offset + 10] === 0 &&
-    matrix[offset + 11] === 0 &&
     Number.isFinite(matrix[offset + 12]) &&
     Number.isFinite(matrix[offset + 13]) &&
     Number.isFinite(matrix[offset + 14]) &&

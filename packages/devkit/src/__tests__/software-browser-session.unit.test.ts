@@ -168,7 +168,7 @@ vi.mock('@forgeax/engine-image/parse-image', () => ({
   },
 }));
 
-import { createBrowserCapture } from '../browser-capture.js';
+import { browserLaunchArgs, createBrowserCapture } from '../browser-capture.js';
 import { captureRenderFailure } from '../capture-render-failure.js';
 import { launchChromiumBrowser, launchChromiumBrowserServer } from '../chromium-sandbox.js';
 import { createViteConfig } from '../host.js';
@@ -247,6 +247,11 @@ describe('Chromium sandbox recovery', () => {
 });
 
 describe('software browser session', () => {
+  it('gives Linux software rendering the whole readiness window during a release capture', () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');
+    expect(browserLaunchArgs('software', 'release', false)).toContain('--disable-gpu-watchdog');
+    expect(browserLaunchArgs('hardware', 'release', false)).not.toContain('--disable-gpu-watchdog');
+  });
   it.skipIf(process.geteuid === undefined).each([true, false])(
     'attempts a sandboxed browser child under Linux root (available=%s)',
     async (available) => {

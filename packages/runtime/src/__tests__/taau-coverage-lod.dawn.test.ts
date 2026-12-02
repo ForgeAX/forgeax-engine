@@ -73,7 +73,7 @@ it('draws TAAU output coverage for GPU-claimed LOD meshes through indirect rows'
     const mesh = testAssets(world)
       .create({
         ...plane,
-        lods: [{ mesh: lowerGuid, screenCoverage: 0.01 }],
+        lods: [{ mesh: lowerGuid, screenSize: 0.01 }],
         lodHysteresis: 0,
       })
       .unwrap();
@@ -144,7 +144,7 @@ it('draws TAAU output coverage for GPU-claimed LOD meshes through indirect rows'
     const model = buildFrameModel(tape);
     const coverage = model.works.filter(
       (work) =>
-        work.pipeline.shaders.some((shader) => shader.entryPoint === 'fs_temporal') &&
+        work.pipeline.shaders.some((shader) => shader.entryPoint === 'fs_temporal_depth') &&
         JSON.stringify(tape.events[model.passes[work.passIndex]?.beginEventIndex ?? -1]).includes(
           'standard-scene-coverage',
         ),

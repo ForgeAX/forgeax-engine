@@ -18,7 +18,6 @@ import {
 } from '@forgeax/engine-water/internal';
 
 export const WATER_GPU_MESH_FEATURE = 'water-gpu-mesh';
-export const WATER_GPU_HEADER_MAGIC = 0x57474d31;
 export type WaterGpuMeshDraw = Readonly<{
   zoneKey: string;
   materialBucket: number;

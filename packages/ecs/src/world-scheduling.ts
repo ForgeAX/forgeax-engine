@@ -1,4 +1,4 @@
-import type { Component } from './component';
+import { type Component, deepFreeze } from './component';
 import {
   createScheduleScopeMismatchError,
   createSystemFailedError,
@@ -199,6 +199,18 @@ function scopeError(
   return err(createScheduleScopeMismatchError(source.name, target.name, reference));
 }
 
+function checkSetsScope(
+  world: World,
+  token: ScheduleToken,
+  sets: readonly SystemSet[] | undefined,
+): Result<never, ScheduleScopeMismatchError> | undefined {
+  for (const set of sets ?? []) {
+    const owner = setOwner(world, set);
+    if (owner !== undefined && owner !== token) return scopeError(token, owner, set.name);
+  }
+  return undefined;
+}
+
 export function worldAddSystem<const Qs extends ReadonlyArray<QueryDescriptor>>(
   world: World,
   token: ScheduleToken,
@@ -206,10 +218,8 @@ export function worldAddSystem<const Qs extends ReadonlyArray<QueryDescriptor>>(
 ): Result<void, ScheduleScopeMismatchError> {
   const target = scheduleFor(world, token);
   if (!target.ok) return target;
-  for (const set of descriptor.sets ?? []) {
-    const owner = setOwner(world, set);
-    if (owner !== undefined && owner !== token) return scopeError(token, owner, set.name);
-  }
+  const mismatch = checkSetsScope(world, token, descriptor.sets);
+  if (mismatch) return mismatch;
   scheduleAddSystem(target.value, descriptor);
   invalidateScheduleReferences(world);
   warmSharedKernel(world, descriptor);
@@ -254,11 +264,10 @@ export function worldAddSystems<const Qs extends ReadonlyArray<QueryDescriptor>>
   if (!target.ok) return target;
   const owner = setOwner(world, set);
   if (owner && owner !== token) return scopeError(token, owner, set.name);
-  for (const system of systems)
-    for (const group of system.sets ?? []) {
-      const owner = setOwner(world, group);
-      if (owner !== undefined && owner !== token) return scopeError(token, owner, group.name);
-    }
+  for (const system of systems) {
+    const mismatch = checkSetsScope(world, token, system.sets);
+    if (mismatch) return mismatch;
+  }
   const added = scheduleAddSystems(target.value, set, systems);
   if (added.ok) {
     invalidateScheduleReferences(world);
@@ -346,11 +355,7 @@ function runFixed(
       throw cause;
     }
   }
-  if (stepBudget === 0) {
-    discardFixedOverflow(fixed, accumulator);
-    return;
-  }
-  if (fixedSchedule.systems.size === 0) {
+  if (stepBudget === 0 || fixedSchedule.systems.size === 0) {
     discardFixedOverflow(fixed, accumulator);
     return;
   }
@@ -403,13 +408,7 @@ function runFixed(
     }
     steps += 1;
   }
-  if (steps === stepBudget && accumulator.value >= fixed.delta) {
-    const remainder = accumulator.value % fixed.delta;
-    const dropped = accumulator.value - remainder;
-    accumulator.value = remainder;
-    fixed.droppedSeconds += dropped;
-    fixed.droppedUpdates += 1;
-  }
+  if (steps === stepBudget) discardFixedOverflow(fixed, accumulator);
 }
 
 function discardFixedOverflow(
@@ -613,17 +612,5 @@ export function worldScheduleUsesComponent(world: World, component: Component): 
 }
 
 export function detachWorldInspection<T extends object>(snapshot: T): Readonly<T> {
-  return freezeInspection(snapshot);
-}
-function freezeInspection<T>(value: T): Readonly<T> {
-  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
-    return value as Readonly<T>;
-  }
-  for (const key of Reflect.ownKeys(value as object)) {
-    const child = (value as Record<PropertyKey, unknown>)[key];
-    if (child !== null && (typeof child === 'object' || typeof child === 'function')) {
-      freezeInspection(child);
-    }
-  }
-  return Object.freeze(value) as Readonly<T>;
+  return deepFreeze(snapshot);
 }

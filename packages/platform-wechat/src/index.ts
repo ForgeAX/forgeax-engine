@@ -6,13 +6,45 @@ import {
   platformError,
 } from '@forgeax/engine-platform';
 import { ok, type Result } from '@forgeax/engine-types';
-import { createWechatClock } from './clock.js';
-import type { WechatCanvas, WechatHost } from './native.js';
+import {
+  createWechatClock,
+  type WechatCanvas,
+  type WechatHost,
+  type WechatWindowInfo,
+} from './wasm.js';
 
 export * from './audio.js';
-export { createWechatTextReader, type WechatTextSource } from './files.js';
-export type { WechatCanvas, WechatHost, WechatWindowInfo } from './native.js';
 export * from './network.js';
+export type { WechatCanvas, WechatHost, WechatWindowInfo };
+
+export interface WechatTextSource {
+  getFileSystemManager(): {
+    readFile(options: {
+      readonly filePath: string;
+      readonly encoding: 'utf8';
+      readonly success: (result: { readonly data: string }) => void;
+      readonly fail: (cause: unknown) => void;
+    }): void;
+  };
+}
+
+/** Native UTF-8 file reader for ShaderRegistry and other owner-defined text inputs. */
+export function createWechatTextReader(
+  source: WechatTextSource,
+): (path: string) => Promise<string> {
+  return (path) =>
+    new Promise((resolve, reject) => {
+      source.getFileSystemManager().readFile({
+        filePath: path,
+        encoding: 'utf8',
+        success: ({ data }) =>
+          typeof data === 'string'
+            ? resolve(data)
+            : reject(new TypeError('WeChat readFile did not return UTF-8 text')),
+        fail: reject,
+      });
+    });
+}
 
 export interface WechatPlatform extends Platform {
   readonly canvas: WechatCanvas;
@@ -157,20 +189,15 @@ export function createWechatPlatform(
     dispose: lifetime.dispose,
   });
 }
-export type {
-  WechatCacheFiles,
-  WechatDownloadCacheOptions,
-  WechatDownloadFiles,
-} from './download-cache.js';
-export type {
-  WechatInputOptions,
-  WechatTouch,
-  WechatTouchEvent,
-  WechatTouchSource,
+export {
+  createWechatInputBackend,
+  type WechatInputOptions,
+  type WechatKeyboardEvent,
+  type WechatKeyboardSource,
+  type WechatTouch,
+  type WechatTouchEvent,
+  type WechatTouchSource,
 } from './input.js';
-export { createWechatInputBackend } from './input.js';
-export type { WechatKeyboardEvent, WechatKeyboardSource } from './keyboard.js';
-export { createWechatPackageFetcher, type WechatPackageSource } from './package-fetch.js';
 export * from './remote-fetch.js';
 export * from './storage.js';
 export { createWechatWasmHost, createWechatWgpuHost, type WechatWasmSource } from './wasm.js';

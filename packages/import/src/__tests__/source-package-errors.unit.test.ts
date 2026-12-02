@@ -38,6 +38,20 @@ describe('source-package error normalization', () => {
     expect(containsSourcePackageError(wrapped)).toBe(true);
   });
 
+  it('preserves the typed cause through deep and cyclic producer wrappers', () => {
+    const failure = sourcePackageError('source-package-ddc-failed', context, { stage: 'ddc' });
+    let wrapped: unknown = failure;
+    for (let i = 0; i < 16_384; i++) wrapped = { cause: wrapped };
+    expect(containsSourcePackageError(wrapped)).toBe(true);
+    expect(normalizeSourcePackageError(wrapped, context)).toBe(failure);
+    const cycle = { cause: {} };
+    cycle.cause = cycle;
+    expect(containsSourcePackageError(cycle)).toBe(false);
+    expect(normalizeSourcePackageError(cycle, context).code).toBe(
+      'source-package-conversion-failed',
+    );
+  });
+
   it('does not mistake an unrelated lifecycle wrapper for an ImportError', () => {
     const normalized = normalizeSourcePackageError(
       {

@@ -1,5 +1,7 @@
 /** Closed structured error contracts for Pack v2 and asset evidence. */
 
+import type { ErrorFields } from './domain-error.js';
+
 export type AssetLoadErrorCode =
   | 'asset-guid-invalid'
   | 'asset-kind-mismatch'
@@ -17,12 +19,7 @@ export type AssetLoadErrorCode =
   | 'asset-load-cancelled'
   | 'asset-runtime-disposed';
 
-type AssetLoadErrorBase<C extends AssetLoadErrorCode, D> = {
-  readonly code: C;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: D;
-};
+type AssetLoadErrorBase<C extends AssetLoadErrorCode, D> = ErrorFields<C, D>;
 
 export type AssetLoadError =
   | AssetLoadErrorBase<'asset-guid-invalid', { readonly guid: string }>
@@ -100,27 +97,18 @@ export type AssetArtifactErrorDetail =
     };
 
 export type AssetArtifactError =
-  | {
-      readonly code: 'asset-artifact-path-invalid';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: Extract<AssetArtifactErrorDetail, { readonly artifactKey: string }>;
-    }
-  | {
-      readonly code: 'asset-artifact-missing';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: Extract<AssetArtifactErrorDetail, { readonly path: string }>;
-    }
-  | {
-      readonly code: Exclude<
-        AssetArtifactErrorCode,
-        'asset-artifact-path-invalid' | 'asset-artifact-missing'
-      >;
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: Extract<AssetArtifactErrorDetail, { readonly artifactKey: string }>;
-    };
+  | ErrorFields<
+      'asset-artifact-path-invalid',
+      Extract<AssetArtifactErrorDetail, { readonly artifactKey: string }>
+    >
+  | ErrorFields<
+      'asset-artifact-missing',
+      Extract<AssetArtifactErrorDetail, { readonly path: string }>
+    >
+  | ErrorFields<
+      Exclude<AssetArtifactErrorCode, 'asset-artifact-path-invalid' | 'asset-artifact-missing'>,
+      Extract<AssetArtifactErrorDetail, { readonly artifactKey: string }>
+    >;
 
 export type PackV2ErrorCode =
   | 'pack-v2-version-unsupported'

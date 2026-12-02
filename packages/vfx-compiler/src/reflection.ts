@@ -96,89 +96,34 @@ interface ParsedStruct {
 
 const STRUCT_NAMES = new Set(['VfxParameters', 'VfxCustom', 'VfxParticleData']);
 const MAX_PACKED_SIZE = 64 * 1024;
+function di<K extends VfxDataInterfaceRequirement['kind']>(
+  kind: K,
+  binding: number,
+  bindingType: VfxDataInterfaceRequirement['bindingType'],
+  extra?: Partial<VfxDataInterfaceRequirement>,
+): VfxDataInterfaceRequirement {
+  return {
+    token: `vfx:${kind}` as VfxDataInterfaceRequirement['token'],
+    kind,
+    binding,
+    bindingType,
+    lifetime: 'generation',
+    ...extra,
+  };
+}
 /** Program v3 allocates reflected external resources after managed event bindings (8/9). */
 const DATA_INTERFACE_DEFINITIONS_V5: readonly VfxDataInterfaceRequirement[] = [
-  {
-    token: 'vfx:structured-input',
-    kind: 'structured-input',
-    binding: 26,
-    bindingType: 'read-only-storage',
-    lifetime: 'generation',
-  },
-  {
-    token: 'vfx:gpu-events',
-    kind: 'gpu-events',
-    binding: 25,
-    bindingType: 'read-write-storage',
-    lifetime: 'generation',
-  },
-  {
-    token: 'vfx:water-displacement',
-    kind: 'water-displacement',
-    binding: 22,
-    bindingType: 'sampled-float-array',
-    lifetime: 'generation',
-  },
-  {
-    token: 'vfx:water-hull',
-    kind: 'water-hull',
-    binding: 23,
-    bindingType: 'sampled-float',
-    lifetime: 'generation',
-  },
-  {
-    token: 'vfx:water-config',
-    kind: 'water-config',
-    binding: 24,
-    bindingType: 'uniform',
-    lifetime: 'generation',
-  },
-
-  {
-    token: 'vfx:scene-sdf',
-    kind: 'scene-sdf',
-    binding: 15,
-    bindingType: 'read-only-storage',
-    lifetime: 'generation',
-  },
-  {
-    token: 'vfx:force-fields',
-    kind: 'force-fields',
-    binding: 17,
-    bindingType: 'read-only-storage',
-    lifetime: 'generation',
-  },
-  {
-    token: 'vfx:camera',
-    kind: 'camera',
-    binding: 12,
-    bindingType: 'uniform',
-    lifetime: 'generation',
-  },
-  {
-    token: 'vfx:scene-depth',
-    kind: 'scene-depth',
-    binding: 13,
-    bindingType: 'sampled-depth',
-    lifetime: 'generation',
-    sampleCount: 1,
-  },
-  {
-    token: 'vfx:noise',
-    kind: 'noise',
-    binding: 14,
-    bindingType: 'sampled-float',
-    lifetime: 'generation',
-  },
-  {
-    token: 'vfx:water-surface',
-    kind: 'water-surface',
-    binding: 18,
-    solverNormalBinding: 19,
-    domainBinding: 20,
-    bindingType: 'sampled-float-pair',
-    lifetime: 'generation',
-  },
+  di('structured-input', 26, 'read-only-storage'),
+  di('gpu-events', 25, 'read-write-storage'),
+  di('water-displacement', 22, 'sampled-float-array'),
+  di('water-hull', 23, 'sampled-float'),
+  di('water-config', 24, 'uniform'),
+  di('scene-sdf', 15, 'read-only-storage'),
+  di('force-fields', 17, 'read-only-storage'),
+  di('camera', 12, 'uniform'),
+  di('scene-depth', 13, 'sampled-depth', { sampleCount: 1 }),
+  di('noise', 14, 'sampled-float'),
+  di('water-surface', 18, 'sampled-float-pair', { solverNormalBinding: 19, domainBinding: 20 }),
 ];
 
 function failure(
@@ -681,29 +626,27 @@ export function reflectVfxRenderer(
   return ok(Object.freeze(reflected));
 }
 
+const SCALAR_TYPES: readonly string[] = ['f32', 'i32', 'u32'];
+const VEC3_TYPES: readonly string[] = ['vec3<f32>'];
+const VEC4_TYPES: readonly string[] = ['vec4<f32>'];
+const SEMANTIC_TYPES: Readonly<Record<string, readonly string[]>> = {
+  position: VEC3_TYPES,
+  endpoint: VEC3_TYPES,
+  scale: VEC3_TYPES,
+  color: VEC4_TYPES,
+  orientation: VEC4_TYPES,
+  size: ['vec2<f32>'],
+  visibility: ['u32', 'f32'],
+  age: SCALAR_TYPES,
+  rotation: SCALAR_TYPES,
+  subImage: SCALAR_TYPES,
+  sort: SCALAR_TYPES,
+  width: SCALAR_TYPES,
+  taper: SCALAR_TYPES,
+};
+
 function semanticTypes(semantic: string): readonly string[] {
-  switch (semantic) {
-    case 'position':
-    case 'endpoint':
-    case 'scale':
-      return ['vec3<f32>'];
-    case 'color':
-      return ['vec4<f32>'];
-    case 'size':
-      return ['vec2<f32>'];
-    case 'orientation':
-      return ['vec4<f32>'];
-    case 'visibility':
-      return ['u32', 'f32'];
-    case 'age':
-    case 'rotation':
-    case 'subImage':
-    case 'sort':
-    case 'width':
-    case 'taper':
-      return ['f32', 'i32', 'u32'];
-  }
-  return [];
+  return SEMANTIC_TYPES[semantic] ?? [];
 }
 
 /** Convert a reflected particle field expression to a material input type. */

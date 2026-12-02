@@ -1,4 +1,4 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { maxOf, minOf } from './arrays';
 import { compareLines, outlineDeviation, spanDeviation } from './contour';
 import { planeCut } from './cut';
@@ -15,7 +15,7 @@ import {
   sectionSegments,
 } from './drawing';
 import { LINE_COVERAGE } from './edge-flow';
-import { type ModelingError, modelingError } from './errors';
+import { failedPrecondition, invalidArgument, type ModelingError, modelingFailure } from './errors';
 import { decodeSnapshot } from './fxem';
 import type { Tuple3 } from './geom';
 import type { EditMesh } from './mesh';
@@ -89,9 +89,10 @@ export interface MaskIoU {
 /** Intersection over union of two boolean masks of equal size; two empty masks score 1. */
 export function maskIoU(a: Uint8Array, b: Uint8Array): Result<MaskIoU, ModelingError> {
   if (a.length !== b.length) {
-    return err(
-      modelingError('model-invalid-argument', 'masks of equal size', { a: a.length, b: b.length }),
-    );
+    return invalidArgument('masks of equal size', {
+      a: a.length,
+      b: b.length,
+    });
   }
   let both = 0;
   let onlyA = 0;
@@ -176,13 +177,10 @@ export function silhouetteIoU(
   if (other !== undefined && !other.ok) return other;
   if (typeof view !== 'string') {
     if (other === undefined) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'a perspective silhouette compares against a session or snapshot',
-          {},
-          'pass the reference model; drawn outlines belong to ortho views',
-        ),
+      return invalidArgument(
+        'a perspective silhouette compares against a session or snapshot',
+        {},
+        'pass the reference model; drawn outlines belong to ortho views',
       );
     }
     return perspectiveIoU(mesh.value, other.value, view);
@@ -200,12 +198,9 @@ function perspectiveIoU(
 ): Result<MaskIoU, ModelingError> {
   const camera = perspectiveFrame(view);
   if (camera === undefined) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'a perspective view has eye != target, an up not along the view, fovY in (0, 170) and integer pixels in [8, 4096]',
-        { view },
-      ),
+    return invalidArgument(
+      'a perspective view has eye != target, an up not along the view, fovY in (0, 170) and integer pixels in [8, 4096]',
+      { view },
     );
   }
   const { frame, eye, half, pixels } = camera;
@@ -222,13 +217,10 @@ function perspectiveIoU(
         const q = toView(frame, d);
         const z = -q[2];
         if (!(z > NEAR * dist)) {
-          return err(
-            modelingError(
-              'model-precondition',
-              'every vertex lies in front of the perspective eye',
-              { vertex: p, eye },
-              'move the eye back or aim it at the subject',
-            ),
+          return failedPrecondition(
+            'every vertex lies in front of the perspective eye',
+            { vertex: p, eye },
+            'move the eye back or aim it at the subject',
           );
         }
         loop.push([q[0] / z, q[1] / z]);
@@ -247,7 +239,7 @@ function meshSilhouetteIoU(
   outlines: readonly (readonly Point2[])[],
   cell: number,
 ): Result<MaskIoU, ModelingError> {
-  if (!(cell > 0)) return err(modelingError('model-invalid-argument', 'cell > 0', { cell }));
+  if (!(cell > 0)) return invalidArgument('cell > 0', { cell });
   const faces = projectedFaces(mesh, view);
   const pts = [...faces.flat(), ...outlines.flat()];
   if (pts.length === 0) return ok({ iou: 1, onlyA: 0, onlyB: 0 });
@@ -263,13 +255,11 @@ function meshSilhouetteIoU(
   const w = Math.ceil((uMax - u0) / cell) + 2;
   const h = Math.ceil((vMax - v0) / cell) + 2;
   if (w * h > 16_000_000) {
-    return err(
-      modelingError('model-work-budget', 'a silhouette raster has at most 16M cells', {
-        w,
-        h,
-        cell,
-      }),
-    );
+    return modelingFailure('model-work-budget', 'a silhouette raster has at most 16M cells', {
+      w,
+      h,
+      cell,
+    });
   }
   const g: Grid = { u0, v0, w, h, cell };
   const drawn = new Uint8Array(w * h);

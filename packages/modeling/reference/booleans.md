@@ -112,9 +112,11 @@ injects a backend (`model({ native })`) and fails with `model-capability-unavail
   sequential `difference` calls took about 8.0 s and the single batched call about
   0.9 s; with 4 x 4 holes about 0.79 s against 0.15 s. Nothing here is lazy: every call
   still returns its finished result.
-- A snapshot of a poisoned session is a failing operand: `append`, `array`, the
+- A poisoned session or its snapshot is a failing operand: `append`, `array`, the
   booleans, `shrinkwrap` and `bakeMaps` report `model-precondition` with `detail.cause`
-  instead of adding its partial geometry.
+  (the operand's failure code) instead of adding its partial geometry. A session operand also
+  carries `detail.origin`: the first failure (code, expectation, `site` and selector), followed
+  through operands of operands.
 
 The spike gate set (`src/__tests__/boolean-cases.ts`, report
 `reports/boolean-spike.json`, written by `src/__tests__/boolean-spike.unit.test.ts`, which asserts at least 200 cases) holds 290 parametric parts, including 30 wheel-style

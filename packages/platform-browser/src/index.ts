@@ -8,7 +8,7 @@ import {
 } from '@forgeax/engine-platform';
 import { ok, type Result } from '@forgeax/engine-types';
 
-export { createBrowserRuntimePackCache } from './runtime-pack-cache.js';
+export { createBrowserRuntimePackCache } from './record-storage.js';
 
 export interface BrowserPlatform extends Platform {
   readonly canvas: HTMLCanvasElement;
@@ -123,14 +123,14 @@ export function createBrowserPlatform(
     visibility();
   };
   const subscribed = lifetime.bind((nativeReleases) => {
-    nativeReleases.push(() => document.removeEventListener('visibilitychange', visibility));
-    document.addEventListener('visibilitychange', visibility);
-    nativeReleases.push(() => view.removeEventListener('resize', resize));
-    view.addEventListener('resize', resize);
-    nativeReleases.push(() => view.removeEventListener('pagehide', pagehide));
-    view.addEventListener('pagehide', pagehide);
-    nativeReleases.push(() => view.removeEventListener('pageshow', pageshow));
-    view.addEventListener('pageshow', pageshow);
+    const listen = (target: EventTarget, event: string, handler: EventListener) => {
+      nativeReleases.push(() => target.removeEventListener(event, handler));
+      target.addEventListener(event, handler);
+    };
+    listen(document, 'visibilitychange', visibility);
+    listen(view, 'resize', resize);
+    listen(view, 'pagehide', pagehide);
+    listen(view, 'pageshow', pageshow);
     const ResizeObserverClass = (view as Window & { ResizeObserver?: typeof ResizeObserver })
       .ResizeObserver;
     if (ResizeObserverClass !== undefined) {
@@ -159,7 +159,13 @@ export function createBrowserPlatform(
   });
 }
 
-export { createBrowserFileStore } from './file-storage.js';
-export { createBrowserRecordStore, createBrowserSaveRecords } from './record-storage.js';
-export { createBrowserRuntimePackRecords } from './runtime-pack-cache.js';
-export * from './tauri-storage.js';
+export {
+  createBrowserFileStore,
+  createBrowserRecordStore,
+  createBrowserRuntimePackRecords,
+  createBrowserSaveRecords,
+  createTauriFileStore,
+  createTauriRecordStore,
+  createTauriRuntimePackCache,
+  serveTauriStorage,
+} from './record-storage.js';

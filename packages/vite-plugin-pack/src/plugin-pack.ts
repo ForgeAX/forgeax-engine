@@ -36,14 +36,8 @@ import {
   runtimeScopePath,
 } from '@forgeax/engine-types';
 import type { UserConfig } from 'vite';
-import {
-  type AssetBindingCatalog,
-  assetBindingDeclarationSource,
-  assetBindingModuleSource,
-} from './build/asset-bindings.js';
 import { createPluginBuild } from './build/plugin-build.js';
 import { projectPackIndexUrl, resolvePackBuildInputs } from './build-inputs.js';
-import { shareArtifactBodies } from './dev/artifact-bodies.js';
 import { publishAuthoredDevPacks as publishAuthoredDevPacksOwner } from './dev/authored-pack-publication.js';
 import {
   type PreparedMetaImport,
@@ -57,7 +51,8 @@ import {
   type PluginServerState,
   packBodyContent,
 } from './dev/plugin-server.js';
-import { HttpArtifactCompression } from './http-artifact.js';
+import { projectRuntimeDiagnostics } from './errors.js';
+import { HttpArtifactCompression, shareArtifactBodies } from './http-artifact.js';
 import type {
   AssetHostRefreshPolicy,
   PluginPack,
@@ -65,7 +60,6 @@ import type {
   PluginPackOptions,
   PluginPackSourceProgress,
 } from './plugin-contract.js';
-import { projectRuntimeDiagnostics } from './runtime-diagnostics.js';
 import { structuredPluginError } from './structured-plugin-error.js';
 
 // Build retains the emitted byte body; only a requested JSON consumer decodes it.
@@ -876,6 +870,67 @@ export function createPluginPackInternal(
       await buildLifecycle.closeBundle();
     },
   };
+}
+
+export interface AssetBindingCatalog {
+  readonly assets: readonly {
+    readonly guid: string;
+    readonly sourceKey: string;
+    readonly kind: string;
+  }[];
+  readonly scenes: readonly {
+    readonly sourceKey: string;
+    readonly entityKeys: readonly string[];
+  }[];
+}
+
+export function assetBindingModuleSource(catalog: AssetBindingCatalog): string {
+  const seen = new Set<string>();
+  for (const scene of catalog.scenes) {
+    if (scene.sourceKey.length === 0) {
+      throw Object.assign(new Error('scene sourceKey is empty'), {
+        code: 'asset-binding-source-missing',
+        expected: 'each scene binding row has a non-empty sourceKey',
+        hint: 'declare the scene sourceKey in the owning Pack producer',
+        detail: { sceneSourceKey: scene.sourceKey },
+      });
+    }
+    for (const entityKey of scene.entityKeys) {
+      const identity = `${scene.sourceKey}\0${entityKey}`;
+      if (entityKey.length === 0 || seen.has(identity)) {
+        throw Object.assign(new Error(`duplicate entity key ${entityKey}`), {
+          code: 'asset-binding-duplicate',
+          expected: 'entity keys are unique within one scene',
+          hint: 'rename the duplicate entity key in the scene producer',
+          detail: { sceneSourceKey: scene.sourceKey, address: entityKey },
+        });
+      }
+      seen.add(identity);
+    }
+  }
+  const assetRows = catalog.assets
+    .map((asset) => `  ${JSON.stringify(asset.sourceKey)}: ${JSON.stringify(asset)},`)
+    .join('\n');
+  const sceneRows = catalog.scenes
+    .map((scene) => `  ${JSON.stringify(scene.sourceKey)}: ${JSON.stringify(scene.entityKeys)},`)
+    .join('\n');
+  return `export const assets = {\n${assetRows}\n};\nexport const sceneEntityKeys = {\n${sceneRows}\n};\nexport function asset(sourceKey) { return assets[sourceKey]; }\nexport function sceneEntity(sceneSourceKey, address) { return { sceneSourceKey, address }; }\n`;
+}
+
+export function assetBindingDeclarationSource(catalog: AssetBindingCatalog): string {
+  const assetKeys = catalog.assets
+    .map(
+      (asset) =>
+        `  ${JSON.stringify(asset.sourceKey)}: import('@forgeax/engine/types').AssetRef<${JSON.stringify(asset.kind)}> & { readonly sourceKey: ${JSON.stringify(asset.sourceKey)} };`,
+    )
+    .join('\n');
+  const sceneKeys = catalog.scenes
+    .map(
+      (scene) =>
+        `  ${JSON.stringify(scene.sourceKey)}: readonly [${scene.entityKeys.map((k) => JSON.stringify(k)).join(', ')}];`,
+    )
+    .join('\n');
+  return `declare module 'virtual:forgeax/assets' {\nexport const assets: {\n${assetKeys}\n};\nexport const sceneEntityKeys: {\n${sceneKeys}\n};\nexport function asset<const K extends keyof typeof assets>(sourceKey: K): (typeof assets)[K];\nexport function sceneEntity<const S extends keyof typeof sceneEntityKeys>(sceneSourceKey: S, address: (typeof sceneEntityKeys)[S][number] | readonly [string, ...string[]]): import('@forgeax/engine/types').SceneEntityRef;\n}\n`;
 }
 
 /** Package version string (debug tag). */

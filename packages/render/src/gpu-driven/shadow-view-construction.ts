@@ -139,11 +139,10 @@ export class ShadowViewConstructions {
   ): Generator<GpuDrivenViewCreationStep, Result<ProductionViewStorage, RhiError>> {
     const invalid = () =>
       err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'current exact physical shadow owner',
-          hint: 'retry after the original shadow role settles',
-        }),
+        RhiError.invalidDescriptor(
+          'current exact physical shadow owner',
+          'retry after the original shadow role settles',
+        ),
       );
     if (!this.alive || !current()) return invalid();
     const key = shadowViewIdentityKey(identity),

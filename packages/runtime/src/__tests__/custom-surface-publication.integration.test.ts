@@ -145,6 +145,8 @@ function expectStorageRasterCoverage(
               .filter(
                 ({ context, abi }) =>
                   context.pipeline !== 'ray' &&
+                  // Inline-reflection siblings own their coverage (cooked-inline-ssr).
+                  context.inlineReflection !== true &&
                   context.capability === capability &&
                   (context.visibleSurface === true) === visibleSurface &&
                   (context.viewClipping === true) === viewClipping &&

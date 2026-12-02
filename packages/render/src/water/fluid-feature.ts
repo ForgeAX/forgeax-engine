@@ -47,6 +47,8 @@ import type {
 } from './water-info-publication-work';
 
 export const WATER_FLUID_FEATURE_IDENTITY = 'water-fluid-simulation';
+const fluidStageError = (stage: 'extract' | 'plan' | 'record', detail: Record<string, unknown>) =>
+  new RenderFeatureStageFailedError(WATER_FLUID_FEATURE_IDENTITY, -1, stage, 'next-frame', detail);
 type FluidSourceBlocker = {
   readonly worldIndex: number;
   readonly bodyGuid: string;
@@ -207,7 +209,7 @@ function fluidWaterInfoReadiness(
     };
     const fail = (detail?: unknown) =>
       err(
-        new RenderFeatureStageFailedError(WATER_FLUID_FEATURE_IDENTITY, -1, 'plan', 'next-frame', {
+        fluidStageError('plan', {
           expected:
             'the exact same-frame, same-World WaterInfo closure for the accepted fluid Body generation',
           ...reference,
@@ -313,13 +315,7 @@ export function createWaterFluidFeature(
       const accepted = world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE).fluid.submit(frame);
       if (!accepted.ok)
         reporters.get(data)?.(
-          new RenderFeatureStageFailedError(
-            WATER_FLUID_FEATURE_IDENTITY,
-            -1,
-            'record',
-            'next-frame',
-            { expected: accepted.error.expected, detail: accepted.error },
-          ),
+          fluidStageError('record', { expected: accepted.error.expected, detail: accepted.error }),
         );
     }
   };
@@ -384,6 +380,22 @@ export function createWaterFluidFeature(
               ? world.getResource<PhysicsWorld>(PhysicsWorldResource)
               : undefined;
             const explicitContacts = new Set<string>();
+            const enqueueFoamEvent = (key: string, entry: WaterFluidFoamEvent) => {
+              if (
+                queuedFoamEvents.size < WATER_FLUID_FOAM_EVENT_CAPACITY ||
+                queuedFoamEvents.has(key)
+              ) {
+                queuedFoamEvents.set(key, entry);
+                return;
+              }
+              context.reportError?.(
+                fluidStageError('extract', {
+                  expected: 'at most 4096 pending contact events before source acknowledgement',
+                  reason: 'contact-event-queue-full',
+                  detail: { maximum: 4096, refusedEvent: key },
+                }),
+              );
+            };
             const captureVisualContacts = () => {
               if (world.hasResource(WATER_VISUAL_CONTACTS_RESOURCE)) {
                 const visual = world.getResource<WaterVisualContactState>(
@@ -413,26 +425,7 @@ export function createWaterFluidFeature(
                   const previous = queuedFoamEvents.get(key);
                   if (previous && previous.event.sourcePhysicsStep > event.sourcePhysicsStep)
                     continue;
-                  if (
-                    queuedFoamEvents.size < WATER_FLUID_FOAM_EVENT_CAPACITY ||
-                    queuedFoamEvents.has(key)
-                  )
-                    queuedFoamEvents.set(key, entry);
-                  else
-                    context.reportError?.(
-                      new RenderFeatureStageFailedError(
-                        WATER_FLUID_FEATURE_IDENTITY,
-                        -1,
-                        'extract',
-                        'next-frame',
-                        {
-                          expected:
-                            'at most 4096 pending contact events before source acknowledgement',
-                          reason: 'contact-event-queue-full',
-                          detail: { maximum: 4096, refusedEvent: key },
-                        },
-                      ),
-                    );
+                  enqueueFoamEvent(key, entry);
                 }
               }
             };
@@ -485,28 +478,8 @@ export function createWaterFluidFeature(
                     timeSeconds,
                     foamOptions.maximumEventAgeSeconds,
                   )
-                ) {
-                  if (
-                    queuedFoamEvents.size < WATER_FLUID_FOAM_EVENT_CAPACITY ||
-                    queuedFoamEvents.has(key)
-                  )
-                    queuedFoamEvents.set(key, entry);
-                  else
-                    context.reportError?.(
-                      new RenderFeatureStageFailedError(
-                        WATER_FLUID_FEATURE_IDENTITY,
-                        -1,
-                        'extract',
-                        'next-frame',
-                        {
-                          expected:
-                            'at most 4096 pending contact events before source acknowledgement',
-                          reason: 'contact-event-queue-full',
-                          detail: { maximum: 4096, refusedEvent: key },
-                        },
-                      ),
-                    );
-                }
+                )
+                  enqueueFoamEvent(key, entry);
               }
             };
             captureBuoyancyContacts();
@@ -522,13 +495,10 @@ export function createWaterFluidFeature(
         );
         if (!prepared.ok)
           return err(
-            new RenderFeatureStageFailedError(
-              WATER_FLUID_FEATURE_IDENTITY,
-              -1,
-              'extract',
-              'next-frame',
-              { expected: prepared.error.expected, detail: prepared.error },
-            ),
+            fluidStageError('extract', {
+              expected: prepared.error.expected,
+              detail: prepared.error,
+            }),
           );
         const captureFluidSimulationSources = () => {
           for (const frame of prepared.value) {
@@ -669,17 +639,11 @@ export function createWaterFluidFeature(
       const failed = data.sourceBlockers.find((blocker) => blocker.status !== 'pending');
       if (failed !== undefined)
         return err(
-          new RenderFeatureStageFailedError(
-            WATER_FLUID_FEATURE_IDENTITY,
-            -1,
-            'plan',
-            'next-frame',
-            {
-              expected:
-                'same-generation Water fluid Body, ready WaveSet and default impulse noise dependencies',
-              ...failed,
-            },
-          ),
+          fluidStageError('plan', {
+            expected:
+              'same-generation Water fluid Body, ready WaveSet and default impulse noise dependencies',
+            ...failed,
+          }),
         );
       const pending = data.sourceBlockers[0];
       if (pending !== undefined)
@@ -714,17 +678,11 @@ export function createWaterFluidFeature(
             )
           )
             return err(
-              new RenderFeatureStageFailedError(
-                WATER_FLUID_FEATURE_IDENTITY,
-                -1,
-                'plan',
-                'next-frame',
-                {
-                  expected:
-                    'Water fluid storage buffers, renderable target formats, texture dimensions and array layers within device limits',
-                  detail: { dimension, layers, storage, simulations: data.simulations.length },
-                },
-              ),
+              fluidStageError('plan', {
+                expected:
+                  'Water fluid storage buffers, renderable target formats, texture dimensions and array layers within device limits',
+                detail: { dimension, layers, storage, simulations: data.simulations.length },
+              }),
             );
         }
         return undefined;
@@ -749,17 +707,11 @@ export function createWaterFluidFeature(
             resolved.value.shape.viewDimension !== '2d'
           )
             return err(
-              new RenderFeatureStageFailedError(
-                WATER_FLUID_FEATURE_IDENTITY,
-                -1,
-                'plan',
-                'next-frame',
-                {
-                  expected: 'the exact captured 2D sampled impulse noise texture',
-                  worldIndex,
-                  guid: frame.instance.recipe.impulseNoiseGuid,
-                },
-              ),
+              fluidStageError('plan', {
+                expected: 'the exact captured 2D sampled impulse noise texture',
+                worldIndex,
+                guid: frame.instance.recipe.impulseNoiseGuid,
+              }),
             );
           const previousFrame = submitted.get(waterFluidSimulationKey(entry));
           const next = prepareWaterFluidFrame(
@@ -818,17 +770,11 @@ export function createWaterFluidFeature(
           );
           if (!prepared.ok)
             return err(
-              new RenderFeatureStageFailedError(
-                WATER_FLUID_FEATURE_IDENTITY,
-                -1,
-                'plan',
-                'next-frame',
-                {
-                  expected:
-                    'one exact admitted Ocean owner and FoamRT mapping, current contact identities and bounded fluid options',
-                  ...prepared.error,
-                },
-              ),
+              fluidStageError('plan', {
+                expected:
+                  'one exact admitted Ocean owner and FoamRT mapping, current contact identities and bounded fluid options',
+                ...prepared.error,
+              }),
             );
           if (prepared.value !== undefined) {
             const dimension = context.limits?.maxTextureDimension2D ?? 8192;
@@ -840,17 +786,11 @@ export function createWaterFluidFeature(
               WATER_FLUID_FOAM_EVENT_CAPACITY * WATER_FLUID_FOAM_EVENT_STRIDE_BYTES > storage
             )
               return err(
-                new RenderFeatureStageFailedError(
-                  WATER_FLUID_FEATURE_IDENTITY,
-                  -1,
-                  'plan',
-                  'next-frame',
-                  {
-                    expected:
-                      'contact FoamRT renderable format, storage buffer and dimensions within device limits',
-                    detail: { dimension, storage, resolution: foamOptions.resolution },
-                  },
-                ),
+                fluidStageError('plan', {
+                  expected:
+                    'contact FoamRT renderable format, storage buffer and dimensions within device limits',
+                  detail: { dimension, storage, resolution: foamOptions.resolution },
+                }),
               );
             Object.assign(render, { contactFoam: prepared.value });
             const owners = new Set(prepared.value.owners.map(waterFluidFoamOwnerKey));

@@ -1,9 +1,9 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { maxOf, minOf } from './arrays';
-import { type ModelingError, modelingError } from './errors';
-import { UnionFind } from './finish';
+import { invalidArgument as fail, failedPrecondition, type ModelingError } from './errors';
 import { cross, length, sub, type Tuple3 } from './geom';
-import { type CornerChannelName, type EditMesh, NONE } from './mesh';
+import type { CornerChannelName, EditMesh } from './mesh';
+import { edgeConnectedFaces, joinedCornerEdge } from './mesh-topology';
 import type { OpDiagnostic, RoleCounts } from './ops';
 
 export const PATCH_UV_MODES = ['intrinsic', 'conformalScaled'] as const;
@@ -30,45 +30,6 @@ interface Group {
 const DEGENERATE = 1e-12;
 /** float32 keeps 14 bits of the local fraction at this cell index; beyond it uv0 loses its texel position. */
 const MAX_CELL = 1024;
-
-function fail(message: string, detail: Record<string, unknown>) {
-  return err(modelingError('model-invalid-argument', message, detail));
-}
-
-/** Faces joined through edges whose domain channel agrees on both sides: one patch domain each. */
-function patchGroups(
-  mesh: EditMesh,
-  faces: readonly number[],
-  channel: CornerChannelName,
-): number[][] {
-  const index = new Map<number, number>();
-  faces.forEach((f, i) => {
-    index.set(f, i);
-  });
-  const same = (a: number, b: number) => {
-    const x = mesh.corner(channel, a);
-    const y = mesh.corner(channel, b);
-    return x !== undefined && y !== undefined && x.every((v, k) => v === (y[k] as number));
-  };
-  const sets = new UnionFind(faces.length);
-  for (const f of faces) {
-    for (const h of mesh.faceHalves(f)) {
-      const t = h ^ 1;
-      const g = mesh.hFace[t] as number;
-      if (g === NONE || g < f || !index.has(g)) continue;
-      if (same(h, mesh.hNext[t] as number) && same(mesh.hNext[h] as number, t))
-        sets.union(index.get(f) as number, index.get(g) as number);
-    }
-  }
-  const out = new Map<number, number[]>();
-  faces.forEach((f, i) => {
-    const root = sets.find(i);
-    const list = out.get(root);
-    if (list === undefined) out.set(root, [f]);
-    else list.push(f);
-  });
-  return [...out.values()];
-}
 
 /** Area-weighted squared isoparm lengths of one face from its triangle fan: [area, |dP/ds|^2, |dP/dt|^2]. */
 function faceMetric(
@@ -202,19 +163,18 @@ export function uvFromPatch(
     mesh.faceHalves(f).some((h) => mesh.corner(channel, h) === undefined),
   );
   if (!mesh.channels.has(channel) || missing.length > 0)
-    return err(
-      modelingError(
-        'model-precondition',
-        `uv.fromPatch needs the patch domain in ${channel} (m.surface writes it)`,
-        {
-          code: 'no-patch-domain',
-          carrier: channel,
-          faces: missing.slice(0, 32),
-        },
-      ),
+    return failedPrecondition(
+      `uv.fromPatch needs the patch domain in ${channel} (m.surface writes it)`,
+      {
+        code: 'no-patch-domain',
+        carrier: channel,
+        faces: missing.slice(0, 32),
+      },
     );
 
-  const groups = patchGroups(mesh, faces, channel).map((list) => measure(mesh, list, channel));
+  const groups = edgeConnectedFaces(mesh, faces, joinedCornerEdge(mesh, channel)).map((list) =>
+    measure(mesh, list, channel),
+  );
   const live = groups.filter((g) => g.lu > 0 && g.lv > 0);
   const skipped = groups.length - live.length;
   const extent = (g: Group) => Math.max((g.max[0] - g.min[0]) * g.lu, (g.max[1] - g.min[1]) * g.lv);

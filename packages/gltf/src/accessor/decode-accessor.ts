@@ -429,21 +429,31 @@ export function decodeF32Accessor(
     ? QUANTIZED_COMPONENT_TYPES.includes(accessor.componentType)
     : accessor.componentType === COMPONENT_TYPE.F32;
   if (!componentAdmitted || !allowedTypes.includes(accessor.type))
-    return gltfFailure('gltf-accessor-type-mismatch', {
-      accessorIndex,
-      reason: 'unknownComponentType',
-    });
-  const result = decodeAccessor({
+    return unknownAccessor(accessorIndex);
+  return decodeAttributeAccessor(accessorIndex, accessor, bufferViews, buffers);
+}
+
+export function unknownAccessor(accessorIndex: number) {
+  return gltfFailure('gltf-accessor-type-mismatch', {
+    accessorIndex,
+    reason: 'unknownComponentType',
+  });
+}
+
+export function decodeAttributeAccessor(
+  accessorIndex: number,
+  accessor: AccessorJson,
+  bufferViews: readonly BufferViewJson[],
+  buffers: readonly Uint8Array[],
+): Result<Float32Array, GltfError> {
+  const decoded = decodeAccessor({
     accessorIndex,
     accessor,
     bufferViews,
     buffers,
     role: 'attribute',
   });
-  if (!result.ok) return result;
-  if (result.value.kind === 'f32') return ok(result.value.data);
-  return gltfFailure('gltf-accessor-type-mismatch', {
-    accessorIndex,
-    reason: 'unknownComponentType',
-  });
+  if (!decoded.ok) return decoded;
+  if (decoded.value.kind !== 'f32') return unknownAccessor(accessorIndex);
+  return ok(decoded.value.data);
 }

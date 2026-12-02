@@ -1,5 +1,5 @@
 import { atan2, cos, sin } from '../dmath';
-import type { Tuple3 } from '../geom';
+import { cross, dot, length as norm, sub, type Tuple3 } from '../geom';
 import type { FaceSelector } from '../selectors';
 
 /**
@@ -27,15 +27,6 @@ export interface FlowGuide {
    */
   readonly border?: { readonly crossing: number };
 }
-
-const dot = (a: Tuple3, b: Tuple3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const sub = (a: Tuple3, b: Tuple3): Tuple3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-const cross = (a: Tuple3, b: Tuple3): Tuple3 => [
-  a[1] * b[2] - a[2] * b[1],
-  a[2] * b[0] - a[0] * b[2],
-  a[0] * b[1] - a[1] * b[0],
-];
-const norm = (a: Tuple3) => Math.sqrt(dot(a, a));
 
 /** `d` projected onto the plane of unit normal `n`, unit length, or undefined when it vanishes. */
 export function tangent(d: Tuple3, n: Tuple3): Tuple3 | undefined {

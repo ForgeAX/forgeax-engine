@@ -21,9 +21,9 @@ import {
 import {
   addForwardOpaqueFogStage,
   addForwardOpaqueStage,
+  addForwardPrepass,
   addForwardSceneData,
   addForwardScreenProjection,
-  addForwardSsao,
   addForwardSsrSource,
   addForwardTemporalInputs,
   addForwardTranslucentStages,
@@ -34,6 +34,7 @@ import {
   declareForwardSceneTargets,
   type ForwardReflectionTargets,
   type ForwardSceneTargets,
+  finishDirectForwardOutput,
   forwardOpaqueMainOptions,
   forwardSceneAttachments,
   forwardTemporalDemand,
@@ -57,7 +58,7 @@ import {
 } from '../pipeline/standard-lighting/graph';
 import type { StandardTopologyInputValue } from '../pipeline/standard-lighting/topology';
 import { addStandardPost, type OrderedStandardPostInputs } from '../pipeline/standard-post';
-import { standardTopology } from '../pipeline/standard-profile';
+import { forwardDirectOutputActive, standardTopology } from '../pipeline/standard-profile';
 import {
   addCurrentStandardTranslucency,
   addStandardTransparentPasses,
@@ -86,6 +87,30 @@ import { addCurrentReflectionProbeFilters } from './reflection-probe-pmrem';
 import type { _InternalRenderPipelineContext } from './render-context';
 import { SceneColorDraws } from './scene-color-draws';
 
+function buildForwardDisplayContext(
+  graph: RenderGraphBuilder<RenderPipelineFrame>,
+  topology: RenderPipelineTopology,
+  forwardOutput: ForwardOutput,
+  ports: DisplayPorts,
+  capabilities: Pick<import('@forgeax/engine-rhi').RhiCaps, 'rgba16floatRenderable'>,
+  post: OrderedStandardPostInputs,
+) {
+  return {
+    graph,
+    projectGpuDriven: () => ok(undefined),
+    contributeFeatures: () => ok(undefined),
+    readOutputDither: currentOutputDither,
+    ...post,
+    directFinalColor: true as const,
+    ...(ports.samples === 1 && !forwardDirectOutputActive(topology.standardProfile)
+      ? { currentMaterialDepth: true as const }
+      : {}),
+    ...(forwardOutput === 'standard' ? {} : { forwardOutput }),
+    capabilities,
+    observationCaptureDomains: ports.captureDomains,
+  };
+}
+
 /** Ordered production for a Forward surface and its resolved scene color. Cluster storage belongs to
  * the current light owner, and all material-dependent phases read the issuing draw rows.
  * The view owns two scene attachments and imports the current display. */
@@ -105,29 +130,28 @@ export function buildForwardDisplay(
   const endpoint = importRenderPipelineSurface(graph, topology);
   if (!endpoint.ok) return endpoint;
   const size = renderInternalSize(topology);
-  const context = {
+  const context = buildForwardDisplayContext(
     graph,
-    projectGpuDriven: () => ok(undefined),
-    contributeFeatures: () => ok(undefined),
-    readOutputDither: currentOutputDither,
-    ...post,
-    directFinalColor: true as const,
-    ...(ports.samples === 1 ? { currentMaterialDepth: true as const } : {}),
-    ...(forwardOutput === 'standard' ? {} : { forwardOutput }),
+    topology,
+    forwardOutput,
+    ports,
     capabilities,
-    observationCaptureDomains: ports.captureDomains,
-  };
+    post,
+  );
   const scene = declareForwardSceneTargets(
     context,
     topology,
     endpoint.value,
     ports.samples > 1,
     size,
+    ports.color,
   );
   if (!scene.ok) return scene;
-  const phases = bindForwardDisplayScenePhases(context, topology, scene.value, size);
-  if (!phases.ok) return phases;
-  const { clouds, reflections, formats } = phases.value;
+  const clouds = declareOrderedCloudPhase(context, scene.value.resolved, scene.value.depth, size);
+  if (!clouds.ok) return clouds;
+  const reflections = declareForwardReflectionTargets(graph, topology, scene.value, size);
+  if (!reflections.ok) return reflections;
+  const extras = reflectionAttachments(reflections.value);
   const probes = addCurrentReflectionProbeFilters(graph);
   if (!probes.ok) return probes;
   const water = prepareStandardWaterView(context, topology);
@@ -152,35 +176,28 @@ export function buildForwardDisplay(
     scene.value.color,
     ports,
     shadows.value,
-    clouds?.shadow,
+    clouds.value?.shadow,
   );
   if (!background.ok) return background;
   const capture = addPlanarReflectionPass(graph, shadows.value, context.planarReflection);
   if (!capture.ok) return capture;
-  const { environment, tables } = background.value;
-  const projected =
-    ports.geometry === 'direct'
-      ? ok(undefined)
-      : currentGpuRaster(
-          graph,
-          {
-            format: ports.color,
-            sampleCount: ports.samples,
-            ...formats,
-            lateOcclusion: ports.geometry === 'occlusion',
-          },
-          frameState,
-          retainIndirectBundles,
-        );
+  const projected = projectForwardDisplayGpuRaster(
+    graph,
+    ports,
+    extras,
+    frameState,
+    retainIndirectBundles,
+  );
   if (!projected.ok) return projected;
+  const { environment, tables } = background.value;
   const output = recordForwardDisplayStages(context, topology, scene.value, endpoint.value, {
     forwardOutput,
     environment,
     ports,
     size,
     shadows: shadows.value,
-    clouds,
-    reflections,
+    clouds: clouds.value,
+    reflections: reflections.value,
     tables,
     lightData: tables?.kind === 'storage' ? tables.lightData : undefined,
     clusterReads:
@@ -191,31 +208,36 @@ export function buildForwardDisplay(
   return output.ok ? projected : output;
 }
 
-function bindForwardDisplayScenePhases(
-  context: StandardPipelineBuildContext,
-  topology: RenderPipelineTopology,
-  scene: ForwardSceneTargets,
-  size: ReturnType<typeof renderInternalSize>,
+function projectForwardDisplayGpuRaster(
+  graph: RenderGraphBuilder<RenderPipelineFrame>,
+  ports: DisplayPorts,
+  extras: readonly RenderPipelineTarget[],
+  frameState: RenderFrameState,
+  retainIndirectBundles: boolean,
 ) {
-  const clouds = declareOrderedCloudPhase(context, scene.resolved, scene.depth, size);
-  if (!clouds.ok) return clouds;
-  const reflections = declareForwardReflectionTargets(context.graph, topology, scene, size);
-  if (!reflections.ok) return reflections;
-  const { reflectionFallback, reflectionResponse, reflectionSurface } = reflections.value;
-  return ok({
-    clouds: clouds.value,
-    reflections: reflections.value,
-    formats:
-      reflectionFallback === undefined
-        ? {}
-        : {
-            additionalColorFormats: [
-              reflectionFallback.attachment.format,
-              ...(reflectionResponse === undefined ? [] : [reflectionResponse.attachment.format]),
-              ...(reflectionSurface === undefined ? [] : [reflectionSurface.attachment.format]),
-            ],
-          },
-  });
+  return ports.geometry === 'direct'
+    ? ok(undefined)
+    : currentGpuRaster(
+        graph,
+        {
+          format: ports.color,
+          sampleCount: ports.samples,
+          ...(extras.length === 0 ? {} : { additionalColorFormats: extras.map((t) => t.format) }),
+          lateOcclusion: ports.geometry === 'occlusion',
+        },
+        frameState,
+        retainIndirectBundles,
+      );
+}
+
+function reflectionAttachments(reflections: ForwardReflectionTargets): RenderPipelineTarget[] {
+  const { reflectionFallback, reflectionResponse, reflectionSurface } = reflections;
+  if (reflectionFallback === undefined) return [];
+  return [
+    reflectionFallback.attachment,
+    ...(reflectionResponse === undefined ? [] : [reflectionResponse.attachment]),
+    ...(reflectionSurface === undefined ? [] : [reflectionSurface.attachment]),
+  ];
 }
 
 function addForwardDisplayLighting(
@@ -281,37 +303,25 @@ function recordForwardDisplayStages(
   },
 ) {
   const { depth, msaa } = scene;
-  const {
-    forwardOutput,
-    environment,
-    ports,
-    size,
-    shadows,
-    clouds,
-    reflections,
-    lightData,
-    clusterReads,
-    gpu,
-    waterInfoTargets,
-  } = input;
-  const demand = forwardDisplayTemporalDemand(context, topology, ports);
+  const { ports, clouds, reflections, gpu, waterInfoTargets } = input;
+  const demand =
+    context.taaHistory !== undefined ||
+    ports.standardPost?.motionBlur === true ||
+    ports.reflection === 'forward-spatial'
+      ? forwardTemporalDemand(topology)
+      : undefined;
   const motion =
     demand === undefined
       ? ok(undefined)
-      : prepareForwardMotionTargets(context, topology, demand, scene, size);
+      : prepareForwardMotionTargets(context, topology, demand, scene, input.size);
   if (!motion.ok) return motion;
-  const needsScreenDepth =
-    ports.forwardShadow !== undefined ||
-    ports.forwardScreenLighting !== 0 ||
-    ports.water !== undefined;
-  const ao = addForwardSsao(
+  const ao = addForwardPrepass(
     context,
     topology,
     gpu,
     false,
     depth,
     motion.value?.temporalDepthRequired ?? false,
-    needsScreenDepth ? undefined : 'prepass',
     motion.value?.prepassVelocity,
     motion.value?.msaaTemporal,
   );
@@ -321,32 +331,29 @@ function recordForwardDisplayStages(
     topology,
     depth,
     ports.shadowLightBytes,
-    lightData,
+    input.lightData,
     ao.value,
     {
-      shadows,
+      shadows: input.shadows,
       ssao: ao.value.ao,
       cloudShadow: clouds?.shadow,
-      materialSceneDepth: !msaa,
+      materialSceneDepth: !msaa && scene.directOutput !== true,
       planarReflection: context.planarReflection,
-      clusterReads,
+      clusterReads: input.clusterReads,
     },
   );
   if (!receivers.ok) return receivers;
-  const primed =
-    ports.water === undefined
-      ? usesPrimedForwardDepth(ports, motion.value)
-      : ao.value.predepth === depth;
+  const primed = ao.value.predepth === depth;
   const main = displayOpaqueOptions(
     scene,
     ports,
     receivers.value,
-    environment,
+    input.environment,
     gpu,
     primed,
     reflections,
   );
-  const atmosphere = environment?.atmosphere;
+  const atmosphere = input.environment?.atmosphere;
   const opaque = recordForwardDisplayOpaque(
     context,
     topology,
@@ -368,7 +375,7 @@ function recordForwardDisplayStages(
   });
   if (!waterMsaa.ok) return waterMsaa;
   const temporal =
-    forwardOutput === 'standard'
+    input.forwardOutput === 'standard'
       ? recordForwardTemporalInputs(
           context,
           topology,
@@ -453,12 +460,11 @@ function finishForwardDisplay(
     readonly waterMsaa:
       | Extract<ReturnType<typeof addForwardWaterMsaaSurface>, { ok: true }>['value']
       | undefined;
-    readonly sharedHzb: Extract<ReturnType<typeof addForwardSsao>, { ok: true }>['value']['hzb'];
+    readonly sharedHzb: Extract<ReturnType<typeof addForwardPrepass>, { ok: true }>['value']['hzb'];
   },
 ) {
   const { graph } = context;
-  const { forwardOutput, environment, size, shadows, clouds, tables, gpu, waterInfoTargets } =
-    input;
+  const { forwardOutput, environment, shadows, clouds, tables, gpu, waterInfoTargets } = input;
   const { atmosphere, opaque, receivers, temporal, waterMsaa, sharedHzb } = prepared;
   const receiver = {
     ...receivers,
@@ -470,20 +476,18 @@ function finishForwardDisplay(
     temporal: temporal?.sceneVelocity === undefined ? temporal?.sceneTemporal : undefined,
     gpuDriven: gpu,
   };
-  const recorded =
-    topology.water === true
-      ? recordForwardDisplayWater(
-          context,
-          topology,
-          scene,
-          size,
-          receiver,
-          medium,
-          temporal,
-          waterMsaa,
-          sharedHzb,
-        )
-      : recordForwardDisplayTranslucency(context, topology, scene, input, receiver, opaque, medium);
+  const recorded = finishForwardMediumStage(
+    context,
+    topology,
+    scene,
+    input,
+    receiver,
+    opaque,
+    medium,
+    temporal,
+    waterMsaa,
+    sharedHzb,
+  );
   if (!recorded.ok) return recorded;
   const later = recorded.value;
   const volume = addTranslucencyVolumetricFogPasses(graph, {
@@ -499,6 +503,7 @@ function finishForwardDisplay(
   if (!volume.ok) return volume;
   if (forwardOutput !== 'standard')
     return forwardOutput.build(context, topology, later.resolved, later.depth, surface);
+  if (later.directOutput === true) return finishDirectForwardOutput(context, later, surface);
   if (topology.water !== true)
     return addStandardPost(context, topology, later.resolved, later.depth, surface, temporal);
   const velocity =
@@ -514,50 +519,42 @@ function finishForwardDisplay(
   });
 }
 
-function recordForwardDisplayWater(
-  context: StandardPipelineBuildContext,
-  topology: RenderPipelineTopology,
-  scene: ForwardSceneTargets,
-  size: ReturnType<typeof renderInternalSize>,
-  receiver: StandardForwardReceiverInputs & { readonly environment: GraphEnvironment | undefined },
-  medium: Parameters<typeof addDisplayTranslucency>[6],
-  temporal: Parameters<typeof addStandardPost>[5],
-  waterMsaa: Parameters<typeof addForwardWaterStages>[3],
-  sharedHzb: Parameters<typeof addForwardWaterStages>[8],
-) {
-  const targets =
-    topology.singleLayerMedium === true
-      ? declareSingleLayerMediumTargets(context.graph, size, scene.color.sampleCount)
-      : ok(undefined);
-  if (!targets.ok) return targets;
-  return addForwardWaterStages(
-    context,
-    topology,
-    scene,
-    waterMsaa,
-    receiver.environment,
-    receiver,
-    {
-      ...medium,
-      nearestTargets: targets.value,
-    },
-    temporal?.sceneVelocity === undefined ? undefined : temporal.sceneTemporal,
-    sharedHzb,
-  );
-}
-
-function recordForwardDisplayTranslucency(
+function finishForwardMediumStage(
   context: StandardPipelineBuildContext,
   topology: RenderPipelineTopology,
   scene: ForwardSceneTargets,
   input: Parameters<typeof recordForwardDisplayStages>[4],
-  receiver: Parameters<typeof addDisplayTranslucency>[3],
+  receiver: StandardForwardReceiverInputs & { readonly environment: GraphEnvironment | undefined },
   opaque: Extract<ReturnType<typeof recordForwardDisplayOpaque>, { ok: true }>['value'],
-  medium: Parameters<typeof addDisplayTranslucency>[6],
+  medium: Pick<
+    Parameters<typeof addForwardTranslucentStages>[5],
+    'opaquePair' | 'temporal' | 'gpuDriven'
+  >,
+  temporal: Parameters<typeof addStandardPost>[5],
+  waterMsaa: Parameters<typeof addForwardWaterStages>[3],
+  sharedHzb: Parameters<typeof addForwardWaterStages>[8],
 ) {
+  const { graph } = context;
+  const nearest =
+    topology.singleLayerMedium === true
+      ? declareSingleLayerMediumTargets(graph, input.size, scene.color.sampleCount)
+      : ok(undefined);
+  if (!nearest.ok) return nearest;
+  if (topology.water === true)
+    return addForwardWaterStages(
+      context,
+      topology,
+      scene,
+      waterMsaa,
+      receiver.environment,
+      receiver,
+      { ...medium, nearestTargets: nearest.value },
+      temporal?.sceneVelocity === undefined ? undefined : temporal.sceneTemporal,
+      sharedHzb,
+    );
   if (input.clouds?.scene === undefined) {
     const fog = addForwardOpaqueFogStage(
-      context.graph,
+      graph,
       topology,
       scene,
       opaque.unfogged,
@@ -565,45 +562,49 @@ function recordForwardDisplayTranslucency(
     );
     if (!fog.ok) return fog;
   }
-  const translucent = addDisplayTranslucency(
-    context,
-    scene,
-    input.size,
-    receiver,
-    input.ports,
-    topology,
-    medium,
-  );
+  const translucent =
+    nearest.value !== undefined
+      ? addForwardTranslucentStages(
+          context,
+          topology,
+          scene,
+          receiver.environment,
+          receiver,
+          { ...medium, nearestTargets: nearest.value },
+          undefined,
+          true,
+        )
+      : scene.directOutput === true
+        ? addStandardTransparentPasses(graph, {
+            ...forwardSceneAttachments(scene),
+            size: input.size,
+            template: {
+              ...receiver,
+              colorStoreOp: scene.msaa ? 'auto' : 'store',
+              depthStoreOp: 'discard',
+            },
+            transparency: undefined,
+          })
+        : scene.msaa
+          ? addStandardTransparentPasses(graph, {
+              ...forwardSceneAttachments(scene),
+              size: input.size,
+              template: { ...receiver, colorStoreOp: 'auto' },
+              transparency: topology.transparency,
+            })
+          : (() => {
+              const writer = new SceneColorDraws(scene.color.view, scene.depth.view);
+              const result = addCurrentStandardTranslucency(graph, {
+                color: scene.color,
+                depth: scene.depth,
+                size: input.size,
+                template: { ...receiver, writer, colorStoreOp: 'store' },
+                transparency: undefined,
+                currentTransparency: input.ports.weighted,
+              });
+              return result.ok ? writer.install(graph, 'forward-display-draws') : result;
+            })();
   return translucent.ok ? ok(scene) : translucent;
-}
-
-function forwardDisplayTemporalDemand(
-  context: StandardPipelineBuildContext,
-  topology: RenderPipelineTopology,
-  ports: DisplayPorts,
-) {
-  return context.taaHistory !== undefined ||
-    ports.standardPost?.motionBlur === true ||
-    ports.reflection === 'forward-spatial'
-    ? forwardTemporalDemand(topology)
-    : undefined;
-}
-
-function usesPrimedForwardDepth(
-  ports: DisplayPorts,
-  motion:
-    | Extract<ReturnType<typeof prepareForwardMotionTargets>, { ok: true }>['value']
-    | undefined,
-): boolean {
-  return (
-    ports.aoMethod !== undefined ||
-    ports.forwardShadow !== undefined ||
-    motion?.prepassVelocity !== undefined ||
-    motion?.msaaTemporal !== undefined ||
-    ports.reflection === 'forward-inline' ||
-    ports.reflection === 'forward-spatial' ||
-    ports.forwardScreenLighting !== 0
-  );
 }
 
 function recordForwardDisplayOpaque(
@@ -614,7 +615,7 @@ function recordForwardDisplayOpaque(
   primed: boolean,
   clouds: StandardCloudPhase | undefined,
   atmosphere: GraphEnvironment['atmosphere'] | undefined,
-  prepass: Extract<ReturnType<typeof addForwardSsao>, { ok: true }>['value'],
+  prepass: Extract<ReturnType<typeof addForwardPrepass>, { ok: true }>['value'],
 ) {
   const source = addForwardSsrSource(context, topology, prepass);
   if (!source.ok) return source;
@@ -643,7 +644,7 @@ function displayOpaqueOptions(
   primed: boolean,
   reflections: ForwardReflectionTargets,
 ): TypedScenePassOptions {
-  const { reflectionFallback, reflectionResponse, reflectionSurface } = reflections;
+  const extraTargets = reflectionAttachments(reflections);
   const fragmentEntryPoint = receivers.fragment;
   return {
     ...receivers.opaque,
@@ -657,24 +658,17 @@ function displayOpaqueOptions(
             : {}),
         }),
     name: 'main',
-    ...forwardSceneAttachments(scene),
-    ...(reflectionFallback === undefined
-      ? {}
-      : {
-          colorTargets: [
-            scene.color,
-            reflectionFallback.attachment,
-            ...(reflectionResponse === undefined ? [] : [reflectionResponse.attachment]),
-            ...(reflectionSurface === undefined ? [] : [reflectionSurface.attachment]),
-          ],
-        }),
+    color: scene.color,
+    depth: scene.depth,
+    ...(scene.msaa && scene.directOutput !== true ? { resolve: scene.resolved } : {}),
+    ...(extraTargets.length === 0 ? {} : { colorTargets: [scene.color, ...extraTargets] }),
     colorLoadOp: environment === undefined ? 'clear' : 'load',
-    depthLoadOp: 'load',
-    colorStoreOp: 'store',
+    depthLoadOp: primed ? 'load' : 'clear',
+    colorStoreOp: scene.msaa ? 'auto' : 'store',
     selector: FORWARD_PASS_SELECTOR,
     recordMode: 'opaque',
-    seededDepth: true,
-    forwardDisplayDepth: primed ? 'primed-color' : 'color',
+    seededDepth: primed,
+    forwardDisplayColor: true,
     ...(gpu === undefined ? {} : { gpuDriven: gpu }),
     standardOpaqueRows: true,
     gpuDrivenFilter: 'opaque',
@@ -686,7 +680,7 @@ function recordForwardTemporalInputs(
   context: StandardPipelineBuildContext,
   topology: RenderPipelineTopology,
   scene: ForwardSceneTargets,
-  prepass: Extract<ReturnType<typeof addForwardSsao>, { ok: true }>['value'],
+  prepass: Extract<ReturnType<typeof addForwardPrepass>, { ok: true }>['value'],
   gpu: RenderPipelineGpuDrivenProjection | undefined,
   demand: ReturnType<typeof forwardTemporalDemand> | undefined,
   velocity: RenderPipelineTarget | undefined,
@@ -719,6 +713,7 @@ function recordForwardTemporalInputs(
   }
   const reflected = addForwardTemporalInputs(context, topology, {
     scene: scene.resolved,
+    color: scene.color,
     fallback: reflections.reflectionFallback?.sampled,
     response: reflections.reflectionResponse?.sampled,
     surface: reflections.reflectionSurface?.sampled,
@@ -740,56 +735,6 @@ function recordForwardTemporalInputs(
   });
 }
 
-/** Single-sample draws share a physical writer. Multisampled draws declare their resolve target. */
-function addDisplayTranslucency(
-  context: StandardPipelineBuildContext,
-  scene: ForwardSceneTargets,
-  size: ReturnType<typeof renderInternalSize>,
-  receiver: StandardForwardReceiverInputs & { readonly environment: GraphEnvironment | undefined },
-  ports: DisplayPorts,
-  topology: RenderPipelineTopology,
-  medium: Pick<
-    Parameters<typeof addForwardTranslucentStages>[5],
-    'opaquePair' | 'temporal' | 'gpuDriven'
-  >,
-) {
-  const { graph } = context;
-  if (topology.singleLayerMedium === true) {
-    const nearest = declareSingleLayerMediumTargets(graph, size, scene.color.sampleCount);
-    if (!nearest.ok) return nearest;
-    return addForwardTranslucentStages(
-      context,
-      topology,
-      scene,
-      receiver.environment,
-      receiver,
-      {
-        ...medium,
-        nearestTargets: nearest.value,
-      },
-      undefined,
-      true,
-    );
-  }
-  if (scene.msaa)
-    return addStandardTransparentPasses(graph, {
-      ...forwardSceneAttachments(scene),
-      size,
-      template: { ...receiver, colorStoreOp: 'auto' },
-      transparency: topology.transparency,
-    });
-  const writer = new SceneColorDraws(scene.color.view, scene.depth.view);
-  const translucent = addCurrentStandardTranslucency(graph, {
-    color: scene.color,
-    depth: scene.depth,
-    size,
-    template: { ...receiver, writer, colorStoreOp: 'store' },
-    transparency: undefined,
-    currentTransparency: ports.weighted,
-  });
-  return translucent.ok ? writer.install(graph, 'forward-display-draws') : translucent;
-}
-
 /** Opaque receivers sample the depth-matched mask; later transparent draws sample their own shadows. */
 function forwardDisplayReceivers(
   context: StandardPipelineBuildContext,
@@ -797,7 +742,7 @@ function forwardDisplayReceivers(
   depth: RenderPipelineTarget,
   lightBytes: number,
   importedLightData: GraphBuffer | undefined,
-  prepass: Extract<ReturnType<typeof addForwardSsao>, { ok: true }>['value'],
+  prepass: Extract<ReturnType<typeof addForwardPrepass>, { ok: true }>['value'],
   inputs: Parameters<typeof standardForwardReceiverInputs>[0],
 ) {
   const { graph } = context;

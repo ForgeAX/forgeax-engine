@@ -392,6 +392,8 @@ temporary game and a private sandboxed browser, waits for the first ready frame 
 then applies the `dev verify` gate to the final frame (no fatal, no console/page errors,
 non-uniform canvas, healthy execution; `--require-ui` adds a `#game-ui` child). No
 `dev start`, `--revision`, polling or hand-written readiness waits are needed.
+Each strict capture gets 15 seconds by default. A longer numeric
+`package.json#forgeax.frameTimeoutMs` can extend it up to 120 seconds.
 Startup is a fixed cost per play: `timings.openMs` is the play's own Vite runtime (Pack
 cooking for Packs the project added or changed, often 10–30 s, else a few seconds; the
 browser launches meanwhile), `timings.readyMs` the Engine's startup until input opens.
@@ -467,6 +469,8 @@ file) after one play budget; an invalid script fails at once. `--viewports` (def
 `1280x720,1280x600`) runs the script in the first viewport, then resizes and applies the
 final-frame gate to a screenshot per further viewport; look at those screenshots for
 HUD text that overlaps, clips or hides behind panels.
+
+For a worker-backed in-repository release example, see `apps/showcase/tide-gate-09`. Its standard `forgeax project build` entry preserves the selected worker policy. Run its `smoke:browser` script after building for landmark recall, walking and final-frame validation.
 
 `project play <script> --release [--dist <dir>] [--headers isolated|none]` runs the same playthrough against the built
 static release, so development and release testing share one script: iterate on the dev runtime

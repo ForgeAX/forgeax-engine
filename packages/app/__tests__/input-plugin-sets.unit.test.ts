@@ -2,7 +2,7 @@ import { createWorldContext, World } from '@forgeax/engine-ecs';
 import { inputBackendPlugin } from '@forgeax/engine-input';
 import { describe, expect, it } from 'vitest';
 
-import { inputPlugin } from '../src/plugin-factories';
+import { inputPlugin } from '../src/input-plugin';
 
 describe('inputPlugin SystemSet registration', () => {
   it('records InputFrameStartScan in the input set', async () => {

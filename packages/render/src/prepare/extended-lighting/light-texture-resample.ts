@@ -1,15 +1,17 @@
 import {
   type CompiledRenderGraph,
   type GraphTextureView,
+  type ImportedBufferDescriptor,
+  type ImportedTextureDescriptor,
   RenderGraphBuilder,
   type RenderGraphError,
   type RenderGraphFrame,
 } from '@forgeax/engine-render-graph';
 import type {
+  BindGroupEntry,
   BindGroupLayout,
   Buffer,
   ComputePipeline,
-  PipelineLayout,
   RenderPipeline,
   RhiCommandEncoder,
   RhiDevice,
@@ -40,7 +42,9 @@ import {
   textureCompressionFeature,
   textureFormatBlock,
 } from '@forgeax/engine-types';
+import { bgBuf, bgView } from '../../assembly/bgl-helpers';
 import { writePackedTextureLevels } from '../../device/gpu-residency';
+import { tryResult } from '../../gpu-resource';
 import { GPU_SHADER_STAGE_COMPUTE, GPU_SHADER_STAGE_FRAGMENT } from '../../gpu-stage';
 import {
   GPU_TEXTURE_USAGE_COPY_DST,
@@ -53,42 +57,40 @@ import {
 } from '../../gpu-usage';
 import type { PipelineBuilderShaderModuleFactory } from '../../pipeline-builder';
 import { deriveRenderDataTexture } from '../../render-data';
-import { COOKIE_MIP_LEVEL_COUNT, COOKIE_SLICE_CAPACITY, COOKIE_SLICE_SIZE } from './resources';
+import {
+  COOKIE_MIP_LEVEL_COUNT,
+  COOKIE_SLICE_CAPACITY,
+  COOKIE_SLICE_MIP_CHAIN_BYTES,
+  COOKIE_SLICE_SIZE,
+} from './resources';
 
 const WORKGROUP_SIZE = 8;
+const PACKED_FORMAT = 'rgba8unorm';
+const FLOAT_FORMAT = 'rgba32float';
+const ROW_ALIGN_WORDS = TEXTURE_COPY_BYTES_PER_ROW_ALIGNMENT / Uint32Array.BYTES_PER_ELEMENT;
+// Each RGBA8 channel becomes one f32 in the tightly packed compute chain.
+const FLOAT_CHAIN_BYTES = COOKIE_SLICE_MIP_CHAIN_BYTES * Float32Array.BYTES_PER_ELEMENT;
 
-interface ResampleParamsAbi {
-  readonly byteSize: number;
-  readonly sourceSize: number;
-  readonly grayscale: number;
-  readonly level: number;
-  readonly viewportOrigin: number;
-  readonly outputSizeAndRowAlignWords: number;
-}
+type ResampleParamsAbi = Readonly<Record<keyof typeof PARAM_TYPES | 'byteSize', number>>;
 
 interface PublishedResampleProgramAbi {
   readonly layout: PublishedLayoutDescriptor;
   readonly params: ResampleParamsAbi;
-  readonly programContract: ShaderProgramContract;
   readonly colorTargets: readonly ShaderColorTargetContract[];
   readonly publicationFormat: GPUTextureFormat;
-  readonly floatElementStride: number | undefined;
-  readonly packedElementStride: number | undefined;
 }
 
-interface ResampleState {
+type ResampleState = {
   readonly layout: BindGroupLayout;
-  readonly resample: ComputePipeline;
-  readonly reduce: ComputePipeline;
-  readonly abi: PublishedResampleProgramAbi;
-}
-
-interface FragmentResampleState {
-  readonly layout: BindGroupLayout;
-  readonly pipelineLayout: PipelineLayout;
-  readonly pipeline: RenderPipeline;
-  readonly abi: PublishedResampleProgramAbi;
-}
+  readonly wgsl: string;
+} & (
+  | {
+      readonly execution: 'compute';
+      readonly resample: ComputePipeline;
+      readonly reduce: ComputePipeline;
+    }
+  | { readonly execution: 'fragment'; readonly pipeline: RenderPipeline }
+);
 
 type PublishedLayoutDescriptor = Parameters<RhiDevice['createBindGroupLayout']>[0];
 interface PublishedResamplePrograms {
@@ -115,106 +117,95 @@ type RenderDataTexture = Extract<
 >['value'];
 
 interface ResampleProgramSelection {
-  readonly device: RhiDevice;
-  readonly asset: TextureAsset;
   readonly renderData: RenderDataTexture;
-  readonly format: GPUTextureFormat;
-  readonly execution: 'compute' | 'fragment';
   readonly abi: PublishedResampleProgramAbi;
-  readonly computeState: ResampleState | undefined;
-  readonly fragmentState: FragmentResampleState | undefined;
-}
-
-interface ResampleLayout {
-  readonly paramsStride: number;
-  readonly mipLevelCount: number;
-  readonly floatChainByteLength: number;
-  readonly packedChainByteLength: number;
-  readonly fragmentReadbackLayout: ReturnType<typeof fragmentFloatReadbackLayout>;
-  readonly rowAlignWords: number;
+  readonly state: ResampleState;
 }
 
 const RESAMPLE_STATES = new WeakMap<RhiDevice, WeakMap<ManifestEntry, ResampleState>>();
-const FRAGMENT_RESAMPLE_STATES = new WeakMap<
-  RhiDevice,
-  WeakMap<ManifestEntry, FragmentResampleState>
->();
-
 function sourceDescriptorError(error: AssetError): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
-    expected: `a light texture source whose block layout matches its shape (${error.expected})`,
-    hint: error.hint,
-  });
-}
-
-function requireValue<T>(result: Result<T, RhiError>): T {
-  if (!result.ok) throw result.error;
-  return result.value;
+  return RhiError.invalidDescriptor(
+    `a light texture source whose block layout matches its shape (${error.expected})`,
+    error.hint,
+  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
-  const actual = Object.keys(value).sort();
-  const expected = [...keys].sort();
-  return actual.length === expected.length && actual.every((key, index) => key === expected[index]);
-}
+const PARAM_TYPES = {
+  sourceSize: 'vec2<u32>',
+  grayscale: 'u32',
+  level: 'u32',
+  viewportOrigin: 'vec2<u32>',
+  outputSizeAndRowAlignWords: 'vec2<u32>',
+} as const;
+const PARAM_NAMES = Object.keys(PARAM_TYPES) as (keyof typeof PARAM_TYPES)[];
 
 function reflectedParams(global: ShaderReflectionBoundGlobal): ResampleParamsAbi | undefined {
-  const expected = {
-    sourceSize: { type: 'vec2<u32>', size: 8, alignment: 8 },
-    grayscale: { type: 'u32', size: 4, alignment: 4 },
-    level: { type: 'u32', size: 4, alignment: 4 },
-    viewportOrigin: { type: 'vec2<u32>', size: 8, alignment: 8 },
-    outputSizeAndRowAlignWords: { type: 'vec2<u32>', size: 8, alignment: 8 },
-  } as const;
-  if (global.span === undefined || global.span <= 0 || global.members === undefined)
+  const { span, members } = global;
+  if (
+    span === undefined ||
+    !Number.isSafeInteger(span) ||
+    span <= 0 ||
+    members?.length !== PARAM_NAMES.length
+  )
     return undefined;
-  if (global.members.length !== Object.keys(expected).length) return undefined;
-  const offsets: Record<string, number> = {};
-  const ranges: Array<{ start: number; end: number }> = [];
-  for (const member of global.members) {
-    const rule = expected[member.name as keyof typeof expected];
+  const offsets = {} as Record<keyof typeof PARAM_TYPES, number>;
+  let end = 0;
+  for (const member of [...members].sort((a, b) => a.offset - b.offset)) {
+    const name = member.name as keyof typeof PARAM_TYPES;
+    const type = PARAM_TYPES[name];
+    const bytes = type === 'u32' ? 4 : 8;
     if (
-      rule === undefined ||
-      member.type !== rule.type ||
-      member.size !== rule.size ||
-      member.alignment !== rule.alignment ||
-      member.offset % rule.alignment !== 0 ||
-      member.offset + member.size > global.span
+      !Object.hasOwn(PARAM_TYPES, name) ||
+      Object.hasOwn(offsets, name) ||
+      member.type !== type ||
+      member.size !== bytes ||
+      member.alignment !== bytes ||
+      !Number.isSafeInteger(member.offset) ||
+      member.offset < end ||
+      member.offset % bytes !== 0 ||
+      member.offset + bytes > span
     )
       return undefined;
-    offsets[member.name] = member.offset;
-    ranges.push({ start: member.offset, end: member.offset + member.size });
+    offsets[name] = member.offset;
+    end = member.offset + bytes;
   }
-  ranges.sort((left, right) => left.start - right.start);
-  if (ranges.some((range, index) => index > 0 && range.start < (ranges[index - 1]?.end ?? 0)))
-    return undefined;
-  return {
-    byteSize: global.span,
-    sourceSize: offsets.sourceSize as number,
-    grayscale: offsets.grayscale as number,
-    level: offsets.level as number,
-    viewportOrigin: offsets.viewportOrigin as number,
-    outputSizeAndRowAlignWords: offsets.outputSizeAndRowAlignWords as number,
-  };
+  return { byteSize: span, ...offsets };
 }
 
 type ResampleStage = 'compute' | 'fragment';
 
-interface ExpectedResampleGlobal {
-  readonly binding: number;
-  readonly kind: 'buffer' | 'texture' | 'storage-buffer';
-  readonly address: 'uniform' | 'handle' | 'storage';
-  readonly visibility: number;
-}
+const UNIFORM = {
+  kind: 'buffer',
+  address: 'uniform',
+  access: 'read-only',
+  type: 'buffer',
+  descriptor: { type: 'uniform', hasDynamicOffset: false, minBindingSize: 0 },
+} as const;
+const SAMPLED = {
+  kind: 'texture',
+  address: 'handle',
+  access: 'read-only',
+  type: 'texture',
+  descriptor: { sampleType: 'unfilterable-float', viewDimension: '2d', multisampled: false },
+} as const;
+const STORAGE = {
+  kind: 'storage-buffer',
+  address: 'storage',
+  access: 'read-write',
+  type: 'buffer',
+  descriptor: { type: 'storage', hasDynamicOffset: false, minBindingSize: 0 },
+} as const;
+const BINDINGS = {
+  compute: [UNIFORM, SAMPLED, STORAGE, STORAGE],
+  fragment: [UNIFORM, SAMPLED, SAMPLED],
+} as const;
+type ResampleBinding = (typeof BINDINGS)[ResampleStage][number];
 
-type PublicationValidation<T> =
-  | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly reason: string };
+type PublicationValidation<T> = Result<T, string>;
 
 function validateResampleArtifactIdentity(
   entry: ManifestEntry,
@@ -239,40 +230,38 @@ function validateResampleArtifactIdentity(
   return undefined;
 }
 
+const PROJECT_ENTRY = {
+  compute: 'light_texture_resample',
+  fragment: 'light_texture_resample_fragment',
+} as const;
+const REDUCE_ENTRY = 'light_texture_reduce';
+const FULLSCREEN_ENTRY = 'light_texture_fullscreen';
+
 function validateResampleEntryTables(
   entry: ManifestEntry,
   reflection: NonNullable<ManifestEntry['reflection']>,
   stage: ResampleStage,
 ): string | undefined {
   if (typeof entry.wgsl !== 'string' || entry.wgsl.length === 0) return 'published WGSL is empty';
-  const entryPoints = reflection.entryPoints;
+  const { entryPoints } = reflection;
   if (entryPoints === undefined || entry.entryPoints === undefined)
     return 'both published entry-point tables are required';
   if (JSON.stringify(entryPoints) !== JSON.stringify(entry.entryPoints))
     return 'source entry points and Naga entry points disagree';
-  const required: readonly (readonly [string, 'compute' | 'fragment' | 'vertex'])[] =
-    stage === 'compute'
-      ? [
-          ['light_texture_resample', 'compute'],
-          ['light_texture_reduce', 'compute'],
-        ]
-      : [
-          ['light_texture_fullscreen', 'vertex'],
-          ['light_texture_resample_fragment', 'fragment'],
-        ];
-  const pointKeys = entryPoints.map((point) => `${point.stage}:${point.name}`).sort();
-  const requiredKeys = required.map(([name, selectedStage]) => `${selectedStage}:${name}`).sort();
+  const secondary = stage === 'compute' ? REDUCE_ENTRY : FULLSCREEN_ENTRY;
+  const secondaryStage = stage === 'compute' ? 'compute' : 'vertex';
   if (
-    pointKeys.length !== requiredKeys.length ||
-    pointKeys.some((point, index) => point !== requiredKeys[index])
+    entryPoints.length !== 2 ||
+    !entryPoints.some((point) => point.name === PROJECT_ENTRY[stage] && point.stage === stage) ||
+    !entryPoints.some((point) => point.name === secondary && point.stage === secondaryStage)
   )
     return 'entry names or stages do not match the selected program contract';
   return undefined;
 }
 
 function validateResampleNumericalContract(contract: ShaderProgramContract): string | undefined {
-  const numerical = contract.numerical;
-  return contract.publicationFormat !== 'rgba8unorm' ||
+  const { numerical } = contract;
+  return contract.publicationFormat !== PACKED_FORMAT ||
     numerical?.intermediatePrecision !== 'f32' ||
     numerical?.outputRange?.[0] !== 0 ||
     numerical?.outputRange?.[1] !== 1 ||
@@ -287,14 +276,14 @@ function validateResampleColorTargets(
   contract: ShaderProgramContract,
   stage: ResampleStage,
 ): string | undefined {
-  const colorTargets = contract.colorTargets;
+  const { colorTargets } = contract;
   if (stage === 'compute' && (colorTargets === undefined || colorTargets.length !== 0))
     return 'compute program must not declare color targets';
   if (
     stage === 'fragment' &&
     (colorTargets?.length !== 2 ||
       colorTargets[0]?.location !== 0 ||
-      colorTargets[0]?.format !== 'rgba32float' ||
+      colorTargets[0]?.format !== FLOAT_FORMAT ||
       colorTargets[0]?.numericType !== 'float' ||
       colorTargets[1]?.location !== 1 ||
       colorTargets[1]?.format !== contract.publicationFormat ||
@@ -304,47 +293,25 @@ function validateResampleColorTargets(
   return undefined;
 }
 
-function expectedResampleGlobals(stage: ResampleStage): readonly ExpectedResampleGlobal[] {
-  const visibility = stage === 'compute' ? GPU_SHADER_STAGE_COMPUTE : GPU_SHADER_STAGE_FRAGMENT;
-  return stage === 'compute'
-    ? [
-        { binding: 0, kind: 'buffer', address: 'uniform', visibility },
-        { binding: 1, kind: 'texture', address: 'handle', visibility },
-        { binding: 2, kind: 'storage-buffer', address: 'storage', visibility },
-        { binding: 3, kind: 'storage-buffer', address: 'storage', visibility },
-      ]
-    : [
-        { binding: 0, kind: 'buffer', address: 'uniform', visibility },
-        { binding: 1, kind: 'texture', address: 'handle', visibility },
-        { binding: 2, kind: 'texture', address: 'handle', visibility },
-      ];
-}
-
-function bufferResourceFactsAbsent(global: ShaderReflectionBoundGlobal): boolean {
-  return (
-    global.textureClass === undefined &&
-    global.sampleType === undefined &&
-    global.viewDimension === undefined &&
-    global.multisampled === undefined &&
-    global.storageFormat === undefined &&
-    global.samplerType === undefined
-  );
-}
-
 function resampleResourceFactsAgree(
   global: ShaderReflectionBoundGlobal,
-  expected: ExpectedResampleGlobal,
+  expected: ResampleBinding,
 ): boolean {
-  if (expected.kind === 'buffer')
-    return global.resourceAccess === 'read-only' && bufferResourceFactsAbsent(global);
-  if (expected.kind === 'storage-buffer')
-    return global.resourceAccess === 'read-write' && bufferResourceFactsAbsent(global);
+  if (global.resourceAccess !== expected.access) return false;
+  if (expected.type === 'buffer')
+    return (
+      global.textureClass === undefined &&
+      global.sampleType === undefined &&
+      global.viewDimension === undefined &&
+      global.multisampled === undefined &&
+      global.storageFormat === undefined &&
+      global.samplerType === undefined
+    );
   return (
-    global.resourceAccess === 'read-only' &&
     global.textureClass === 'sampled' &&
-    global.sampleType === 'unfilterable-float' &&
-    global.viewDimension === '2d' &&
-    global.multisampled === false &&
+    global.sampleType === expected.descriptor.sampleType &&
+    global.viewDimension === expected.descriptor.viewDimension &&
+    global.multisampled === expected.descriptor.multisampled &&
     global.storageFormat === undefined &&
     global.samplerType === undefined
   );
@@ -352,11 +319,13 @@ function resampleResourceFactsAgree(
 
 function validateNagaResampleGlobals(
   reflection: NonNullable<ManifestEntry['reflection']>,
-  expectedGlobals: readonly ExpectedResampleGlobal[],
+  stage: ResampleStage,
 ): PublicationValidation<readonly ShaderReflectionBoundGlobal[]> {
+  const expectedGlobals = BINDINGS[stage];
+  const visibility = stage === 'compute' ? GPU_SHADER_STAGE_COMPUTE : GPU_SHADER_STAGE_FRAGMENT;
   const globals = [...reflection.boundGlobals].sort((left, right) => left.binding - right.binding);
   if (globals.length !== expectedGlobals.length)
-    return { ok: false, reason: 'bound resource count does not match the kernel' };
+    return err('bound resource count does not match the kernel');
   for (let index = 0; index < expectedGlobals.length; index += 1) {
     const expected = expectedGlobals[index];
     const global = globals[index];
@@ -364,33 +333,16 @@ function validateNagaResampleGlobals(
       expected === undefined ||
       global === undefined ||
       global.group !== 0 ||
-      global.binding !== expected.binding ||
+      global.binding !== index ||
       global.resourceKind !== expected.kind ||
       global.addressSpace !== expected.address ||
-      global.visibility !== expected.visibility
+      global.visibility !== visibility
     )
-      return {
-        ok: false,
-        reason: `Naga resource metadata is incompatible at binding ${expected?.binding ?? index}`,
-      };
+      return err(`Naga resource metadata is incompatible at binding ${index}`);
     if (!resampleResourceFactsAgree(global, expected))
-      return {
-        ok: false,
-        reason: `Naga resource access or image class is incompatible at binding ${expected.binding}`,
-      };
+      return err(`Naga resource access or image class is incompatible at binding ${index}`);
   }
-  return { ok: true, value: globals };
-}
-
-function validateResampleParams(
-  globals: readonly ShaderReflectionBoundGlobal[],
-): PublicationValidation<ResampleParamsAbi> {
-  const paramsGlobal = globals[0];
-  if (paramsGlobal === undefined) return { ok: false, reason: 'parameter binding 0 is missing' };
-  const params = reflectedParams(paramsGlobal);
-  return params === undefined
-    ? { ok: false, reason: 'parameter member names, types, sizes, or offsets are incompatible' }
-    : { ok: true, value: params };
+  return ok(globals);
 }
 
 function parseResampleBindingLayout(
@@ -400,223 +352,130 @@ function parseResampleBindingLayout(
   try {
     rawLayouts = JSON.parse(bindings) as unknown;
   } catch {
-    return { ok: false, reason: 'published binding descriptors are not valid JSON' };
+    return err('published binding descriptors are not valid JSON');
   }
   if (!Array.isArray(rawLayouts) || rawLayouts.length !== 1)
-    return { ok: false, reason: 'exactly one BGL is required' };
+    return err('exactly one BGL is required');
   const rawLayout = rawLayouts[0];
   if (!isRecord(rawLayout) || rawLayout.label !== '@group(0)' || !Array.isArray(rawLayout.entries))
-    return { ok: false, reason: 'published group 0 descriptor is malformed' };
-  return { ok: true, value: rawLayout };
+    return err('published group 0 descriptor is malformed');
+  return ok(rawLayout);
 }
 
-function resampleBindingType(binding: number, stage: ResampleStage): 'buffer' | 'texture' {
-  return binding === 0 || (stage === 'compute' && binding >= 2) ? 'buffer' : 'texture';
-}
-
-function validateResampleBufferBinding(
-  row: Record<string, unknown>,
-  global: ShaderReflectionBoundGlobal,
-): boolean {
-  const bufferType =
-    global.addressSpace === 'uniform'
-      ? 'uniform'
-      : global.resourceAccess === 'read-only'
-        ? 'read-only-storage'
-        : 'storage';
-  return (
-    hasExactKeys(row, ['binding', 'visibility', 'buffer']) &&
-    isRecord(row.buffer) &&
-    hasExactKeys(row.buffer, ['type', 'hasDynamicOffset', 'minBindingSize']) &&
-    row.buffer.type === bufferType &&
-    row.buffer.hasDynamicOffset === false &&
-    row.buffer.minBindingSize === 0
-  );
-}
-
-function validateResampleTextureBinding(
-  row: Record<string, unknown>,
-  global: ShaderReflectionBoundGlobal,
-): boolean {
-  return (
-    hasExactKeys(row, ['binding', 'visibility', 'texture']) &&
-    isRecord(row.texture) &&
-    hasExactKeys(row.texture, ['sampleType', 'viewDimension', 'multisampled']) &&
-    row.texture.sampleType === global.sampleType &&
-    row.texture.viewDimension === global.viewDimension &&
-    row.texture.multisampled === global.multisampled
-  );
+function sameRecordValues(actual: unknown, expected: Readonly<Record<string, unknown>>): boolean {
+  if (!isRecord(actual)) return false;
+  let count = 0;
+  for (const key in expected) {
+    if (actual[key] !== expected[key]) return false;
+    count += 1;
+  }
+  return Object.keys(actual).length === count;
 }
 
 function validateResampleBindingRows(
   rows: readonly unknown[],
-  expectedGlobals: readonly ExpectedResampleGlobal[],
   globals: readonly ShaderReflectionBoundGlobal[],
   stage: ResampleStage,
 ): string | undefined {
-  if (rows.length !== expectedGlobals.length)
-    return 'BGL entry count does not match Naga bound globals';
-  for (let index = 0; index < rows.length; index += 1) {
-    const expected = expectedGlobals[index];
+  if (rows.length !== globals.length) return 'BGL entry count does not match Naga bound globals';
+  for (const [index, rule] of BINDINGS[stage].entries()) {
     const row = rows[index];
-    if (
-      !isRecord(row) ||
-      expected === undefined ||
-      row.binding !== expected.binding ||
-      row.visibility !== expected.visibility
-    )
+    if (!isRecord(row) || row.binding !== index || row.visibility !== globals[index]?.visibility)
       return `BGL entry does not match Naga at index ${index}`;
-    const global = globals[index];
-    if (global === undefined) return `Naga resource is missing at binding ${expected.binding}`;
-    const valid =
-      resampleBindingType(expected.binding, stage) === 'buffer'
-        ? validateResampleBufferBinding(row, global)
-        : validateResampleTextureBinding(row, global);
-    if (!valid) {
-      const subject =
-        resampleBindingType(expected.binding, stage) === 'buffer'
-          ? 'buffer access'
-          : 'sampled texture';
-      return `${subject} descriptor is incompatible at binding ${expected.binding}`;
-    }
+    if (Object.keys(row).length !== 3 || !sameRecordValues(row[rule.type], rule.descriptor))
+      return `${rule.type === 'buffer' ? 'buffer access' : 'sampled texture'} descriptor is incompatible at binding ${index}`;
   }
   return undefined;
-}
-
-function validateComputeResampleOutputs(
-  globals: readonly ShaderReflectionBoundGlobal[],
-  floatElementStride: number | undefined,
-  packedElementStride: number | undefined,
-): string | undefined {
-  if (
-    globals[2]?.elementType !== 'vec4<f32>' ||
-    floatElementStride !== 16 ||
-    globals[2]?.arrayLength !== undefined ||
-    globals[3]?.elementType !== 'u32' ||
-    packedElementStride !== 4 ||
-    globals[3]?.arrayLength !== undefined
-  )
-    return 'compute output element type or stride is incompatible';
-  return undefined;
-}
-
-function resamplePublicationError(stage: ResampleStage, reason: string): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
-    expected: `a source-identified ${stage} resampling publication whose Naga ABI, BGL, and numerical contract agree (${reason})`,
-    hint: 'rebuild the Engine shader manifest from the owning WGSL entry and its current Naga reflection',
-  });
-}
-
-interface ResamplePublicationHeader {
-  readonly reflection: NonNullable<ManifestEntry['reflection']>;
-  readonly contract: ShaderProgramContract;
-  readonly expectedGlobals: readonly ExpectedResampleGlobal[];
 }
 
 function validateResamplePublicationHeader(
   entry: ManifestEntry,
   stage: ResampleStage,
-): PublicationValidation<ResamplePublicationHeader> {
-  const reflection = entry.reflection;
-  if (reflection === undefined) return { ok: false, reason: 'Naga reflection is missing' };
+): PublicationValidation<{
+  readonly reflection: NonNullable<ManifestEntry['reflection']>;
+  readonly contract: ShaderProgramContract;
+}> {
+  const { reflection } = entry;
+  if (reflection === undefined) return err('Naga reflection is missing');
   const identityFailure = validateResampleArtifactIdentity(entry, stage);
-  if (identityFailure !== undefined) return { ok: false, reason: identityFailure };
+  if (identityFailure !== undefined) return err(identityFailure);
   if (!isShaderProgramContract(entry.programContract))
-    return { ok: false, reason: 'program output contract is missing or malformed' };
+    return err('program output contract is missing or malformed');
   const contract = entry.programContract;
-  const entryFailure = validateResampleEntryTables(entry, reflection, stage);
-  if (entryFailure !== undefined) return { ok: false, reason: entryFailure };
-  const numericalFailure = validateResampleNumericalContract(contract);
-  if (numericalFailure !== undefined) return { ok: false, reason: numericalFailure };
-  const targetFailure = validateResampleColorTargets(contract, stage);
-  if (targetFailure !== undefined) return { ok: false, reason: targetFailure };
-  return {
-    ok: true,
-    value: { reflection, contract, expectedGlobals: expectedResampleGlobals(stage) },
-  };
+  const reason =
+    validateResampleEntryTables(entry, reflection, stage) ??
+    validateResampleNumericalContract(contract) ??
+    validateResampleColorTargets(contract, stage);
+  return reason !== undefined ? err(reason) : ok({ reflection, contract });
 }
 
-interface ResamplePublicationResources {
-  readonly globals: readonly ShaderReflectionBoundGlobal[];
-  readonly params: ResampleParamsAbi;
-  readonly layout: Record<string, unknown>;
-}
+const invalidResample = (expected: string, hint: string) =>
+  err(RhiError.invalidDescriptor(expected, hint));
 
 function validateResamplePublicationResources(
   entry: ManifestEntry,
   stage: ResampleStage,
-  header: ResamplePublicationHeader,
-): PublicationValidation<ResamplePublicationResources> {
-  const naga = validateNagaResampleGlobals(header.reflection, header.expectedGlobals);
-  if (!naga.ok) return naga;
-  const params = validateResampleParams(naga.value);
-  if (!params.ok) return params;
-  const layout = parseResampleBindingLayout(entry.bindings);
-  if (!layout.ok) return layout;
-  const bindingFailure = validateResampleBindingRows(
-    layout.value.entries as readonly unknown[],
-    header.expectedGlobals,
-    naga.value,
-    stage,
-  );
-  if (bindingFailure !== undefined) return { ok: false, reason: bindingFailure };
-  return { ok: true, value: { globals: naga.value, params: params.value, layout: layout.value } };
-}
-
-interface ResampleOutputFacts {
-  readonly floatElementStride: number | undefined;
-  readonly packedElementStride: number | undefined;
-}
-
-function validateResampleOutputFacts(
-  stage: ResampleStage,
-  globals: readonly ShaderReflectionBoundGlobal[],
-  contract: ShaderProgramContract,
-): PublicationValidation<ResampleOutputFacts> {
-  const colorTargets = contract.colorTargets;
-  const floatElementStride =
-    stage === 'compute'
-      ? globals[2]?.elementStride
-      : textureFormatBlock(colorTargets?.[0]?.format as GPUTextureFormat).bytesPerBlock;
-  const packedElementStride = stage === 'compute' ? globals[3]?.elementStride : undefined;
-  if (stage === 'compute') {
-    const outputFailure = validateComputeResampleOutputs(
-      globals,
-      floatElementStride,
-      packedElementStride,
+  reflection: NonNullable<ManifestEntry['reflection']>,
+): PublicationValidation<Pick<PublishedResampleProgramAbi, 'layout' | 'params'>> {
+  return tryResult<Pick<PublishedResampleProgramAbi, 'layout' | 'params'>, string>((u) => {
+    const naga = u(validateNagaResampleGlobals(reflection, stage));
+    const paramsGlobal = naga[0];
+    if (paramsGlobal === undefined) u(err('parameter binding 0 is missing'));
+    const params = reflectedParams(paramsGlobal as ShaderReflectionBoundGlobal);
+    if (params === undefined)
+      u(err('parameter member names, types, sizes, or offsets are incompatible'));
+    const layout = u(parseResampleBindingLayout(entry.bindings));
+    const bindingFailure = validateResampleBindingRows(
+      layout.entries as readonly unknown[],
+      naga,
+      stage,
     );
-    if (outputFailure !== undefined) return { ok: false, reason: outputFailure };
-  }
-  return { ok: true, value: { floatElementStride, packedElementStride } };
+    if (bindingFailure !== undefined) u(err(bindingFailure));
+    if (
+      stage === 'compute' &&
+      (naga[2]?.elementType !== 'vec4<f32>' ||
+        naga[2]?.elementStride !== 16 ||
+        naga[2]?.arrayLength !== undefined ||
+        naga[3]?.elementType !== 'u32' ||
+        naga[3]?.elementStride !== 4 ||
+        naga[3]?.arrayLength !== undefined)
+    )
+      u(err('compute output element type or stride is incompatible'));
+    return {
+      layout: layout as unknown as PublishedLayoutDescriptor,
+      params: params as ResampleParamsAbi,
+    };
+  });
 }
 
 export function validateLightTextureResampleProgramPublication(
   entry: ManifestEntry,
   stage: ResampleStage,
 ): Result<PublishedResampleProgramAbi, RhiError> {
-  const fail = (reason: string): Result<PublishedResampleProgramAbi, RhiError> =>
-    err(resamplePublicationError(stage, reason));
+  const fail = (reason: string) =>
+    invalidResample(
+      `a source-identified ${stage} resampling publication whose Naga ABI, BGL, and numerical contract agree (${reason})`,
+      'rebuild the Engine shader manifest from the owning WGSL entry and its current Naga reflection',
+    );
   const header = validateResamplePublicationHeader(entry, stage);
-  if (!header.ok) return fail(header.reason);
-  const resources = validateResamplePublicationResources(entry, stage, header.value);
-  if (!resources.ok) return fail(resources.reason);
-  const outputs = validateResampleOutputFacts(
-    stage,
-    resources.value.globals,
-    header.value.contract,
-  );
-  if (!outputs.ok) return fail(outputs.reason);
+  if (!header.ok) return fail(header.error);
+  const resources = validateResamplePublicationResources(entry, stage, header.value.reflection);
+  if (!resources.ok) return fail(resources.error);
   return ok({
-    layout: resources.value.layout as unknown as PublishedLayoutDescriptor,
-    params: resources.value.params,
-    programContract: header.value.contract,
+    ...resources.value,
     colorTargets: header.value.contract.colorTargets ?? [],
     publicationFormat: header.value.contract.publicationFormat as GPUTextureFormat,
-    floatElementStride: outputs.value.floatElementStride,
-    packedElementStride: outputs.value.packedElementStride,
   });
 }
+
+const PROFILE_FIELDS = [
+  'id',
+  'language',
+  'profileVersion',
+  'adapterVersion',
+  'compilerVersion',
+  'nagaVersion',
+] as const;
 
 export function validateLightTextureResampleProgramPair(
   programs: PublishedResamplePrograms,
@@ -624,52 +483,34 @@ export function validateLightTextureResampleProgramPair(
   { readonly compute: PublishedResampleProgramAbi; readonly fragment: PublishedResampleProgramAbi },
   RhiError
 > {
-  const compute = programs.compute;
-  const fragment = programs.fragment;
-  if (compute === undefined || fragment === undefined) {
-    return err(
-      new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'both published resampling execution entries to be present',
-        hint: 'publish the compute and fragment entries from the same Engine shader build',
-      }),
+  const { compute, fragment } = programs;
+  if (compute === undefined || fragment === undefined)
+    return invalidResample(
+      'both published resampling execution entries to be present',
+      'publish the compute and fragment entries from the same Engine shader build',
     );
-  }
-  const computeAbi = validateLightTextureResampleProgramPublication(compute, 'compute');
-  if (!computeAbi.ok) return computeAbi;
-  const fragmentAbi = validateLightTextureResampleProgramPublication(fragment, 'fragment');
-  if (!fragmentAbi.ok) return fragmentAbi;
-  const definesKey = (defines: Readonly<Record<string, boolean>>) =>
-    JSON.stringify(Object.entries(defines).sort(([left], [right]) => left.localeCompare(right)));
-  const profileKey = (profile: NonNullable<ManifestEntry['compilerProfile']>) =>
-    JSON.stringify([
-      profile.id,
-      profile.language,
-      profile.profileVersion,
-      profile.adapterVersion,
-      profile.compilerVersion,
-      profile.nagaVersion,
-    ]);
-  if (
-    JSON.stringify(computeAbi.value.params) !== JSON.stringify(fragmentAbi.value.params) ||
-    JSON.stringify(computeAbi.value.programContract.numerical) !==
-      JSON.stringify(fragmentAbi.value.programContract.numerical) ||
-    computeAbi.value.publicationFormat !== fragmentAbi.value.publicationFormat ||
-    definesKey(compute.defines as Readonly<Record<string, boolean>>) !==
-      definesKey(fragment.defines as Readonly<Record<string, boolean>>) ||
-    profileKey(compute.compilerProfile as NonNullable<ManifestEntry['compilerProfile']>) !==
-      profileKey(fragment.compilerProfile as NonNullable<ManifestEntry['compilerProfile']>)
-  ) {
-    return err(
-      new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected:
+  return tryResult((u) => {
+    const computeAbi = u(validateLightTextureResampleProgramPublication(compute, 'compute'));
+    const fragmentAbi = u(validateLightTextureResampleProgramPublication(fragment, 'fragment'));
+    if (
+      computeAbi.params.byteSize !== fragmentAbi.params.byteSize ||
+      PARAM_NAMES.some((name) => computeAbi.params[name] !== fragmentAbi.params[name]) ||
+      JSON.stringify(compute.programContract?.numerical) !==
+        JSON.stringify(fragment.programContract?.numerical) ||
+      computeAbi.publicationFormat !== fragmentAbi.publicationFormat ||
+      !sameRecordValues(compute.defines, fragment.defines as Readonly<Record<string, boolean>>) ||
+      PROFILE_FIELDS.some(
+        (key) => compute.compilerProfile?.[key] !== fragment.compilerProfile?.[key],
+      )
+    )
+      u(
+        invalidResample(
           'compute and fragment entries to share the same reflected params, numerical contract, defines, and compiler profile',
-        hint: 'rebuild both resampling entries together from the same kernel publication',
-      }),
-    );
-  }
-  return ok({ compute: computeAbi.value, fragment: fragmentAbi.value });
+          'rebuild both resampling entries together from the same kernel publication',
+        ),
+      );
+    return { compute: computeAbi, fragment: fragmentAbi };
+  });
 }
 
 function resampleState(
@@ -677,95 +518,57 @@ function resampleState(
   factory: PipelineBuilderShaderModuleFactory,
   program: ManifestEntry,
   abi: PublishedResampleProgramAbi,
+  execution: ResampleStage,
 ): Result<ResampleState, RhiError> {
-  const cachedEntries = RESAMPLE_STATES.get(device);
-  const cached = cachedEntries?.get(program);
-  if (cached !== undefined) return ok(cached);
-  try {
-    const module = requireValue(
-      factory.createShaderModule({
-        code: program.wgsl,
-        label: 'light_texture_resample',
-      }),
-    );
-    const layout = requireValue(device.createBindGroupLayout(abi.layout));
-    const pipelineLayout = requireValue(
-      device.createPipelineLayout({
-        label: 'light_texture_resample.layout',
-        bindGroupLayouts: [layout],
-      }),
-    );
-    const pipeline = (entryPoint: string): ComputePipeline =>
-      requireValue(
-        device.createComputePipeline({
+  const entries = RESAMPLE_STATES.get(device);
+  const cached = entries?.get(program);
+  if (cached?.execution === execution && cached.wgsl === program.wgsl) return ok(cached);
+  return tryResult(() => {
+    const label = PROJECT_ENTRY[execution];
+    const module = factory.createShaderModule({ code: program.wgsl, label }).unwrap();
+    const layout = device.createBindGroupLayout(abi.layout).unwrap();
+    const pipelineLayout = device
+      .createPipelineLayout({ label: `${label}.layout`, bindGroupLayouts: [layout] })
+      .unwrap();
+    const compute = (entryPoint: string) =>
+      device
+        .createComputePipeline({
           label: entryPoint,
           layout: pipelineLayout,
           compute: { module, entryPoint },
-        }),
-      );
-    const state = {
-      layout,
-      resample: pipeline('light_texture_resample'),
-      reduce: pipeline('light_texture_reduce'),
-      abi,
-    };
-    const entries = cachedEntries ?? new WeakMap<ManifestEntry, ResampleState>();
-    entries.set(program, state);
-    if (cachedEntries === undefined) RESAMPLE_STATES.set(device, entries);
-    return ok(state);
-  } catch (error) {
-    if (error instanceof RhiError) return err(error);
-    throw error;
-  }
-}
-
-function fragmentResampleState(
-  device: RhiDevice,
-  factory: PipelineBuilderShaderModuleFactory,
-  program: ManifestEntry,
-  abi: PublishedResampleProgramAbi,
-): Result<FragmentResampleState, RhiError> {
-  const cachedEntries = FRAGMENT_RESAMPLE_STATES.get(device);
-  const cached = cachedEntries?.get(program);
-  if (cached !== undefined) return ok(cached);
-  try {
-    const module = requireValue(
-      factory.createShaderModule({
-        code: program.wgsl,
-        label: 'light_texture_resample_fragment',
-      }),
-    );
-    const layout = requireValue(device.createBindGroupLayout(abi.layout));
-    const pipelineLayout = requireValue(
-      device.createPipelineLayout({
-        label: 'light_texture_resample_fragment.layout',
-        bindGroupLayouts: [layout],
-      }),
-    );
-    const pipeline = requireValue(
-      device.createRenderPipeline({
-        label: 'light_texture_resample_fragment',
-        layout: pipelineLayout,
-        primitive: { topology: 'triangle-list' },
-        vertex: { module, entryPoint: 'light_texture_fullscreen', buffers: [] },
-        fragment: {
-          module,
-          entryPoint: 'light_texture_resample_fragment',
-          targets: abi.colorTargets.map((target) => ({
-            format: target.format as GPUTextureFormat,
-          })),
-        },
-      }),
-    );
-    const state = { layout, pipelineLayout, pipeline, abi };
-    const entries = cachedEntries ?? new WeakMap<ManifestEntry, FragmentResampleState>();
-    entries.set(program, state);
-    if (cachedEntries === undefined) FRAGMENT_RESAMPLE_STATES.set(device, entries);
-    return ok(state);
-  } catch (error) {
-    if (error instanceof RhiError) return err(error);
-    throw error;
-  }
+        })
+        .unwrap();
+    const state: ResampleState =
+      execution === 'compute'
+        ? {
+            execution,
+            layout,
+            wgsl: program.wgsl,
+            resample: compute(label),
+            reduce: compute(REDUCE_ENTRY),
+          }
+        : {
+            execution,
+            layout,
+            wgsl: program.wgsl,
+            pipeline: device
+              .createRenderPipeline({
+                label,
+                layout: pipelineLayout,
+                primitive: { topology: 'triangle-list' },
+                vertex: { module, entryPoint: FULLSCREEN_ENTRY, buffers: [] },
+                fragment: {
+                  module,
+                  entryPoint: label,
+                  targets: abi.colorTargets.map((t) => ({ format: t.format as GPUTextureFormat })),
+                },
+              })
+              .unwrap(),
+          };
+    if (entries) entries.set(program, state);
+    else RESAMPLE_STATES.set(device, new WeakMap([[program, state]]));
+    return state;
+  });
 }
 
 /** Single-channel block formats decode to (r, 0, 0, 1); the slice splats them to grey. */
@@ -773,48 +576,24 @@ function isSingleChannel(format: GPUTextureFormat): boolean {
   return format.startsWith('bc4-') || format.startsWith('eac-r11');
 }
 
-/** Row pitch of one normalized texel row for copyBufferToTexture. */
-function packedRowBytes(size: number, format: GPUTextureFormat): number {
-  return textureReadbackLayout(size, size, textureFormatBlock(format)).bytesPerRow;
-}
-
-function packedChainBytes(format: GPUTextureFormat, mipLevelCount: number): number {
-  let bytes = 0;
-  for (let level = 0; level < mipLevelCount; level += 1) {
-    const size = mipDimension(COOKIE_SLICE_SIZE, level);
-    bytes += packedRowBytes(size, format) * size;
-  }
-  return bytes;
-}
-
-function floatChainBytes(elementStride: number, mipLevelCount: number): number {
-  let texels = 0;
-  for (let level = 0; level < mipLevelCount; level += 1) {
-    const size = mipDimension(COOKIE_SLICE_SIZE, level);
-    texels += size * size;
-  }
-  return texels * elementStride;
-}
-
-function fragmentFloatReadbackLayout(
+/** Walk the physical copy layout in publication order, returning its total byte span. */
+function mipCopyBytes(
   format: GPUTextureFormat,
-  mipLevelCount: number,
-): readonly {
-  readonly offset: number;
-  readonly bytesPerRow: number;
-  readonly size: number;
-}[] {
-  const layout: { offset: number; bytesPerRow: number; size: number }[] = [];
+  visit?: (level: number, size: number, offset: number, bytesPerRow: number) => void,
+): number {
   let offset = 0;
   const block = textureFormatBlock(format);
-  for (let level = 0; level < mipLevelCount; level += 1) {
+  for (let level = 0; level < COOKIE_MIP_LEVEL_COUNT; level += 1) {
     const size = mipDimension(COOKIE_SLICE_SIZE, level);
-    const bytesPerRow = textureReadbackLayout(size, size, block).bytesPerRow;
-    layout.push({ offset, bytesPerRow, size });
+    const { bytesPerRow } = textureReadbackLayout(size, size, block);
+    visit?.(level, size, offset, bytesPerRow);
     offset += bytesPerRow * size;
   }
-  return layout;
+  return offset;
 }
+
+const PACKED_COPY_BYTES = mipCopyBytes(PACKED_FORMAT);
+const FLOAT_COPY_BYTES = mipCopyBytes(FLOAT_FORMAT);
 
 export interface PreparedLightTextureResample {
   readonly execution: 'compute' | 'fragment';
@@ -838,11 +617,10 @@ function graphFailure(error: RenderGraphError, operation: string): RhiError {
     error.detail !== undefined && 'cause' in error.detail
       ? `; pass cause ${String(error.detail.cause)}`
       : '';
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
-    expected: `the RenderGraph ${operation} for light-texture resampling to succeed (${error.expected})`,
-    hint: `${error.hint}${cause}`,
-  });
+  return RhiError.invalidDescriptor(
+    `the RenderGraph ${operation} for light-texture resampling to succeed (${error.expected})`,
+    `${error.hint}${cause}`,
+  );
 }
 
 function graphValue<T>(result: Result<T, RenderGraphError>, operation: string): T {
@@ -850,102 +628,76 @@ function graphValue<T>(result: Result<T, RenderGraphError>, operation: string): 
   return result.value;
 }
 
+const cubeExtent = (size: number, depthOrArrayLayers = 1) => ({
+  width: size,
+  height: size,
+  depthOrArrayLayers,
+});
+
 function prepareResampleGraph(input: {
   readonly device: RhiDevice;
-  readonly execution: 'compute' | 'fragment';
+  readonly abi: PublishedResampleProgramAbi;
   readonly source: Texture;
-  readonly sourceFormat: GPUTextureFormat;
-  readonly sourceWidth: number;
-  readonly sourceHeight: number;
+  readonly sourceDescriptor: ImportedTextureDescriptor;
+  readonly paramsDescriptor: ImportedBufferDescriptor;
   readonly target: Texture;
   readonly slice: number;
   readonly params: Buffer;
   readonly intermediateReadback: Buffer | undefined;
   readonly paramsStride: number;
-  readonly mipLevelCount: number;
-  readonly floatChainBytes: number;
-  readonly packedChainBytes: number;
-  readonly fragmentFloatReadbackLayout: ReturnType<typeof fragmentFloatReadbackLayout>;
-  readonly computeState: ResampleState | undefined;
-  readonly fragmentState: FragmentResampleState | undefined;
+  readonly state: ResampleState;
 }): CompiledRenderGraph<RenderGraphFrame> {
-  const abi = input.execution === 'compute' ? input.computeState?.abi : input.fragmentState?.abi;
-  if (abi === undefined) throw new Error(`${input.execution} resampling ABI was not prepared`);
+  const { state, abi } = input;
   const graph = new RenderGraphBuilder<RenderGraphFrame>();
-  const source = graphValue(
+  const g = graphValue;
+  const source = g(
     graph.importTexture(
       'light-texture-resample.source',
-      {
-        format: input.sourceFormat,
-        size: { width: input.sourceWidth, height: input.sourceHeight, depthOrArrayLayers: 1 },
-        usage: GPU_TEXTURE_USAGE_COPY_DST | GPU_TEXTURE_USAGE_TEXTURE_BINDING,
-      },
+      input.sourceDescriptor,
       () => input.source,
     ),
     'source import',
   );
-  const sourceView = graphValue(
+  const sourceView = g(
     graph.view(source, { label: 'light-texture-resample.source-view', dimension: '2d' }),
     'source view',
   );
-  const target = graphValue(
+  const target = g(
     graph.importTexture(
       'light-texture-resample.output',
       {
         format: abi.publicationFormat,
-        size: {
-          width: COOKIE_SLICE_SIZE,
-          height: COOKIE_SLICE_SIZE,
-          depthOrArrayLayers: COOKIE_SLICE_CAPACITY,
-        },
-        mipLevelCount: input.mipLevelCount,
+        size: cubeExtent(COOKIE_SLICE_SIZE, COOKIE_SLICE_CAPACITY),
+        mipLevelCount: COOKIE_MIP_LEVEL_COUNT,
         usage: GPU_TEXTURE_USAGE_COPY_DST | GPU_TEXTURE_USAGE_TEXTURE_BINDING,
       },
       () => input.target,
     ),
     'output import',
   );
-  const targetViews: GraphTextureView[] = [];
-  for (let level = 0; level < input.mipLevelCount; level += 1) {
-    targetViews.push(
-      graphValue(
-        graph.view(target, {
-          label: `light-texture-resample.output-${level}`,
-          dimension: '2d',
-          baseMipLevel: level,
-          mipLevelCount: 1,
-          baseArrayLayer: input.slice,
-          arrayLayerCount: 1,
-        }),
-        `output mip ${level} view`,
-      ),
-    );
-  }
-  const params = graphValue(
-    graph.importBuffer(
-      'light-texture-resample.params',
-      {
-        size: input.paramsStride * input.mipLevelCount,
-        usage: GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_UNIFORM,
-      },
-      () => input.params,
-    ),
+  // Both backends publish every mip of exactly one array layer.
+  const targetSlice = g(
+    graph.view(target, {
+      label: 'light-texture-resample.output-slice',
+      dimension: '2d',
+      mipLevelCount: COOKIE_MIP_LEVEL_COUNT,
+      baseArrayLayer: input.slice,
+      arrayLayerCount: 1,
+    }),
+    'output slice view',
+  );
+  const params = g(
+    graph.importBuffer('light-texture-resample.params', input.paramsDescriptor, () => input.params),
     'parameter import',
   );
   const intermediateReadback =
     input.intermediateReadback === undefined
       ? undefined
-      : graphValue(
+      : g(
           graph.importBuffer(
             'light-texture-resample.intermediate-readback',
             {
-              size:
-                input.execution === 'compute'
-                  ? input.floatChainBytes
-                  : input.fragmentFloatReadbackLayout.reduce(
-                      (bytes, level) => bytes + level.bytesPerRow * level.size,
-                      0,
-                    ),
+              size: state.execution === 'compute' ? FLOAT_CHAIN_BYTES : FLOAT_COPY_BYTES,
               usage: GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_MAP_READ,
             },
             () => input.intermediateReadback as Buffer,
@@ -953,289 +705,213 @@ function prepareResampleGraph(input: {
           'intermediate readback import',
         );
 
-  const addFragmentPasses = (): void => {
-    const state = input.fragmentState;
-    if (state === undefined) throw new Error('fragment resampling state was not prepared');
-    const floatViews: GraphTextureView[] = [];
-    const stagedOutput = graphValue(
+  const paramsBinding = (buffer: Buffer, level: number): BindGroupEntry =>
+    bgBuf(0, buffer, input.paramsStride * level, abi.params.byteSize);
+  const addFragmentPasses = (
+    fragState: Extract<ResampleState, { execution: 'fragment' }>,
+  ): void => {
+    const readbackViews: GraphTextureView[] | undefined =
+      intermediateReadback === undefined ? undefined : [];
+    let priorLevel = sourceView;
+    const stagedOutput = g(
       graph.createTexture('light-texture-resample.staged-output', {
         format: abi.publicationFormat,
-        size: { width: COOKIE_SLICE_SIZE, height: COOKIE_SLICE_SIZE, depthOrArrayLayers: 1 },
-        mipLevelCount: input.mipLevelCount,
+        size: cubeExtent(COOKIE_SLICE_SIZE),
+        mipLevelCount: COOKIE_MIP_LEVEL_COUNT,
       }),
       'staged output texture',
     );
-    const stagedOutputViews: GraphTextureView[] = [];
-    const floatFormat = abi.colorTargets[0]?.format as GPUTextureFormat | undefined;
-    if (floatFormat === undefined)
-      throw new Error('fragment resampling has no reflected float target format');
-    for (let level = 0; level < input.mipLevelCount; level += 1) {
-      const size = COOKIE_SLICE_SIZE >> level;
-      const texture = graphValue(
+    for (let level = 0; level < COOKIE_MIP_LEVEL_COUNT; level += 1) {
+      const texture = g(
         graph.createTexture(`light-texture-resample.f32-${level}`, {
-          format: floatFormat,
-          size: { width: size, height: size, depthOrArrayLayers: 1 },
+          format: FLOAT_FORMAT,
+          size: cubeExtent(COOKIE_SLICE_SIZE >> level),
         }),
         `f32 mip ${level} texture`,
       );
-      floatViews.push(
-        graphValue(
-          graph.view(texture, { label: `light-texture-resample.f32-view-${level}` }),
-          `f32 mip ${level} view`,
-        ),
+      const output = g(
+        graph.view(texture, { label: `light-texture-resample.f32-view-${level}` }),
+        `f32 mip ${level} view`,
       );
-      stagedOutputViews.push(
-        graphValue(
-          graph.view(stagedOutput, {
-            label: `light-texture-resample.staged-output-${level}`,
-            dimension: '2d',
-            baseMipLevel: level,
-            mipLevelCount: 1,
-          }),
-          `staged output mip ${level} view`,
-        ),
+      const staged = g(
+        graph.view(stagedOutput, {
+          label: `light-texture-resample.staged-output-${level}`,
+          dimension: '2d',
+          baseMipLevel: level,
+          mipLevelCount: 1,
+        }),
+        `staged output mip ${level} view`,
       );
-    }
-    for (let level = 0; level < input.mipLevelCount; level += 1) {
-      const previous = level === 0 ? sourceView : floatViews[level - 1];
-      const output = floatViews[level];
-      const staged = stagedOutputViews[level];
-      if (previous === undefined || output === undefined || staged === undefined)
-        throw new Error('fragment resampling graph lost a declared mip view');
-      const added = graph.addRasterPass(`light-texture-resample-fragment-${level}`, {
-        accesses: [
-          { resource: sourceView, usage: 'sampled-read' },
-          { resource: previous, usage: 'sampled-read' },
-          { resource: params, usage: 'uniform-read' },
-          { resource: output, usage: 'color-attachment' },
-          { resource: staged, usage: 'color-attachment' },
-        ],
-        colorAttachments: [
-          {
-            view: output,
-            loadOp: 'clear',
-            storeOp: 'store',
-            clearValue: { r: 0, g: 0, b: 0, a: 0 },
-          },
-          {
-            view: staged,
-            loadOp: 'clear',
-            storeOp: 'store',
-            clearValue: { r: 0, g: 0, b: 0, a: 0 },
-          },
-        ],
-        encode: ({ pass, resources }) => {
-          const sourceResult = resources.textureView(sourceView);
-          if (!sourceResult.ok) throw sourceResult.error;
-          const previousResult = resources.textureView(previous);
-          if (!previousResult.ok) throw previousResult.error;
-          const paramsResult = resources.buffer(params);
-          if (!paramsResult.ok) throw paramsResult.error;
-          const bindings = requireValue(
-            input.device.createBindGroup({
-              layout: state.layout,
-              entries: [
-                {
-                  binding: 0,
-                  resource: {
-                    kind: 'buffer',
-                    value: {
-                      buffer: paramsResult.value,
-                      offset: input.paramsStride * level,
-                      size: abi.params.byteSize,
-                    },
-                  },
-                },
-                { binding: 1, resource: { kind: 'textureView', value: sourceResult.value } },
-                { binding: 2, resource: { kind: 'textureView', value: previousResult.value } },
-              ],
-            }),
-          );
-          pass.setPipeline(state.pipeline);
-          pass.setBindGroup(0, bindings);
-          pass.draw(3);
-        },
-      });
-      if (!added.ok) throw graphFailure(added.error, `fragment mip ${level} pass declaration`);
-    }
-    if (intermediateReadback !== undefined) {
-      for (let level = 0; level < input.mipLevelCount; level += 1) {
-        const sourceView = floatViews[level];
-        const layout = input.fragmentFloatReadbackLayout[level];
-        if (sourceView === undefined || layout === undefined)
-          throw new Error(`fragment resampling graph lost f32 readback mip ${level}`);
-        const copied = graph.addCopyPass(`light-texture-resample-readback-${level}`, {
+      const previous = priorLevel;
+      priorLevel = output;
+      readbackViews?.push(output);
+      g(
+        graph.addRasterPass(`light-texture-resample-fragment-${level}`, {
           accesses: [
-            { resource: sourceView, usage: 'copy-src' },
+            { resource: sourceView, usage: 'sampled-read' },
+            { resource: previous, usage: 'sampled-read' },
+            { resource: params, usage: 'uniform-read' },
+            { resource: output, usage: 'color-attachment' },
+            { resource: staged, usage: 'color-attachment' },
+          ],
+          colorAttachments: [output, staged].map((view) => ({
+            view,
+            loadOp: 'clear' as const,
+            storeOp: 'store' as const,
+            clearValue: { r: 0, g: 0, b: 0, a: 0 },
+          })),
+          encode: ({ pass, resources }) => {
+            const bindings = input.device
+              .createBindGroup({
+                layout: fragState.layout,
+                entries: [
+                  paramsBinding(resources.buffer(params).unwrap(), level),
+                  bgView(1, resources.textureView(sourceView).unwrap()),
+                  bgView(2, resources.textureView(previous).unwrap()),
+                ],
+              })
+              .unwrap();
+            pass.setPipeline(fragState.pipeline);
+            pass.setBindGroup(0, bindings);
+            pass.draw(3);
+          },
+        }),
+        `fragment mip ${level} pass declaration`,
+      );
+    }
+    if (readbackViews !== undefined && intermediateReadback !== undefined) {
+      g(
+        graph.addCopyPass('light-texture-resample-fragment-f32-readback', {
+          accesses: [
+            ...readbackViews.map((resource) => ({ resource, usage: 'copy-src' as const })),
             { resource: intermediateReadback, usage: 'copy-dst' },
           ],
           encode: ({ encoder, resources }) => {
-            const sourceResult = resources.textureViewSource?.(sourceView);
-            if (sourceResult === undefined)
-              throw new Error('graph resolver omitted texture source facts');
-            if (!sourceResult.ok) throw sourceResult.error;
-            const destinationResult = resources.buffer(intermediateReadback);
-            if (!destinationResult.ok) throw destinationResult.error;
-            encoder.copyTextureToBuffer(
-              { texture: sourceResult.value.texture, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
-              {
-                buffer: destinationResult.value,
-                offset: layout.offset,
-                bytesPerRow: layout.bytesPerRow,
-                rowsPerImage: layout.size,
-              },
-              { width: layout.size, height: layout.size, depthOrArrayLayers: 1 },
-            );
+            const buffer = resources.buffer(intermediateReadback).unwrap();
+            mipCopyBytes(FLOAT_FORMAT, (level, size, offset, bytesPerRow) => {
+              const view = readbackViews[level];
+              if (view === undefined) throw new Error(`missing f32 readback mip ${level}`);
+              const src = resources.textureViewSource?.(view).unwrap();
+              if (src === undefined) throw new Error('graph resolver omitted texture source facts');
+              encoder.copyTextureToBuffer(
+                { texture: src.texture },
+                { buffer, offset, bytesPerRow, rowsPerImage: size },
+                cubeExtent(size),
+              );
+            });
           },
-        });
-        if (!copied.ok) throw graphFailure(copied.error, `fragment f32 readback mip ${level}`);
-      }
+        }),
+        'fragment f32 readback',
+      );
     }
-    for (let level = 0; level < input.mipLevelCount; level += 1) {
-      const staged = stagedOutputViews[level];
-      const published = targetViews[level];
-      const size = COOKIE_SLICE_SIZE >> level;
-      if (staged === undefined || published === undefined)
-        throw new Error(`fragment resampling graph lost publication mip ${level}`);
-      const copied = graph.addCopyPass(`light-texture-resample-publish-${level}`, {
+    const stagedMips = g(
+      graph.view(stagedOutput, { mipLevelCount: COOKIE_MIP_LEVEL_COUNT }),
+      'staged mip chain view',
+    );
+    g(
+      graph.addCopyPass('light-texture-resample-publish', {
         accesses: [
-          { resource: staged, usage: 'copy-src' },
-          { resource: published, usage: 'copy-dst' },
+          { resource: stagedMips, usage: 'copy-src' },
+          { resource: targetSlice, usage: 'copy-dst' },
         ],
         encode: ({ encoder, resources }) => {
-          const sourceResult = resources.texture(stagedOutput);
-          if (!sourceResult.ok) throw sourceResult.error;
-          const targetResult = resources.texture(target);
-          if (!targetResult.ok) throw targetResult.error;
-          encoder.copyTextureToTexture(
-            { texture: sourceResult.value, mipLevel: level, origin: { x: 0, y: 0, z: 0 } },
-            {
-              texture: targetResult.value,
-              mipLevel: level,
-              origin: { x: 0, y: 0, z: input.slice },
-            },
-            { width: size, height: size, depthOrArrayLayers: 1 },
-          );
+          const src = resources.texture(stagedOutput).unwrap();
+          const destination = resources.texture(target).unwrap();
+          for (let level = 0; level < COOKIE_MIP_LEVEL_COUNT; level++)
+            encoder.copyTextureToTexture(
+              { texture: src, mipLevel: level },
+              { texture: destination, mipLevel: level, origin: { x: 0, y: 0, z: input.slice } },
+              cubeExtent(COOKIE_SLICE_SIZE >> level),
+            );
         },
-      });
-      if (!copied.ok) throw graphFailure(copied.error, `publish mip ${level} pass declaration`);
-    }
+      }),
+      'fragment publication',
+    );
   };
-  const addComputePasses = (): void => {
-    const state = input.computeState;
-    if (state === undefined) throw new Error('compute resampling state was not prepared');
-    const levels = graphValue(
-      graph.createBuffer('light-texture-resample.f32-levels', { size: input.floatChainBytes }),
+  const addComputePasses = (compState: Extract<ResampleState, { execution: 'compute' }>): void => {
+    const levels = g(
+      graph.createBuffer('light-texture-resample.f32-levels', { size: FLOAT_CHAIN_BYTES }),
       'f32 level buffer',
     );
-    const packed = graphValue(
-      graph.createBuffer('light-texture-resample.packed-mips', { size: input.packedChainBytes }),
+    const packed = g(
+      graph.createBuffer('light-texture-resample.packed-mips', { size: PACKED_COPY_BYTES }),
       'packed mip buffer',
     );
-    for (let level = 0; level < input.mipLevelCount; level += 1) {
-      const added = graph.addComputePass(`light-texture-resample-compute-${level}`, {
+    // Each dispatch consumes the level written by the preceding dispatch. Neither
+    // storage buffer has incoming contents from another graph pass.
+    g(
+      graph.addComputePass('light-texture-resample-levels', {
         accesses: [
           { resource: sourceView, usage: 'sampled-read' },
           { resource: params, usage: 'uniform-read' },
-          { resource: levels, usage: level === 0 ? 'storage-write' : 'storage-read-write' },
+          { resource: levels, usage: 'storage-write' },
           { resource: packed, usage: 'storage-write' },
         ],
         encode: ({ pass, resources }) => {
-          const sourceResult = resources.textureView(sourceView);
-          if (!sourceResult.ok) throw sourceResult.error;
-          const paramsResult = resources.buffer(params);
-          if (!paramsResult.ok) throw paramsResult.error;
-          const levelsResult = resources.buffer(levels);
-          if (!levelsResult.ok) throw levelsResult.error;
-          const packedResult = resources.buffer(packed);
-          if (!packedResult.ok) throw packedResult.error;
-          const bindings = requireValue(
-            input.device.createBindGroup({
-              layout: state.layout,
-              entries: [
-                {
-                  binding: 0,
-                  resource: {
-                    kind: 'buffer',
-                    value: {
-                      buffer: paramsResult.value,
-                      offset: input.paramsStride * level,
-                      size: abi.params.byteSize,
-                    },
-                  },
-                },
-                { binding: 1, resource: { kind: 'textureView', value: sourceResult.value } },
-                { binding: 2, resource: { kind: 'buffer', value: { buffer: levelsResult.value } } },
-                { binding: 3, resource: { kind: 'buffer', value: { buffer: packedResult.value } } },
-              ],
-            }),
-          );
-          const groups = Math.ceil((COOKIE_SLICE_SIZE >> level) / WORKGROUP_SIZE);
-          pass.setBindGroup(0, bindings);
-          pass.setPipeline(level === 0 ? state.resample : state.reduce);
-          pass.dispatchWorkgroups(groups, groups);
+          const paramsResource = resources.buffer(params).unwrap();
+          const sampled = bgView(1, resources.textureView(sourceView).unwrap());
+          const floats = bgBuf(2, resources.buffer(levels).unwrap());
+          const quantized = bgBuf(3, resources.buffer(packed).unwrap());
+          for (let level = 0; level < COOKIE_MIP_LEVEL_COUNT; level++) {
+            const bindings = input.device
+              .createBindGroup({
+                layout: compState.layout,
+                entries: [paramsBinding(paramsResource, level), sampled, floats, quantized],
+              })
+              .unwrap();
+            const groups = Math.ceil((COOKIE_SLICE_SIZE >> level) / WORKGROUP_SIZE);
+            pass.setBindGroup(0, bindings);
+            pass.setPipeline(level === 0 ? compState.resample : compState.reduce);
+            pass.dispatchWorkgroups(groups, groups);
+          }
         },
-      });
-      if (!added.ok) throw graphFailure(added.error, `compute mip ${level} pass declaration`);
-    }
+      }),
+      'resample and reduce mip chain',
+    );
     if (intermediateReadback !== undefined) {
-      const copied = graph.addCopyPass('light-texture-resample-compute-f32-readback', {
-        accesses: [
-          { resource: levels, usage: 'copy-src' },
-          { resource: intermediateReadback, usage: 'copy-dst' },
-        ],
-        encode: ({ encoder, resources }) => {
-          const sourceResult = resources.buffer(levels);
-          if (!sourceResult.ok) throw sourceResult.error;
-          const destinationResult = resources.buffer(intermediateReadback);
-          if (!destinationResult.ok) throw destinationResult.error;
-          encoder.copyBufferToBuffer(
-            sourceResult.value,
-            0,
-            destinationResult.value,
-            0,
-            input.floatChainBytes,
-          );
-        },
-      });
-      if (!copied.ok) throw graphFailure(copied.error, 'compute f32 readback');
+      g(
+        graph.addCopyPass('light-texture-resample-compute-f32-readback', {
+          accesses: [
+            { resource: levels, usage: 'copy-src' },
+            { resource: intermediateReadback, usage: 'copy-dst' },
+          ],
+          encode: ({ encoder, resources }) =>
+            encoder.copyBufferToBuffer(
+              resources.buffer(levels).unwrap(),
+              0,
+              resources.buffer(intermediateReadback).unwrap(),
+              0,
+              FLOAT_CHAIN_BYTES,
+            ),
+        }),
+        'compute f32 readback',
+      );
     }
-    let offset = 0;
-    for (let mip = 0; mip < input.mipLevelCount; mip += 1) {
-      const size = mipDimension(COOKIE_SLICE_SIZE, mip);
-      const mipOffset = offset;
-      const targetView = targetViews[mip];
-      if (targetView === undefined) throw new Error(`missing copy destination for mip ${mip}`);
-      const copy = graph.addCopyPass(`light-texture-resample-copy-${mip}`, {
+    g(
+      graph.addCopyPass('light-texture-resample-publish', {
         accesses: [
           { resource: packed, usage: 'copy-src' },
-          { resource: targetView, usage: 'copy-dst' },
+          { resource: targetSlice, usage: 'copy-dst' },
         ],
         encode: ({ encoder, resources }) => {
-          const bufferResult = resources.buffer(packed);
-          if (!bufferResult.ok) throw bufferResult.error;
-          const targetResult = resources.texture(target);
-          if (!targetResult.ok) throw targetResult.error;
-          encoder.copyBufferToTexture(
-            {
-              buffer: bufferResult.value,
-              offset: mipOffset,
-              bytesPerRow: packedRowBytes(size, abi.publicationFormat),
-              rowsPerImage: size,
-            },
-            { texture: targetResult.value, mipLevel: mip, origin: { x: 0, y: 0, z: input.slice } },
-            { width: size, height: size, depthOrArrayLayers: 1 },
+          const buffer = resources.buffer(packed).unwrap();
+          const texture = resources.texture(target).unwrap();
+          mipCopyBytes(PACKED_FORMAT, (mipLevel, size, offset, bytesPerRow) =>
+            encoder.copyBufferToTexture(
+              { buffer, offset, bytesPerRow, rowsPerImage: size },
+              { texture, mipLevel, origin: { x: 0, y: 0, z: input.slice } },
+              cubeExtent(size),
+            ),
           );
         },
-      });
-      if (!copy.ok) throw graphFailure(copy.error, `copy mip ${mip} pass declaration`);
-      offset += packedRowBytes(size, abi.publicationFormat) * size;
-    }
+      }),
+      'compute publication',
+    );
   };
-  if (input.execution === 'fragment') addFragmentPasses();
-  else addComputePasses();
+  if (state.execution === 'fragment') addFragmentPasses(state);
+  else addComputePasses(state);
 
-  return graphValue(
+  return g(
     graph.compile({
       device: input.device,
       surfaceSize: { width: COOKIE_SLICE_SIZE, height: COOKIE_SLICE_SIZE },
@@ -1261,80 +937,20 @@ function selectResampleProgram(
     program === undefined
   ) {
     return err(
-      new RhiError({
-        code: 'feature-not-enabled',
-        expected: `${execution} resampling${feature === undefined ? '' : ` and '${feature}'`} for a ${format} light texture`,
-        hint:
-          execution === 'compute'
-            ? 'publish the compute resampling entry, provide its shader module factory, and request the required device features'
-            : 'publish the fragment resampling entry, provide its shader module factory, and request the source compression feature',
-      }),
+      RhiError.featureNotEnabled(
+        `${execution} resampling${feature === undefined ? '' : ` and '${feature}'`} for a ${format} light texture`,
+        execution === 'compute'
+          ? 'publish the compute resampling entry, provide its shader module factory, and request the required device features'
+          : 'publish the fragment resampling entry, provide its shader module factory, and request the source compression feature',
+      ),
     );
   }
   const programPair = validateLightTextureResampleProgramPair(input.programs);
   if (!programPair.ok) return programPair;
-  const abi = execution === 'compute' ? programPair.value.compute : programPair.value.fragment;
-  const computeState =
-    execution === 'compute' ? resampleState(input.device, input.factory, program, abi) : undefined;
-  if (computeState !== undefined && !computeState.ok) return computeState;
-  const fragmentState =
-    execution === 'fragment'
-      ? fragmentResampleState(input.device, input.factory, program, abi)
-      : undefined;
-  if (fragmentState !== undefined && !fragmentState.ok) return fragmentState;
-  return ok({
-    device: input.device,
-    asset: input.asset,
-    renderData: renderData.value,
-    format,
-    execution,
-    abi,
-    computeState: computeState?.value,
-    fragmentState: fragmentState?.value,
-  });
-}
-
-function deriveResampleLayout(
-  device: RhiDevice,
-  abi: PublishedResampleProgramAbi,
-): Result<ResampleLayout, RhiError> {
-  const parameterAlignment = device.limits.minUniformBufferOffsetAlignment;
-  if (!Number.isSafeInteger(parameterAlignment) || parameterAlignment <= 0) {
-    return err(
-      new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'minUniformBufferOffsetAlignment to be published by the selected device',
-        hint: 'request a device with valid uniform-buffer offset alignment limits',
-      }),
-    );
-  }
-  const paramsStride = Math.ceil(abi.params.byteSize / parameterAlignment) * parameterAlignment;
-  const mipLevelCount = abi.programContract.numerical?.mipLevelCount ?? 0;
-  const floatChainByteLength = floatChainBytes(abi.floatElementStride ?? 0, mipLevelCount);
-  const packedChainByteLength = packedChainBytes(abi.publicationFormat, mipLevelCount);
-  const floatTargetFormat = abi.colorTargets[0]?.format as GPUTextureFormat | undefined;
-  const fragmentReadbackLayout =
-    floatTargetFormat === undefined
-      ? []
-      : fragmentFloatReadbackLayout(floatTargetFormat, mipLevelCount);
-  const rowAlignWords = TEXTURE_COPY_BYTES_PER_ROW_ALIGNMENT / Uint32Array.BYTES_PER_ELEMENT;
-  if (!Number.isSafeInteger(rowAlignWords) || rowAlignWords <= 0) {
-    return err(
-      new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'texture-copy row alignment to be an integer number of u32 words',
-        hint: 'rebuild the RHI copy-layout contract and the resampling publication',
-      }),
-    );
-  }
-  return ok({
-    paramsStride,
-    mipLevelCount,
-    floatChainByteLength,
-    packedChainByteLength,
-    fragmentReadbackLayout,
-    rowAlignWords,
-  });
+  const abi = programPair.value[execution];
+  const state = resampleState(input.device, input.factory, program, abi, execution);
+  if (!state.ok) return state;
+  return ok({ renderData: renderData.value, abi, state: state.value });
 }
 
 /**
@@ -1348,22 +964,21 @@ export function prepareLightTextureSliceResample(
 ): Result<PreparedLightTextureResample, RhiError> {
   const programSetup = selectResampleProgram(input);
   if (!programSetup.ok) return programSetup;
-  const layoutSetup = deriveResampleLayout(programSetup.value.device, programSetup.value.abi);
-  if (!layoutSetup.ok) return layoutSetup;
-  const { device, asset, renderData, format, execution, abi, computeState, fragmentState } =
-    programSetup.value;
-  const {
-    paramsStride,
-    mipLevelCount,
-    floatChainByteLength,
-    packedChainByteLength,
-    fragmentReadbackLayout,
-    rowAlignWords,
-  } = layoutSetup.value;
-
+  const { device, asset } = input;
+  const { renderData, abi, state } = programSetup.value;
+  const { format } = renderData;
+  const alignment = device.limits.minUniformBufferOffsetAlignment;
+  if (!Number.isSafeInteger(alignment) || alignment <= 0) {
+    return err(
+      RhiError.invalidDescriptor(
+        'minUniformBufferOffsetAlignment to be published by the selected device',
+        'request a device with valid uniform-buffer offset alignment limits',
+      ),
+    );
+  }
+  const paramsStride = Math.ceil(abi.params.byteSize / alignment) * alignment;
   let source: Texture | undefined;
   let params: Buffer | undefined;
-  let compiled: CompiledRenderGraph<RenderGraphFrame> | undefined;
   const releaseExternal = (): void => {
     if (source !== undefined) device.destroyTexture(source);
     if (params !== undefined) device.destroyBuffer(params);
@@ -1372,23 +987,13 @@ export function prepareLightTextureSliceResample(
   };
   try {
     const { width, height } = asset.shape.extent;
-    source = requireValue(
-      device.createTexture({
-        label: 'light-texture-resample-source',
-        size: {
-          width: renderData.physicalExtent.width,
-          height: renderData.physicalExtent.height,
-          depthOrArrayLayers: 1,
-        },
-        mipLevelCount: 1,
-        sampleCount: 1,
-        dimension: '2d',
-        format,
-        usage: GPU_TEXTURE_USAGE_COPY_DST | GPU_TEXTURE_USAGE_TEXTURE_BINDING,
-        viewFormats: [],
-        textureBindingViewDimension: undefined,
-      }),
-    );
+    const sourceDescriptor = {
+      label: 'light-texture-resample-source',
+      format,
+      size: { ...renderData.physicalExtent, depthOrArrayLayers: 1 },
+      usage: GPU_TEXTURE_USAGE_COPY_DST | GPU_TEXTURE_USAGE_TEXTURE_BINDING,
+    };
+    source = device.createTexture(sourceDescriptor).unwrap();
     // Only level 0 is read: offline block mips use the encoder's filter, not
     // the box mean the CPU projection integrates, so reading them would make
     // the slice depend on how the source was cooked. Level 0 leads the packed
@@ -1401,121 +1006,96 @@ export function prepareLightTextureSliceResample(
         written.error instanceof RhiError ? written.error : sourceDescriptorError(written.error),
       );
     }
-    params = requireValue(
-      device.createBuffer({
-        label: 'light-texture-resample-params',
-        size: paramsStride * mipLevelCount,
-        usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-      }),
-    );
-    const parameterBytes = new Uint8Array(paramsStride * mipLevelCount);
+    const {
+      byteSize,
+      sourceSize,
+      grayscale,
+      level: levelOffset,
+      outputSizeAndRowAlignWords,
+    } = abi.params;
+    // Only offsets must meet the uniform alignment. The last binding ends after its ABI span.
+    const paramsDescriptor = {
+      label: 'light-texture-resample-params',
+      size: Math.ceil(((COOKIE_MIP_LEVEL_COUNT - 1) * paramsStride + byteSize) / 4) * 4,
+      usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
+    };
+    params = device.createBuffer(paramsDescriptor).unwrap();
+    const parameterBytes = new Uint8Array(paramsDescriptor.size);
     const parameterView = new DataView(parameterBytes.buffer);
-    for (let level = 0; level < mipLevelCount; level += 1) {
+    parameterView.setUint32(sourceSize, width, true);
+    parameterView.setUint32(sourceSize + 4, height, true);
+    parameterView.setUint32(grayscale, isSingleChannel(format) ? 1 : 0, true);
+    parameterView.setUint32(outputSizeAndRowAlignWords, COOKIE_SLICE_SIZE, true);
+    parameterView.setUint32(outputSizeAndRowAlignWords + 4, ROW_ALIGN_WORDS, true);
+    for (let level = 1; level < COOKIE_MIP_LEVEL_COUNT; level++) {
       const base = paramsStride * level;
-      parameterView.setUint32(base + abi.params.sourceSize, width, true);
-      parameterView.setUint32(
-        base + abi.params.sourceSize + Uint32Array.BYTES_PER_ELEMENT,
-        height,
-        true,
-      );
-      parameterView.setUint32(base + abi.params.grayscale, isSingleChannel(format) ? 1 : 0, true);
-      parameterView.setUint32(base + abi.params.level, level, true);
-      parameterView.setUint32(base + abi.params.viewportOrigin, 0, true);
-      parameterView.setUint32(
-        base + abi.params.viewportOrigin + Uint32Array.BYTES_PER_ELEMENT,
-        0,
-        true,
-      );
-      parameterView.setUint32(
-        base + abi.params.outputSizeAndRowAlignWords,
-        COOKIE_SLICE_SIZE,
-        true,
-      );
-      parameterView.setUint32(
-        base + abi.params.outputSizeAndRowAlignWords + Uint32Array.BYTES_PER_ELEMENT,
-        rowAlignWords,
-        true,
-      );
+      parameterBytes.copyWithin(base, 0, byteSize);
+      parameterView.setUint32(base + levelOffset, level, true);
     }
-    requireValue(device.queue.writeBuffer(params, 0, parameterBytes));
-    compiled = prepareResampleGraph({
+    device.queue.writeBuffer(params, 0, parameterBytes).unwrap();
+    const compiled = prepareResampleGraph({
       device,
-      execution,
+      abi,
       source,
-      sourceFormat: format,
-      sourceWidth: renderData.physicalExtent.width,
-      sourceHeight: renderData.physicalExtent.height,
+      sourceDescriptor,
+      paramsDescriptor,
       target: input.target,
       slice: input.slice,
       params,
       intermediateReadback: input.intermediateReadback,
       paramsStride,
-      mipLevelCount,
-      floatChainBytes: floatChainByteLength,
-      packedChainBytes: packedChainByteLength,
-      fragmentFloatReadbackLayout: fragmentReadbackLayout,
-      computeState,
-      fragmentState,
+      state,
     });
     let retired = false;
     let encoded = false;
     const retire = (report?: (error: RhiError) => void): void => {
       if (retired) return;
       retired = true;
-      void compiled?.retire().then((result) => {
-        if (!result.ok) report?.(graphFailure(result.error, 'retire'));
-        releaseExternal();
-      });
+      void compiled.retire().then(
+        (result) => {
+          releaseExternal();
+          if (!result.ok) report?.(graphFailure(result.error, 'retire'));
+        },
+        (cause: unknown) => {
+          releaseExternal();
+          report?.(
+            RhiError.runtimeFailure(
+              `light-texture graph retirement to complete (${String(cause)})`,
+              'recover the device before preparing a replacement graph',
+            ),
+          );
+        },
+      );
     };
     return ok({
-      execution,
+      execution: state.execution,
       graph: compiled,
       execute(encoder: RhiCommandEncoder, nativePassNames?: string[]): Result<void, RhiError> {
         if (retired) {
           return err(
-            new RhiError({
-              code: 'webgpu-runtime-error',
-              expected: 'light-texture graph resources remain live until frame encoding',
-              hint: 'prepare a new light-texture graph after its generation has retired',
-            }),
+            RhiError.runtimeFailure(
+              'light-texture graph resources remain live until frame encoding',
+              'prepare a new light-texture graph after its generation has retired',
+            ),
           );
         }
         if (encoded) return ok(undefined);
-        const executed = compiled?.execute({ encoder, nativePassNames });
-        const result =
-          executed === undefined
-            ? err(
-                new RhiError({
-                  code: 'webgpu-runtime-error',
-                  expected: 'the prepared light-texture graph to remain live until frame execution',
-                  hint: 'prepare a fresh light-texture graph after retiring its generation',
-                }),
-              )
-            : executed.ok
-              ? ok(undefined)
-              : err(graphFailure(executed.error, 'execute'));
-        if (result.ok) encoded = true;
-        return result;
+        const executed = compiled.execute({ encoder, nativePassNames });
+        if (!executed.ok) return err(graphFailure(executed.error, 'execute'));
+        encoded = true;
+        return ok(undefined);
       },
-      submitted(completion, report) {
-        void completion.then(
-          () => retire(report),
-          () => retire(report),
-        );
-      },
+      submitted: retireAfter,
       discard(report) {
-        void device.queue.onSubmittedWorkDone().then(
-          () => retire(report),
-          () => retire(report),
-        );
+        retireAfter(device.queue.onSubmittedWorkDone(), report);
       },
     });
+    function retireAfter(completion: Promise<unknown>, report?: (error: RhiError) => void): void {
+      const done = () => retire(report);
+      void completion.then(done, done);
+    }
   } catch (error) {
-    void compiled?.retire().then(
-      () => releaseExternal(),
-      () => releaseExternal(),
-    );
-    if (compiled === undefined) releaseExternal();
+    releaseExternal();
     if (error instanceof RhiError) return err(error);
     throw error;
   }

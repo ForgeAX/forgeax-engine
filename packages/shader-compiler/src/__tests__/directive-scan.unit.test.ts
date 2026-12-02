@@ -1,4 +1,3 @@
-import * as types from '@forgeax/engine-types';
 import { afterEach, expect, it, vi } from 'vitest';
 import { compileShaderProgram, compileShaderWithComposition } from '../compile.js';
 import * as conditionals from '../conditionals.js';
@@ -57,7 +56,7 @@ fn helper() {}`;
 it('shares one projected import scan across reachability and diagnostic checks', async () => {
   const helper = '#define_import_path test::helper\nfn helper() {}';
   const unused = '#define_import_path test::unused\nfn unused() {}';
-  const scan = vi.spyOn(types, 'stripWgslComments');
+  const scan = vi.spyOn(conditionals, 'shaderDirectiveLines');
   const result = await compileShaderWithComposition(
     '#import test::helper::{helper}\n@compute @workgroup_size(1) fn main() {}',
     { imports: { 'test::helper': helper, 'test::unused': unused } },
@@ -85,9 +84,12 @@ it('does not scan conditional branches in already projected ordinary modules', a
   expect(compose.mock.calls[0]?.[1]['test::plain']).toBe(plain.replace(/\r\n/g, '\n'));
 });
 
-it('keeps conditional and group-import projection behind inline comments', async () => {
+it.each([
+  '/* prefix */ ',
+  '// prefix\r',
+])('keeps conditional and group-import projection behind %j', async (prefix) => {
   const helper = `#define_import_path test::helper
-/* prefix */ #ifdef EXTRA
+${prefix}#ifdef EXTRA
 #import test::shared::{first}
 #else
 #import test::shared::{second}
@@ -122,7 +124,7 @@ it.each([
   '\n',
   '\r\n',
 ])('retains unused-module directive diagnostics with %j lines', async (newline) => {
-  for (const indent of ['', '\t', '\v', '\f', '\uFEFF', '\u2028']) {
+  for (const indent of ['', '\t', '\v', '\f', '\uFEFF', '\u2028', '// prefix\r']) {
     const result = await compileShader('@compute @workgroup_size(1) fn main() {}', {
       id: 'test::entry',
       imports: {

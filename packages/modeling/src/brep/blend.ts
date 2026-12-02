@@ -1,11 +1,10 @@
 import { ok, type Result } from '@forgeax/engine-types';
-import { atan2, cos, hypot2, sin } from '../dmath';
+import { cos, hypot2, sin } from '../dmath';
 import type { ModelingError } from '../errors';
 import { curvePoint, curveTangent } from './curves';
-import { coedgeEnds } from './faces';
 import { type Element2, partial } from './section';
 import { surfaceDerivatives, surfaceInverse } from './surfaces';
-import type { Coedge, Curve, Edge, Face, Frame, Loop, Shape, Surface } from './types';
+import type { Coedge, Curve, Edge, Face, Shape, Surface } from './types';
 import { cross3, dot3, len3, madd3, type P2, type P3, scale3, sub3, unit3 } from './vec';
 
 /** One side of an edge: the face's surface, its orientation, and the unit direction into the face across the edge. */
@@ -176,19 +175,6 @@ export function sweptCurve(s: Section, q: P2): Curve {
   return { kind: 'circle', frame: { ...f, o: madd3(f.o, f.z, q[1]) }, radius: q[0] };
 }
 
-/** A direction of the section plane in 3D at the edge start (extrusion: everywhere). */
-export function sectionDir(s: Section, q: P2): P3 {
-  return madd3(scale3(s.x, q[0]), s.family === 'extrusion' ? s.y : s.axis, q[1]);
-}
-
-export function frameAt(o: P3, z: P3, x: P3): Frame {
-  return { o, x, y: cross3(z, x), z };
-}
-
-export function angle2(q: P2): number {
-  return atan2(q[1], q[0]);
-}
-
 /** Map a face of a shape to its blend side across edge `e`: the inward direction is (du x dv) x edge tangent. */
 export function sideOf(shape: Shape, face: number, coedge: number, t: number): BlendSide {
   const f = shape.faces[face] as Face;
@@ -203,34 +189,4 @@ export function sideOf(shape: Shape, face: number, coedge: number, t: number): B
   // traversal about du x dv.
   const tangent = scale3(curveTangent(curve, t), co.reversed ? -1 : 1);
   return { surface, reversed: f.reversed, inward: unit3(cross3(cross3(du, dv), tangent)) };
-}
-
-/** The two faces and coedges using edge `e`, in coedge order, or `undefined` when the edge is not manifold. */
-export function edgeFaces(
-  shape: Shape,
-  e: number,
-): { faces: [number, number]; coedges: [number, number] } | undefined {
-  const faces: number[] = [];
-  const coedges: number[] = [];
-  shape.faces.forEach((f: Face, fi) => {
-    for (const l of f.loops) {
-      for (const c of (shape.loops[l] as Loop).coedges) {
-        if ((shape.coedges[c] as Coedge).edge === e) {
-          faces.push(fi);
-          coedges.push(c);
-        }
-      }
-    }
-  });
-  if (faces.length !== 2) return undefined;
-  return {
-    faces: [faces[0] as number, faces[1] as number],
-    coedges: [coedges[0] as number, coedges[1] as number],
-  };
-}
-
-/** The (u, v) start of a coedge; exported for callers mapping sides back to parameter space. */
-export function coedgeStart(shape: Shape, c: number): P2 {
-  const co = shape.coedges[c] as Coedge;
-  return coedgeEnds(shape.edges[co.edge] as Edge, co).start;
 }

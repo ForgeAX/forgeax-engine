@@ -8,7 +8,7 @@
   "wasmBindgen": "0.2.129",
   "paint": "vello_gpu@0.3.0/portable; anyrender_vello_cpu@0.18.0/reference",
   "profile": "release",
-  "sourceDigest": "11b75c3d0115bf7026944089b7143de5aeb122be62f1a32861d5ca6a96bb4ab1",
+  "sourceDigest": "bcfd30a0f975b7c94fb58a4a9fd151ae62209863debea2147e37ed99706f265e",
   "inputs": {
     "packages/ui-blitz/Cargo.lock": "83dbf3f658ff66ca7590b61d4ca007f083e601f35c94d65ea2c6e0e7be773670",
     "packages/ui-blitz/Cargo.toml": "c546ee3a25976ab10522d9e6b8feeb9fa102416e4d20f5701a9a90b7dd95ec09",
@@ -16,7 +16,7 @@
     "packages/ui-blitz/rust/control_tests.rs": "b750f9c92bacb50c7683bf676609711cd1d06ffa9058c84a2cbff43b5a5d8572",
     "packages/ui-blitz/rust/focus_tests.rs": "edb3359f2b921a6f032c64aa924759479a472e24a84a4825b30b66a8bff9ec52",
     "packages/ui-blitz/rust/form_tests.rs": "29f0e6be07dcea666437a24d5396e81e7a94ca0952e7b5e33507b0180363001b",
-    "packages/ui-blitz/rust/gpu.rs": "a70a109e4aacd448313034a32d5ea5b99de804d1434fdcafa46b3aca75f5a2c0",
+    "packages/ui-blitz/rust/gpu.rs": "12d462e225557402d2d774a22328fd973f8614ea007afe80dc2171b8d6273865",
     "packages/ui-blitz/rust/image_tests.rs": "0e6ffe0862c70043338c965757ae05bbce9f07e69c7fe2adf6472560bfde7c01",
     "packages/ui-blitz/rust/lib.rs": "9c57c8815145ac2c7e52d064fcd5d1afa2fcdd1f498e2b5fe069b325f27ce815",
     "packages/ui-blitz/rust/resources.rs": "6b5a99190e2308a6535441139761a5eae9c7d05e22620bc8116af9d65a0f4564",
@@ -2220,8 +2220,8 @@
   ],
   "outputs": {
     "ui_blitz_bg.wasm": {
-      "bytes": 17089660,
-      "sha256": "012a18bbf22dbe528a97a248428d2b3fed23bebf87fde60efd7bbf8610e752a9"
+      "bytes": 17091182,
+      "sha256": "2d4b19932c2a4bf8182891bc7852d7b43fa275571cdf64990398f25ed5afa547"
     },
     "ui_blitz_bg.wasm.d.ts": {
       "bytes": 9717,
@@ -2237,7 +2237,7 @@
     },
     "ui-native.mjs": {
       "bytes": 48008,
-      "sha256": "a2bc3418e0a535e0540ad63f42b5da6b4bd242ad2b4ed3d84ce9cc83e2e385a1"
+      "sha256": "2f67198d7be88eca343341d22208281b5730ca47ce0327dbb312bfe83d672d34"
     },
     "ui-native.d.mts": {
       "bytes": 6642,

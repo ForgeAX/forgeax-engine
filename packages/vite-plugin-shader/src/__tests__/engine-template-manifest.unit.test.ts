@@ -301,7 +301,11 @@ it('publishes Standard coverage reads independently from the motion and lighting
       ).toEqual(['worldViewProj']);
       expect(packed?.bindings).toEqual(vertex?.bindings);
       expect(fragment?.effects?.mayDiscard).toBe(true);
-      expect(fragment?.bindings.some(({ group }) => group === 0)).toBe(false);
+      // Coverage samples alpha like the colour pass: it reads only the View
+      // clock (texture-slot scroll) and the View texture mip bias.
+      expect(fragment?.bindings.filter(({ group }) => group === 0)).toEqual([
+        { group: 0, binding: 0, fields: ['fogHeightOpacity', 'surfaceMipBias'] },
+      ]);
       expect(entryPoints?.some(({ name }) => name === 'fs_temporal')).toBe(false);
       const textures = (entry: typeof vertex) =>
         reflection?.boundGlobals

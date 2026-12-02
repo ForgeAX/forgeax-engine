@@ -22,7 +22,6 @@ import {
   WORLD_ACCELERATION_TABLE_LAYOUT,
 } from './world-acceleration-coverage';
 import { WORLD_LOCAL_BOUNDS_INTERVAL_WGSL } from './world-clearance';
-import { worldSurfaceOriginWgsl } from './world-surface-origin';
 
 /**
  * How world-trace kernels find the first surface along a ray. Both kinds
@@ -309,6 +308,30 @@ fn worldCandidateOnRay(id: u32, ray: Ray) -> bool {
  if(row==0xffffffffu){return false;}
  return worldRayIntersectsBounds(row,ray);
 }
+
+fn worldSurfaceOrigin(position: vec3f, normal: vec3f, fieldBias: f32) -> vec3f {
+ let shortBias=min(fieldBias,max(1e-4,max(max(abs(position.x),abs(position.y)),abs(position.z))*1e-5));
+ let count=grid.dimensionsCount.w;
+ if(fieldBias<=shortBias || !worldBoundsValid(count)){return position+normal*fieldBias;}
+ // A field-sized offset may leave the receiver and cross a second thin object.
+ // Keep the ordinary field clearance inside a single enclosing receiver.
+ let radius=grid.originSpacing.w*1.5;
+ var cursor=vec4u(0u,0u,count,0u);
+ if(length(normal)*fieldBias<=radius){cursor=worldBoundsCursor(position,count,radius);}
+ let rows=worldBoundsCursorCount(cursor);
+ var enclosed=false;
+ for(var k=0u;k<rows;k++){
+  let row=worldBoundsCursorRow(&cursor);
+  if(sdfInstanceMask(row)==0u || !sdfInstanceValid(row)){continue;}
+  let m=sdfInstanceAt(row);let b=worldBoundsAt(row);
+  let p=(m.inverse*vec4f(position,1)).xyz;let n=(m.inverse*vec4f(normal,0)).xyz;
+  let span=worldLocalBoundsInterval(p,n,b.lo.xyz,b.hi.xyz,shortBias,fieldBias);
+  if(span.x>span.y){continue;}
+  if(enclosed || !all(p>b.lo.xyz) || !all(p<b.hi.xyz)){return position+normal*shortBias;}
+  enclosed=true;
+ }
+ return position + normal * fieldBias;
+}
 `;
 }
 
@@ -427,7 +450,7 @@ ${hitMotion ? WORLD_RAY_QUERY_HIT_MOTION_WGSL : ''}fn traceWorldRayQuery(ray: Ra
  if(c.primitive_index>=(row.z>>${WORLD_ACCELERATION_TABLE_LAYOUT.modeBits}u)){result.state.x=${GlobalSdfQueryStatus.missingField}u;return result;}
  let face=faceNormals[row.y+c.primitive_index];
  let local=face.xyz;
- let n=transpose(mat3x3f(c.world_to_object[0],c.world_to_object[1],c.world_to_object[2]))*local;
+ let n=vec3f(dot(c.world_to_object[0],local),dot(c.world_to_object[1],local),dot(c.world_to_object[2],local));
  result.state=vec4u(${GlobalSdfQueryStatus.hit}u,0u,steps,row.x);
  result.metrics=vec4f(c.t,0,0,1);
  result.position=vec4f(ray.origin+ray.direction*c.t,1);${
@@ -465,6 +488,13 @@ fn traceWorldVisibility(ray: Ray, maxSteps: u32, minStepFactor: f32) -> Hit {
  if(hit.state.x==${GlobalSdfQueryStatus.hit}u){out.state=vec4u(1u,0u,hit.state.x,1u);out.ids.x=hit.state.w;}
  return out;
 }
+
+// Match ray-raster-source/ray-path-tracer exact receiver precision. A field
+// voxel clearance can skip a nearby triangle and change the first surface.
+fn worldSurfaceOrigin(position: vec3f, normal: vec3f, fieldBias: f32) -> vec3f {
+ let bias = max(1e-4, max(max(abs(position.x), abs(position.y)), abs(position.z)) * 1e-5);
+ return position + normal * bias;
+}
 `;
 
 /** Displacement is qualified at a committed triangle with a submitted previous placement. */
@@ -499,19 +529,15 @@ export function worldTraversalWgsl(
   hinted = false,
   approximate?: MeshDfApproxPolicy,
 ): string {
-  switch (traversal) {
-    case 'global-sdf':
-      if (approximate)
-        return `${globalSdfTraversalWgsl(preparedRoot, receiver, hinted, approximate)}${worldSurfaceOriginWgsl(traversal)}`;
-      return `${receiver ? globalSdfTraversalWgsl(false, true, hinted) : preparedRoot ? globalSdfTraversalWgsl(true) : GLOBAL_SDF_TRAVERSAL_WGSL}${worldSurfaceOriginWgsl(traversal)}`;
-    case 'ray-query':
-      return `${rayQueryTraversalWgsl(false)}${worldSurfaceOriginWgsl(traversal)}`;
-  }
+  if (traversal === 'ray-query') return rayQueryTraversalWgsl(false);
+  if (approximate) return globalSdfTraversalWgsl(preparedRoot, receiver, hinted, approximate);
+  if (receiver) return globalSdfTraversalWgsl(false, true, hinted);
+  return preparedRoot ? globalSdfTraversalWgsl(true) : GLOBAL_SDF_TRAVERSAL_WGSL;
 }
 
 /** Closest hardware triangle and its submitted world displacement for Screen Probe motion. */
 export function worldRayQueryMotionTraversalWgsl(): string {
-  return `${rayQueryTraversalWgsl(true)}${worldSurfaceOriginWgsl('ray-query')}`;
+  return rayQueryTraversalWgsl(true);
 }
 
 /** Internal sample tags; backfaces are known zero but retain their own identity. */
@@ -550,30 +576,28 @@ fn worldCardRadiance(hit: Hit, projectionMargin: f32, pointSample: bool, ray: Ra
   // Approximate DF geometry keeps its uncertainty at the Card projection seam;
   // it never borrows the exact-triangle facing or primitive qualification.
   let margin=select(projectionMargin,max(projectionMargin,hit.metrics.y),(hit.state.y&0x20000000u)!=0u);
-  let lookup=lookupCardPoint(hit.position.xyz,hit.normal.xyz,candidates.ids[k],margin,hit.state.x,settings.x,settings.y);
+  let lookup=lookupCardTexels(hit.position.xyz,hit.normal.xyz,candidates.ids[k],margin,hit.state.x,settings.x,settings.y);
   if(lookup.state.x!=${CardLookupStatus.mapped}u){continue;}
-  var radiance=vec3f(0);var nearest=0u;
-  for(var t=0u;t<4u;t++){
-   if(lookup.texels[t]==0xffffffffu){continue;}
-   if(lookup.weights[t]>lookup.weights[nearest]){nearest=t;}
-  }
+  var nearestTexel=lookup.texels.x;var nearestW=select(-1.0,lookup.weights.x,lookup.texels.x!=0xffffffffu);
+  if(lookup.texels.y!=0xffffffffu&&lookup.weights.y>nearestW){nearestTexel=lookup.texels.y;nearestW=lookup.weights.y;}
+  if(lookup.texels.z!=0xffffffffu&&lookup.weights.z>nearestW){nearestTexel=lookup.texels.z;nearestW=lookup.weights.z;}
+  if(lookup.texels.w!=0xffffffffu&&lookup.weights.w>nearestW){nearestTexel=lookup.texels.w;nearestW=lookup.weights.w;}
   if(!WORLD_HIT_NORMAL_EXACT && (hit.state.y&0x80000000u)==0u){
-   let texel=lookup.texels[nearest];let width=textureDimensions(normal).x;
-   let pixel=vec2i(i32(texel%width),i32(texel/width));
+   let width=textureDimensions(normal).x;
+   let pixel=vec2i(i32(nearestTexel%width),i32(nearestTexel/width));
    let geometric=decodeCardNormal(textureLoad(normal,pixel,0).zw);
    if(dot(ray.direction,geometric)>0.0){return vec4f(0,0,0,${WorldCardSampleStatus.backface}.0);}
   }
+  var radiance=vec3f(0);
   if(pointSample){
-   let value=cardLit[lookup.texels[nearest]];
+   let value=cardLit[nearestTexel];
    if(!(value.w>0.0)){return vec4f(0,0,0,-1);}
    radiance=value.xyz;
   }else{
-   for(var t=0u;t<4u;t++){
-    if(lookup.texels[t]==0xffffffffu||!(lookup.weights[t]>0.0)){continue;}
-    let value=cardLit[lookup.texels[t]];
-    if(!(value.w>0.0)){return vec4f(0,0,0,-1);}
-    radiance+=value.xyz*lookup.weights[t];
-   }
+   if(lookup.texels.x!=0xffffffffu&&lookup.weights.x>0.0){let v=cardLit[lookup.texels.x];if(!(v.w>0.0)){return vec4f(0,0,0,-1);}radiance+=v.xyz*lookup.weights.x;}
+   if(lookup.texels.y!=0xffffffffu&&lookup.weights.y>0.0){let v=cardLit[lookup.texels.y];if(!(v.w>0.0)){return vec4f(0,0,0,-1);}radiance+=v.xyz*lookup.weights.y;}
+   if(lookup.texels.z!=0xffffffffu&&lookup.weights.z>0.0){let v=cardLit[lookup.texels.z];if(!(v.w>0.0)){return vec4f(0,0,0,-1);}radiance+=v.xyz*lookup.weights.z;}
+   if(lookup.texels.w!=0xffffffffu&&lookup.weights.w>0.0){let v=cardLit[lookup.texels.w];if(!(v.w>0.0)){return vec4f(0,0,0,-1);}radiance+=v.xyz*lookup.weights.w;}
   }
   return vec4f(radiance,1.0);
  }

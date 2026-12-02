@@ -3,16 +3,17 @@ import {
   DEFAULT_VERTEX_ATTRIBUTE_MAP,
   deriveVertexLayoutProjection,
 } from '@forgeax/engine-geometry';
-import {
-  err,
-  type MeshAsset,
-  ok,
-  type Result,
-  type VertexAttributeMap,
-} from '@forgeax/engine-types';
+import { type MeshAsset, ok, type Result, type VertexAttributeMap } from '@forgeax/engine-types';
 import { pushAll } from './arrays';
-import { type ModelingError, modelingError } from './errors';
-import { faceArea, faceCentroid, faceNormal, type Tuple3, triangulateLoop } from './geom';
+import { degenerateGeometry, type ModelingError, modelingFailure } from './errors';
+import {
+  faceArea,
+  faceCentroid,
+  faceNormal,
+  facePoints,
+  type Tuple3,
+  triangulateLoop,
+} from './geom';
 import { EDGE_SEAM, EDGE_SHARP, type EditMesh, NONE } from './mesh';
 
 /** Closed set of overlay projections derived from an editable mesh. */
@@ -89,11 +90,9 @@ export function overlayMesh(
     materialSlots: [{ slotName: options.slot ?? 'Overlay' }],
   }).build();
   if (!built.ok) {
-    return err(
-      modelingError('model-degenerate', 'the overlay buffers form a valid MeshAsset', {
-        cause: built.error.code,
-      }),
-    );
+    return degenerateGeometry('the overlay buffers form a valid MeshAsset', {
+      cause: built.error.code,
+    });
   }
   return ok(built.value);
 }
@@ -161,7 +160,7 @@ function faceOverlay(
     const key = keys.get(f) ?? '';
     counts.set(key, (counts.get(key) ?? 0) + 1);
     const rgba = colorOf.get(key) ?? UNKEYED;
-    const points = mesh.faceVertices(f).map((v) => mesh.position(v));
+    const points = facePoints(mesh, f);
     const local = triangulateLoop(points);
     if (local === undefined) continue;
     const n = faceNormal(mesh, f);
@@ -198,11 +197,9 @@ function lineOverlay(
   legendLabel: string,
 ): Result<Overlay, ModelingError> {
   if (segments.length === 0) {
-    return err(
-      modelingError('model-selection-empty', `the mesh has ${legendLabel} to draw`, {
-        overlay: kind,
-      }),
-    );
+    return modelingFailure('model-selection-empty', `the mesh has ${legendLabel} to draw`, {
+      overlay: kind,
+    });
   }
   const count = segments.length / 3;
   const color: number[] = [];

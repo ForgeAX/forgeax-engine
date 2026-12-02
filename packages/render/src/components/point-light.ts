@@ -43,6 +43,20 @@ export function validatePointLightDecay(
   );
 }
 
+/** Validate an extended-source size (`sourceRadius` / `sourceLength`, metres). */
+export function validateLightSourceExtent(
+  value: number,
+  key: 'sourceRadius' | 'sourceLength',
+  light: 'PointLight' | 'SpotLight' = 'PointLight',
+): ResourceInvalidValueError | null {
+  if (Number.isFinite(value) && value >= 0) return null;
+  return new ResourceInvalidValueError(
+    `${light}.${key} is a finite non-negative length in metres`,
+    'use 0 for a point source, or the emitter size (a bulb radius of 0.05, a tube length of 1.2)',
+    { receivedKey: key, receivedMode: value },
+  );
+}
+
 /**
  * Omnidirectional point light (KHR_lights_punctual `point` type).
  *
@@ -96,4 +110,18 @@ export const PointLight = defineComponent('PointLight', {
   decay: { type: 'f64', default: 2 },
   // Transform rotates the full-sphere profile: polar +Z, azimuth +X toward +Y.
   iesProfile: { type: 'asset<ies-profile>' },
+  /**
+   * Radius in metres of the emitting sphere seen in reflections (Unreal
+   * `SourceRadius`). The specular lobe uses the representative point
+   * (Karis 2013), so a glossy surface shows the bulb's size and wet floors
+   * stretch it at grazing angles; diffuse and attenuation stay at the centre.
+   * 0 is a point source.
+   */
+  sourceRadius: { type: 'f32', default: 0 },
+  /**
+   * Length in metres of a tube source (Unreal `SourceLength`), centred on
+   * the light along its Transform +Y axis. Specular only, like
+   * `sourceRadius`; combine both for a capsule. 0 is no tube.
+   */
+  sourceLength: { type: 'f32', default: 0 },
 });

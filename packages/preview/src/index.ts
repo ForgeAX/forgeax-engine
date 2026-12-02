@@ -1,27 +1,37 @@
 export {
+  bindPreviewHost,
+  createPreviewHost,
   isResourcePreviewSize,
   type NativePreviewPlugin,
+  type PreviewHost,
+  type PreviewHostMechanisms,
+  type PreviewRenderRuntime,
+  previewHostCapability,
+  previewHostPlugin,
   RESOURCE_PREVIEW_DEFAULT_SIZE,
   RESOURCE_PREVIEW_MAX_SIZE,
   RESOURCE_PREVIEW_MIN_SIZE,
   type ResourcePreviewArgs,
 } from './domains/subject.js';
-export * from './evidence/errors.js';
 export {
   type AtomicPreviewPublisher,
   createAtomicPreviewPublisher,
   createPreviewArtifactManifest,
+  createResourcePreviewReport,
+  describeResourcePreviewFailure,
   type PreviewArtifactIdentity,
   type PreviewArtifactKind,
   type PreviewArtifactManifest,
   type PreviewArtifactManifestEntry,
   type PreviewArtifactManifestValidation,
   type PreviewArtifactRole,
+  type ResourcePreviewFailure,
+  type ResourcePreviewFailureCode,
+  type ResourcePreviewRecovery,
+  type ResourcePreviewReport,
   validatePreviewArtifactManifest,
 } from './evidence/manifest.js';
 export * from './evidence/oracle.js';
-export { createResourcePreviewReport, type ResourcePreviewReport } from './evidence/report.js';
-export * from './host/preview-host.js';
 export {
   type PreviewAssetBinding,
   type PreviewCapture,
@@ -31,6 +41,8 @@ export {
   type PreviewHostRequest,
   type PreviewHostSession,
   previewRuntimeUnavailable,
+  previewThumbnailInput,
+  THUMBNAIL_PREVIEW,
   withPreviewSession,
 } from './host.js';
 export * from './kit/canonical.js';
@@ -60,16 +72,7 @@ export {
   type TexturePreviewRequest,
   texturePreviewDescriptor,
 } from './texture.js';
-export {
-  createTextureViewMaterial,
-  describeTextureView,
-  type TextureViewControl,
-  type TextureViewInfo,
-  type TextureViewOptions,
-  textureViewSource,
-  validateTextureViewOptions,
-} from './texture-view.js';
-export { previewThumbnailInput, THUMBNAIL_PREVIEW } from './thumbnail.js';
+export * from './texture-view.js';
 export {
   createVfxPreviewContribution,
   type VfxBinding,

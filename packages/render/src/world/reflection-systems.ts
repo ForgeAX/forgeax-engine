@@ -1,4 +1,4 @@
-import { defineComponent, defineSystem, type EntityHandle, type World } from '@forgeax/engine-ecs';
+import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import type { CaptureFace, CaptureFitKey } from '../capture/faces';
 import type { SelectedEnvironmentFrame } from '../environment/frame';
 import type { SsrDependenciesInspection } from '../inspection-types';
@@ -27,14 +27,23 @@ import { RenderReflectionProbe, renderProbesOf } from './render-probes';
 import { ViewRecorder } from './render-views';
 import { RenderCleanup, RenderExtract, RenderPrepare, renderSubmission } from './render-world';
 import { RenderProbeInput } from './scene-systems';
-import { readViewField, readViewState, requireViewField } from './view-field';
 import {
+  addSimpleSystem,
+  attachViewState,
+  attachViewStates,
+  defineViewStateComponent,
+  type PendingViewStates,
+  readViewState,
+  requireViewState,
+} from './view-field';
+import {
+  currentViewState,
   type StagedViewInputs,
   stagedViewInputs,
   ViewFrame,
   type ViewFrameState,
 } from './view-frame-systems';
-import { ownerOf, type ViewSettlementOwner } from './view-settlement';
+import { requireViewOwner, type ViewSettlementOwner } from './view-settlement';
 
 export const RENDER_REFLECTION_PROBES_SYSTEM = 'render-reflection-probes';
 export const RENDER_REFLECTION_PROBE_ROSTER_SYSTEM = 'render-reflection-probe-roster';
@@ -78,9 +87,7 @@ interface ViewReflectionProbesState {
 }
 
 /** A recording view's RenderPrepare probe state; written only by `view-reflection-probes`. */
-export const ViewReflectionProbes = defineComponent('ViewReflectionProbes', {
-  state: 'unique<ViewReflectionProbes>',
-});
+export const ViewReflectionProbes = defineViewStateComponent('ViewReflectionProbes');
 
 /** One retained hand-driven fit: its cascade views follow the view entity. */
 interface CaptureFit {
@@ -106,18 +113,14 @@ interface ViewCaptureFitsState {
 }
 
 /** A recording view's capture-face lights; written only by `render-capture-fit`. */
-export const ViewCaptureFits = defineComponent('ViewCaptureFits', {
-  state: 'unique<ViewCaptureFits>',
-});
+export const ViewCaptureFits = defineViewStateComponent('ViewCaptureFits');
 
 /** The lights `render-capture-fit` fitted this frame for a view's face work, if any. */
 export function viewCaptureFitsOf(
   world: World,
   entity: EntityHandle | undefined,
 ): ReadonlyMap<object, ViewLights> | undefined {
-  const state = readViewState<ViewCaptureFitsState>(world, entity, ViewCaptureFits);
-  if (state === undefined) return undefined;
-  return state.frame === renderSubmission(world).frame ? state.fits : undefined;
+  return currentViewState<ViewCaptureFitsState>(world, entity, ViewCaptureFits)?.fits;
 }
 
 interface PendingCaptureFit {
@@ -251,9 +254,7 @@ function fitCaptureFaces(
 }
 
 function stateOf(world: World, entity: EntityHandle | undefined) {
-  const state = readViewState<ViewReflectionProbesState>(world, entity, ViewReflectionProbes);
-  if (state === undefined) return undefined;
-  return state.frame === renderSubmission(world).frame ? state : undefined;
+  return currentViewState<ViewReflectionProbesState>(world, entity, ViewReflectionProbes);
 }
 
 /** The view's probe state prepared this renderer frame; undefined when the system did not run for it. */
@@ -397,94 +398,62 @@ function prepareViewReflectionProbes(
  */
 export function registerReflectionProbeSystems(world: World): void {
   const probes = renderProbesOf(world);
-  const systemToken1 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderExtract, {
     name: RENDER_REFLECTION_PROBES_SYSTEM,
-    queries: [],
     after: [RenderSceneOrder],
     fn: (world) => probes.adopt(world.getResource(RenderProbeInput).facts),
   });
-  world.addSystem(RenderExtract, systemToken1).unwrap();
-  const systemToken2 = defineSystem({
-    commands: 'none',
+  const rosterSystem = addSimpleSystem(world, RenderPrepare, {
     name: RENDER_REFLECTION_PROBE_ROSTER_SYSTEM,
     queries: [{ read: [RenderReflectionProbe] }],
     fn: (_world, [rows]) => void probes.rebuild(rows),
   });
-  world.addSystem(RenderPrepare, systemToken2).unwrap();
-  const systemToken3 = defineSystem({
-    sets: [ViewReflectionProbesOrder],
-    commands: 'none',
+  const viewProbesSystem = addSimpleSystem(world, RenderPrepare, {
     name: VIEW_REFLECTION_PROBES_SYSTEM,
-    after: [RenderViewFrameOrder, RenderCascadeFitOrder, systemToken2],
-    // The cascade fit is read through `viewLightsOf`; an unfitted view has none.
+    set: ViewReflectionProbesOrder,
+    after: [RenderViewFrameOrder, RenderCascadeFitOrder, ...(rosterSystem ? [rosterSystem] : [])],
     queries: [
       { read: [ViewRecorder, ViewFrame], optional: [ViewReflectionProbes, ViewCascadeFit] },
     ],
     fn: (world, [rows]) => {
       const frame = renderSubmission(world).frame;
-      const first: { entity: EntityHandle; state: ViewReflectionProbesState }[] = [];
-
-      rows.forEach((row) => {
-        const entity = row.entity;
-
-        const staged = world
-          .resolveUniqueRef<ViewFrameState>(requireViewField(world, entity, ViewFrame, 'state'))
-          .unwrap();
+      let first: PendingViewStates<ViewReflectionProbesState> | undefined;
+      rows.forEach(({ entity }) => {
+        const staged = requireViewState<ViewFrameState>(world, entity, ViewFrame);
         if (staged.frame !== frame || staged.result?.ok !== true) return;
         const outcome = prepareViewReflectionProbes(
           world,
           entity,
-          ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state')),
+          requireViewOwner(world, entity),
           staged,
         );
-        const stored = readViewField(world, entity, ViewReflectionProbes, 'state');
-        if (stored === undefined) {
-          first.push({ entity: entity, state: { frame, outcome, consumed: false } });
+        const state = readViewState<ViewReflectionProbesState>(world, entity, ViewReflectionProbes);
+        if (state === undefined) {
+          first ??= [];
+          first.push({ entity, state: { frame, outcome, consumed: false } });
           return;
         }
-        const state = world.resolveUniqueRef<ViewReflectionProbesState>(stored).unwrap();
         state.frame = frame;
         state.outcome = outcome;
         state.consumed = false;
       });
-      // A view's first probe state attaches its component after the iteration.
-      for (const { entity, state } of first)
-        world
-          .addComponent(entity, {
-            component: ViewReflectionProbes,
-            data: { state: world.allocUniqueRef('ViewReflectionProbes', state) },
-          })
-          .unwrap();
+      attachViewStates(world, ViewReflectionProbes, first);
     },
   });
-  world.addSystem(RenderPrepare, systemToken3).unwrap();
   const owner = renderLightsOf(world);
-  const systemToken4 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderPrepare, {
     name: RENDER_CAPTURE_FIT_SYSTEM,
-    after: [systemToken3, RenderCaptureScheduleOrder],
+    after: [...(viewProbesSystem ? [viewProbesSystem] : []), RenderCaptureScheduleOrder],
     queries: [{ read: [ViewFrame], optional: [ViewCaptureFits] }],
     fn: (world, [rows]) => {
       const frame = renderSubmission(world).frame;
-      // Fitting spawns cascade view entities, which invalidates the query:
-      // the iteration only collects, the fits and attachments follow it.
       const pending: (PendingCaptureFit & { state: ViewCaptureFitsState | undefined })[] = [];
-
-      rows.forEach((row) => {
-        const entity = row.entity;
-
+      rows.forEach(({ entity }) => {
         const probes = viewReflectionProbesOf(world, entity);
         const captures = viewCaptureWorkOf(world, entity);
         const lights = viewLightsOf(world, entity);
-        const staged = world
-          .resolveUniqueRef<ViewFrameState>(requireViewField(world, entity, ViewFrame, 'state'))
-          .unwrap();
-        const stored = readViewField(world, entity, ViewCaptureFits, 'state');
-        const state =
-          stored === undefined
-            ? undefined
-            : world.resolveUniqueRef<ViewCaptureFitsState>(stored).unwrap();
+        const staged = requireViewState<ViewFrameState>(world, entity, ViewFrame);
+        const state = readViewState<ViewCaptureFitsState>(world, entity, ViewCaptureFits);
         if (lights === undefined || staged.result?.ok !== true) {
           if (state !== undefined) {
             state.frame = -1;
@@ -493,7 +462,7 @@ export function registerReflectionProbeSystems(world: World): void {
           return;
         }
         pending.push({
-          entity: entity,
+          entity,
           state,
           lights,
           probes: probes?.ok === true ? probes.value.probes : undefined,
@@ -502,47 +471,29 @@ export function registerReflectionProbeSystems(world: World): void {
         });
       });
       for (const item of pending) {
-        const state = item.state ?? {
-          frame,
-          fits: new Map(),
-          keys: new Map(),
-          pins: new Map(),
-        };
+        const state = item.state ?? { frame, fits: new Map(), keys: new Map(), pins: new Map() };
         state.frame = frame;
         state.fits.clear();
         fitCaptureFaces(owner, state, item);
-        if (item.state === undefined)
-          world
-            .addComponent(item.entity, {
-              component: ViewCaptureFits,
-              data: { state: world.allocUniqueRef('ViewCaptureFits', state) },
-            })
-            .unwrap();
+        if (item.state === undefined) attachViewState(world, item.entity, ViewCaptureFits, state);
       }
     },
   });
-  world.addSystem(RenderPrepare, systemToken4).unwrap();
-  const systemToken5 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderCleanup, {
     name: VIEW_REFLECTION_PROBES_SETTLE_SYSTEM,
     queries: [{ read: [ViewReflectionProbes] }],
     fn: (world, [rows]) => {
       const frame = renderSubmission(world).frame;
-
-      rows.forEach((row) => {
-        const entity = row.entity;
-
-        const state = world
-          .resolveUniqueRef<ViewReflectionProbesState>(
-            requireViewField(world, entity, ViewReflectionProbes, 'state'),
-          )
-          .unwrap();
+      rows.forEach(({ entity }) => {
+        const state = requireViewState<ViewReflectionProbesState>(
+          world,
+          entity,
+          ViewReflectionProbes,
+        );
         if (state.frame !== frame || state.consumed || !state.outcome.ok) return;
         state.consumed = true;
-        // Unrecorded capture work retires unsubmitted; no fallback was requested.
         void state.outcome.value.probes.completeSubmission(false, undefined, undefined, false);
       });
     },
   });
-  world.addSystem(RenderCleanup, systemToken5).unwrap();
 }

@@ -2,9 +2,8 @@ import { createWorldContext, defineSystem, Update, World } from '@forgeax/engine
 import type { Renderer } from '@forgeax/engine-render';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
-import { buildApp } from '../app-assembly';
+import { buildApp, createAppFromAssemble as createApp } from '../app-assembly';
 import { createApp as createBrowserApp } from '../browser';
-import { createApp } from '../create-app';
 import { type ExecutionReport, isExecutionReport } from '../execution';
 import { stageLocalAppLevels } from '../levels/local-app-levels';
 import { testPlatform } from './platform-fixture';

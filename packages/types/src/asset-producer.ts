@@ -1,3 +1,4 @@
+import { isRecord } from './_guards.js';
 import type { ImportSubAsset } from './import.js';
 // @forgeax/engine-types - producer-owned asset catalog contract.
 //
@@ -476,52 +477,20 @@ function sourceOverrideError(
   };
 }
 
-function isSourceOverridePayload(value: unknown): value is SourceOverridePayload {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 /** Canonicalize legacy/empty override maps without changing producer payloads. */
 export function canonicalizeSourceOverrides(value: unknown): SourceOverrideMap | undefined {
-  if (value === undefined) return undefined;
-  if (!isSourceOverridePayload(value)) return undefined;
+  if (!isRecord(value)) return undefined;
   const keys = Object.keys(value);
   if (keys.length === 0) return undefined;
   return Object.fromEntries(keys.sort().map((key) => [key, value[key]])) as SourceOverrideMap;
 }
 
-function validateSourceOverrideEntry(
-  sourceKey: string,
-  payload: unknown,
-  declared: ReadonlySet<string>,
-  seen: Set<string>,
-): SourceOverrideDiagnostic | undefined {
-  if (seen.has(sourceKey)) {
-    return {
-      code: 'duplicate-source-key',
-      expected: 'sourceKey values to be unique within sourceOverrides',
-      hint: 'remove the duplicate source override',
-      actual: sourceKey,
-    };
-  }
-  seen.add(sourceKey);
-  if (!declared.has(sourceKey)) {
-    return {
-      code: 'unknown-source-key',
-      expected: 'sourceKey to be declared by the producer topology',
-      hint: 'request a fresh Catalog topology before writing Meta',
-      actual: sourceKey,
-    };
-  }
-  if (!isSourceOverridePayload(payload)) {
-    return {
-      code: 'invalid-source-override-payload',
-      expected: 'each source override payload to be a producer-owned object',
-      hint: 'validate the payload with the producer schema',
-      actual: sourceKey,
-    };
-  }
-  return undefined;
-}
+const INVALID_OVERRIDES_ERR = () =>
+  sourceOverrideError(
+    'invalid-source-overrides',
+    'sourceOverrides to be an object keyed by sourceKey',
+    'pass a producer-owned source override map',
+  );
 
 function validateSourceOverrideEntries(
   entries: readonly (readonly [string, unknown])[],
@@ -529,8 +498,28 @@ function validateSourceOverrideEntries(
 ): SourceOverrideValidationResult {
   const seen = new Set<string>();
   for (const [sourceKey, payload] of entries) {
-    const error = validateSourceOverrideEntry(sourceKey, payload, declared, seen);
-    if (error !== undefined) return { ok: false, error };
+    if (seen.has(sourceKey))
+      return sourceOverrideError(
+        'duplicate-source-key',
+        'sourceKey values to be unique within sourceOverrides',
+        'remove the duplicate source override',
+        sourceKey,
+      );
+    seen.add(sourceKey);
+    if (!declared.has(sourceKey))
+      return sourceOverrideError(
+        'unknown-source-key',
+        'sourceKey to be declared by the producer topology',
+        'request a fresh Catalog topology before writing Meta',
+        sourceKey,
+      );
+    if (!isRecord(payload))
+      return sourceOverrideError(
+        'invalid-source-override-payload',
+        'each source override payload to be a producer-owned object',
+        'validate the payload with the producer schema',
+        sourceKey,
+      );
   }
   return { ok: true, value: canonicalizeSourceOverrides(Object.fromEntries(entries)) };
 }
@@ -542,39 +531,28 @@ export function validateSourceOverrideMap(
 ): SourceOverrideValidationResult {
   const declared = new Set<string>();
   for (const sourceKey of declaredSourceKeys) {
-    if (declared.has(sourceKey)) {
+    if (declared.has(sourceKey))
       return sourceOverrideError(
         'duplicate-source-key',
         'sourceKey values declared by a producer to be unique',
         'repair the producer topology before publishing Meta',
         sourceKey,
       );
-    }
     declared.add(sourceKey);
   }
   if (value === undefined) return { ok: true, value: undefined };
   if (Array.isArray(value)) {
     const entries: (readonly [string, unknown])[] = [];
     for (const item of value) {
-      if (!Array.isArray(item) || item.length !== 2 || typeof item[0] !== 'string') {
-        return sourceOverrideError(
-          'invalid-source-overrides',
-          'sourceOverrides to be an object keyed by sourceKey',
-          'pass a producer-owned source override map',
-        );
-      }
+      if (!Array.isArray(item) || item.length !== 2 || typeof item[0] !== 'string')
+        return INVALID_OVERRIDES_ERR();
       entries.push([item[0], item[1]]);
     }
     return validateSourceOverrideEntries(entries, declared);
   }
-  if (!isSourceOverridePayload(value)) {
-    return sourceOverrideError(
-      'invalid-source-overrides',
-      'sourceOverrides to be an object keyed by sourceKey',
-      'pass a producer-owned source override map',
-    );
-  }
-  return validateSourceOverrideEntries(Object.entries(value), declared);
+  return isRecord(value)
+    ? validateSourceOverrideEntries(Object.entries(value), declared)
+    : INVALID_OVERRIDES_ERR();
 }
 
 /** Monotonic producer observation used to validate catalog continuity. */

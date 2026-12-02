@@ -195,8 +195,9 @@ impl PbrSurfaceStack {
             None
         };
 
+        let blended: ImageBuffer;
         let final_normal = match micro_normal {
-            None => self.base_normal.clone(),
+            None => &self.base_normal,
             Some(micro) => {
                 let mut combined = ImageBuffer::new(self.width, self.height, 3, 0.0)?;
                 for i in 0..combined.pixel_count() {
@@ -215,15 +216,16 @@ impl PbrSurfaceStack {
                     combined.data[i * 3 + 1] = r[1];
                     combined.data[i * 3 + 2] = r[2];
                 }
-                combined
+                blended = combined;
+                &blended
             }
         };
 
-        let base_color_rgba8 = self.base_color.to_rgba8_srgb();
-        let normal_rgba8 = encode_normal_rgba8(&final_normal)?;
+        let base_color_rgba8 = self.base_color.to_rgba8_srgb()?;
+        let normal_rgba8 = encode_normal_rgba8(final_normal)?;
         let orm_rgba8 = pack_orm_rgba8(&self.ao, &self.roughness, &self.metallic)?;
         let emissive_rgba8 = if self.has_emissive {
-            self.emissive.to_rgba8_srgb()
+            self.emissive.to_rgba8_srgb()?
         } else {
             Vec::new()
         };

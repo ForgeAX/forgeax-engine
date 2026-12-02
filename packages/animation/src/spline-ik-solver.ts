@@ -31,6 +31,19 @@ export interface SplineIKSolver {
   solve(path: PreparedPath, controls?: SplineIKControls): Result<SplineIKResult, SplineIKError>;
 }
 
+type PoseVec = SkeletonPose['positions'][number];
+type PoseRot = SkeletonPose['rotations'][number];
+
+const IDENTITY_QUAT = quat.identity(quat.create());
+const ZERO_ORIGIN: Vec3Like = [0, 0, 0];
+
+function failInvalid(reason: string, joint?: EntityHandle): never {
+  throw new SplineIKError(
+    'spline-ik-invalid',
+    joint === undefined ? { reason } : { reason, joint },
+  );
+}
+
 function failure(cause: unknown): SplineIKError {
   if (cause instanceof SplineIKError) return cause;
   if (cause instanceof AnimationBindingError)
@@ -52,7 +65,7 @@ export function createSplineIKSolver(
     const forward = options.forwardAxis ?? 4,
       up = options.upAxis ?? 2;
     if (joints.length < 2 || joints.length > 256 || new Set(joints).size !== joints.length)
-      throw new SplineIKError('spline-ik-invalid', { reason: '2..256 unique joints required' });
+      failInvalid('2..256 unique joints required');
     if (
       !Number.isInteger(forward) ||
       !Number.isInteger(up) ||
@@ -62,22 +75,18 @@ export function createSplineIKSolver(
       up > 5 ||
       forward >> 1 === up >> 1
     )
-      throw new SplineIKError('spline-ik-invalid', {
-        reason: 'distinct signed forward/up axes required',
-      });
+      failInvalid('distinct signed forward/up axes required');
     for (let i = 1; i < joints.length; i++) {
       const relation = world.get(joints[i] as EntityHandle, ChildOf);
       if (!relation.ok || relation.value.parent !== joints[i - 1])
-        throw new SplineIKError('spline-ik-invalid', { reason: 'noncontiguous chain' });
+        failInvalid('noncontiguous chain');
     }
     // Bound ancestor traversal before the existing pose compiler walks it.
     const ancestors = new Set<EntityHandle>();
     let ancestor: EntityHandle | null = joints[0] as EntityHandle;
     while (ancestor !== null) {
       if (ancestors.has(ancestor) || ancestors.size > 128)
-        throw new SplineIKError('spline-ik-invalid', {
-          reason: 'cyclic or >128 ancestor hierarchy',
-        });
+        failInvalid('cyclic or >128 ancestor hierarchy');
       ancestors.add(ancestor);
       if (!world.hasComponent(ancestor, ChildOf)) break;
       ancestor = world.get(ancestor, ChildOf).unwrap().parent;
@@ -94,12 +103,8 @@ export function createSplineIKSolver(
     admitWriters();
     const pose = new SkeletonPose(world, joints);
     const indices = joints.map((joint) => pose.indices.get(joint) as number);
-    const basePositions = indices.map((i) =>
-      vec3.clone(pose.positions[i] as (typeof pose.positions)[number]),
-    );
-    const baseRotations = indices.map((i) =>
-      quat.clone(pose.rotations[i] as (typeof pose.rotations)[number]),
-    );
+    const basePositions = indices.map((i) => vec3.clone(pose.positions[i] as PoseVec));
+    const baseRotations = indices.map((i) => quat.clone(pose.rotations[i] as PoseRot));
     const points = joints.map(() => vec3.create());
     const rotations = joints.map(() => quat.create());
     const lengths = new Float64Array(joints.length);
@@ -113,20 +118,29 @@ export function createSplineIKSolver(
       const m = pose.matrices[index] as Float32Array;
       return Math.hypot(m[0] as number, m[1] as number, m[2] as number);
     };
+    const syncBase = (toPose: boolean) => {
+      for (let j = 0; j < indices.length; j++) {
+        const index = indices[j] as number;
+        const pp = pose.positions[index] as PoseVec,
+          pr = pose.rotations[index] as PoseRot;
+        const bp = basePositions[j] as PoseVec,
+          br = baseRotations[j] as PoseRot;
+        if (toPose) {
+          pp.set(bp);
+          pr.set(br);
+        } else {
+          bp.set(pp);
+          br.set(pr);
+        }
+      }
+    };
     return ok({
       joints,
       restoreBase() {
         try {
           admitWriters();
           pose.read();
-          for (let j = 0; j < indices.length; j++) {
-            (pose.positions[indices[j] as number] as (typeof pose.positions)[number]).set(
-              basePositions[j] as (typeof basePositions)[number],
-            );
-            (pose.rotations[indices[j] as number] as (typeof pose.rotations)[number]).set(
-              baseRotations[j] as (typeof baseRotations)[number],
-            );
-          }
+          syncBase(true);
           pose.update(0);
           pose.write(indices, true);
           return ok(undefined);
@@ -137,13 +151,13 @@ export function createSplineIKSolver(
       solve(path, controls = {}) {
         try {
           admitWriters();
-          const weight = controls.weight ?? 1;
-          const mode = controls.lengthMode ?? 'preserve';
+          const weight = controls.weight ?? 1,
+            mode = controls.lengthMode ?? 'preserve';
           const offset = controls.offset ?? 0,
             direction = controls.direction ?? 1;
           const startTwist = controls.twistStart ?? 0,
             endTwist = controls.twistEnd ?? 0;
-          const origin = controls.origin ?? [0, 0, 0];
+          const origin = controls.origin ?? ZERO_ORIGIN;
           if (
             ![weight, offset, startTwist, endTwist, origin[0], origin[1], origin[2]].every(
               Number.isFinite,
@@ -154,10 +168,9 @@ export function createSplineIKSolver(
             (direction !== 1 && direction !== -1) ||
             (mode !== 'preserve' && mode !== 'fit')
           )
-            throw new SplineIKError('spline-ik-invalid', {
-              reason:
-                'finite controls, weight [0,1], nonnegative offset and declared mode/direction required',
-            });
+            failInvalid(
+              'finite controls, weight [0,1], nonnegative offset and declared mode/direction required',
+            );
           if (
             path.closed &&
             Math.abs(
@@ -165,31 +178,17 @@ export function createSplineIKSolver(
                 Math.round((endTwist - startTwist) / (2 * Math.PI)),
             ) > 1e-6
           )
-            throw new SplineIKError('spline-ik-invalid', {
-              reason: 'closed twist delta must be a whole turn for seam continuity',
-            });
+            failInvalid('closed twist delta must be a whole turn for seam continuity');
           pose.read();
-          for (let j = 0; j < indices.length; j++) {
-            const index = indices[j] as number;
-            (basePositions[j] as (typeof basePositions)[number]).set(
-              pose.positions[index] as (typeof pose.positions)[number],
-            );
-            (baseRotations[j] as (typeof baseRotations)[number]).set(
-              pose.rotations[index] as (typeof pose.rotations)[number],
-            );
-          }
+          syncBase(false);
           let total = 0;
           for (let j = 1; j < indices.length; j++) {
             const index = indices[j] as number;
-            lengths[j] =
-              vec3.length(basePositions[j] as (typeof basePositions)[number]) *
-              parentScale(pose.parents[index] as number);
-            if (!((lengths[j] as number) > 1e-6))
-              throw new SplineIKError('spline-ik-invalid', {
-                reason: 'zero-length segment',
-                joint: joints[j] as EntityHandle,
-              });
-            total += lengths[j] as number;
+            const len =
+              vec3.length(basePositions[j] as PoseVec) * parentScale(pose.parents[index] as number);
+            lengths[j] = len;
+            if (!(len > 1e-6)) failInvalid('zero-length segment', joints[j]);
+            total += len;
           }
           if (weight === 0) return ok({ curveLength: path.length, extended: false });
           sampler.begin(path, direction, origin, forward, up);
@@ -198,22 +197,19 @@ export function createSplineIKSolver(
           let cumulative = 0;
           for (let j = 0; j < joints.length; j++) {
             if (j > 0) {
-              cumulative += lengths[j] as number;
+              const segLen = lengths[j] as number;
+              cumulative += segLen;
               distance =
                 mode === 'fit'
                   ? start +
                     (cumulative / total) *
                       (path.closed ? path.length : Math.max(0, path.length - start))
-                  : sampler.next(
-                      points[j - 1] as (typeof points)[number],
-                      distance,
-                      lengths[j] as number,
-                    );
+                  : sampler.next(points[j - 1] as PoseVec, distance, segLen);
             }
             const twistFraction = path.closed ? distance / path.length : cumulative / total;
             sampler.sample(
-              points[j] as (typeof points)[number],
-              rotations[j] as (typeof rotations)[number],
+              points[j] as PoseVec,
+              rotations[j] as PoseRot,
               distance,
               startTwist + (endTwist - startTwist) * twistFraction,
             );
@@ -222,50 +218,33 @@ export function createSplineIKSolver(
           for (let j = 0; j < joints.length; j++) {
             const index = indices[j] as number,
               parent = pose.parents[index] as number;
-            const position = pose.positions[index] as (typeof pose.positions)[number],
-              rotation = pose.rotations[index] as (typeof pose.rotations)[number];
+            const position = pose.positions[index] as PoseVec,
+              rotation = pose.rotations[index] as PoseRot;
             if (j > 0) {
-              from.set(points[j - 1] as (typeof points)[number]);
-              quat.invert(inverse, rotations[j - 1] as (typeof rotations)[number]);
+              from.set(points[j - 1] as PoseVec);
+              quat.invert(inverse, rotations[j - 1] as PoseRot);
             } else if (parent >= 0) {
               const m = pose.matrices[parent] as Float32Array;
               vec3.set(from, m[12] as number, m[13] as number, m[14] as number);
-              quat.invert(
-                inverse,
-                pose.globalRotations[parent] as (typeof pose.globalRotations)[number],
-              );
+              quat.invert(inverse, pose.globalRotations[parent] as PoseRot);
             } else {
               from.fill(0);
               quat.identity(inverse);
             }
-            vec3.sub(position, points[j] as (typeof points)[number], from);
+            vec3.sub(position, points[j] as PoseVec, from);
             quat.transformVec3(position, inverse, position);
             vec3.scale(position, position, 1 / parentScale(parent));
-            quat.multiply(rotation, inverse, rotations[j] as (typeof rotations)[number]);
+            quat.multiply(rotation, inverse, rotations[j] as PoseRot);
             if (weight < 1) {
+              const bp = basePositions[j] as PoseVec;
               if (mode === 'preserve' && j > 0) {
-                vec3.normalize(from, basePositions[j] as (typeof basePositions)[number]);
+                vec3.normalize(from, bp);
                 vec3.normalize(to, position);
                 quat.fromUnitVectors(blend, from, to);
-                quat.slerp(blend, [0, 0, 0, 1], blend, weight);
-                quat.transformVec3(
-                  position,
-                  blend,
-                  basePositions[j] as (typeof basePositions)[number],
-                );
-              } else
-                vec3.lerp(
-                  position,
-                  basePositions[j] as (typeof basePositions)[number],
-                  position,
-                  weight,
-                );
-              quat.slerp(
-                rotation,
-                baseRotations[j] as (typeof baseRotations)[number],
-                rotation,
-                weight,
-              );
+                quat.slerp(blend, IDENTITY_QUAT, blend, weight);
+                quat.transformVec3(position, blend, bp);
+              } else vec3.lerp(position, bp, position, weight);
+              quat.slerp(rotation, baseRotations[j] as PoseRot, rotation, weight);
             }
             quat.normalize(rotation, rotation);
           }

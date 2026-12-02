@@ -16,7 +16,13 @@ import {
 import type { ConfiguredExecutionControl } from '../configuration-apply';
 import { ConfigurationRequests, staleConfiguration } from '../configuration-apply';
 import type { ConfiguredAppOptions } from '../configuration-host';
-import { APP_ERROR_HINTS, APP_EXPECTED, AppError, type AppError as AppErrorType } from '../errors';
+import {
+  APP_ERROR_HINTS,
+  APP_EXPECTED,
+  AppError,
+  type AppError as AppErrorType,
+  makeAppError,
+} from '../errors';
 import { createAppHostAudio } from '../host-audio';
 import { ErrorFanoutRegistry } from '../internal/error-fanout';
 import { createFramePacer } from '../internal/frame-pacer';
@@ -28,19 +34,104 @@ import { cloneExecutionReport } from './control';
 import { emitExecutionDiagnostic, executionDiagnosticSink } from './diagnostic-events';
 import { type EngineWorkerSession, startEngineWorker } from './engine-worker';
 import { forwardGpuStub } from './gpu-stub';
-import { createMeasurementSeries } from './measurement';
 import {
   type EngineToHostMessage,
   type ExecutionFaultMessage,
   type ExecutionFrameMessage,
   FrameCreditLedger,
-  forwardPipelinePreparation,
-  forwardResourceBudgets,
+  PIPELINE_PREPARATION_FIELDS,
+  RENDER_HOST_FIELDS,
+  rendererStartupFields,
   renderPipelineCapacityOf,
+  withCompletedFrameEvidence,
 } from './protocol';
-import { forwardRenderBackend } from './render-backend';
 import { createExecutionReport, executionAudioReport } from './report';
-import type { ExecutionCapabilities, ExecutionReport, ExecutionSelection } from './types';
+import type {
+  ExecutionCapabilities,
+  ExecutionMeasurement,
+  ExecutionReport,
+  ExecutionSelection,
+} from './types';
+
+function percentile(sorted: ArrayLike<number>, fraction: number): number {
+  return (
+    sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * fraction) - 1))] ?? 0
+  );
+}
+
+function lowerBound(sorted: Float64Array, value: number): number {
+  let first = 0;
+  let end = sorted.length;
+  while (first < end) {
+    const mid = (first + end) >>> 1;
+    if ((sorted[mid] as number) < value) first = mid + 1;
+    else end = mid;
+  }
+  return first;
+}
+
+export function createMeasurementSeries(capacity = 240) {
+  const values: number[] = [];
+  let samples = 0;
+  let sortedWindow: Float64Array | undefined;
+  let sortedAt = 0;
+  let expired: number | undefined;
+  let measurement: ExecutionMeasurement | null = null;
+  const isPlainNumber = (value: number) => Number.isFinite(value) && !Object.is(value, -0);
+  return {
+    add(value: number) {
+      samples += 1;
+      measurement = null;
+      values.push(value);
+      expired = values.length > capacity ? values.shift() : undefined;
+    },
+    inspect(): ExecutionMeasurement | null {
+      if (measurement || samples === 0) return measurement;
+      const added = values[values.length - 1] ?? 0;
+      let sorted: ArrayLike<number>;
+      if (
+        sortedWindow &&
+        sortedAt === samples - 1 &&
+        expired !== undefined &&
+        isPlainNumber(added)
+      ) {
+        if (added !== expired) {
+          const from = lowerBound(sortedWindow, expired);
+          const to = lowerBound(sortedWindow, added) - Number(added > expired);
+          if (from < to) sortedWindow.copyWithin(from, from + 1, to + 1);
+          else if (to < from) sortedWindow.copyWithin(to + 1, to, from);
+          sortedWindow[to] = added;
+        }
+        sorted = sortedWindow;
+      } else if (values.every(isPlainNumber)) {
+        if (sortedWindow?.length !== values.length) sortedWindow = new Float64Array(values.length);
+        sortedWindow.set(values);
+        sorted = sortedWindow.sort();
+      } else {
+        sortedWindow = undefined;
+        sorted = [...values].sort((a, b) => a - b);
+      }
+      sortedAt = samples;
+      let jitter = 0;
+      for (let i = 1; i < values.length; i += 1)
+        jitter += Math.abs((values[i] ?? 0) - (values[i - 1] ?? 0));
+      measurement = {
+        samples,
+        p50: percentile(sorted, 0.5),
+        p95: percentile(sorted, 0.95),
+        p99: percentile(sorted, 0.99),
+        jitter: values.length < 2 ? 0 : jitter / (values.length - 1),
+      };
+      return measurement;
+    },
+    clear() {
+      values.length = 0;
+      sortedWindow = undefined;
+      samples = 0;
+      measurement = null;
+    },
+  };
+}
 
 export interface CreateWorkerExecutionAppOptions {
   readonly canvas: HTMLCanvasElement;
@@ -68,32 +159,19 @@ type HostMessage<K extends EngineToHostMessage['kind']> = Extract<
 >;
 
 function lifecycleError(code: 'app-not-started' | 'app-already-running'): AppErrorType {
-  return new AppError({
-    code,
-    expected: APP_EXPECTED[code],
-    hint: APP_ERROR_HINTS[code],
-    detail: {},
-  });
+  return makeAppError(code, {});
 }
 
 function runtimeError(message: ExecutionFaultMessage): AppErrorType {
-  if (message.code === 'shared-kernel-failed' && message.worldIdentity !== null) {
-    return new AppError({
-      code: 'app-execution-kernel-failed',
-      expected: APP_EXPECTED['app-execution-kernel-failed'],
-      hint: APP_ERROR_HINTS['app-execution-kernel-failed'],
-      detail: {
-        kernelName: message.kernelName ?? 'unknown',
-        worldIdentity: message.worldIdentity,
-        cause: message.detail,
-      },
+  if (message.code === 'shared-kernel-failed' && message.worldIdentity !== null)
+    return makeAppError('app-execution-kernel-failed', {
+      kernelName: message.kernelName ?? 'unknown',
+      worldIdentity: message.worldIdentity,
+      cause: message.detail,
     });
-  }
-  return new AppError({
-    code: 'app-system-update-failed',
-    expected: APP_EXPECTED['app-system-update-failed'],
-    hint: APP_ERROR_HINTS['app-system-update-failed'],
-    detail: { cause: message.detail, systemName: message.systemName },
+  return makeAppError('app-system-update-failed', {
+    cause: message.detail,
+    systemName: message.systemName,
   });
 }
 
@@ -153,39 +231,23 @@ export async function createWorkerExecutionApp(
   try {
     resetBrowserFrameProgress(canvas);
     const workerStartOptions = () => ({
-      canvas: canvas,
+      canvas,
       bootstrapUrl,
-      ...(executionOptions.bootstrapData === undefined
-        ? {}
-        : { bootstrapData: executionOptions.bootstrapData }),
-      ...(executionOptions.bootstrapPort === undefined
-        ? {}
-        : { bootstrapPort: executionOptions.bootstrapPort }),
+      ...rendererStartupFields(executionOptions, [
+        'bootstrapData',
+        'bootstrapPort',
+        'diagnostics',
+        'featureTextureReadbackBudgetBytes',
+      ]),
       ...(assetCatalog === undefined ? {} : { assetCatalog }),
-      ...(options.bundler?.shaderManifestUrl !== undefined
-        ? { shaderManifestUrl: options.bundler.shaderManifestUrl }
-        : {}),
-      ...(options.bundler?.build !== undefined ? { build: options.bundler.build } : {}),
-      ...(options.appOptions.time !== undefined ? { time: options.appOptions.time } : {}),
-      ...(options.appOptions.animation === undefined
-        ? {}
-        : { animation: options.appOptions.animation }),
-      ...(executionOptions.diagnostics === undefined
-        ? {}
-        : { diagnostics: executionOptions.diagnostics }),
+      ...rendererStartupFields(options.bundler, ['shaderManifestUrl', 'build']),
+      ...rendererStartupFields(options.appOptions, [
+        'time',
+        'animation',
+        'startup',
+        ...RENDER_HOST_FIELDS,
+      ]),
       ...forwardGpuStub(options.appOptions),
-      ...forwardPipelinePreparation(options.appOptions),
-      ...(options.appOptions.outputColorSpace === undefined
-        ? {}
-        : { outputColorSpace: options.appOptions.outputColorSpace }),
-      ...forwardRenderBackend(options.appOptions),
-      ...forwardResourceBudgets(options.appOptions),
-      ...(options.appOptions.startup === undefined ? {} : { startup: options.appOptions.startup }),
-      ...(executionOptions.featureTextureReadbackBudgetBytes === undefined
-        ? {}
-        : {
-            featureTextureReadbackBudgetBytes: executionOptions.featureTextureReadbackBudgetBytes,
-          }),
       timeoutMs: startupTimeoutMs,
       frameTimeoutMs,
       workers: options.selection,
@@ -216,15 +278,7 @@ export async function createWorkerExecutionApp(
     options.appOptions.input === undefined
       ? attachBrowserInputBackend(canvas, {
           ...browserInputOptions(options.appOptions),
-          onLockError: (detail) =>
-            fanout.fire(
-              new AppError({
-                code: 'app-pointer-lock-failed',
-                expected: APP_EXPECTED['app-pointer-lock-failed'],
-                hint: APP_ERROR_HINTS['app-pointer-lock-failed'],
-                detail,
-              }),
-            ),
+          onLockError: (detail) => fanout.fire(makeAppError('app-pointer-lock-failed', detail)),
         })
       : undefined;
   // The game commands the pointer-lock gate once and the startup owner the
@@ -289,33 +343,19 @@ export async function createWorkerExecutionApp(
   };
   const input = resolveHostInput();
 
-  // The Worker owns its own synthetic-input state.  A bridge disconnect can
-  // therefore revoke that state without closing the browser or terminating
-  // the Worker; the next admitted frame observes the release edges.
-  const clearWorkerInput = (): void => {
+  const postBestEffort = (message: Parameters<EngineWorkerSession['post']>[0]): void => {
     try {
-      session.post({ kind: 'input-clear' });
+      session.post(message);
     } catch {
-      // The session is already terminal; there is no live Worker state left.
+      // Terminal session or diagnostic cleanup never changes App lifecycle.
     }
   };
-  const beginWorkerInputLease = (): void => {
-    try {
-      session.post({ kind: 'input-lease-open' });
-    } catch {
-      // The session is already terminal; no future lease can be admitted.
-    }
-  };
+  const clearWorkerInput = () => postBestEffort({ kind: 'input-clear' });
+  const beginWorkerInputLease = () => postBestEffort({ kind: 'input-lease-open' });
   const finishWorkerProfiler = (expected?: {
     readonly worldIdentity?: string;
     readonly captureId?: string;
-  }): void => {
-    try {
-      session.post({ kind: 'profile-finish', ...(expected ?? {}) });
-    } catch {
-      // Diagnostic cleanup is best effort and never changes App lifecycle.
-    }
-  };
+  }) => postBestEffort({ kind: 'profile-finish', ...(expected ?? {}) });
   const clearHostInjectedInput = (): void => {
     if (inputHandle === undefined) return;
     const value = input as {
@@ -390,14 +430,7 @@ export async function createWorkerExecutionApp(
         'Worker Host startup and cleanup failed',
         { cause: failureCause },
       );
-    return err(
-      new AppError({
-        code: 'app-plugin-activation-failed',
-        expected: APP_EXPECTED['app-plugin-activation-failed'],
-        hint: APP_ERROR_HINTS['app-plugin-activation-failed'],
-        detail: { cause: failureCause },
-      }),
-    );
+    return err(makeAppError('app-plugin-activation-failed', { cause: failureCause }));
   }
   let frameSentAt = 0;
   let frameProfile = profiler?.activeSession();
@@ -454,9 +487,8 @@ export async function createWorkerExecutionApp(
         frameAdmission.session !== expected.session ||
         frameAdmission.worldIdentity !== expected.worldIdentity ||
         frameAdmission.frameId !== expected.frameId)
-    ) {
+    )
       return;
-    }
     if (frameDeadline !== undefined) clearTimeout(frameDeadline);
     frameDeadline = undefined;
     frameAdmission = undefined;
@@ -644,7 +676,7 @@ export async function createWorkerExecutionApp(
   // Admitted pictures not yet GPU-complete; without split rendering only the
   // simulation credit is in flight.
   const pipelineDepth = (): number =>
-    Math.max(ledger.inspect().inFlight, pendingRenderFrames.length);
+    Math.max(Number(ledger.hasCreditInFlight), pendingRenderFrames.length);
   const retireRenderFrames = (completedFrame: number): void => {
     while (pendingRenderFrames[0] !== undefined && pendingRenderFrames[0] <= completedFrame)
       pendingRenderFrames.shift();
@@ -718,7 +750,6 @@ export async function createWorkerExecutionApp(
     if (!render) temporalResetAfterFrame = frame.frameId;
     else if (report.render !== undefined) pendingRenderFrames.push(frame.frameId);
     ledger.observeDepth(pipelineDepth());
-    report = { ...report, frame: ledger.inspect() };
     traceAdmission('host-admission', render ? 'issued' : 'simulation-only', frame);
     frameProfile = profiler?.activeSession();
     profileFrameOpen = frameProfile?.beginFrame().ok ?? false;
@@ -756,15 +787,10 @@ export async function createWorkerExecutionApp(
             : undefined;
     if (reason === undefined && postFrame(deltaSeconds, undefined, render)) return ok(undefined);
     return err(
-      new AppError({
-        code: 'app-frame-step-invalid',
-        expected: APP_EXPECTED['app-frame-step-invalid'],
-        hint: APP_ERROR_HINTS['app-frame-step-invalid'],
-        detail: {
-          state: state === 'faulted' ? 'stopped' : state,
-          deltaSeconds,
-          reason: reason ?? 'credit',
-        },
+      makeAppError('app-frame-step-invalid', {
+        state: state === 'faulted' ? 'stopped' : state,
+        deltaSeconds,
+        reason: reason ?? 'credit',
       }),
     );
   };
@@ -882,13 +908,7 @@ export async function createWorkerExecutionApp(
       } else if (resumeAfterHostShow && state === 'paused') resumeFrames();
     } else if (event.kind === 'display') display = event.display;
     else if (event.kind === 'surface-lost') failPlatform(event.cause);
-    else if (event.kind === 'memory-pressure') {
-      try {
-        session.post({ kind: 'memory-pressure' });
-      } catch {
-        // A terminal session holds no read caches.
-      }
-    }
+    else if (event.kind === 'memory-pressure') postBestEffort({ kind: 'memory-pressure' });
   };
   const subscribePlatform = (): void => {
     if (syncCanvas !== undefined) {
@@ -960,20 +980,15 @@ export async function createWorkerExecutionApp(
       state === 'faulted'
     )
       return;
-    const error = new AppError({
-      code: 'app-system-update-failed',
-      expected: APP_EXPECTED['app-system-update-failed'],
-      hint: APP_ERROR_HINTS['app-system-update-failed'],
-      detail: {
-        cause: {
-          ...message.error,
-          renderIdentity: message.identity,
-          worldIdentity: message.worldIdentity,
-          ...(message.renderer === undefined ? {} : { renderer: message.renderer }),
-          ...(message.omittedBeforeListenerCount === undefined
-            ? {}
-            : { omittedBeforeListenerCount: message.omittedBeforeListenerCount }),
-        },
+    const error = makeAppError('app-system-update-failed', {
+      cause: {
+        ...message.error,
+        renderIdentity: message.identity,
+        worldIdentity: message.worldIdentity,
+        ...(message.renderer === undefined ? {} : { renderer: message.renderer }),
+        ...(message.omittedBeforeListenerCount === undefined
+          ? {}
+          : { omittedBeforeListenerCount: message.omittedBeforeListenerCount }),
       },
     });
     lastError = error;
@@ -1004,15 +1019,7 @@ export async function createWorkerExecutionApp(
         [offscreen],
       );
     } catch (cause) {
-      postSurfaceFailure(
-        message,
-        new AppError({
-          code: 'app-system-update-failed',
-          expected: APP_EXPECTED['app-system-update-failed'],
-          hint: APP_ERROR_HINTS['app-system-update-failed'],
-          detail: { cause },
-        }),
-      );
+      postSurfaceFailure(message, makeAppError('app-system-update-failed', { cause }));
     }
   };
   const onRenderReady = (message: HostMessage<'render-ready'>): void => {
@@ -1056,7 +1063,7 @@ export async function createWorkerExecutionApp(
         kind: 'render-replace',
         epoch: renderEpoch,
         canvas: offscreen,
-        ...forwardPipelinePreparation(options.appOptions),
+        ...rendererStartupFields(options.appOptions, PIPELINE_PREPARATION_FIELDS),
       },
       [offscreen],
     );
@@ -1070,37 +1077,37 @@ export async function createWorkerExecutionApp(
     report.render?.state !== 'rebuilding' &&
     state !== 'stopped' &&
     state !== 'faulted';
-  const onRenderSubmitted = (message: HostMessage<'render-submitted'>): void => {
-    if (!acceptsRenderFrame(message)) return;
-    if (message.frame.frameId <= (report.render?.submittedFrame ?? 0)) return;
+  const updateRenderProgress = (kind: 'submitted' | 'completed', frameId: number): void => {
     report = {
       ...report,
       render: {
         ...report.render,
         epoch: renderEpoch,
         state: 'alive',
-        submittedFrame: message.frame.frameId,
-        completedFrame: report.render?.completedFrame ?? 0,
+        submittedFrame: kind === 'submitted' ? frameId : (report.render?.submittedFrame ?? frameId),
+        completedFrame: kind === 'completed' ? frameId : (report.render?.completedFrame ?? 0),
       },
     };
+  };
+  const onRenderSubmitted = (message: HostMessage<'render-submitted'>): void => {
+    if (
+      !acceptsRenderFrame(message) ||
+      message.frame.frameId <= (report.render?.submittedFrame ?? 0)
+    )
+      return;
+    updateRenderProgress('submitted', message.frame.frameId);
     options.appOptions.configurationObserver?.('submitted', message.frame);
     publishBrowserFrameSubmitted(canvas, message.frame);
   };
   const onRenderComplete = (message: HostMessage<'render-complete'>): void => {
     traceAdmission('host-ack-entry', 'callback', message);
-    if (!acceptsRenderFrame(message)) return;
-    if (message.frame.frameId <= (report.render?.completedFrame ?? 0)) return;
+    if (
+      !acceptsRenderFrame(message) ||
+      message.frame.frameId <= (report.render?.completedFrame ?? 0)
+    )
+      return;
     retireRenderFrames(message.frame.frameId);
-    report = {
-      ...report,
-      render: {
-        ...report.render,
-        epoch: renderEpoch,
-        state: 'alive',
-        submittedFrame: report.render?.submittedFrame ?? message.frame.frameId,
-        completedFrame: message.frame.frameId,
-      },
-    };
+    updateRenderProgress('completed', message.frame.frameId);
     traceAdmission('host-ack-accepted', 'render-complete', message);
     options.appOptions.configurationObserver?.('completed', message.frame);
     publishBrowserFrameCompleted(canvas, {
@@ -1133,9 +1140,8 @@ export async function createWorkerExecutionApp(
       admission.worldIdentity !== report.world.identity ||
       admission.worldIdentity !== message.worldIdentity ||
       admission.frameId !== message.frameId
-    ) {
+    )
       return;
-    }
     clearFrameAdmissionWatchdog(admission);
     options.appOptions.configurationObserver?.('submitted', message);
     publishBrowserFrameSubmitted(canvas, message);
@@ -1169,28 +1175,21 @@ export async function createWorkerExecutionApp(
   };
   const publishWorkerFrameCompleted = (message: HostMessage<'frame-complete'>): void => {
     options.appOptions.configurationObserver?.('completed', message);
-    publishBrowserFrameCompleted(canvas, {
-      frameId: message.frameId,
-      deviceGeneration: message.deviceGeneration ?? 0,
-      ...(message.configurationRevision === undefined
-        ? {}
-        : { configurationRevision: message.configurationRevision }),
-      ...(message.shadowWorkload === undefined ? {} : { shadowWorkload: message.shadowWorkload }),
-      ...(message.graphGeneration === undefined
-        ? {}
-        : { graphGeneration: message.graphGeneration }),
-      ...(message.barrelDistortion === undefined
-        ? {}
-        : { barrelDistortion: message.barrelDistortion }),
-      worldIdentity: message.worldIdentity,
-      // Completion without the Render receipt's explicit presentation fact
-      // is not evidence that the active scene is visible. Fail closed so a
-      // protocol omission cannot dismiss the startup screen.
-      presentation: message.presentation ?? 'pending',
-      ...(message.presentation !== 'pending' || message.presentationPendingReason === undefined
-        ? {}
-        : { presentationPendingReason: message.presentationPendingReason }),
-    });
+    publishBrowserFrameCompleted(
+      canvas,
+      withCompletedFrameEvidence(
+        {
+          frameId: message.frameId,
+          deviceGeneration: message.deviceGeneration ?? 0,
+          worldIdentity: message.worldIdentity,
+          // Completion without the Render receipt's explicit presentation fact
+          // is not evidence that the active scene is visible. Fail closed so a
+          // protocol omission cannot dismiss the startup screen.
+          presentation: message.presentation ?? 'pending',
+        },
+        message,
+      ),
+    );
   };
   const closeWorkerReportedPhases = (
     message: HostMessage<'frame-complete' | 'simulation-complete'>,
@@ -1230,19 +1229,12 @@ export async function createWorkerExecutionApp(
     message: HostMessage<'frame-complete' | 'simulation-complete'>,
     audioMs: number,
   ): void => {
-    report = {
-      ...report,
-      performance: {
-        ...report.performance,
-        hostFrameMs: hostFrameMeasurements.add(performance.now() - frameSentAt),
-        engineUpdateMs: engineMeasurements.add(message.engineUpdateMs),
-        kernelWaitMs: kernelMeasurements.add(message.kernelWaitMs),
-        hostAudioMs: audioMeasurements.add(audioMs + musicFeedbackMs),
-      },
-    };
-    if (message.kernelDispatch !== undefined) {
+    hostFrameMeasurements.add(performance.now() - frameSentAt);
+    engineMeasurements.add(message.engineUpdateMs);
+    kernelMeasurements.add(message.kernelWaitMs);
+    audioMeasurements.add(audioMs + musicFeedbackMs);
+    if (message.kernelDispatch !== undefined)
       report = { ...report, kernelDispatch: message.kernelDispatch };
-    }
   };
   const finishHostFrameProfile = (): void => {
     if (profileFrameOpen) frameProfile?.endFrame();
@@ -1259,7 +1251,6 @@ export async function createWorkerExecutionApp(
     const renderRejectionError = recordRenderRejection(message);
     settleTemporalReset(message);
     if (message.kind === 'frame-complete') publishWorkerFrameCompleted(message);
-    report = { ...report, frame: ledger.inspect() };
     clearFrameAdmissionWatchdog({
       session,
       worldIdentity: message.worldIdentity,
@@ -1280,12 +1271,7 @@ export async function createWorkerExecutionApp(
       audio = createAppHostAudio(options.appOptions, options.bundler);
       return true;
     } catch (cause) {
-      const error = new AppError({
-        code: 'app-plugin-activation-failed',
-        expected: APP_EXPECTED['app-plugin-activation-failed'],
-        hint: APP_ERROR_HINTS['app-plugin-activation-failed'],
-        detail: { cause },
-      });
+      const error = makeAppError('app-plugin-activation-failed', { cause });
       rebuildResolve?.(err(error));
       rebuildResolve = undefined;
       terminalFault({
@@ -1345,9 +1331,8 @@ export async function createWorkerExecutionApp(
     rebuildInFlight = undefined;
   };
   const onHostControl = (message: HostMessage<'host-control'>): void => {
-    if (message.command === 'set-pointer-lock-allowed') {
+    if (message.command === 'set-pointer-lock-allowed')
       input.setPointerLockAllowed?.(message.allowed);
-    }
   };
   const onInspectResult = (message: HostMessage<'inspect-result'>): void => {
     const pending = liveInspection(message);
@@ -1517,26 +1502,26 @@ export async function createWorkerExecutionApp(
       cloneExecutionReport({
         ...report,
         frame: ledger.inspect(),
+        performance: {
+          hostFrameMs: hostFrameMeasurements.inspect(),
+          engineUpdateMs: engineMeasurements.inspect(),
+          kernelWaitMs: kernelMeasurements.inspect(),
+          hostAudioMs: audioMeasurements.inspect(),
+        },
         audio: executionAudioReport(audio.state()),
       }),
     rebuild: () => {
       configurationRequests.invalidate('the World is rebuilding');
       if (rebuildInFlight !== undefined) return rebuildInFlight;
-      if (state !== 'faulted' || report.world.identity === null) {
+      if (state !== 'faulted' || report.world.identity === null)
         return Promise.resolve(
           err(
-            new AppError({
-              code: 'app-execution-rebuild-failed',
-              expected: APP_EXPECTED['app-execution-rebuild-failed'],
-              hint: APP_ERROR_HINTS['app-execution-rebuild-failed'],
-              detail: {
-                worldIdentity: report.world.identity,
-                cause: new Error('World is not in a rebuildable poisoned state.'),
-              },
+            makeAppError('app-execution-rebuild-failed', {
+              worldIdentity: report.world.identity,
+              cause: new Error('World is not in a rebuildable poisoned state.'),
             }),
           ),
         );
-      }
       rebuildInFlight = new Promise((resolve) => {
         rebuildResolve = resolve;
         options.appOptions.input?.clear?.();
@@ -1559,26 +1544,38 @@ export async function createWorkerExecutionApp(
           },
           [offscreen],
         );
-        if (startupTimeoutMs !== null) {
+        if (startupTimeoutMs !== null)
           setTimeout(() => {
             if (rebuildResolve !== resolve) return;
             rebuildResolve = undefined;
             rebuildInFlight = undefined;
             resolve(
               err(
-                new AppError({
-                  code: 'app-execution-deadline-exceeded',
-                  expected: APP_EXPECTED['app-execution-deadline-exceeded'],
-                  hint: APP_ERROR_HINTS['app-execution-deadline-exceeded'],
-                  detail: { phase: 'handshake', timeoutMs: startupTimeoutMs },
+                makeAppError('app-execution-deadline-exceeded', {
+                  phase: 'handshake',
+                  timeoutMs: startupTimeoutMs,
                 }),
               ),
             );
           }, startupTimeoutMs);
-        }
       });
       return rebuildInFlight;
     },
+  };
+
+  const teardownRuntime = (cancelPendingFrames: boolean): void => {
+    if (cancelPendingFrames) {
+      cancelFrame();
+      resumeAfterHostShow = false;
+    }
+    clearFrameAdmissionWatchdog();
+    clearHostInjectedInput();
+    inputHandle?.();
+    clearWorkerInput();
+    audio.dispose();
+    state = 'stopped';
+    setEngineHealth('stopped');
+    finishProfile();
   };
 
   const app: ExecutionApp = {
@@ -1591,8 +1588,7 @@ export async function createWorkerExecutionApp(
     start: () => {
       if (state === 'running') return err(lifecycleError('app-already-running'));
       if (state === 'stopped' || state === 'faulted') return err(lifecycleError('app-not-started'));
-      const wasPaused = state === 'paused';
-      if (wasPaused || !platform.visible()) {
+      if (state === 'paused' || !platform.visible()) {
         state = 'paused';
         resumeFrames();
         return ok(undefined);
@@ -1606,42 +1602,13 @@ export async function createWorkerExecutionApp(
     },
     stop: () => {
       if (state !== 'running' && state !== 'paused') return err(lifecycleError('app-not-started'));
-      cancelFrame();
-      resumeAfterHostShow = false;
-      state = 'stopped';
-      clearFrameAdmissionWatchdog();
-      clearHostInjectedInput();
-      inputHandle?.();
-      clearWorkerInput();
-      audio.dispose();
+      teardownRuntime(true);
       rejectPendingInspections(new Error('App stopped before inspection completed.'));
       void disposeSession();
-      setEngineHealth('stopped');
-      finishProfile();
       return ok(undefined);
     },
     dispose: async () => {
-      if (state === 'running' || state === 'paused') {
-        cancelFrame();
-        resumeAfterHostShow = false;
-        clearFrameAdmissionWatchdog();
-        clearHostInjectedInput();
-        inputHandle?.();
-        clearWorkerInput();
-        audio.dispose();
-        state = 'stopped';
-        setEngineHealth('stopped');
-        finishProfile();
-      } else if (state !== 'stopped') {
-        clearFrameAdmissionWatchdog();
-        clearHostInjectedInput();
-        inputHandle?.();
-        clearWorkerInput();
-        audio.dispose();
-        state = 'stopped';
-        setEngineHealth('stopped');
-        finishProfile();
-      }
+      if (state !== 'stopped') teardownRuntime(state === 'running' || state === 'paused');
       rejectPendingInspections(new Error('App disposed before inspection completed.'));
       return await disposeSession();
     },

@@ -448,13 +448,6 @@ fn waterColor(input: WaterVertexOutput, surface: SingleLayerWaterSurfaceData, fr
     mediumPrefilterMap, mediumPrefilterSampler);
   let shoreFade = clamp(max(0.0, behind.depthM - surfaceDepthM) * 2.0, 0.0, 1.0);
   reflectionWeight = envBrdf * shoreFade;
-#ifdef EXTENDED_LIGHTING_AVAILABLE
-#if WATER_USE_SSR == true
-  let screenReflection = forwardSsrWater(forwardHiZ, forwardSsrColor, view,
-    input.positionWS, normal, toCamera, roughness);
-  captureSky = screenReflection.rgb + captureSky * (1.0 - screenReflection.a);
-#endif
-#endif
 #endif
   let coverage = clamp(surface.coverage * input.maskAndVertexFlow.x, 0.0, 1.0);
   return WaterColorOutput(vec4<f32>(max(basePassColor, vec3<f32>(0.0)), coverage), vec4<f32>(captureSky, coverage), vec4<f32>(reflectionWeight, roughness, 0.0, coverage));
@@ -471,7 +464,19 @@ fn waterColorVisible(input: WaterVertexOutput, surface: SingleLayerWaterSurfaceD
 }
 fn waterForwardColor(input: WaterVertexOutput, surface: SingleLayerWaterSurfaceData, frontFacing: bool) -> vec4<f32> {
   let lit = waterColor(input, surface, frontFacing);
-  return vec4<f32>(lit.color.rgb + lit.captureSky.rgb * lit.reflectionWeight.r, lit.color.a);
+  var reflected = lit.captureSky.rgb;
+#if WATER_USE_REFLECTIONS == true
+#ifdef EXTENDED_LIGHTING_AVAILABLE
+#if WATER_USE_SSR == true
+  let normal = normalize(select(-surface.normalWS, surface.normalWS, frontFacing));
+  let toCamera = normalize(view.cameraPos - input.positionWS);
+  let screenReflection = forwardSsrWater(forwardHiZ, forwardSsrColor, view,
+    input.positionWS, normal, toCamera, clamp(surface.roughness, 0.0, 1.0));
+  reflected = screenReflection.rgb + reflected * (1.0 - screenReflection.a);
+#endif
+#endif
+#endif
+  return vec4<f32>(lit.color.rgb + reflected * lit.reflectionWeight.r, lit.color.a);
 }
 @fragment fn fs_water_forward_color(input: WaterVertexOutput, @builtin(front_facing) frontFacing: bool) -> @location(0) vec4<f32> {
   let surface = evaluate_surface(waterSurfaceInput(input, frontFacing));

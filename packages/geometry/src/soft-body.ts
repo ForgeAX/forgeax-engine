@@ -9,8 +9,7 @@ import {
   type SoftBodyAsset,
 } from '@forgeax/engine-types';
 import { cross, dot, point, sub, type Vec } from './deformation-math';
-import { deformationMeshSignature } from './deformation-mesh-signature';
-import { copyMeshAttribute } from './mesh-storage';
+import { deformationMeshSignature, extractFiniteDisplayTangentFrame } from './mesh-storage';
 
 function invalid(expected: string) {
   return new AssetError({
@@ -58,20 +57,11 @@ export function bakeSoftBody(
   rest: readonly number[],
   tetrahedra: readonly number[],
 ): Result<SoftBodyAsset, AssetError> {
-  const cells = restCells(rest, tetrahedra),
-    positions = copyMeshAttribute(mesh, 'position'),
-    normals = copyMeshAttribute(mesh, 'normal'),
-    tangents = copyMeshAttribute(mesh, 'tangent');
-  if (
-    !cells ||
-    !positions ||
-    !normals ||
-    !tangents ||
-    !positions.every(Number.isFinite) ||
-    !normals.every(Number.isFinite) ||
-    !tangents.every(Number.isFinite)
-  )
+  const cells = restCells(rest, tetrahedra);
+  const display = extractFiniteDisplayTangentFrame(mesh);
+  if (!cells || !display)
     return err(invalid('finite display tangent frames and positively oriented tetrahedra'));
+  const { position: positions, normal: normals, tangent: tangents } = display;
   const bindings: number[] = [];
   for (let i = 0; i < positions.length / 3; i++) {
     const p = point(positions, i * 3),

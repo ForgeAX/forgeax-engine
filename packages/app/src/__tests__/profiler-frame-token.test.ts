@@ -1,10 +1,10 @@
-import { World } from '@forgeax/engine-ecs';
+import { scheduleWorkNames, World } from '@forgeax/engine-ecs';
 import { createRenderReadLease } from '@forgeax/engine-ecs/projection';
 import { createProfiler, type ProfileCapture } from '@forgeax/engine-profiler';
+import { schedulePhaseCatalog } from '@forgeax/engine-profiler/schedule';
 import type { FrameReceipt, Renderer, RenderFrameInput } from '@forgeax/engine-render';
 import { describe, expect, it } from 'vitest';
 import { createFrameLoop } from '../internal/frame-loop';
-import { appSchedulePhaseCatalog } from '../internal/profiled-schedule-runs';
 import { APP_PHASE_CATALOG } from '../types';
 import { testPlatform } from './platform-fixture';
 
@@ -98,7 +98,10 @@ describe('App profiler frame token', () => {
 
     const capture = finish(profiler);
     expect(new Set(capture.phaseCatalog.app)).toEqual(
-      new Set([...APP_PHASE_CATALOG, ...appSchedulePhaseCatalog([world])]),
+      new Set([
+        ...APP_PHASE_CATALOG,
+        ...schedulePhaseCatalog(scheduleWorkNames(world), world.scheduleData()),
+      ]),
     );
     expect(capture.captureId).toBe('capture-0001');
     expect(capture.records.filter((record) => record.source === 'app')).toHaveLength(

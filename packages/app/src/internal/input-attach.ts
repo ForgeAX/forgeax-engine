@@ -5,7 +5,7 @@ import {
   makeCompositeBackend,
 } from '@forgeax/engine-input';
 
-import { APP_ERROR_HINTS, APP_EXPECTED, AppError } from '../errors';
+import { type AppError, makeAppError } from '../errors';
 
 /**
  * Handle returned by attachInputAuto. Captures the backend (exposed via
@@ -63,12 +63,7 @@ export function attachInputAuto(
       // ErrorFanoutRegistry. If no dispatch is set yet (e.g. during unit tests
       // that don't call setOnErrorDispatch), the error is silently dropped.
       if (onLockErrorDispatch) {
-        const err = new AppError({
-          code: 'app-pointer-lock-failed',
-          expected: APP_EXPECTED['app-pointer-lock-failed'],
-          hint: APP_ERROR_HINTS['app-pointer-lock-failed'],
-          detail,
-        });
+        const err = makeAppError('app-pointer-lock-failed', detail);
         onLockErrorDispatch(err);
       }
     },
@@ -87,9 +82,7 @@ export function attachInputAuto(
       onLockErrorDispatch = fn;
     },
     cleanup(): void {
-      if (cleanedUp) {
-        return;
-      }
+      if (cleanedUp) return;
       cleanedUp = true;
       backend.revokeInjectedLease();
       detach();

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { type FileHandle, mkdir, open, rename, rm } from 'node:fs/promises';
+import { type FileHandle, lstat, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import type { RuntimePackCacheStore } from '@forgeax/engine-import';
 import { createFileStore, createRecordStore, requireStorage } from '@forgeax/engine-platform';
 import { writeFileAtomic } from '../filesystem-path.js';
 
@@ -132,4 +133,68 @@ export function createDesktopFileStore(root: string) {
       await rm(join(root, `${ref.id}.bin`), { force: true });
     },
   });
+}
+
+const MAX_PACK_ENTRY_BYTES = 32 * 1024 * 1024;
+const MAX_PACK_PROJECT_BYTES = 128 * 1024 * 1024;
+const MAX_PACK_ENTRIES = 128;
+const PACK_ENTRY_NAME = /^[0-9a-f]{64}\.bin$/;
+const PACK_TEMP_NAME = /^[0-9a-f]{64}\.bin\.[0-9a-f-]{36}\.tmp$/;
+const PACK_TEMP_LIFETIME_MS = 24 * 60 * 60 * 1000;
+
+function packCacheFileName(key: string): string {
+  if (!/^sha256:[0-9a-f]{64}$/.test(key)) throw new TypeError('Invalid Runtime Pack cache key');
+  return `${key.slice(7)}.bin`;
+}
+
+async function prunePackCache(root: string, retained: string, signal: AbortSignal): Promise<void> {
+  const candidates: { path: string; bytes: number; accessedAt: number }[] = [];
+  let total = 0;
+  let count = 0;
+  const staleBefore = Date.now() - PACK_TEMP_LIFETIME_MS;
+  for (const name of await readdir(root)) {
+    signal.throwIfAborted();
+    const committed = PACK_ENTRY_NAME.test(name);
+    if (!committed && !PACK_TEMP_NAME.test(name)) continue;
+    const path = join(root, name);
+    const info = await missingAsUndefined(lstat(path));
+    if (!info?.isFile()) continue;
+    if (!committed) {
+      if (info.mtimeMs < staleBefore) await rm(path, { force: true });
+      continue;
+    }
+    total += info.size;
+    count++;
+    if (name !== retained) candidates.push({ path, bytes: info.size, accessedAt: info.mtimeMs });
+  }
+  candidates.sort((left, right) => left.accessedAt - right.accessedAt);
+  for (const candidate of candidates) {
+    if (total <= MAX_PACK_PROJECT_BYTES && count <= MAX_PACK_ENTRIES) break;
+    signal.throwIfAborted();
+    await rm(candidate.path, { force: true });
+    total -= candidate.bytes;
+    count--;
+  }
+}
+
+/** Node storage for derived Pack records, scoped to the player's writable project cache. */
+export function createDesktopRuntimePackCache(root: string): RuntimePackCacheStore {
+  const records = createDesktopRecordStore(root, {
+    fileName: (name) => name,
+    maxBytes: MAX_PACK_ENTRY_BYTES,
+    touch: true,
+  });
+  return {
+    async read(key, signal) {
+      signal.throwIfAborted();
+      return (await records.read(packCacheFileName(key), signal)).unwrap();
+    },
+    async write(key, bytes, signal) {
+      signal.throwIfAborted();
+      const name = packCacheFileName(key);
+      if (bytes.byteLength > MAX_PACK_ENTRY_BYTES) return;
+      (await records.replace(name, bytes, signal)).unwrap();
+      await prunePackCache(root, name, signal);
+    },
+  };
 }

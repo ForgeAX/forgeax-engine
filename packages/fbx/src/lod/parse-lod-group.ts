@@ -29,39 +29,30 @@ export function parseFbxLodGroup(
   FbxLodGroupPod,
   Extract<FbxError, { readonly code: 'fbx-lod-display-mode-unsupported' }>
 > {
+  const unsupported = (displayMode: 'eShow' | 'eHide') =>
+    err(fbxErr('fbx-lod-display-mode-unsupported', { displayMode }));
   if (input.displayMode === 'eShow' || input.displayMode === 'eHide') {
-    return err(fbxErr('fbx-lod-display-mode-unsupported', { displayMode: input.displayMode }));
+    return unsupported(input.displayMode);
   }
   const children = input.children ?? [];
-  const forcedDisplay = children.find(
-    (child) => child.display === 'show' || child.display === 'hide',
-  )?.display;
-  if (forcedDisplay !== undefined) {
-    return err(
-      fbxErr('fbx-lod-display-mode-unsupported', {
-        displayMode: forcedDisplay === 'show' ? 'eShow' : 'eHide',
-      }),
-    );
-  }
+  const forced = children.find((c) => c.display === 'show' || c.display === 'hide')?.display;
+  if (forced !== undefined) return unsupported(forced === 'show' ? 'eShow' : 'eHide');
   const childMeshIndices: number[] = [];
   for (const child of children) {
     if (!Number.isInteger(child.meshIndex) || (child.meshIndex as number) < 0) {
-      return err(fbxErr('fbx-lod-display-mode-unsupported', { displayMode: 'eShow' }));
+      return unsupported('eShow');
     }
     childMeshIndices.push(child.meshIndex as number);
   }
-  if (childMeshIndices.length === 0) {
-    return err(fbxErr('fbx-lod-display-mode-unsupported', { displayMode: 'eShow' }));
-  }
-  const value: FbxLodGroupPod = { childMeshIndices };
-  const nativeDistances = children.flatMap((child) =>
-    typeof child.distance === 'number' && Number.isFinite(child.distance) ? [child.distance] : [],
+  if (childMeshIndices.length === 0) return unsupported('eShow');
+  const nativeDistances = children.flatMap((c) =>
+    typeof c.distance === 'number' && Number.isFinite(c.distance) ? [c.distance] : [],
   );
-  const nativeDisplays = children.flatMap((child) =>
-    typeof child.display === 'string' ? [child.display] : [],
+  const nativeDisplays = children.flatMap((c) =>
+    typeof c.display === 'string' ? [c.display] : [],
   );
   return ok({
-    ...value,
+    childMeshIndices,
     ...(typeof input.threshold === 'number' && Number.isFinite(input.threshold)
       ? { nativeThreshold: input.threshold }
       : {}),

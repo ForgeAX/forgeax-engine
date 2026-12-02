@@ -1,21 +1,21 @@
-// Renderer-owned switchable TS / Rust-WASM RenderKernel bridge for `@forgeax/engine-render`.
+// Renderer-owned Rust WASM RenderKernel hot-path bridge for `@forgeax/engine-render`.
 //
-// Owns the switchable `RenderKernelHotPath` (`'auto' | 'ts' | 'wasm'`) for bulk numerical
-// hot paths (batch multi-camera AABB frustum culling and transparent draw sorting) with
-// bounded scratch storage and clean disposal on `Renderer.dispose()`.
+// Owns the Rust-WASM `RenderKernelHotPath` for bulk numerical hot paths (batch multi-camera
+// AABB frustum culling and transparent draw sorting) with bounded scratch storage and clean
+// disposal on `Renderer.dispose()`. Before WASM finishes initializing (or when unavailable in
+// a host environment), callers fall back cleanly to their scalar traversal path.
 
 import {
   createRenderKernelHotPath,
   type KernelBackendMode,
   type RenderKernelHotPath,
-  TsHotPathAccel,
 } from '@forgeax/engine-render-kernel/hot-path';
 
 export type RenderKernelSelection = 'auto' | KernelBackendMode;
 
 export interface RenderKernelBridgeInspection {
   readonly requestedMode: RenderKernelSelection;
-  readonly activeMode: KernelBackendMode;
+  readonly activeMode: KernelBackendMode | 'pending';
   readonly wasmReady: boolean;
   readonly batchCullCalls: number;
   readonly batchCullCandidates: number;
@@ -25,56 +25,62 @@ export interface RenderKernelBridgeInspection {
 
 export class RenderKernelBridge {
   readonly requestedMode: RenderKernelSelection;
-  private activeHotPath: RenderKernelHotPath;
   private wasmHotPath: RenderKernelHotPath | undefined;
+  private wasmReadyPromise: Promise<boolean> | undefined;
   private disposed = false;
   private batchCullCalls = 0;
   private batchCullCandidates = 0;
   private sortCalls = 0;
-
-  private wasmUpgradeStarted = false;
   private readonly initialCapacity: number;
 
   constructor(requestedMode: RenderKernelSelection = 'auto', initialCapacity = 1024) {
     this.requestedMode = requestedMode;
     this.initialCapacity = initialCapacity;
-    this.activeHotPath = new TsHotPathAccel(initialCapacity);
     if (requestedMode === 'wasm') {
-      this.ensureWasmUpgrade();
+      void this.ready();
     }
   }
 
-  private ensureWasmUpgrade(): void {
-    if (this.wasmUpgradeStarted || this.disposed || this.requestedMode === 'ts') return;
-    this.wasmUpgradeStarted = true;
-    void this.tryUpgradeToWasm(this.initialCapacity);
+  /** Ensures Rust WASM initialization has started and resolves `true` once ready. */
+  ready(): Promise<boolean> {
+    if (this.disposed) return Promise.resolve(false);
+    if (this.wasmHotPath !== undefined) return Promise.resolve(true);
+    if (this.wasmReadyPromise === undefined) {
+      this.wasmReadyPromise = this.initWasm(this.initialCapacity);
+    }
+    return this.wasmReadyPromise;
   }
 
-  private async tryUpgradeToWasm(initialCapacity: number): Promise<void> {
+  private async initWasm(initialCapacity: number): Promise<boolean> {
     try {
-      const accel = await createRenderKernelHotPath('wasm', initialCapacity);
+      const accelRes = await createRenderKernelHotPath(initialCapacity);
+      if (!accelRes.ok) return false;
       if (this.disposed) {
-        accel.dispose();
-        return;
+        accelRes.value.dispose();
+        return false;
       }
-      if (accel.mode !== 'wasm') {
-        accel.dispose();
-        return;
-      }
-      this.activeHotPath.dispose();
-      this.wasmHotPath = accel;
-      this.activeHotPath = accel;
+      this.wasmHotPath = accelRes.value;
+      return true;
     } catch {
-      // Keep the pure-TS accelerator when WASM is unavailable in this environment.
+      return false;
     }
   }
 
-  get hotPath(): RenderKernelHotPath {
-    return this.activeHotPath;
+  /** Starts lazy WASM init if needed and returns the active WASM hot path once ready. */
+  acquireHotPath(): RenderKernelHotPath | undefined {
+    if (this.disposed) return undefined;
+    if (this.wasmHotPath === undefined && this.wasmReadyPromise === undefined) {
+      this.wasmReadyPromise = this.initWasm(this.initialCapacity);
+    }
+    return this.wasmHotPath;
   }
 
-  get activeMode(): KernelBackendMode {
-    return this.activeHotPath.mode;
+  get hotPath(): RenderKernelHotPath | undefined {
+    return this.wasmHotPath;
+  }
+
+  get activeMode(): KernelBackendMode | 'pending' {
+    return this.wasmHotPath !== undefined ? 'wasm' : 'pending';
   }
 
   get wasmReady(): boolean {
@@ -83,16 +89,20 @@ export class RenderKernelBridge {
 
   /**
    * Batch-culls `count` pre-computed world AABBs against `cameraPlanes` (each 24 floats =
-   * 6 planes x 4 floats) using the active TS or Rust-WASM hot-path accelerator.
+   * 6 planes x 4 floats) using the Rust-WASM hot-path accelerator.
+   * Requires `wasmReady === true` (caller must check `acquireHotPath()` or `await ready()`).
    */
   cullWorldAabbs(
     count: number,
     cameraPlanes: readonly Float32Array[],
     fillWorldAabbs: (dstAabbs: Float32Array) => void,
   ): { readonly bits: Uint32Array; readonly visibleCount: number } {
-    this.ensureWasmUpgrade();
+    const hotPath = this.acquireHotPath();
+    if (hotPath === undefined) {
+      throw new Error('RenderKernelBridge.cullWorldAabbs called before WASM hot-path is ready');
+    }
     const camCount = cameraPlanes.length;
-    const buffers = this.activeHotPath.borrowWorldAabbCullBuffers(count, camCount);
+    const buffers = hotPath.borrowWorldAabbCullBuffers(count, camCount);
     const dstPlanes = buffers.frustumPlanes;
     for (let c = 0; c < camCount; c++) {
       const planes = cameraPlanes[c];
@@ -103,7 +113,7 @@ export class RenderKernelBridge {
     fillWorldAabbs(buffers.worldAabbs);
     this.batchCullCalls += 1;
     this.batchCullCandidates += count;
-    return this.activeHotPath.runCullWorldAabbs(count, camCount);
+    return hotPath.runCullWorldAabbs(count, camCount);
   }
 
   /** Batch-sorts transparent draw entries back-to-front by `(layer ASC, distSq DESC, tie ASC)`. */
@@ -114,17 +124,22 @@ export class RenderKernelBridge {
     eyeZ: number,
     fill: (positions: Float32Array, layers: Int32Array, ties: Uint32Array) => void,
   ): Uint32Array {
-    this.ensureWasmUpgrade();
-    const buffers = this.activeHotPath.borrowSortBuffers(count);
+    const hotPath = this.acquireHotPath();
+    if (hotPath === undefined) {
+      throw new Error(
+        'RenderKernelBridge.sortTransparentIndices called before WASM hot-path is ready',
+      );
+    }
+    const buffers = hotPath.borrowSortBuffers(count);
     fill(buffers.positions, buffers.layers, buffers.ties);
     this.sortCalls += 1;
-    return this.activeHotPath.runSortTransparent(count, eyeX, eyeY, eyeZ);
+    return hotPath.runSortTransparent(count, eyeX, eyeY, eyeZ);
   }
 
   inspect(): RenderKernelBridgeInspection {
     return {
       requestedMode: this.requestedMode,
-      activeMode: this.activeHotPath.mode,
+      activeMode: this.activeMode,
       wasmReady: this.wasmHotPath !== undefined,
       batchCullCalls: this.batchCullCalls,
       batchCullCandidates: this.batchCullCandidates,
@@ -136,7 +151,7 @@ export class RenderKernelBridge {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.activeHotPath.dispose();
+    this.wasmHotPath?.dispose();
     this.wasmHotPath = undefined;
   }
 }

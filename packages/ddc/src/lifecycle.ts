@@ -115,99 +115,101 @@ const LOCK_WAIT_MS = 10;
 const LOCK_TIMEOUT_MS = 5000;
 const LEASE_TTL_MS = 30_000;
 
-function headFile(heads: string, guid: string): string {
-  return join(heads, `${encodeURIComponent(guid)}.json`);
-}
+const headFile = (heads: string, guid: string) => join(heads, `${encodeURIComponent(guid)}.json`);
+const lockFile = (root: string, name: string) =>
+  join(root, 'locks', `${encodeURIComponent(name)}.lock`);
+const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const defined = <T extends Record<string, unknown>>(
+  o: T,
+): { [K in keyof T]?: Exclude<T[K], undefined> } =>
+  Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as {
+    [K in keyof T]?: Exclude<T[K], undefined>;
+  };
 
-function lockFile(root: string, name: string): string {
-  return join(root, 'locks', `${encodeURIComponent(name)}.lock`);
-}
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === 'object' && !Array.isArray(v);
+const isString = (v: unknown): v is string => typeof v === 'string';
+const isBool = (v: unknown): v is boolean => typeof v === 'boolean';
+const isNonNegInt = (v: unknown): v is number =>
+  typeof v === 'number' && Number.isInteger(v) && v >= 0;
+const isOpt = <T>(v: unknown, pred: (x: unknown) => x is T): v is T | undefined =>
+  v === undefined || pred(v);
 
-async function delay(ms: number): Promise<void> {
-  await new Promise((resolveDelay) => setTimeout(resolveDelay, ms));
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function isString(value: unknown): value is string {
-  return typeof value === 'string';
-}
-
-function isNonNegativeInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
-}
-
-function isLeaseRecord(value: unknown): value is DdcLease {
-  if (!isRecord(value)) return false;
+function isLeaseRecord(v: unknown): v is DdcLease {
   return (
-    isString(value.guid) &&
-    isString(value.desiredKey) &&
-    isString(value.attempt) &&
-    isNonNegativeInteger(value.generation) &&
-    isNonNegativeInteger(value.expectedRevision) &&
-    isString(value.instanceId) &&
-    typeof value.expiresAt === 'number' &&
-    Number.isFinite(value.expiresAt)
+    isRecord(v) &&
+    isString(v.guid) &&
+    isString(v.desiredKey) &&
+    isString(v.attempt) &&
+    isNonNegInt(v.generation) &&
+    isNonNegInt(v.expectedRevision) &&
+    isString(v.instanceId) &&
+    typeof v.expiresAt === 'number' &&
+    Number.isFinite(v.expiresAt)
   );
 }
 
-function isHeadRecord(value: unknown): value is HeadRecord {
-  if (!isRecord(value)) return false;
-  if (
-    !isString(value.guid) ||
-    !isString(value.desiredKey) ||
-    !isNonNegativeInteger(value.revision)
-  ) {
-    return false;
-  }
-  if (value.currentKey !== undefined && !isString(value.currentKey)) return false;
-  if (value.lastKnownGoodKey !== undefined && !isString(value.lastKnownGoodKey)) return false;
-  if (
-    value.generation !== undefined &&
-    (!isNonNegativeInteger(value.generation) || value.generation === 0)
-  ) {
-    return false;
-  }
-  if (value.active !== undefined && !isLeaseRecord(value.active)) return false;
-  if (value.stale !== undefined && typeof value.stale !== 'boolean') return false;
-  if (value.empty !== undefined && typeof value.empty !== 'boolean') return false;
-  if (value.failure !== undefined) {
-    if (!isRecord(value.failure)) return false;
-    if (
-      !isString(value.failure.desiredKey) ||
-      !isString(value.failure.code) ||
-      !isString(value.failure.detail)
-    ) {
-      return false;
-    }
-  }
-  return true;
+function isHeadRecord(v: unknown): v is HeadRecord {
+  return (
+    isRecord(v) &&
+    isString(v.guid) &&
+    isString(v.desiredKey) &&
+    isNonNegInt(v.revision) &&
+    isOpt(v.currentKey, isString) &&
+    isOpt(v.lastKnownGoodKey, isString) &&
+    (v.generation === undefined || (isNonNegInt(v.generation) && v.generation > 0)) &&
+    isOpt(v.active, isLeaseRecord) &&
+    isOpt(v.stale, isBool) &&
+    isOpt(v.empty, isBool) &&
+    (v.failure === undefined ||
+      (isRecord(v.failure) &&
+        isString(v.failure.desiredKey) &&
+        isString(v.failure.code) &&
+        isString(v.failure.detail)))
+  );
 }
 
-function malformedHeadError(
-  actual: 'syntax-invalid' | 'schema-invalid' | 'unreadable',
-): DdcStoreError {
-  const detail =
-    actual === 'syntax-invalid'
-      ? 'DDC head JSON is syntactically invalid'
-      : actual === 'schema-invalid'
-        ? 'DDC head record does not match the lifecycle schema'
-        : 'DDC head file is not readable';
-  return new DdcStoreError({
+const HEAD_ERROR_DETAILS = {
+  'syntax-invalid': 'DDC head JSON is syntactically invalid',
+  'schema-invalid': 'DDC head record does not match the lifecycle schema',
+  unreadable: 'DDC head file is not readable',
+} as const;
+
+const leaseExpired = (
+  init: Omit<ConstructorParameters<typeof DdcStoreError>[0], 'code' | 'rootKind'>,
+) => new DdcStoreError({ code: 'ddc-lease-expired', rootKind: 'project-ddc', ...init });
+
+const malformedHeadError = (actual: keyof typeof HEAD_ERROR_DETAILS) =>
+  new DdcStoreError({
     code: 'ddc-head-conflict',
-    detail,
+    detail: HEAD_ERROR_DETAILS[actual],
     expected: 'a valid DDC head record',
     actual,
-    hint: 'inspect the current head and retry with a fresh revision',
     owner: 'engine-ddc',
     rootKind: 'project-ddc',
-    recoveryActions: [
-      { kind: 'inspect', executable: true },
-      { kind: 'retry', executable: true },
-    ],
   });
+
+const nextLastKnownGood = (
+  previous: Pick<HeadRecord, 'currentKey' | 'lastKnownGoodKey'> | null,
+  targetKey: string,
+): string | undefined =>
+  previous?.currentKey !== undefined && previous.currentKey !== targetKey
+    ? previous.currentKey
+    : previous?.lastKnownGoodKey;
+
+async function writeAtomicJson(path: string, value: unknown): Promise<void> {
+  const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  await writeFile(temporary, JSON.stringify(value));
+  await rename(temporary, path);
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Cross-process mkdir lock; a lock owned by a dead PID is reclaimable. */
@@ -217,15 +219,13 @@ export async function withDdcLock<T>(
   operation: () => Promise<T>,
 ): Promise<T> {
   const path = lockFile(root, name);
+  const ownerPath = join(path, 'owner.json');
   await mkdir(join(root, 'locks'), { recursive: true });
   const deadline = Date.now() + LOCK_TIMEOUT_MS;
   while (true) {
     try {
       await mkdir(path);
-      await writeFile(
-        join(path, 'owner.json'),
-        JSON.stringify({ pid: process.pid, acquiredAt: Date.now() }),
-      );
+      await writeFile(ownerPath, JSON.stringify({ pid: process.pid, acquiredAt: Date.now() }));
       try {
         return await operation();
       } finally {
@@ -233,54 +233,30 @@ export async function withDdcLock<T>(
       }
     } catch (error) {
       if ((error as { code?: string }).code !== 'EEXIST') throw error;
-      let ownerPid: number | undefined;
-      try {
-        ownerPid = (
-          JSON.parse(await readFile(join(path, 'owner.json'), 'utf8')) as { pid?: number }
-        ).pid;
-      } catch {
-        ownerPid = undefined;
-      }
-      // mkdir() publishes the lock directory before the owner record can be
-      // written. Treat that short publication window as an in-flight lock,
-      // not as a dead owner: reclaiming it here lets two processes enter the
-      // same critical section and loses the superseded-attempt fence.
-      if (ownerPid === undefined) {
-        if (Date.now() >= deadline) {
-          throw new DdcStoreError({
-            code: 'ddc-lease-expired',
-            detail: `DDC lock ${name} did not publish an owner record`,
-            hint: 'inspect the lock owner and retry after the incomplete instance exits',
-            expected: 'a lock owner record',
-            actual: { path },
-            rootKind: 'project-ddc',
-          });
-        }
-        await delay(LOCK_WAIT_MS);
-        continue;
-      }
-      let alive = false;
-      try {
-        process.kill(ownerPid, 0);
-        alive = true;
-      } catch {
-        alive = false;
-      }
-      if (!alive) {
+      const ownerPid = await readFile(ownerPath, 'utf8')
+        .then((s) => (JSON.parse(s) as { pid?: number }).pid)
+        .catch(() => undefined);
+      if (ownerPid !== undefined && !isPidAlive(ownerPid)) {
         await rm(path, { recursive: true, force: true });
         continue;
       }
-      if (Date.now() >= deadline) {
-        throw new DdcStoreError({
-          code: 'ddc-lease-expired',
-          detail: `DDC lock ${name} remained owned by process ${ownerPid}`,
-          hint: 'inspect the owner and retry after the stale instance exits',
-          expected: 'an available project lock',
-          actual: { ownerPid },
-          rootKind: 'project-ddc',
-          lease: String(ownerPid),
-        });
-      }
+      if (Date.now() >= deadline)
+        throw leaseExpired(
+          ownerPid === undefined
+            ? {
+                detail: `DDC lock ${name} did not publish an owner record`,
+                hint: 'inspect the lock owner and retry after the incomplete instance exits',
+                expected: 'a lock owner record',
+                actual: { path },
+              }
+            : {
+                detail: `DDC lock ${name} remained owned by process ${ownerPid}`,
+                hint: 'inspect the owner and retry after the stale instance exits',
+                expected: 'an available project lock',
+                actual: { ownerPid },
+                lease: String(ownerPid),
+              },
+        );
       await delay(LOCK_WAIT_MS);
     }
   }
@@ -299,9 +275,12 @@ export class DdcLifecycle {
     this.leaseTtlMs = options?.leaseTtlMs ?? LEASE_TTL_MS;
   }
 
+  private withHeadLock<T>(guid: string, operation: () => Promise<T>): Promise<T> {
+    return withDdcLock(this.root, `head-${guid}`, operation);
+  }
+
   public async inspect(guid: string, desiredKey: string): Promise<DdcHead> {
-    const record = await this.read(guid);
-    return this.projectHead(guid, desiredKey, record);
+    return this.projectHead(guid, desiredKey, await this.read(guid));
   }
 
   /** Read the accepted entry for a GUID without making callers reconstruct head paths. */
@@ -312,9 +291,7 @@ export class DdcLifecycle {
     const head = this.projectValidatedHead(guid, record?.desiredKey ?? '', record, checked);
     const entry = head.state === 'current' && checked?.ok === true ? checked.value : null;
     if (entry === null) return { head, entry: null };
-    // Integrity owns the complete immutable read. Fence its head after that work,
-    // without rereading the same artifact closure or acquiring a publication lease.
-    return withDdcLock(this.root, `head-${guid}`, async () =>
+    return this.withHeadLock(guid, async () =>
       canonicalDdcJson(await this.read(guid)) === canonicalDdcJson(record)
         ? { head, entry }
         : { head: { ...head, state: 'stale' }, entry: null },
@@ -417,7 +394,7 @@ export class DdcLifecycle {
 
   /** Begin a lease and capture the accepted rollback snapshot under one head lock. */
   public async beginWithSnapshot(guid: string, desiredKey: string): Promise<DdcBeginResult> {
-    return withDdcLock(this.root, `head-${guid}`, async () => {
+    return this.withHeadLock(guid, async () => {
       const previous = await this.read(guid);
       const previousHead = await this.projectHead(guid, desiredKey, previous, false);
       const generation = await this.allocateGeneration(previous?.generation ?? 0);
@@ -430,18 +407,14 @@ export class DdcLifecycle {
         instanceId: `${process.pid}:${randomUUID()}`,
         expiresAt: Date.now() + this.leaseTtlMs,
       };
-      const lastKnownGoodKey =
-        previous?.currentKey !== undefined && previous.currentKey !== desiredKey
-          ? previous.currentKey
-          : previous?.lastKnownGoodKey;
+      const lastKnownGoodKey = nextLastKnownGood(previous, desiredKey);
       await this.write({
         guid,
         desiredKey,
         revision: previous?.revision ?? 0,
         generation,
         active: lease,
-        ...(previous?.currentKey === undefined ? {} : { currentKey: previous.currentKey }),
-        ...(lastKnownGoodKey === undefined ? {} : { lastKnownGoodKey }),
+        ...defined({ currentKey: previous?.currentKey, lastKnownGoodKey }),
       });
       return { lease, previousHead };
     });
@@ -456,34 +429,25 @@ export class DdcLifecycle {
     validatedKey: string,
     staged?: StagedDdcEntry,
   ): Promise<DdcCommitResult> {
-    // Immutable bytes can be validated without holding the mutable head lock.
-    // Keep heartbeats runnable, then fence the live head after all expensive work.
     const entry =
       staged === undefined
         ? await this.entries.read(validatedKey)
         : await this.entries.publishForCommit(staged);
-    return withDdcLock(this.root, `head-${lease.guid}`, async () => {
+    return this.withHeadLock<DdcCommitResult>(lease.guid, async () => {
       const current = await this.read(lease.guid);
       const active = current?.active;
-      if (current === null || active === undefined || active.attempt !== lease.attempt) {
+      if (current === null || active?.attempt !== lease.attempt)
         return { result: 'lease-lost', key: validatedKey, revision: current?.revision ?? 0 };
-      }
-      // The persisted active lease is the authority. The caller may still hold
-      // an older token while a publication heartbeat has already refreshed the
-      // same attempt in the head.
-      if (Date.now() > active.expiresAt) {
-        throw new DdcStoreError({
-          code: 'ddc-lease-expired',
+      if (Date.now() > active.expiresAt)
+        throw leaseExpired({
           detail: 'cook lease expired before commit fencing',
           expected: { attempt: lease.attempt, revision: lease.expectedRevision },
           actual: { revision: current.revision },
           owner: 'engine-ddc',
-          rootKind: 'project-ddc',
           generation: lease.generation,
           lease: lease.attempt,
           revision: current.revision,
         });
-      }
       if (
         current.revision !== lease.expectedRevision ||
         current.desiredKey !== lease.desiredKey ||
@@ -504,20 +468,17 @@ export class DdcLifecycle {
           restoreFence,
         };
       }
-      const lastKnownGoodKey =
-        current.currentKey !== undefined && current.currentKey !== validatedKey
-          ? current.currentKey
-          : current.lastKnownGoodKey;
+      const lastKnownGoodKey = nextLastKnownGood(current, validatedKey);
       const nextRevision = current.revision + 1;
-      const accepted = {
+      const accepted: HeadRecord = {
         guid: lease.guid,
         desiredKey: lease.desiredKey,
         revision: nextRevision,
         generation: lease.generation,
         currentKey: validatedKey,
         stale: false,
-        ...(lastKnownGoodKey === undefined ? {} : { lastKnownGoodKey }),
-      } satisfies HeadRecord;
+        ...defined({ lastKnownGoodKey }),
+      };
       await this.write(accepted);
       return {
         result: 'current',
@@ -525,10 +486,10 @@ export class DdcLifecycle {
           guid: accepted.guid,
           desiredKey: accepted.desiredKey,
           state: 'current',
-          currentKey: accepted.currentKey,
+          currentKey: validatedKey,
           lastKnownGoodKey: accepted.lastKnownGoodKey,
           revision: accepted.revision,
-          generation: accepted.generation,
+          ...defined({ generation: accepted.generation }),
         },
         restoreFence: {
           attempt: lease.attempt,
@@ -538,7 +499,7 @@ export class DdcLifecycle {
           outcome: 'current',
           key: validatedKey,
           currentKey: validatedKey,
-          ...(lastKnownGoodKey === undefined ? {} : { lastKnownGoodKey }),
+          ...defined({ lastKnownGoodKey }),
         },
       };
     });
@@ -548,7 +509,7 @@ export class DdcLifecycle {
     lease: DdcLease,
     failure: { readonly code: string; readonly detail: string },
   ): Promise<DdcRestoreFence | undefined> {
-    return withDdcLock(this.root, `head-${lease.guid}`, async () => {
+    return this.withHeadLock(lease.guid, async () => {
       const current = await this.read(lease.guid);
       if (current?.active?.attempt !== lease.attempt) return;
       return this.writeFailureHead(lease, current, 'failed', failure);
@@ -566,36 +527,31 @@ export class DdcLifecycle {
       desiredKey,
       generation,
       revision: current.revision + 1,
-      ...(outcome === 'failed' && current.currentKey !== undefined
-        ? { currentKey: current.currentKey }
-        : {}),
-      ...(current.lastKnownGoodKey === undefined
-        ? {}
-        : { lastKnownGoodKey: current.lastKnownGoodKey }),
+      ...defined({
+        currentKey: outcome === 'failed' ? current.currentKey : undefined,
+        lastKnownGoodKey: current.lastKnownGoodKey,
+      }),
     };
     await this.write({ guid, ...locator, failure: { desiredKey, ...failure } });
     return { attempt, ...locator, outcome, failure };
   }
 
   public async heartbeat(lease: DdcLease): Promise<DdcLease> {
-    return withDdcLock(this.root, `head-${lease.guid}`, async () => {
+    return this.withHeadLock(lease.guid, async () => {
       const current = await this.read(lease.guid);
       if (
         current?.active?.attempt !== lease.attempt ||
         current.revision !== lease.expectedRevision ||
         current.desiredKey !== lease.desiredKey ||
         Date.now() > current.active.expiresAt
-      ) {
-        throw new DdcStoreError({
-          code: 'ddc-lease-expired',
+      )
+        throw leaseExpired({
           detail: 'heartbeat requires the current unexpired cook lease',
           expected: lease.attempt,
           actual: current?.active?.attempt,
           lease: lease.attempt,
           generation: lease.generation,
-          rootKind: 'project-ddc',
         });
-      }
       const refreshed = { ...current.active, expiresAt: Date.now() + this.leaseTtlMs };
       await this.write({ ...current, active: refreshed });
       return refreshed;
@@ -603,7 +559,7 @@ export class DdcLifecycle {
   }
 
   public async discard(lease: DdcLease): Promise<void> {
-    await withDdcLock(this.root, `head-${lease.guid}`, async () => {
+    await this.withHeadLock(lease.guid, async () => {
       const current = await this.read(lease.guid);
       if (current?.active?.attempt !== lease.attempt) return;
       const { active: _active, ...withoutActive } = current;
@@ -622,50 +578,43 @@ export class DdcLifecycle {
     lease: DdcLease,
     fence?: DdcRestoreFence,
   ): Promise<DdcRestoreResult> {
-    return withDdcLock(this.root, `head-${lease.guid}`, async () => {
+    return this.withHeadLock(lease.guid, async () => {
       const current = await this.read(lease.guid);
-      if (current === null || current.guid !== snapshot.guid) {
+      const owns =
+        current !== null &&
+        current.guid === snapshot.guid &&
+        ((current.active?.attempt === lease.attempt &&
+          current.active.generation === lease.generation &&
+          current.active.desiredKey === lease.desiredKey) ||
+          (fence !== undefined && this.matchesRestoreFence(current, lease, fence)));
+      if (!owns)
         return {
           result: 'not-owner',
           revision: current?.revision ?? 0,
-          ...(current?.generation === undefined ? {} : { generation: current.generation }),
+          ...defined({ generation: current?.generation }),
         };
-      }
-      const ownsActive =
-        current.active?.attempt === lease.attempt &&
-        current.active.generation === lease.generation &&
-        current.active.desiredKey === lease.desiredKey;
-      const ownsTerminal = fence !== undefined && this.matchesRestoreFence(current, lease, fence);
-      if (!ownsActive && !ownsTerminal) {
-        return {
-          result: 'not-owner',
-          revision: current.revision,
-          ...(current.generation === undefined ? {} : { generation: current.generation }),
-        };
-      }
-
       const nextRevision = current.revision + 1;
       const generation = Math.max(
         current.generation ?? 0,
         lease.generation,
         snapshot.generation ?? 0,
       );
-      const restored: HeadRecord = {
+      await this.write({
         guid: snapshot.guid,
         desiredKey: snapshot.desiredKey,
         revision: nextRevision,
         generation,
-        ...(snapshot.currentKey === undefined ? {} : { currentKey: snapshot.currentKey }),
-        ...(snapshot.lastKnownGoodKey === undefined
-          ? {}
-          : { lastKnownGoodKey: snapshot.lastKnownGoodKey }),
-        ...(snapshot.state === 'missing' ? { empty: true } : {}),
-        ...(snapshot.state === 'stale' ? { stale: true } : {}),
-        ...(snapshot.failure === undefined
-          ? {}
-          : { failure: { desiredKey: snapshot.desiredKey, ...snapshot.failure } }),
-      };
-      await this.write(restored);
+        ...defined({
+          currentKey: snapshot.currentKey,
+          lastKnownGoodKey: snapshot.lastKnownGoodKey,
+          empty: snapshot.state === 'missing' ? true : undefined,
+          stale: snapshot.state === 'stale' ? true : undefined,
+          failure:
+            snapshot.failure === undefined
+              ? undefined
+              : { desiredKey: snapshot.desiredKey, ...snapshot.failure },
+        }),
+      });
       return { result: 'restored', revision: nextRevision, generation };
     });
   }
@@ -684,27 +633,23 @@ export class DdcLifecycle {
       current.desiredKey !== fence.desiredKey ||
       current.currentKey !== fence.currentKey ||
       current.lastKnownGoodKey !== fence.lastKnownGoodKey
-    ) {
+    )
       return false;
-    }
-    if (fence.outcome === 'current') {
+    if (fence.outcome === 'current')
       return (
         fence.key !== undefined &&
         current.currentKey === fence.key &&
         current.failure === undefined &&
         current.stale !== true
       );
-    }
-    if (
-      fence.failure === undefined ||
-      current.failure === undefined ||
-      current.failure.desiredKey !== fence.desiredKey ||
-      current.failure.code !== fence.failure.code ||
-      current.failure.detail !== fence.failure.detail
-    ) {
-      return false;
-    }
-    return fence.outcome === 'invalid' ? fence.currentKey === undefined : true;
+    return (
+      fence.failure !== undefined &&
+      current.failure !== undefined &&
+      current.failure.desiredKey === fence.desiredKey &&
+      current.failure.code === fence.failure.code &&
+      current.failure.detail === fence.failure.detail &&
+      (fence.outcome !== 'invalid' || fence.currentKey === undefined)
+    );
   }
 
   private async projectHead(
@@ -725,7 +670,7 @@ export class DdcLifecycle {
     currentEntry: Awaited<ReturnType<DdcEntryStore['readChecked']>> | null,
     includeActive = true,
   ): DdcHead {
-    if (record === null) {
+    if (record === null)
       return {
         guid,
         desiredKey,
@@ -734,16 +679,12 @@ export class DdcLifecycle {
         lastKnownGoodKey: undefined,
         revision: 0,
       };
-    }
-    const recordedFailure =
+    const failure =
       record.failure?.desiredKey === desiredKey
         ? { code: record.failure.code, detail: record.failure.detail }
-        : undefined;
-    const entryFailure =
-      currentEntry !== null && !currentEntry.ok
-        ? { code: currentEntry.error.code, detail: currentEntry.error.detail }
-        : undefined;
-    const failure = recordedFailure ?? entryFailure;
+        : currentEntry !== null && !currentEntry.ok
+          ? { code: currentEntry.error.code, detail: currentEntry.error.detail }
+          : undefined;
     const currentValue = currentEntry?.ok === true ? currentEntry.value : null;
     const state: DdcLifecycleState =
       failure !== undefined
@@ -764,9 +705,11 @@ export class DdcLifecycle {
       currentKey: record.currentKey,
       lastKnownGoodKey: record.lastKnownGoodKey,
       revision: record.revision,
-      ...(record.generation === undefined ? {} : { generation: record.generation }),
-      ...(includeActive && record.active !== undefined ? { activeLease: record.active } : {}),
-      ...(failure === undefined ? {} : { failure }),
+      ...defined({
+        generation: record.generation,
+        activeLease: includeActive ? record.active : undefined,
+        failure,
+      }),
     };
   }
 
@@ -786,13 +729,8 @@ export class DdcLifecycle {
       } catch {
         // A missing counter is the first allocation, not an implicit legacy fallback.
       }
-      const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
       next = Math.max(next, minimumExclusive + 1);
-      await writeFile(
-        temporary,
-        JSON.stringify({ schemaVersion: 'forgeax-ddc-generation/v2', next: next + 1 }),
-      );
-      await rename(temporary, path);
+      await writeAtomicJson(path, { schemaVersion: 'forgeax-ddc-generation/v2', next: next + 1 });
       return next;
     });
   }
@@ -803,14 +741,7 @@ export class DdcLifecycle {
     try {
       source = await readFile(path, 'utf8');
     } catch (error) {
-      if (
-        error !== null &&
-        typeof error === 'object' &&
-        'code' in error &&
-        (error as { readonly code?: unknown }).code === 'ENOENT'
-      ) {
-        return null;
-      }
+      if ((error as { readonly code?: unknown } | null)?.code === 'ENOENT') return null;
       throw malformedHeadError('unreadable');
     }
     let value: unknown;
@@ -825,9 +756,6 @@ export class DdcLifecycle {
 
   private async write(record: HeadRecord): Promise<void> {
     await mkdir(this.heads, { recursive: true });
-    const path = headFile(this.heads, record.guid);
-    const temporary = `${path}.${randomUUID()}.tmp`;
-    await writeFile(temporary, JSON.stringify(record));
-    await rename(temporary, path);
+    await writeAtomicJson(headFile(this.heads, record.guid), record);
   }
 }

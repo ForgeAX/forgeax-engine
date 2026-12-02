@@ -1,20 +1,22 @@
-// Verifies DesktopNativeSceneRenderer on the dedicated native Rust wgpu 30 OS render thread:
+// Verifies KernelStandardSceneRenderer on the dedicated native Rust wgpu 30 OS render thread:
 //   1. Multi-light shading (Directional + Point + Spot) + directional shadow occlusion
 //   2. Alpha-blended transparent queue over opaque geometry
 //   3. Incremental dirty-row transform diffing, dynamic material parameter edits, and entity despawn
 //   4. 60+ async pipelined continuous-partial-change frames with bounded dirty uploads
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
-  createDesktopNativeSceneRenderer,
-  type DesktopRenderObjectInput,
-  desktopMat4LookAt,
-  desktopMat4Multiply,
-  desktopMat4Perspective,
+  createNativeStandardSceneRenderer,
   isNativeRenderKernelAvailable,
-  packDesktopMeshVertices,
-  packDesktopSkinnedMeshVertices,
+  type KernelStandardRenderObjectInput,
+  kernelMat4LookAt,
+  kernelMat4Multiply,
+  kernelMat4Perspective,
+  packKernelMeshChannels,
+  packKernelSkinnedMeshChannels,
 } from '../desktop/index.js';
+
+import { kernelErr } from '../errors.js';
 
 function makeUnitCube(): { readonly vertices: Float32Array; readonly indices: Uint16Array } {
   const faces = [
@@ -110,7 +112,7 @@ function makeUnitCube(): { readonly vertices: Float32Array; readonly indices: Ui
     indices[ii++] = base + 2;
     indices[ii++] = base + 3;
   }
-  const packed = packDesktopMeshVertices(pos, nrm, uv);
+  const packed = packKernelMeshChannels(pos, nrm, uv);
   return { vertices: packed.vertices, indices };
 }
 
@@ -156,13 +158,124 @@ function samplePixel(
 }
 
 describe.skipIf(!isNativeRenderKernelAvailable())(
-  'DesktopNativeSceneRenderer (native Rust wgpu 30 OS render thread)',
+  'KernelStandardSceneRenderer on NativeRenderKernel (native Rust wgpu 30 OS render thread)',
   () => {
+    it('publishes in-place lighting edits at native float precision', () => {
+      const session = createNativeStandardSceneRenderer({ headless: true }).unwrap();
+      const renderer = session.renderer;
+      const light = { id: 1, kind: 'point' as const, color: [1, 1, 1] as const, intensity: 1 };
+      const frame = {
+        width: 8,
+        height: 8,
+        camera: { viewProj: makeTrs(0, 0, 0, 1, 1, 1), position: [0, 0, 0] as const },
+        lights: [light],
+        objects: [],
+      };
+      try {
+        const revision = () => renderer.renderWitnessFrame(frame).unwrap().receipt.sceneRevision;
+        const initial = revision();
+        light.intensity += 0.0001;
+        expect(revision()).toBe(initial + 1);
+        light.intensity += Number.EPSILON;
+        expect(revision()).toBe(initial + 1);
+        frame.lights.length = 0;
+        expect(revision()).toBe(initial + 2);
+      } finally {
+        session.dispose();
+      }
+    });
+
+    it('retains accepted material color across device recovery and retries a rejected rebind', () => {
+      const session = createNativeStandardSceneRenderer({ headless: true }).unwrap();
+      const renderer = session.renderer;
+      try {
+        const cube = makeUnitCube();
+        renderer.ensureMesh({ key: 'cube', ...cube }).unwrap();
+        const red = { key: 'color', baseColor: [1, 0, 0, 1] as const };
+        const green = { ...red, baseColor: [0, 1, 0, 1] as const };
+        const blue = { ...red, baseColor: [0, 0, 1, 1] as const, customShaderKey: 'replacement' };
+        const first = renderer.ensureMaterial(red).unwrap();
+        const camera = { viewProj: makeTrs(0, 0, 0, 1, 1, 1), position: [0, 0, 2] as const };
+        const frame = {
+          width: 16,
+          height: 16,
+          camera,
+          ambientColor: [1, 1, 1] as const,
+          lights: [],
+          objects: [
+            {
+              entityId: 1,
+              meshKey: 'cube',
+              materialKey: 'color',
+              worldMatrix: makeTrs(0, 0, 0.5, 1, 1, 0.5),
+            },
+          ],
+        };
+        const center = () =>
+          samplePixel(renderer.renderWitnessFrame(frame).unwrap().image.pixels, 16, 8, 8);
+        expect(center()[0]).toBeGreaterThan(100);
+        renderer.ensureMaterial(green).unwrap();
+        const accepted = center();
+        expect(accepted[1]).toBeGreaterThan(accepted[0] + 50);
+        renderer.recover().unwrap();
+        expect(center()).toEqual(accepted);
+
+        const rejected = kernelErr<typeof first>(
+          'kernel-budget-exceeded',
+          'test',
+          'material',
+          'retry',
+        );
+        const create = vi
+          .spyOn(session.kernel.assets, 'createMaterial')
+          .mockReturnValueOnce(rejected);
+        expect(renderer.ensureMaterial(blue)).toBe(rejected);
+        expect(center()).toEqual(accepted);
+        renderer.ensureMaterial(blue).unwrap();
+        expect(create).toHaveBeenCalledTimes(2);
+        expect(center()[2]).toBeGreaterThan(accepted[2] + 50);
+      } finally {
+        session.dispose();
+      }
+    });
+
+    it('replays a rejected scene delta before submitting newer light edits', () => {
+      const session = createNativeStandardSceneRenderer({ headless: true }).unwrap();
+      const renderer = session.renderer;
+      const frame = {
+        width: 8,
+        height: 8,
+        camera: { viewProj: makeTrs(0, 0, 0, 1, 1, 1), position: [0, 0, 0] as const },
+        lights: [{ id: 1, kind: 'point' as const, color: [1, 1, 1] as const, intensity: 1 }],
+        objects: [],
+      };
+      try {
+        const initial = renderer.renderWitnessFrame(frame).unwrap().receipt.sceneRevision;
+        const [light] = frame.lights;
+        if (!light) throw new Error('expected the test light');
+        light.intensity = 2;
+        const rejected = kernelErr<number>(
+          'kernel-backend-runtime-error',
+          'test',
+          'scene handoff',
+          'retry',
+        );
+        vi.spyOn(session.kernel, 'submitPipelinedFrameAsync').mockReturnValueOnce(rejected);
+        expect(renderer.submitIncrementalFrameAsync(frame)).toBe(rejected);
+        expect(renderer.stats().sceneRevision).toBe(initial);
+        light.intensity = 3;
+        expect(renderer.renderWitnessFrame(frame).unwrap().receipt.sceneRevision).toBe(initial + 2);
+      } finally {
+        session.dispose();
+      }
+    });
+
     it('renders multi-light shadowed + transparent 3D scene and tracks incremental partial edits', () => {
-      const renderer = createDesktopNativeSceneRenderer({
+      const session = createNativeStandardSceneRenderer({
         headless: true,
         shadowMapSize: 512,
       }).unwrap();
+      const renderer = session.renderer;
 
       try {
         const cube = makeUnitCube();
@@ -216,9 +329,9 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
 
         // Top-down camera so ground fills center; shadow caster hovers directly above center
         const camPos: readonly [number, number, number] = [0, 10, 6];
-        const vp = desktopMat4Multiply(
-          desktopMat4Perspective(Math.PI / 4, 16 / 9, 0.1, 100, new Float32Array(16)),
-          desktopMat4LookAt(camPos, [0, 0, 0], [0, 1, 0], new Float32Array(16)),
+        const vp = kernelMat4Multiply(
+          kernelMat4Perspective(Math.PI / 4, 16 / 9, 0.1, 100, new Float32Array(16)),
+          kernelMat4LookAt(camPos, [0, 0, 0], [0, 1, 0], new Float32Array(16)),
           new Float32Array(16),
         );
 
@@ -252,7 +365,7 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
           },
         ];
 
-        const baseObjects: DesktopRenderObjectInput[] = [
+        const baseObjects: KernelStandardRenderObjectInput[] = [
           {
             entityId: 1,
             meshKey: 'cube',
@@ -304,7 +417,7 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
         expect(maxBlueDiff).toBeGreaterThan(15); // blue point light + blue transparent glass visible
 
         // Verify incremental partial change: add 200 cubes, then rotate only 10 per frame for 65 frames
-        const dynamicObjects: DesktopRenderObjectInput[] = [...baseObjects];
+        const dynamicObjects: KernelStandardRenderObjectInput[] = [...baseObjects];
         const cubeWorldMatrices: Float32Array[] = [];
         for (let i = 0; i < 200; i++) {
           const m = makeTrs(
@@ -335,8 +448,8 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
             objects: dynamicObjects,
           })
           .unwrap();
-        const afterSpawn = renderer.getStats().unwrap();
-        expect(afterSpawn.trackedObjects).toBe(203);
+        const afterSpawn = renderer.stats();
+        expect(afterSpawn.objectCount).toBe(203);
         expect(afterSpawn.lastUpsertCount).toBe(200);
         expect(afterSpawn.lastDirtyTransformCount).toBe(200);
 
@@ -388,24 +501,26 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
           .unwrap();
         renderer.flush().unwrap();
 
-        const finalStats = renderer.getStats().unwrap();
-        expect(finalStats.trackedObjects).toBe(153);
+        const finalStats = renderer.stats();
+        const finalThread = session.kernel.getThreadStats().unwrap();
+        expect(finalStats.objectCount).toBe(153);
         expect(finalStats.lastRemoveCount).toBe(50);
-        expect(finalStats.thread.completedFrames).toBe(67); // 1 witness + 1 spawn + 64 moving + 1 despawn
-        expect(finalStats.thread.inFlightFrames).toBe(0);
-        expect(finalStats.thread.materialUploads).toBeGreaterThanOrEqual(64);
+        expect(finalThread.completedFrames).toBe(67); // 1 witness + 1 spawn + 64 moving + 1 despawn
+        expect(finalThread.inFlightFrames).toBe(0);
+        expect(finalThread.materialUploads).toBeGreaterThanOrEqual(64);
         // Incremental dirty sync proof: 64 frames * 10 dirty rows + baseline + spawn << 67 * 203 (13,601)!
-        expect(finalStats.thread.dirtyRowsUploaded).toBeLessThan(2000);
+        expect(finalThread.dirtyRowsUploaded).toBeLessThan(2000);
       } finally {
-        renderer.dispose();
+        session.dispose();
       }
     });
 
     it('renders TBN normal maps, AlphaTest mask discard, multi-submesh materials, and 3-cascade CSM shadows', () => {
-      const renderer = createDesktopNativeSceneRenderer({
+      const session = createNativeStandardSceneRenderer({
         headless: true,
         shadowMapSize: 512,
       }).unwrap();
+      const renderer = session.renderer;
 
       try {
         // Two-submesh quad: left submesh (-1..0) and right submesh (0..1) in one shared mesh buffer
@@ -418,7 +533,7 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
         ]);
         const uv = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1]);
         const idx = new Uint16Array([0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
-        const packed = packDesktopMeshVertices(pos, nrm, uv);
+        const packed = packKernelMeshChannels(pos, nrm, uv);
         renderer
           .ensureMesh({
             key: 'dual-quad',
@@ -489,9 +604,9 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
           .unwrap();
 
         const camPos: readonly [number, number, number] = [0, 0, 4.5];
-        const vp = desktopMat4Multiply(
-          desktopMat4Perspective(Math.PI / 4, 16 / 9, 0.1, 100, new Float32Array(16)),
-          desktopMat4LookAt(camPos, [0, 0, 0], [0, 1, 0], new Float32Array(16)),
+        const vp = kernelMat4Multiply(
+          kernelMat4Perspective(Math.PI / 4, 16 / 9, 0.1, 100, new Float32Array(16)),
+          kernelMat4LookAt(camPos, [0, 0, 0], [0, 1, 0], new Float32Array(16)),
           new Float32Array(16),
         );
 
@@ -560,12 +675,13 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
         expect(maskOpaquePx[1]).toBeGreaterThan(maskOpaquePx[0] + 30); // green opaque half
         expect(maskDiscardedPx[0]).toBeGreaterThan(maskDiscardedPx[1] + 20); // red quad behind discarded half
       } finally {
-        renderer.dispose();
+        session.dispose();
       }
     });
 
     it('composites alpha-blended RGBA UI overlays over 3D scene with in-place dynamic updates', () => {
-      const renderer = createDesktopNativeSceneRenderer({ headless: true }).unwrap();
+      const session = createNativeStandardSceneRenderer({ headless: true }).unwrap();
+      const renderer = session.renderer;
       try {
         const cube = makeUnitCube();
         renderer
@@ -591,9 +707,9 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
         expect(renderer.setUiOverlayRgba(w, h, uiBytes, 1).unwrap()).toBe(false);
 
         const camPos: readonly [number, number, number] = [0, 0, 2.2];
-        const vp = desktopMat4Multiply(
-          desktopMat4Perspective(Math.PI / 3, w / h, 0.1, 50, new Float32Array(16)),
-          desktopMat4LookAt(camPos, [0, 0, 0], [0, 1, 0], new Float32Array(16)),
+        const vp = kernelMat4Multiply(
+          kernelMat4Perspective(Math.PI / 3, w / h, 0.1, 50, new Float32Array(16)),
+          kernelMat4LookAt(camPos, [0, 0, 0], [0, 1, 0], new Float32Array(16)),
           new Float32Array(16),
         );
         const frame = {
@@ -650,12 +766,13 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
         const topPx3 = samplePixel(r3.image.pixels, w, 80, 12);
         expect(topPx3[0]).toBeGreaterThan(topPx3[1] + 50);
       } finally {
-        renderer.dispose();
+        session.dispose();
       }
     });
 
     it('deforms skinned meshes via GPU joint palettes in @group(2) @binding(4) and updates live pose', () => {
-      const renderer = createDesktopNativeSceneRenderer({ headless: true }).unwrap();
+      const session = createNativeStandardSceneRenderer({ headless: true }).unwrap();
+      const renderer = session.renderer;
       try {
         // Skinned quad: vertices bound 100% to joint 0, centered at origin
         const pos = new Float32Array([-0.6, -0.6, 0, 0.6, -0.6, 0, 0.6, 0.6, 0, -0.6, 0.6, 0]);
@@ -664,7 +781,7 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
         const joints = new Float32Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         const weights = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
         const idx = new Uint16Array([0, 1, 2, 0, 2, 3]);
-        const packed = packDesktopSkinnedMeshVertices(pos, nrm, uv, undefined, joints, weights);
+        const packed = packKernelSkinnedMeshChannels(pos, nrm, uv, undefined, joints, weights);
 
         renderer
           .ensureMesh({
@@ -686,14 +803,14 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
         // Pose 1: joint 0 shifted LEFT to x = -1.2
         const leftPalette = new Float32Array(16);
         leftPalette.set(makeTrs(-1.2, 0, 0, 1, 1, 1));
-        renderer.setSkinJoints('hero-skin', leftPalette, 1);
+        renderer.setSkinPalette('hero-skin', leftPalette, 1);
 
         const w = 200;
         const h = 120;
         const camPos: readonly [number, number, number] = [0, 0, 4.0];
-        const vp = desktopMat4Multiply(
-          desktopMat4Perspective(Math.PI / 3, w / h, 0.1, 50, new Float32Array(16)),
-          desktopMat4LookAt(camPos, [0, 0, 0], [0, 1, 0], new Float32Array(16)),
+        const vp = kernelMat4Multiply(
+          kernelMat4Perspective(Math.PI / 3, w / h, 0.1, 50, new Float32Array(16)),
+          kernelMat4LookAt(camPos, [0, 0, 0], [0, 1, 0], new Float32Array(16)),
           new Float32Array(16),
         );
         const frame = {
@@ -731,7 +848,7 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
         // Pose 2: animate joint 0 to RIGHT at x = +1.2 without moving object worldMatrix!
         const rightPalette = new Float32Array(16);
         rightPalette.set(makeTrs(1.2, 0, 0, 1, 1, 1));
-        renderer.setSkinJoints('hero-skin', rightPalette, 1);
+        renderer.setSkinPalette('hero-skin', rightPalette, 1);
 
         const rRight = renderer.renderWitnessFrame(frame).unwrap();
         const leftSide2 = samplePixel(rRight.image.pixels, w, 69, 60);
@@ -739,12 +856,13 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
         expect(leftSide2[1]).toBeLessThan(40); // dark background on left
         expect(rightSide2[1]).toBeGreaterThan(140); // bright green moved to right!
       } finally {
-        renderer.dispose();
+        session.dispose();
       }
     });
 
     it('registers custom 4-BGL WGSL shaders and hot-reloads live material PSOs without restart', () => {
-      const renderer = createDesktopNativeSceneRenderer({ headless: true }).unwrap();
+      const session = createNativeStandardSceneRenderer({ headless: true }).unwrap();
+      const renderer = session.renderer;
       try {
         const makeCustomWgsl = (r: number, g: number, b: number) => /* wgsl */ `
 struct ViewUniform {
@@ -805,15 +923,15 @@ fn fs_main() -> @location(0) vec4<f32> {
         const w = 160;
         const h = 120;
         const camPos: readonly [number, number, number] = [0, 0, 2.4];
-        const vp = desktopMat4Multiply(
-          desktopMat4Perspective(Math.PI / 3, w / h, 0.1, 50, new Float32Array(16)),
-          desktopMat4LookAt(camPos, [0, 0, 0], [0, 1, 0], new Float32Array(16)),
+        const vp = kernelMat4Multiply(
+          kernelMat4Perspective(Math.PI / 3, w / h, 0.1, 50, new Float32Array(16)),
+          kernelMat4LookAt(camPos, [0, 0, 0], [0, 1, 0], new Float32Array(16)),
           new Float32Array(16),
         );
         const frame = {
           width: w,
           height: h,
-          camera: { viewProj: vp, position: camPos },
+          camera: { viewProj: vp, position: camPos, tonemap: 'reinhard' as const },
           lights: [],
           objects: [
             {
@@ -846,12 +964,13 @@ fn fs_main() -> @location(0) vec4<f32> {
         expect(px2[1]).toBeGreaterThan(180);
         expect(px2[2]).toBeGreaterThan(180);
       } finally {
-        renderer.dispose();
+        session.dispose();
       }
     });
 
     it('renders analytic Fog, Skybox gradient, HDR Bloom halo, FXAA, and 3D DebugDraw lines', () => {
-      const renderer = createDesktopNativeSceneRenderer({ headless: true }).unwrap();
+      const session = createNativeStandardSceneRenderer({ headless: true }).unwrap();
+      const renderer = session.renderer;
       try {
         const cube = makeUnitCube();
         renderer
@@ -876,9 +995,9 @@ fn fs_main() -> @location(0) vec4<f32> {
         const w = 160;
         const h = 120;
         const camPos: readonly [number, number, number] = [0, 0, 5.0];
-        const vp = desktopMat4Multiply(
-          desktopMat4Perspective(Math.PI / 3, w / h, 0.1, 100, new Float32Array(16)),
-          desktopMat4LookAt(camPos, [0, 0, 0], [0, 1, 0], new Float32Array(16)),
+        const vp = kernelMat4Multiply(
+          kernelMat4Perspective(Math.PI / 3, w / h, 0.1, 100, new Float32Array(16)),
+          kernelMat4LookAt(camPos, [0, 0, 0], [0, 1, 0], new Float32Array(16)),
           new Float32Array(16),
         );
 
@@ -972,15 +1091,16 @@ fn fs_main() -> @location(0) vec4<f32> {
         expect(haloOn[0]).toBeGreaterThan(haloOff[0] + 25);
         expect(rBloomFxaa.receipt.executedPasses).toBeGreaterThanOrEqual(6);
       } finally {
-        renderer.dispose();
+        session.dispose();
       }
     });
 
     it('recovers from GPU device loss with pixel parity and maintains bounded GPU memory over a 180-frame soak', () => {
-      const renderer = createDesktopNativeSceneRenderer({
+      const session = createNativeStandardSceneRenderer({
         headless: true,
         shadowMapSize: 256,
       }).unwrap();
+      const renderer = session.renderer;
       try {
         const cube = makeUnitCube();
         renderer
@@ -998,12 +1118,12 @@ fn fs_main() -> @location(0) vec4<f32> {
         const w = 160;
         const h = 120;
         const camPos: readonly [number, number, number] = [0, 1.5, 4.0];
-        const vp = desktopMat4Multiply(
-          desktopMat4Perspective(Math.PI / 4, w / h, 0.1, 100, new Float32Array(16)),
-          desktopMat4LookAt(camPos, [0, 0, 0], [0, 1, 0], new Float32Array(16)),
+        const vp = kernelMat4Multiply(
+          kernelMat4Perspective(Math.PI / 4, w / h, 0.1, 100, new Float32Array(16)),
+          kernelMat4LookAt(camPos, [0, 0, 0], [0, 1, 0], new Float32Array(16)),
           new Float32Array(16),
         );
-        const objects: DesktopRenderObjectInput[] = [];
+        const objects: KernelStandardRenderObjectInput[] = [];
         const mats: Float32Array[] = [];
         for (let i = 0; i < 40; i++) {
           const m = makeTrs(((i % 8) - 3.5) * 0.6, 0, (Math.floor(i / 8) - 2) * 0.6, 0.4, 0.4, 0.4);
@@ -1034,24 +1154,24 @@ fn fs_main() -> @location(0) vec4<f32> {
 
         // 1. Capture witness before device-lost recovery
         const before = renderer.renderWitnessFrame(frame).unwrap();
-        const statsBefore = renderer.getStats().unwrap();
-        expect(statsBefore.thread.deviceGeneration).toBe(1);
-        expect(statsBefore.thread.recoveryCount).toBe(0);
-        expect(statsBefore.thread.gpuMemoryBytes).toBeGreaterThan(0);
-        expect(statsBefore.thread.poolMemoryBytes).toBeGreaterThan(0);
+        const statsBefore = session.kernel.getThreadStats().unwrap();
+        expect(statsBefore.deviceGeneration).toBe(1);
+        expect(statsBefore.recoveryCount).toBe(0);
+        expect(statsBefore.gpuMemoryBytes).toBeGreaterThan(0);
+        expect(statsBefore.poolMemoryBytes).toBeGreaterThan(0);
 
         // 2. Trim transient RT pool textures and verify freed bytes > 0
         const freed = renderer.trimPoolTextures().unwrap();
         expect(freed).toBeGreaterThan(0);
-        expect(renderer.getStats().unwrap().thread.poolMemoryBytes).toBe(0);
+        expect(session.kernel.getThreadStats().unwrap().poolMemoryBytes).toBe(0);
 
         // 3. Full GPU device-loss recovery -> verify generation bump & pixel-identical output!
         const newGen = renderer.recover().unwrap();
         expect(newGen).toBe(2);
         const after = renderer.renderWitnessFrame(frame).unwrap();
-        const statsAfter = renderer.getStats().unwrap();
-        expect(statsAfter.thread.deviceGeneration).toBe(2);
-        expect(statsAfter.thread.recoveryCount).toBe(1);
+        const statsAfter = session.kernel.getThreadStats().unwrap();
+        expect(statsAfter.deviceGeneration).toBe(2);
+        expect(statsAfter.recoveryCount).toBe(1);
 
         let maxChannelDiff = 0;
         for (let i = 0; i < before.image.pixels.length; i++) {
@@ -1061,8 +1181,8 @@ fn fs_main() -> @location(0) vec4<f32> {
         expect(maxChannelDiff).toBeLessThanOrEqual(2);
 
         // 4. 180-frame continuous-partial-change soak gate: GPU & pool memory must remain flat!
-        const memBaseline = renderer.getStats().unwrap().thread.gpuMemoryBytes;
-        const poolBaseline = renderer.getStats().unwrap().thread.poolMemoryBytes;
+        const memBaseline = session.kernel.getThreadStats().unwrap().gpuMemoryBytes;
+        const poolBaseline = session.kernel.getThreadStats().unwrap().poolMemoryBytes;
         for (let f = 0; f < 180; f++) {
           for (let k = 0; k < 4; k++) {
             const idx = (f * 4 + k) % 40;
@@ -1081,12 +1201,11 @@ fn fs_main() -> @location(0) vec4<f32> {
           renderer.submitFrameAsync(frame).unwrap();
         }
         renderer.flush().unwrap();
-        const memEnd = renderer.getStats().unwrap().thread.gpuMemoryBytes;
-        const poolEnd = renderer.getStats().unwrap().thread.poolMemoryBytes;
-        expect(memEnd).toBeLessThanOrEqual(memBaseline + 65536);
-        expect(poolEnd).toBeLessThanOrEqual(poolBaseline + 65536);
+        const endThread = session.kernel.getThreadStats().unwrap();
+        expect(endThread.gpuMemoryBytes).toBeLessThanOrEqual(memBaseline + 65536);
+        expect(endThread.poolMemoryBytes).toBeLessThanOrEqual(poolBaseline + 65536);
       } finally {
-        renderer.dispose();
+        session.dispose();
       }
     });
   },

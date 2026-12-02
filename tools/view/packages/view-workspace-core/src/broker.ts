@@ -595,7 +595,7 @@ export class ViewWorkspaceBroker {
       this.previewProjection.cameraVersion = result?.version;
       this.previewProjection.interaction = result?.interaction ?? null;
     }
-    if (!history && !['scene.tree.get', 'entity.inspect', 'workspace.get', 'preview.capture', 'preview.texture.get', 'preview.material.get', 'preview.display.get', 'viewport.output.get', 'assets.thumbnails'].includes(operation)) this.changed();
+    if (!history && !operation.startsWith('preview.lighting.') && !['scene.tree.get', 'entity.inspect', 'workspace.get', 'preview.capture', 'preview.texture.get', 'preview.material.get', 'preview.display.get', 'viewport.output.get', 'assets.thumbnails'].includes(operation)) this.changed();
     if (operation === 'asset.open' && !publishOpen) return cloneWorkspaceValue(result);
     if (['project.open', 'project.close', 'project.reopen', 'asset.open', 'preview.close', 'camera.abort', 'play.start', 'play.ready', 'play.stop'].includes(operation)) {
       if (operation === 'project.open' || operation === 'project.reopen') this.workspaceTargetLost = false;

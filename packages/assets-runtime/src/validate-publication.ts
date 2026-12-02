@@ -1,7 +1,7 @@
 import { validateArtifactPath } from '@forgeax/engine-pack/artifact-path';
-import type { RuntimePackEnvelope } from '@forgeax/engine-pack/runtime';
+import { findPublicationSibling, type RuntimePackEnvelope } from '@forgeax/engine-pack/runtime';
 import type { ShaderRegistry } from '@forgeax/engine-shader';
-import { terrainDerivedClosureValid } from '@forgeax/engine-terrain';
+import { terrainDerivedClosureFailure } from '@forgeax/engine-terrain';
 import type { PackageFetcher } from '@forgeax/engine-types';
 import {
   type Asset,
@@ -65,26 +65,34 @@ export async function preparePublicationPayloads(
   external: { readonly catalog: CatalogSource; readonly fetcher: PackageFetcher } | undefined,
   services: PublicationPreparationServices,
   decoders: DecoderRegistry,
+  retainedRow?: (guid: string) => CatalogEntry | undefined,
 ): Promise<Result<ReadonlyMap<string, Asset>, unknown>> {
   const reader = new PackReader();
   try {
-    const base = external ? (await external.catalog.enumerate()).unwrap() : [];
-    const catalog = new Map(base.map((row) => [row.guid.toLowerCase(), row]));
-    for (const [guid, dependency] of services.dependencies ?? []) catalog.set(guid, dependency.row);
-    for (const row of rows) {
+    let lookup = retainedRow;
+    if (!lookup) {
+      const base = external ? (await external.catalog.enumerate()).unwrap() : [];
+      const catalog = new Map<string, CatalogEntry>();
+      for (const row of base) catalog.set(row.guid.toLowerCase(), row);
+      for (const [guid, dependency] of services.dependencies ?? [])
+        catalog.set(guid, dependency.row);
+      for (const row of rows) catalog.set(row.guid, row);
+      lookup = (guid) => catalog.get(guid);
+    }
+    for (const row of rows)
       if (services.dependencies?.has(row.guid))
         throw new TypeError('candidate overlaps a retained dependency');
-      catalog.set(row.guid, row);
-    }
     const prepared = new Map<string, Asset>();
     const packs = new Map<string, import('./internal/pack-reader').VerifiedPack>();
     const read: PackageFetcher = async (input, init) => {
       const response = await fetcher(input, init);
       return response.status === 404 && external ? external.fetcher(input, init) : response;
     };
+    let ordinal = -1;
     for (const row of rows) {
+      ordinal++;
       const references = validatePublicationReferences(row.guid, row, (guid) =>
-        catalog.get(guid.toLowerCase()),
+        lookup(guid.toLowerCase()),
       );
       if (!references.ok) return references;
       let pack = packs.get(row.packageUrl);
@@ -99,7 +107,7 @@ export async function preparePublicationPayloads(
         pack = verified.value;
         packs.set(row.packageUrl, pack);
       }
-      const envelope = pack.assets.find((asset) => asset.guid === row.guid);
+      const envelope = findPublicationSibling(pack.assets, row.guid, ordinal);
       if (!envelope || envelope.kind !== row.kind)
         throw new TypeError('candidate output differs from its Catalog');
       const consumedArtifacts = new Set<string>();
@@ -165,36 +173,25 @@ export async function preparePublicationPayloads(
       if (result.value.kind === 'mesh') assertPrivateMeshStorage(result.value);
       prepared.set(row.guid, result.value);
     }
+    ordinal = -1;
     for (const row of rows) {
+      ordinal++;
       const asset = prepared.get(row.guid);
-      const envelope = packs.get(row.packageUrl)?.assets.find((entry) => entry.guid === row.guid);
+      const pack = packs.get(row.packageUrl);
+      const envelope = pack && findPublicationSibling(pack.assets, row.guid, ordinal);
       if (!asset || !envelope) throw new TypeError(`missing prepared output ${row.guid}`);
       const refs = envelope.refs.map((guid) => ({ guid }));
       for (const ref of refs)
-        if (!catalog.has(ref.guid)) throw new TypeError(`missing candidate dependency ${ref.guid}`);
+        if (!lookup(ref.guid)) throw new TypeError(`missing candidate dependency ${ref.guid}`);
       const error = validateAssetReferences(
         asset,
         row.guid,
         refs,
-        (guid) => prepared.get(guid)?.kind ?? catalog.get(guid.toLowerCase())?.kind,
+        (guid) => prepared.get(guid)?.kind ?? lookup(guid.toLowerCase())?.kind,
       );
       if (error) return err(error);
     }
-    // Geometry is validated while all outputs are still private. A failed derived
-    // texture must not displace the currently accepted publication.
-    for (const asset of prepared.values()) {
-      if (asset.kind !== 'terrain') continue;
-      const closure = new Map<string, Asset>([
-        ...[...(services.dependencies ?? [])].map(
-          ([guid, value]) => [guid, value.asset as Asset] as const,
-        ),
-        ...prepared,
-      ]);
-      if (!terrainDerivedClosureValid(asset, closure))
-        throw new TypeError(
-          'terrain derived geometry/height/control/layer closure differs from its author samples',
-        );
-    }
+    validateTerrainClosure(prepared, services.dependencies);
     return ok(prepared);
   } catch (cause) {
     return err(
@@ -206,5 +203,28 @@ export async function preparePublicationPayloads(
     );
   } finally {
     reader.dispose();
+  }
+}
+
+function validateTerrainClosure(
+  prepared: ReadonlyMap<string, Asset>,
+  dependencies: PublicationPreparationServices['dependencies'],
+): void {
+  // Geometry is validated while all outputs are still private. A failed derived
+  // texture must not displace the currently accepted publication.
+  let closure: ReadonlyMap<string, Asset> = prepared;
+  for (const asset of prepared.values()) {
+    if (asset.kind !== 'terrain') continue;
+    if (closure === prepared && dependencies?.size) {
+      const complete = new Map(prepared);
+      // Candidate and retained GUIDs are disjoint, checked before any decoding.
+      for (const [guid, dependency] of dependencies) complete.set(guid, dependency.asset as Asset);
+      closure = complete;
+    }
+    const failure = terrainDerivedClosureFailure(asset, closure);
+    if (failure !== undefined)
+      throw new TypeError(
+        `terrain derived geometry/height/control/layer closure differs from its author samples: ${failure}`,
+      );
   }
 }

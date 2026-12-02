@@ -24,6 +24,7 @@ import { standardPipeline } from '../pipeline/standard-pipeline';
 import { DEFAULT_STANDARD_PROFILE } from '../pipeline/standard-profile';
 import { CPU_SETUP_SHADER, cpuSetupFixture } from '../record/__tests__/main-pass-cpu-setup-fixture';
 import { currentOutputDither } from '../record/display-ports';
+import { importSsrSceneColorTargets } from '../record/frame-graph-history';
 import type { RenderFrameState } from '../record/frame-snapshot';
 import type { RenderSystemInternals } from '../record/render-context';
 import { scenePipelinePreparations } from '../record/scene-pipeline-preparation';
@@ -666,6 +667,39 @@ describe('typed built-in pipeline topology', () => {
     );
   });
   it.each([
+    { width: 800, postWriter: false, shared: true },
+    { width: 801, postWriter: false, shared: false },
+    { width: 800, postWriter: true, shared: false },
+  ])('selects the bloom half image at width $width with postWriter=$postWriter', ({
+    width,
+    postWriter,
+    shared,
+  }) => {
+    const input = topology('forgeax::standard', {
+      camera: { antialias: 'none' },
+      surface: { width, height: 600, storageFormat: 'bgra8unorm', viewFormat: 'bgra8unorm-srgb' },
+    });
+    const graph = compile(standardPipeline, input, undefined, (builder) => ({
+      ...importSsrSceneColorTargets(builder, width, 600).unwrap(),
+      hasFeatureWork: () => postWriter,
+    }))
+      .unwrap()
+      .inspect();
+    expect(graph.passes.some(({ name }) => name === 'post-scene-color-half')).toBe(!shared);
+    expect(
+      graph.passes.some(
+        ({ name, accesses }) =>
+          name.startsWith('bloom-') &&
+          accesses.some(
+            ({ resource, usage }) =>
+              resource === (shared ? 'ssr-scene-color-output' : 'post-scene-color-half') &&
+              usage === 'sampled-read',
+          ),
+      ),
+    ).toBe(true);
+  });
+
+  it.each([
     { execution: 'compute', antialias: 'taa' },
     { execution: 'fragment', antialias: 'none' },
     { execution: 'manual', antialias: 'none' },
@@ -797,6 +831,93 @@ describe('typed built-in pipeline topology', () => {
         usage: 'sampled-read',
       });
     }
+  });
+  it.each([
+    'none',
+    'msaa',
+    'taa',
+  ] as const)('schedules LightShafts only when admitted, before the temporal resolve (%s)', (antialias) => {
+    const lightShaftPasses = [
+      'standard-light-shafts-mask',
+      'standard-light-shafts-fine',
+      'standard-light-shafts-blur',
+      'standard-light-shafts',
+    ];
+    const passNames = (lightShafts: boolean) =>
+      compile(
+        standardPipeline,
+        topology('forgeax::standard', {
+          camera: {
+            antialias,
+            ...(lightShafts ? { lightShafts: true } : {}),
+            depthOfField: { blurSide: 'far', useNear: false, useFar: true },
+          },
+        }),
+        undefined,
+        () => ({ camera: { depthOfField: DEFAULT_DEPTH_OF_FIELD_PARAMS } }),
+      )
+        .unwrap()
+        .inspect();
+    const absent = passNames(false);
+    expect(absent.passes.filter(({ name }) => name.includes('light-shafts'))).toEqual([]);
+    expect(absent.resources.filter(({ label }) => label.includes('light-shafts'))).toEqual([]);
+    const info = passNames(true);
+    const names = info.passes.map((pass) => pass.name);
+    const indices = lightShaftPasses.map((name) => names.indexOf(name));
+    expect(indices.every((index) => index > -1)).toBe(true);
+    expect(indices).toEqual([...indices].sort((a, b) => a - b));
+    const pass = (name: string) => info.passes.find((candidate) => candidate.name === name);
+    // DoF result feeds the mask and the composite; the composite feeds the resolve.
+    expect(pass('standard-light-shafts-mask')?.accesses).toContainEqual({
+      resource: 'dof-composite',
+      usage: 'sampled-read',
+    });
+    expect(pass('standard-light-shafts')?.accesses).toEqual(
+      expect.arrayContaining([
+        { resource: 'dof-composite', usage: 'sampled-read' },
+        { resource: 'standard-light-shafts-blur', usage: 'sampled-read' },
+        { resource: 'standard-light-shafts', usage: 'color-attachment' },
+      ]),
+    );
+    const mask = info.resources.find(({ label }) => label === 'standard-light-shafts-mask');
+    expect(mask?.descriptor).toMatchObject({ width: 400, height: 300, format: 'rgba16float' });
+    if (antialias === 'taa') {
+      const resolve = names.indexOf('taa-resolve');
+      expect(resolve).toBeGreaterThan(names.indexOf('standard-light-shafts'));
+      expect(info.passes[resolve]?.accesses).toContainEqual({
+        resource: 'standard-light-shafts',
+        usage: 'sampled-read',
+      });
+    }
+    const bloom = names.findIndex((name) => name.startsWith('bloom-'));
+    expect(bloom).toBeGreaterThan(names.indexOf('standard-light-shafts'));
+  });
+  it('schedules LightShafts on the Deferred lane after its lighting', () => {
+    const info = compile(
+      standardPipeline,
+      topology('forgeax::standard', {
+        camera: { antialias: 'none', lightShafts: true },
+        standardProfile: { ...DEFAULT_STANDARD_PROFILE, renderPath: 'deferred' },
+      }),
+    )
+      .unwrap()
+      .inspect();
+    const names = info.passes.map((pass) => pass.name);
+    expect(info.passes.find(({ name }) => name === 'standard-light-shafts-mask')).toBeDefined();
+    const lighting = names.findIndex((name) => name.includes('deferred'));
+    expect(lighting).toBeGreaterThan(-1);
+    expect(names.indexOf('standard-light-shafts-mask')).toBeGreaterThan(lighting);
+  });
+  it('drops LightShafts with the other HDR-only stages on an LDR camera', () => {
+    const info = compile(
+      standardPipeline,
+      topology('forgeax::standard', {
+        camera: { antialias: 'none', tonemap: 'none', bloom: 'off', lightShafts: true },
+      }),
+    )
+      .unwrap()
+      .inspect();
+    expect(info.passes.filter(({ name }) => name.includes('light-shafts'))).toEqual([]);
   });
   it('routes generic post writers to the current DoF result consumed by Bloom', () => {
     const compiled = compile(
@@ -1494,7 +1615,7 @@ describe('typed built-in pipeline topology', () => {
     const names = plain.value.inspect().passes.map((pass) => pass.name);
     for (const name of ['ssao-calc', 'ssao-blur']) expect(names).not.toContain(name);
     expect(names).toContain('main');
-    expect(names).not.toContain('standard-scene-surface-data');
+    expect(names).toContain('standard-scene-surface-data');
 
     const msaa = compile(
       standardPipeline,
@@ -1520,13 +1641,14 @@ describe('typed built-in pipeline topology', () => {
     'none',
     'msaa',
     'msaa-fxaa',
-  ] as const)('writes %s scene depth in Forward color with no early consumer', (antialias) => {
+  ] as const)('writes %s scene depth in Forward color with the shared prepass disabled', (antialias) => {
     const compiled = compile(
       standardPipeline,
       topology('forgeax::standard', {
         standardProfile: {
           ...DEFAULT_STANDARD_PROFILE,
           renderPath: 'forward',
+          forwardPrepass: false,
           ambientOcclusion: { enabled: false },
         },
         camera: { antialias },
@@ -1591,6 +1713,54 @@ describe('typed built-in pipeline topology', () => {
       resource: ao ? 'forward-screen-depth-resolve-depth' : 'scene-depth',
       usage: 'sampled-read',
     });
+  });
+
+  it('drops early-depth consumers together and keeps color post processing without a prepass', () => {
+    const compiled = compile(
+      standardPipeline,
+      topology('forgeax::standard', {
+        standardProfile: { ...DEFAULT_STANDARD_PROFILE, forwardPrepass: false },
+        config: { ambientOcclusion: { enabled: true } },
+        camera: { antialias: 'msaa-fxaa' },
+        inlineSsr: true,
+        projectedDecals: [[]],
+        forwardContactShadows: true,
+        forwardCapsuleShadows: true,
+        temporal: { taa: false, motionBlur: true },
+      }),
+    );
+    if (!compiled.ok) throw compiled.error;
+    const info = compiled.value.inspect();
+    const names = info.passes.map(({ name }) => name);
+    expect(names).toContain('main');
+    expect(names).toContain('fxaa');
+    expect(
+      names.filter((name) =>
+        /^(standard-scene-surface|forward-screen-depth|forward-screen-shadow|hzb-|ssao-|ssr-|projected-decal|motion-blur)/.test(
+          name,
+        ),
+      ),
+    ).toEqual([]);
+    expect(info.resources.some(({ label }) => label === 'scene-temporal-msaa')).toBe(false);
+  });
+
+  it('produces single-sample temporal inputs after opaque color when the prepass is disabled', () => {
+    const compiled = compile(
+      standardPipeline,
+      topology('forgeax::standard', {
+        standardProfile: { ...DEFAULT_STANDARD_PROFILE, forwardPrepass: false },
+        camera: { antialias: 'taa' },
+        temporal: { taa: true, motionBlur: true },
+      }),
+    );
+    if (!compiled.ok) throw compiled.error;
+    const names = compiled.value.inspect().passes.map(({ name }) => name);
+    expect(names).not.toContain('standard-scene-surface-data');
+    const opaque = names.indexOf('main');
+    expect(opaque).toBeGreaterThanOrEqual(0);
+    expect(names.indexOf('standard-scene-data')).toBeGreaterThan(opaque);
+    expect(names.indexOf('taa-resolve')).toBeGreaterThan(names.indexOf('standard-scene-data'));
+    expect(names.indexOf('motion-blur')).toBeGreaterThan(names.indexOf('taa-resolve'));
   });
 
   it('resolves MSAA motion with its selected opaque depth sample', () => {

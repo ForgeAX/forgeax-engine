@@ -68,10 +68,6 @@ export interface UiPreviewSession {
   dispose(): UiResult<void>;
 }
 
-function error(code: UiError['code'], message: string): UiResult<never> {
-  return uiError(code, message);
-}
-
 function loadFailureMessage(loadError: UiError | ImportError): string {
   if ('message' in loadError.detail) return loadError.detail.message;
   if (loadError instanceof Error) return loadError.message;
@@ -110,7 +106,7 @@ async function prepareScenario(
       timer = setTimeout(
         () =>
           resolve(
-            error(
+            uiError(
               'preview-scenario-timeout',
               `scenario did not become ready within ${timeoutMs}ms`,
             ),
@@ -121,19 +117,20 @@ async function prepareScenario(
     const result = await Promise.race([pending, timeout]);
     if (!result.ok) return result;
     for (const part of scenario.requiredParts) {
-      if (!(part in result.value.parts) || !result.value.parts[part]) {
-        return error(
+      if (!(part in result.value.parts) || !result.value.parts[part])
+        return uiError(
           'preview-scenario-missing-part',
           `scenario did not provide required part: ${part}`,
         );
-      }
     }
     if (!result.value.ready)
-      return error('preview-scenario-failed', 'scenario did not report ready');
+      return uiError('preview-scenario-failed', 'scenario did not report ready');
     return result;
   } catch (cause) {
-    const message = cause instanceof Error ? cause.message : String(cause);
-    return error('preview-scenario-failed', message);
+    return uiError(
+      'preview-scenario-failed',
+      cause instanceof Error ? cause.message : String(cause),
+    );
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
@@ -145,36 +142,34 @@ export function createUiPreviewSession(options: UiPreviewSessionOptions): UiPrev
   let generation = 0;
   const timeoutMs = options.scenarioTimeoutMs ?? 5000;
   const unsubscribers: Array<() => void> = [];
+  const stale = () => uiError('preview-stale-completion', 'an older preview generation completed');
+  const disposed = () => uiError('preview-disposed', 'preview session is disposed');
+  const fail = (code: UiError['code'], message: string) => {
+    state = 'failed';
+    return uiError(code, message);
+  };
 
   const run = async (token: number): Promise<UiResult<UiInstance>> => {
-    if (token !== generation)
-      return error('preview-stale-completion', 'an older preview generation completed');
-    if (typeof document === 'undefined' || typeof AbortController === 'undefined') {
-      state = 'failed';
-      return error('invalid-environment', 'DOM APIs are unavailable');
-    }
-    if (!(options.root instanceof HTMLElement)) {
-      state = 'failed';
-      return error('invalid-root', 'root is not an HTMLElement');
-    }
-    if (!validRect(options.rect)) {
-      state = 'failed';
-      return error('invalid-preview-rect', 'rect width and height must be positive finite numbers');
-    }
+    if (token !== generation) return stale();
+    if (typeof document === 'undefined' || typeof AbortController === 'undefined')
+      return fail('invalid-environment', 'DOM APIs are unavailable');
+    if (!(options.root instanceof HTMLElement))
+      return fail('invalid-root', 'root is not an HTMLElement');
+    if (!validRect(options.rect))
+      return fail('invalid-preview-rect', 'rect width and height must be positive finite numbers');
     const loaded = await options.readAsset(options.guid);
-    if (token !== generation)
-      return error('preview-stale-completion', 'an older preview generation completed');
+    if (token !== generation) return stale();
     if (!loaded.ok) {
       state = 'failed';
-      const message = loadFailureMessage(loaded.error);
       const diagnostics =
         'diagnostics' in loaded.error.detail ? loaded.error.detail.diagnostics : undefined;
-      return uiPreviewLoadFailed(message, options.guid, diagnostics);
+      return uiPreviewLoadFailed(loadFailureMessage(loaded.error), options.guid, diagnostics);
     }
-    const mountOptions = options.onAction
-      ? { root: options.root, layer: options.layer ?? 0, onAction: options.onAction }
-      : { root: options.root, layer: options.layer ?? 0 };
-    const mounted = mountUi(loaded.value, mountOptions);
+    const mounted = mountUi(loaded.value, {
+      root: options.root,
+      layer: options.layer ?? 0,
+      ...(options.onAction ? { onAction: options.onAction } : {}),
+    });
     if (!mounted.ok) {
       state = 'failed';
       return mounted;
@@ -183,13 +178,13 @@ export function createUiPreviewSession(options: UiPreviewSessionOptions): UiPrev
     applyRect(instance, options.rect);
     if (token !== generation) {
       instance.dispose();
-      return error('preview-stale-completion', 'an older preview generation completed');
+      return stale();
     }
     if (options.scenario) {
       const prepared = await prepareScenario(options.scenario, instance, timeoutMs);
       if (token !== generation) {
         instance.dispose();
-        return error('preview-stale-completion', 'an older preview generation completed');
+        return stale();
       }
       if (!prepared.ok) {
         instance.dispose();
@@ -211,43 +206,32 @@ export function createUiPreviewSession(options: UiPreviewSessionOptions): UiPrev
       return current;
     },
     async open() {
-      if (state === 'disposed') return error('preview-disposed', 'preview session is disposed');
+      if (state === 'disposed') return disposed();
       if (state === 'mounted' && current) return { ok: true, value: current };
       if (state !== 'loading')
-        return error('preview-invalid-transition', `open is not valid from ${state}`);
-      const token = ++generation;
-      return run(token);
+        return uiError('preview-invalid-transition', `open is not valid from ${state}`);
+      return run(++generation);
     },
     async rebuild() {
-      if (state === 'disposed') return error('preview-disposed', 'preview session is disposed');
-      if (
-        state !== 'loading' &&
-        state !== 'mounted' &&
-        state !== 'failed' &&
-        state !== 'rebuilding'
-      )
-        return error('preview-invalid-transition', `rebuild is not valid from ${state}`);
+      if (state === 'disposed') return disposed();
       current?.dispose();
       current = null;
-      const token = ++generation;
       state = 'rebuilding';
-      return run(token);
+      return run(++generation);
     },
     async retry() {
-      if (state === 'disposed') return error('preview-disposed', 'preview session is disposed');
+      if (state === 'disposed') return disposed();
       if (state !== 'failed')
-        return error('preview-invalid-transition', `retry is not valid from ${state}`);
-      const token = ++generation;
+        return uiError('preview-invalid-transition', `retry is not valid from ${state}`);
       state = 'loading';
-      return run(token);
+      return run(++generation);
     },
     async handleAssetChanged(change) {
-      if (state === 'disposed') return error('preview-disposed', 'preview session is disposed');
+      if (state === 'disposed') return disposed();
       const target = options.guid.toLowerCase();
-      const matched = change.guids.some((guid) => guid.toLowerCase() === target);
-      if (!matched) return { ok: true, value: current };
-      const rebuilt = await session.rebuild();
-      return rebuilt;
+      if (!change.guids.some((guid) => guid.toLowerCase() === target))
+        return { ok: true, value: current };
+      return session.rebuild();
     },
     subscribeToAssetChanges(subscribe) {
       let active = true;

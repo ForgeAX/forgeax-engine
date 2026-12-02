@@ -1,4 +1,4 @@
-import { defineComponent, defineSystem, type EntityHandle, type World } from '@forgeax/engine-ecs';
+import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import type { RenderGraphPassExecution } from '@forgeax/engine-render-graph';
 import { err } from '@forgeax/engine-rhi';
 import {
@@ -23,7 +23,14 @@ import { renderFrameEncoder } from './record-systems';
 import { viewCameraOf } from './render-views';
 import { RenderCleanup, RenderRecord, renderSubmission, renderWorldFor } from './render-world';
 import { retireAfterSubmission } from './submission-systems';
-import { readViewState, requireViewField } from './view-field';
+import {
+  addSimpleSystem,
+  attachViewState,
+  defineViewStateComponent,
+  readViewState,
+  requireViewState,
+} from './view-field';
+import { currentViewState } from './view-frame-systems';
 import { recordContext } from './view-record-context';
 
 export const RENDER_CAPTURE_GRAPH_COMPILE_SYSTEM = 'render-capture-graph-compile';
@@ -90,52 +97,34 @@ function capturePassManifest(
   previous: CapturePassManifest | undefined,
 ): CapturePassManifest | undefined {
   if (!outcome.ok) return undefined;
+  const groups = [outcome.value.cube, outcome.value.probes];
   let count = 0;
   let sameVocabulary =
     previous !== undefined && sameCapturePassProducer(previous.producer, producer);
-  const compareCapturePassVocabulary = (outcome: Extract<CaptureGraphOutcome, { ok: true }>) => {
-    for (const capture of outcome.value.cube)
+  for (const captures of groups)
+    for (const capture of captures)
       for (const pass of captureRecordingPasses(capture.recording)) {
         if (pass.kind === 'subgraph') continue;
         const old = previous?.passes[count];
         if (old?.name !== pass.name || old.kind !== pass.kind) sameVocabulary = false;
         count += 1;
       }
-    for (const capture of outcome.value.probes)
-      for (const pass of captureRecordingPasses(capture.recording)) {
-        if (pass.kind === 'subgraph') continue;
-        const old = previous?.passes[count];
-        if (old?.name !== pass.name || old.kind !== pass.kind) sameVocabulary = false;
-        count += 1;
-      }
-  };
-  compareCapturePassVocabulary(outcome);
   if (count === 0) return undefined;
   if (sameVocabulary && previous?.passes.length === count) return previous;
   const declarations: Pick<RenderGraphPassExecution, 'name' | 'kind'>[] = [];
-  for (const capture of outcome.value.cube)
-    for (const pass of captureRecordingPasses(capture.recording))
-      if (pass.kind !== 'subgraph')
-        declarations.push(Object.freeze({ name: pass.name, kind: pass.kind }));
-  for (const capture of outcome.value.probes)
-    for (const pass of captureRecordingPasses(capture.recording))
-      if (pass.kind !== 'subgraph')
-        declarations.push(Object.freeze({ name: pass.name, kind: pass.kind }));
-  return Object.freeze({
-    producer,
-    passes: Object.freeze(declarations),
-  });
+  for (const captures of groups)
+    for (const capture of captures)
+      for (const pass of captureRecordingPasses(capture.recording))
+        if (pass.kind !== 'subgraph')
+          declarations.push(Object.freeze({ name: pass.name, kind: pass.kind }));
+  return Object.freeze({ producer, passes: Object.freeze(declarations) });
 }
 
 /** Compile request, outcome and lifetime of a view's current capture graphs. */
-export const ViewCaptureGraphs = defineComponent('ViewCaptureGraphs', {
-  state: 'unique<ViewCaptureGraphs>',
-});
+export const ViewCaptureGraphs = defineViewStateComponent('ViewCaptureGraphs');
 
 function stateOf(world: World, entity: EntityHandle | undefined): CaptureGraphsState | undefined {
-  const state = readViewState<CaptureGraphsState>(world, entity, ViewCaptureGraphs);
-  if (state === undefined) return undefined;
-  return state.frame === renderSubmission(world).frame ? state : undefined;
+  return currentViewState<CaptureGraphsState>(world, entity, ViewCaptureGraphs);
 }
 
 /** Stage actual capture work only; the compiler borrows the recording's admitted inputs. */
@@ -158,11 +147,7 @@ export function stageCaptureGraphCompile(input: CaptureGraphCompileInput): boole
     queue: internals.device.queue,
   };
   if (world.hasComponent(entity, ViewCaptureGraphs)) {
-    const current = world
-      .resolveUniqueRef<CaptureGraphsState>(
-        requireViewField(world, entity, ViewCaptureGraphs, 'state'),
-      )
-      .unwrap();
+    const current = requireViewState<CaptureGraphsState>(world, entity, ViewCaptureGraphs);
     const phaseManifest =
       phaseProducer !== undefined &&
       current.phaseManifest !== undefined &&
@@ -172,14 +157,7 @@ export function stageCaptureGraphCompile(input: CaptureGraphCompileInput): boole
     Object.assign(current, state);
     current.phaseManifest = phaseManifest;
   } else {
-    world
-      .addComponent(entity, {
-        component: ViewCaptureGraphs,
-        data: {
-          state: world.allocUniqueRef('ViewCaptureGraphs', state),
-        },
-      })
-      .unwrap();
+    attachViewState(world, entity, ViewCaptureGraphs, state);
   }
   return true;
 }
@@ -245,86 +223,59 @@ function stageFaceFeatureReceipts(
 }
 
 export function registerCaptureGraphSystems(world: World): void {
-  world
-    .addSystem(
-      RenderRecord,
-      defineSystem({
-        sets: [RenderCaptureGraphCompileOrder],
-        commands: 'none',
-        name: RENDER_CAPTURE_GRAPH_COMPILE_SYSTEM,
-        after: [RenderEncoderOpenOrder],
-        queries: [{ write: [ViewCaptureGraphs] }],
-        fn: (world, [rows]) => {
-          if (renderFrameEncoder(world).kind !== 'open') return;
-          const frame = renderSubmission(world).frame;
-
-          rows.forEach((row) => {
-            const entity = row.entity;
-
-            const state = world
-              .resolveUniqueRef<CaptureGraphsState>(
-                requireViewField(world, entity, ViewCaptureGraphs, 'state'),
-              )
-              .unwrap();
-            const input = state.input;
-            if (state.frame !== frame || input === undefined || state.outcome !== undefined) return;
-            state.input = undefined;
-            try {
-              const outcome = compileCaptureGraphBatch(input);
-              state.outcome = outcome;
-              if (outcome.ok) stageFaceFeatureReceipts(world, entity, outcome.value);
-            } catch (cause) {
-              if (state.outcome?.ok === true) retireCaptureGraphBatch(state.outcome.value);
-              state.outcome = err(captureGraphFailure(cause));
-            }
-            if (state.outcome?.ok !== true) markCaptureGraphsIncomplete(input.internals);
+  addSimpleSystem(world, RenderRecord, {
+    set: RenderCaptureGraphCompileOrder,
+    name: RENDER_CAPTURE_GRAPH_COMPILE_SYSTEM,
+    after: [RenderEncoderOpenOrder],
+    queries: [{ write: [ViewCaptureGraphs] }],
+    fn: (world, [rows]) => {
+      if (renderFrameEncoder(world).kind !== 'open') return;
+      const frame = renderSubmission(world).frame;
+      rows.forEach(({ entity }) => {
+        const state = requireViewState<CaptureGraphsState>(world, entity, ViewCaptureGraphs);
+        const input = state.input;
+        if (state.frame !== frame || input === undefined || state.outcome !== undefined) return;
+        state.input = undefined;
+        try {
+          const outcome = compileCaptureGraphBatch(input);
+          state.outcome = outcome;
+          if (outcome.ok) stageFaceFeatureReceipts(world, entity, outcome.value);
+        } catch (cause) {
+          if (state.outcome?.ok === true) retireCaptureGraphBatch(state.outcome.value);
+          state.outcome = err(captureGraphFailure(cause));
+        }
+        if (state.outcome?.ok !== true) markCaptureGraphsIncomplete(input.internals);
+      });
+    },
+  });
+  addSimpleSystem(world, RenderCleanup, {
+    set: RenderCaptureGraphRetireOrder,
+    name: RENDER_CAPTURE_GRAPH_RETIRE_SYSTEM,
+    before: [RenderSubmissionRetireOrder],
+    queries: [{ write: [ViewCaptureGraphs] }],
+    fn: (world, [rows]) => {
+      rows.forEach(({ entity }) => {
+        const state = requireViewState<CaptureGraphsState>(world, entity, ViewCaptureGraphs);
+        state.input = undefined;
+        const outcome = state.outcome;
+        if (outcome?.ok === true && state.phaseProducer !== undefined) {
+          const nextManifest = capturePassManifest(
+            outcome,
+            state.phaseProducer,
+            state.phaseManifest,
+          );
+          if (nextManifest !== undefined) state.phaseManifest = nextManifest;
+        }
+        state.outcome = undefined;
+        if (outcome?.ok !== true) return;
+        if (!state.encoded) retireCaptureGraphBatch(outcome.value);
+        else
+          retireAfterSubmission(world, {
+            generation: state.generation,
+            queue: state.queue,
+            release: () => retireCaptureGraphBatch(outcome.value),
           });
-        },
-      }),
-    )
-    .unwrap();
-  world
-    .addSystem(
-      RenderCleanup,
-      defineSystem({
-        sets: [RenderCaptureGraphRetireOrder],
-        commands: 'none',
-        name: RENDER_CAPTURE_GRAPH_RETIRE_SYSTEM,
-        before: [RenderSubmissionRetireOrder],
-        queries: [{ write: [ViewCaptureGraphs] }],
-        fn: (world, [rows]) => {
-          rows.forEach((row) => {
-            const entity = row.entity;
-
-            const state = world
-              .resolveUniqueRef<CaptureGraphsState>(
-                requireViewField(world, entity, ViewCaptureGraphs, 'state'),
-              )
-              .unwrap();
-            state.input = undefined;
-            const outcome = state.outcome;
-            if (outcome?.ok === true && state.phaseProducer !== undefined) {
-              const nextManifest = capturePassManifest(
-                outcome,
-                state.phaseProducer,
-                state.phaseManifest,
-              );
-              if (nextManifest !== undefined) {
-                state.phaseManifest = nextManifest;
-              }
-            }
-            state.outcome = undefined;
-            if (outcome?.ok !== true) return;
-            if (!state.encoded) retireCaptureGraphBatch(outcome.value);
-            else
-              retireAfterSubmission(world, {
-                generation: state.generation,
-                queue: state.queue,
-                release: () => retireCaptureGraphBatch(outcome.value),
-              });
-          });
-        },
-      }),
-    )
-    .unwrap();
+      });
+    },
+  });
 }

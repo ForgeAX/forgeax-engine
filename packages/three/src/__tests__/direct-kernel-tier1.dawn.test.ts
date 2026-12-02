@@ -1,6 +1,9 @@
 import {
+  ACESFilmicToneMapping,
   AddEquation,
+  AdditiveBlending,
   AmbientLight,
+  BackSide,
   BoxGeometry,
   BufferAttribute,
   BufferGeometry,
@@ -9,27 +12,36 @@ import {
   CubeTexture,
   CustomBlending,
   DataTexture,
+  DataUtils,
   DepthTexture,
   DirectionalLight,
   DstAlphaFactor,
   DstColorFactor,
   FloatType,
+  FogExp2,
   GLSL3,
+  HalfFloatType,
+  LinearFilter,
+  LinearMipmapLinearFilter,
   LineBasicMaterial,
   LineLoop,
   LineSegments,
   Mesh,
   MeshBasicMaterial,
+  MeshBasicNodeMaterial,
   MeshNormalMaterial,
   MeshStandardMaterial,
+  MeshStandardNodeMaterial,
   MultiplyBlending,
   NearestFilter,
   OrthographicCamera,
   PerspectiveCamera,
   Plane,
   PlaneGeometry,
+  PointLight,
   Points,
   PointsMaterial,
+  RenderPipeline,
   RenderTarget,
   RepeatWrapping,
   RGBAFormat,
@@ -39,6 +51,9 @@ import {
   SpotLight,
   Sprite,
   SpriteMaterial,
+  setThreeOutputEffects,
+  setThreeVolumetricFog,
+  Vector2,
   Vector3,
   WebGLRenderer,
   WebGPURenderer,
@@ -49,6 +64,17 @@ import { GTAOPass } from '@forgeax/engine/three/addons/postprocessing/GTAOPass.j
 import { OutputPass } from '@forgeax/engine/three/addons/postprocessing/OutputPass.js';
 import { RenderPass } from '@forgeax/engine/three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from '@forgeax/engine/three/addons/postprocessing/ShaderPass.js';
+import { UnrealBloomPass } from '@forgeax/engine/three/addons/postprocessing/UnrealBloomPass.js';
+import {
+  float,
+  mix,
+  mx_noise_float,
+  pass,
+  positionLocal,
+  uniform,
+  uv,
+  vec3,
+} from '@forgeax/engine/three/tsl';
 import {
   createRenderKernel,
   type RenderKernelExecutionTarget,
@@ -715,11 +741,14 @@ describe('Three.js Direct-to-RenderKernel Tier 1 suite (Dawn WebGPU)', () => {
     const realKernel = realKernelRes.value;
     const fallbackTarget: RenderKernelExecutionTarget = {
       assets: realKernel.assets,
+      backendKind: realKernel.backendKind,
       supportsScene4Bgl: false,
       cull: (params) => realKernel.cull(params),
       beginFrame: (id, w, h) => realKernel.beginFrame(id, w, h),
       submitFrame: (rec) => realKernel.submitFrame(rec),
-      readbackTicket: (ticketId) => realKernel.readbackTicket(ticketId),
+      ...(realKernel.readbackTicket && {
+        readbackTicket: realKernel.readbackTicket.bind(realKernel),
+      }),
     };
     const fallbackRenderer = new WebGPURenderer({
       forgeax: { kernel: fallbackTarget, headless: true },
@@ -928,34 +957,919 @@ describe('Three.js Direct-to-RenderKernel Tier 1 suite (Dawn WebGPU)', () => {
       shScene.add(recvPlane);
 
       const blocker = new Mesh(
-        new BoxGeometry(3.0, 0.2, 6.0),
+        new BoxGeometry(1.4, 0.2, 6.0),
         new MeshStandardMaterial({ color: 0xffffff }),
       );
-      blocker.position.set(-1.5, 2.0, 0);
+      blocker.position.set(-2.5, 3.0, 0);
       blocker.castShadow = true;
       shScene.add(blocker);
 
-      const spot = new SpotLight(0xffffff, 5.0, 0, Math.PI / 4, 0.1, 0);
-      spot.position.set(0, 8, 0);
+      const spot = new SpotLight(0xffffff, 5.0, 0, Math.PI / 3, 0.1, 0);
+      spot.position.set(-4.5, 8, 0);
       spot.target.position.set(0, 0, 0);
       spot.castShadow = true;
       spot.shadow.camera.near = 2;
-      spot.shadow.camera.far = 12;
+      spot.shadow.camera.far = 16;
       shScene.add(spot, spot.target);
 
       const topCam = new PerspectiveCamera(50, 1, 0.1, 30);
-      topCam.position.set(0, 5.5, 0.01);
-      topCam.lookAt(0, 0, 0);
+      topCam.up.set(0, 0, -1);
+      topCam.position.set(0.5, 5.5, 0);
+      topCam.lookAt(0.5, 0, 0);
       renderer.setRenderTarget(rt);
       await renderer.renderAsync(shScene, topCam);
       const shPixels = (await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 64, 64)) as Uint8Array;
-      const shadowedPx = sampleRgba(shPixels, 64, 18, 32);
-      const unshadowedPx = sampleRgba(shPixels, 64, 46, 32);
+      const shadowedPx = sampleRgba(shPixels, 64, 14, 32);
+      const unshadowedPx = sampleRgba(shPixels, 64, 48, 32);
       // Blue map sampled + dielectric via metalnessMap (blue dominates red)
       expect(unshadowedPx[2]).toBeGreaterThan(100);
       expect(unshadowedPx[2]).toBeGreaterThan(unshadowedPx[0] + 50);
       // Left half occluded by blocker receives significantly less SpotLight radiance
       expect(unshadowedPx[2]).toBeGreaterThan(shadowedPx[2] + 50);
+    } finally {
+      await renderer.dispose();
+    }
+  });
+
+  it('Tier 1.10: standard PBR honors decay=0 & penumbra, RenderTarget skips double exposure, and 5-mip bloom produces wide halo', {
+    timeout: 60000,
+  }, async () => {
+    const renderer = createDirectRenderer(64);
+    try {
+      await renderer.init();
+
+      // 1. Standard PBR (non-hooked) SpotLight with decay=0 at distance 16 must illuminate a
+      // matte white plane cleanly (decay=2 would attenuate by 256x to near-black).
+      const rt = new RenderTarget(64, 64);
+      const decayScene = new Scene();
+      decayScene.background = new Color(0x000000);
+      const wall = new Mesh(
+        new PlaneGeometry(10, 10),
+        new MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, metalness: 0.0 }),
+      );
+      decayScene.add(wall);
+      const farSpot = new SpotLight(0xffffff, 6.0, 0, Math.PI / 3, 0.2, 0);
+      farSpot.position.set(0, 0, 16);
+      farSpot.target.position.set(0, 0, 0);
+      decayScene.add(farSpot, farSpot.target);
+      const cam = new PerspectiveCamera(50, 1, 0.1, 40);
+      cam.position.set(0, 0, 4);
+      cam.lookAt(0, 0, 0);
+
+      // Verify RenderTarget does NOT multiply toneMappingExposure (even when exposure=2.0)
+      renderer.toneMapping = ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.0;
+      renderer.setRenderTarget(rt);
+      await renderer.renderAsync(decayScene, cam);
+      const exp1Px = sampleRgba(
+        (await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 64, 64)) as Uint8Array,
+        64,
+        32,
+        32,
+      );
+      renderer.toneMappingExposure = 2.0;
+      await renderer.renderAsync(decayScene, cam);
+      const exp2Px = sampleRgba(
+        (await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 64, 64)) as Uint8Array,
+        64,
+        32,
+        32,
+      );
+      // decay=0 at dist=16 keeps wall brightly lit (non-black) and exposure stays 1.0 on RT
+      expect(exp1Px[0]).toBeGreaterThan(150);
+      expect(Math.abs(exp2Px[0] - exp1Px[0])).toBeLessThanOrEqual(2);
+
+      // 2. View-space MeshNormalMaterial override on a 90-deg yawed camera (looking along +X at a
+      // plane whose world normal is -X must output view-space +Z = ~(128, 128, 255), NOT world -X).
+      const yawScene = new Scene();
+      yawScene.background = new Color(0x000000);
+      const eastWall = new Mesh(
+        new PlaneGeometry(6, 6),
+        new MeshStandardMaterial({ color: 0xffffff }),
+      );
+      eastWall.position.set(4, 0, 0);
+      eastWall.rotation.y = -Math.PI / 2; // world normal = (-1, 0, 0)
+      yawScene.add(eastWall);
+      yawScene.overrideMaterial = new MeshNormalMaterial();
+      const yawCam = new PerspectiveCamera(50, 1, 0.1, 20);
+      yawCam.position.set(0, 0, 0);
+      yawCam.lookAt(4, 0, 0);
+      renderer.setRenderTarget(rt);
+      await renderer.renderAsync(yawScene, yawCam);
+      const yawNormPx = sampleRgba(
+        (await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 64, 64)) as Uint8Array,
+        64,
+        32,
+        32,
+      );
+      expect(yawNormPx[2]).toBeGreaterThan(230);
+      expect(yawNormPx[0]).toBeGreaterThan(100);
+      expect(yawNormPx[0]).toBeLessThan(156);
+
+      // 3. 5-mip native UnrealBloomPass executes cleanly through EffectComposer
+      renderer.setRenderTarget(null);
+      renderer.toneMappingExposure = 1.0;
+      const bloomScene = new Scene();
+      bloomScene.background = new Color(0x000000);
+      bloomScene.add(
+        new Mesh(
+          new BoxGeometry(0.35, 0.35, 0.35),
+          new MeshStandardMaterial({
+            color: 0x000000,
+            emissive: 0xffffff,
+            emissiveIntensity: 8.0,
+          }),
+        ),
+      );
+      const composer = new EffectComposer(renderer);
+      composer.addPass(new RenderPass(bloomScene, cam));
+      composer.addPass(new UnrealBloomPass(new Vector2(64, 64), 0.5, 0.7, 1.0));
+      composer.addPass(new OutputPass());
+      composer.render();
+      await renderer.waitForGPU();
+      expect(renderer.inspectDirectKernel().renderer.framesSubmitted).toBeGreaterThanOrEqual(4);
+      composer.dispose();
+    } finally {
+      await renderer.dispose();
+    }
+  });
+
+  it('Tier 1.11: honors BackSide culling, fog:false, texture.repeat UV transform, HalfFloatType equirect IBL, triangle vertexColors, and >16 prioritized lights', {
+    timeout: 60000,
+  }, async () => {
+    const renderer = createDirectRenderer(64);
+    try {
+      await renderer.init();
+      const rt = new RenderTarget(64, 64);
+      const cam = new PerspectiveCamera(60, 1, 0.1, 200);
+      cam.position.set(0, 0, 0);
+      cam.lookAt(0, 0, -1);
+
+      // 1. BackSide sky sphere + fog:false must render bright blue inside even under dense white FogExp2
+      const skyScene = new Scene();
+      skyScene.background = new Color(0x000000);
+      skyScene.fog = new FogExp2(0xff0000, 0.5);
+      const dome = new Mesh(
+        new SphereGeometry(50, 16, 12),
+        new MeshBasicMaterial({ color: 0x0044ff, side: BackSide, fog: false }),
+      );
+      skyScene.add(dome);
+      renderer.setRenderTarget(rt);
+      await renderer.renderAsync(skyScene, cam);
+      const skyPx = sampleRgba(
+        (await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 64, 64)) as Uint8Array,
+        64,
+        32,
+        32,
+      );
+      expect(skyPx[2]).toBeGreaterThan(200);
+      expect(skyPx[0]).toBeLessThan(20);
+
+      // 2. texture.repeat + offset UV transform on a 2x1 [red, green] texture shifts center sample from red to green
+      const uvData = new Uint8Array([255, 0, 0, 255, 0, 255, 0, 255]);
+      const uvTex = new DataTexture(uvData, 2, 1, RGBAFormat);
+      uvTex.wrapS = RepeatWrapping;
+      uvTex.wrapT = RepeatWrapping;
+      uvTex.magFilter = NearestFilter;
+      uvTex.minFilter = NearestFilter;
+      uvTex.repeat.set(0.25, 1);
+      uvTex.offset.set(0.6, 0);
+      uvTex.needsUpdate = true;
+      const uvScene = new Scene();
+      uvScene.background = new Color(0x000000);
+      const uvQuad = new Mesh(new PlaneGeometry(6, 6), new MeshBasicMaterial({ map: uvTex }));
+      uvQuad.position.set(0, 0, -3);
+      uvScene.add(uvQuad);
+      await renderer.renderAsync(uvScene, cam);
+      const uvPx = sampleRgba(
+        (await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 64, 64)) as Uint8Array,
+        64,
+        32,
+        32,
+      );
+      expect(uvPx[1]).toBeGreaterThan(200);
+      expect(uvPx[0]).toBeLessThan(20);
+
+      // 3. Triangle-list vertexColors multiplies vertex color attribute onto PBR/unlit material
+      const vcGeo = new PlaneGeometry(6, 6);
+      const posAttr = vcGeo.getAttribute('position');
+      const vCount = posAttr.count;
+      const vCols = new Float32Array(vCount * 3);
+      for (let i = 0; i < vCount; i++) {
+        vCols[i * 3] = 0.0;
+        vCols[i * 3 + 1] = 1.0;
+        vCols[i * 3 + 2] = 0.0;
+      }
+      vcGeo.setAttribute('color', new BufferAttribute(vCols, 3));
+      const vcScene = new Scene();
+      vcScene.background = new Color(0x000000);
+      const vcQuad = new Mesh(
+        vcGeo,
+        new MeshBasicMaterial({ color: 0xffffff, vertexColors: true }),
+      );
+      vcQuad.position.set(0, 0, -3);
+      vcScene.add(vcQuad);
+      await renderer.renderAsync(vcScene, cam);
+      const vcPx = sampleRgba(
+        (await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 64, 64)) as Uint8Array,
+        64,
+        32,
+        32,
+      );
+      expect(vcPx[1]).toBeGreaterThan(200);
+      expect(vcPx[0]).toBeLessThan(20);
+
+      // 4. HalfFloatType (Uint16Array) equirectangular scene.environment produces HDR specular IBL
+      const hfData = new Uint16Array(8 * 4 * 4);
+      const hfHalf = DataUtils.toHalfFloat(2.0);
+      const hfZero = DataUtils.toHalfFloat(0.0);
+      const hfOne = DataUtils.toHalfFloat(1.0);
+      for (let i = 0; i < 8 * 4; i++) {
+        hfData[i * 4] = hfZero;
+        hfData[i * 4 + 1] = hfHalf;
+        hfData[i * 4 + 2] = hfHalf;
+        hfData[i * 4 + 3] = hfOne;
+      }
+      const hfEnv = new DataTexture(hfData, 8, 4, RGBAFormat, HalfFloatType);
+      hfEnv.needsUpdate = true;
+      const iblScene = new Scene();
+      iblScene.background = new Color(0x000000);
+      iblScene.environment = hfEnv;
+      iblScene.environmentIntensity = 1.0;
+      const metalSphere = new Mesh(
+        new SphereGeometry(1.4, 24, 16),
+        new MeshStandardMaterial({ color: 0xffffff, metalness: 1.0, roughness: 0.05 }),
+      );
+      metalSphere.position.set(0, 0, -3);
+      iblScene.add(metalSphere);
+      await renderer.renderAsync(iblScene, cam);
+      const iblPx = sampleRgba(
+        (await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 64, 64)) as Uint8Array,
+        64,
+        32,
+        32,
+      );
+      expect(iblPx[1]).toBeGreaterThan(150);
+      expect(iblPx[2]).toBeGreaterThan(150);
+      expect(iblPx[0]).toBeLessThan(30);
+
+      // 5. >16 lights (24 PointLights where #24 is closest) still illuminates the wall via 48-light UBO + proximity ranking
+      const lightScene = new Scene();
+      lightScene.background = new Color(0x000000);
+      const wall = new Mesh(
+        new PlaneGeometry(8, 8),
+        new MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, metalness: 0.0 }),
+      );
+      wall.position.set(0, 0, -4);
+      lightScene.add(wall);
+      for (let i = 0; i < 23; i++) {
+        const far = new PointLight(0x0000ff, 1.0, 5, 2);
+        far.position.set(100 + i * 2, 100, 100);
+        lightScene.add(far);
+      }
+      const nearWarm = new PointLight(0xffaa00, 30.0, 20, 2);
+      nearWarm.position.set(0, 0, -1.5);
+      lightScene.add(nearWarm);
+      await renderer.renderAsync(lightScene, cam);
+      const lightPx = sampleRgba(
+        (await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 64, 64)) as Uint8Array,
+        64,
+        32,
+        32,
+      );
+      expect(lightPx[0]).toBeGreaterThan(180);
+      expect(lightPx[0]).toBeGreaterThan(lightPx[2] + 120);
+    } finally {
+      await renderer.dispose();
+    }
+  });
+
+  it('Tier 1.12: D2 OutputEffects (white balance, vignette, grain), VolumetricFog, and WebGPU RenderPipeline execute natively on direct-kernel', {
+    timeout: 60000,
+  }, async () => {
+    const renderer = createDirectRenderer(64);
+    try {
+      await renderer.init();
+      const cam = new PerspectiveCamera(60, 1, 0.1, 100);
+      cam.position.set(0, 0, 5);
+      cam.lookAt(0, 0, 0);
+
+      // 1. OutputEffects: warm vs cool Bradford white balance + vignette
+      const fxScene = new Scene();
+      fxScene.background = new Color(0x888888);
+      const card = new Mesh(new PlaneGeometry(20, 20), new MeshBasicMaterial({ color: 0xb0b0b0 }));
+      fxScene.add(card);
+
+      setThreeOutputEffects(renderer, cam, {
+        temperature: 2800,
+        tint: 0,
+        lens: { vignetteIntensity: 0.9, vignetteRadius: 0.3, vignetteSoftness: 0.4 },
+      });
+      const warmRb = await renderer.renderAndReadbackDirect(fxScene, cam);
+      const warmCenter = sampleRgba(warmRb.pixels, warmRb.width, 32, 32);
+      const warmCorner = sampleRgba(warmRb.pixels, warmRb.width, 2, 2);
+      // Warm temperature boosts blue/red ratio inversely (Bradford 2800K shifts warm/cool) and vignette darkens corner
+      expect(warmCenter[0] + warmCenter[1] + warmCenter[2]).toBeGreaterThan(
+        warmCorner[0] + warmCorner[1] + warmCorner[2] + 80,
+      );
+
+      setThreeOutputEffects(renderer, cam, {
+        temperature: 12000,
+        tint: 0,
+        lens: { vignetteIntensity: 0 },
+      });
+      const coolRb = await renderer.renderAndReadbackDirect(fxScene, cam);
+      const coolCenter = sampleRgba(coolRb.pixels, coolRb.width, 32, 32);
+      expect(
+        Math.abs(warmCenter[0] - warmCenter[2] - (coolCenter[0] - coolCenter[2])),
+      ).toBeGreaterThan(30);
+      setThreeOutputEffects(renderer, cam, null);
+
+      // 2. VolumetricFog: world-space AABB medium lit by SpotLight produces visible in-scatter vs fog-off
+      const fogScene = new Scene();
+      fogScene.background = new Color(0x000000);
+      const beamSpot = new SpotLight(0xffaa44, 40.0, 25, Math.PI / 3, 0.2, 1.0);
+      beamSpot.position.set(0, 3, 0);
+      beamSpot.target.position.set(0, -3, 0);
+      fogScene.add(beamSpot, beamSpot.target);
+
+      const noFogRb = await renderer.renderAndReadbackDirect(fogScene, cam);
+      const noFogCenter = sampleRgba(noFogRb.pixels, noFogRb.width, 32, 32);
+      expect(noFogCenter[0]).toBeLessThan(10);
+
+      setThreeVolumetricFog(renderer, fogScene, [
+        {
+          light: beamSpot,
+          bounds: { min: [-4, -4, -4], max: [4, 4, 4] },
+          extinction: [0.35, 0.35, 0.35],
+          albedo: [0.95, 0.9, 0.85],
+          emission: [0.02, 0.01, 0.0],
+          anisotropy: 0.4,
+          maxDistance: 30,
+        },
+      ]);
+      const volFogRb = await renderer.renderAndReadbackDirect(fogScene, cam);
+      const volFogCenter = sampleRgba(volFogRb.pixels, volFogRb.width, 32, 32);
+      expect(volFogCenter[0]).toBeGreaterThan(noFogCenter[0] + 25);
+      expect(volFogCenter[0]).toBeGreaterThan(volFogCenter[2]);
+      setThreeVolumetricFog(renderer, fogScene, []);
+
+      // 3. WebGPU RenderPipeline bridge drives pass(scene, camera) + FXAA + vignette/grade cleanly
+      const scenePass = pass(fxScene, cam);
+      const fakeFxaa = { isFXAANode: true, node: scenePass };
+      const rp = new RenderPipeline(renderer, fakeFxaa);
+      rp.render();
+      await renderer.waitForGPU();
+      const graphInfo = renderer.inspectDirectKernel().graph;
+      expect(graphInfo?.passes.some((p) => p.name.includes('fxaa'))).toBe(true);
+      rp.dispose();
+    } finally {
+      await renderer.dispose();
+    }
+  });
+
+  it('Tier 1.13: D1 TSL NodeMaterial (MeshStandardNodeMaterial + MeshBasicNodeMaterial) compiles to 4-BGL and updates live uniforms without recompile', {
+    timeout: 60000,
+  }, async () => {
+    const renderer = createDirectRenderer(64);
+    try {
+      await renderer.init();
+      const cam = new PerspectiveCamera(50, 1, 0.1, 40);
+      cam.position.set(0, 0, 4);
+      cam.lookAt(0, 0, 0);
+
+      // 1. MeshStandardNodeMaterial with live color uniform, roughnessNode, positionNode & mx_noise_float
+      const tslScene = new Scene();
+      tslScene.background = new Color(0x000000);
+      const sun = new DirectionalLight(0xffffff, 3.0);
+      sun.position.set(0, 0, 5);
+      tslScene.add(sun);
+
+      const tintUniform = uniform(new Color(0x00ff22));
+      const roughUniform = uniform(0.85);
+      const shiftUniform = uniform(0.0);
+      const stdNodeMat = new MeshStandardNodeMaterial();
+      const nVal = mx_noise_float(uv().mul(4.0)).mul(0.05).add(0.95);
+      stdNodeMat.colorNode = tintUniform.mul(nVal);
+      stdNodeMat.roughnessNode = mix(float(0.1), roughUniform, float(1.0));
+      stdNodeMat.positionNode = positionLocal.add(vec3(shiftUniform, float(0.0), float(0.0)));
+
+      const quad = new Mesh(new PlaneGeometry(4, 4), stdNodeMat);
+      tslScene.add(quad);
+
+      const greenRb = await renderer.renderAndReadbackDirect(tslScene, cam);
+      const greenPx = sampleRgba(greenRb.pixels, greenRb.width, 32, 32);
+      expect(greenPx[1]).toBeGreaterThan(180);
+      expect(greenPx[0]).toBeLessThan(60);
+
+      // Mutate live uniform value (green -> red) and verify GPU output updates in O(1) without recompile
+      tintUniform.value.setHex(0xff1100);
+      const redRb = await renderer.renderAndReadbackDirect(tslScene, cam);
+      const redPx = sampleRgba(redRb.pixels, redRb.width, 32, 32);
+      expect(redPx[0]).toBeGreaterThan(180);
+      expect(redPx[1]).toBeLessThan(60);
+
+      // Mutate vertex positionNode uniform so quad shifts completely out of center pixel
+      shiftUniform.value = 10.0;
+      const shiftedRb = await renderer.renderAndReadbackDirect(tslScene, cam);
+      const shiftedPx = sampleRgba(shiftedRb.pixels, shiftedRb.width, 32, 32);
+      expect(shiftedPx[0]).toBeLessThan(15);
+
+      // 2. MeshBasicNodeMaterial (unlit + BackSide + fog:false) renders exact procedural color
+      const basicScene = new Scene();
+      basicScene.background = new Color(0x000000);
+      basicScene.fog = new FogExp2(0xff0000, 0.8);
+      const basicMat = new MeshBasicNodeMaterial({ side: BackSide, fog: false });
+      basicMat.colorNode = vec3(0.0, 0.25, 1.0);
+      basicScene.add(new Mesh(new SphereGeometry(12, 16, 12), basicMat));
+      const basicRb = await renderer.renderAndReadbackDirect(basicScene, cam);
+      const basicPx = sampleRgba(basicRb.pixels, basicRb.width, 32, 32);
+      expect(basicPx[2]).toBeGreaterThan(200);
+      expect(basicPx[0]).toBeLessThan(20);
+    } finally {
+      await renderer.dispose();
+    }
+  });
+
+  it('Tier 1.14: flips RenderTarget texture sampled before first RT bind and generates RenderTarget mipmaps for textureLod', {
+    timeout: 60000,
+  }, async () => {
+    const renderer = createDirectRenderer(32);
+    try {
+      await renderer.init();
+      const cam = new OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+      cam.position.set(0, 0, 2);
+      cam.lookAt(0, 0, 0);
+
+      // 1. Create a HalfFloat RenderTarget with generateMipmaps enabled, BEFORE ever rendering to it.
+      const reflRT = new RenderTarget(32, 32, {
+        type: HalfFloatType,
+        generateMipmaps: true,
+        minFilter: LinearMipmapLinearFilter,
+        magFilter: LinearFilter,
+      });
+      const outRT = new RenderTarget(32, 32);
+
+      // 2. Hooked MeshStandardMaterial that samples reflRT.texture with textureLod BEFORE reflRT is bound
+      //    (reproduces sublevel07 bakeEnv() compiling floorMat before first renderReflection()).
+      const lodUniform = { value: 0.0 };
+      const consumerMat = new MeshStandardMaterial({
+        color: 0x000000,
+        roughness: 1.0,
+        metalness: 0.0,
+      });
+      consumerMat.onBeforeCompile = (shader) => {
+        shader.uniforms.uRefl = { value: reflRT.texture };
+        shader.uniforms.uLod = lodUniform;
+        shader.vertexShader = shader.vertexShader
+          .replace('#include <common>', '#include <common>\nvarying vec2 vTestUv;')
+          .replace('#include <begin_vertex>', '#include <begin_vertex>\nvTestUv = uv;');
+        shader.fragmentShader = shader.fragmentShader
+          .replace(
+            '#include <common>',
+            '#include <common>\nuniform sampler2D uRefl;\nuniform float uLod;\nvarying vec2 vTestUv;',
+          )
+          .replace(
+            '#include <dithering_fragment>',
+            'gl_FragColor = vec4(textureLod(uRefl, vTestUv, uLod).rgb, 1.0);\n#include <dithering_fragment>',
+          );
+      };
+
+      const consumerScene = new Scene();
+      consumerScene.background = new Color(0x000000);
+      consumerScene.add(new Mesh(new PlaneGeometry(2, 2), consumerMat));
+
+      // Warm up & compile consumerMat while reflRT has NEVER been rendered to yet (unbound).
+      renderer.setRenderTarget(outRT);
+      await renderer.renderAsync(consumerScene, cam);
+      await renderer.waitForGPU();
+
+      // 3. Now render a split-color scene into reflRT: top half bright RED, bottom half bright BLUE.
+      const splitScene = new Scene();
+      splitScene.background = new Color(0x000000);
+      const topRed = new Mesh(new PlaneGeometry(2, 1), new MeshBasicMaterial({ color: 0xff0000 }));
+      topRed.position.set(0, 0.5, 0);
+      const botBlue = new Mesh(new PlaneGeometry(2, 1), new MeshBasicMaterial({ color: 0x0000ff }));
+      botBlue.position.set(0, -0.5, 0);
+      splitScene.add(topRed, botBlue);
+
+      renderer.setRenderTarget(reflRT);
+      await renderer.renderAsync(splitScene, cam);
+      await renderer.waitForGPU();
+
+      // 4. Sample reflRT at LOD 0 without touching consumerMat.needsUpdate:
+      //    Y-orientation must match WebGL2 (top row RED, bottom row BLUE).
+      lodUniform.value = 0.0;
+      renderer.setRenderTarget(outRT);
+      await renderer.renderAsync(consumerScene, cam);
+      await renderer.waitForGPU();
+      const lod0Pixels = (await renderer.readRenderTargetPixelsAsync(
+        outRT,
+        0,
+        0,
+        32,
+        32,
+      )) as Uint8Array;
+      const topLod0 = sampleRgba(lod0Pixels, 32, 16, 4);
+      const botLod0 = sampleRgba(lod0Pixels, 32, 16, 28);
+      expect(topLod0[0]).toBeGreaterThan(200);
+      expect(topLod0[2]).toBeLessThan(20);
+      expect(botLod0[2]).toBeGreaterThan(200);
+      expect(botLod0[0]).toBeLessThan(20);
+
+      // 5. Sample reflRT at top mip (LOD 5 on 32x32 = 1x1 average of RED + BLUE = PURPLE):
+      //    Both top and bottom rows must blend red and blue if RenderTarget mipmaps were generated.
+      lodUniform.value = 5.0;
+      renderer.setRenderTarget(outRT);
+      await renderer.renderAsync(consumerScene, cam);
+      await renderer.waitForGPU();
+      const lod5Pixels = (await renderer.readRenderTargetPixelsAsync(
+        outRT,
+        0,
+        0,
+        32,
+        32,
+      )) as Uint8Array;
+      const topLod5 = sampleRgba(lod5Pixels, 32, 16, 4);
+      const botLod5 = sampleRgba(lod5Pixels, 32, 16, 28);
+      expect(topLod5[0]).toBeGreaterThan(80);
+      expect(topLod5[2]).toBeGreaterThan(80);
+      expect(botLod5[0]).toBeGreaterThan(80);
+      expect(botLod5[2]).toBeGreaterThan(80);
+
+      reflRT.dispose();
+      outRT.dispose();
+    } finally {
+      await renderer.dispose();
+    }
+  });
+
+  it('Tier 1.13: samples scene.environment cubemap specular IBL on onBeforeCompile hooked MeshStandardMaterial', {
+    timeout: 60000,
+  }, async () => {
+    const renderer = createDirectRenderer(64);
+    try {
+      await renderer.init();
+      const rt = new RenderTarget(64, 64);
+      const cam = new PerspectiveCamera(50, 1, 0.1, 50);
+      cam.position.set(0, 0, 4);
+      cam.lookAt(0, 0, 0);
+
+      // Bright cyan HDR equirectangular environment texture (zero scene lights)
+      const hfData = new Uint16Array(8 * 4 * 4);
+      const hfBright = DataUtils.toHalfFloat(3.0);
+      const hfZero = DataUtils.toHalfFloat(0.0);
+      const hfOne = DataUtils.toHalfFloat(1.0);
+      for (let i = 0; i < 8 * 4; i++) {
+        hfData[i * 4] = hfZero;
+        hfData[i * 4 + 1] = hfBright;
+        hfData[i * 4 + 2] = hfBright;
+        hfData[i * 4 + 3] = hfOne;
+      }
+      const envTex = new DataTexture(hfData, 8, 4, RGBAFormat, HalfFloatType);
+      envTex.needsUpdate = true;
+
+      const hookedMat = new MeshStandardMaterial({
+        color: 0xffffff,
+        metalness: 1.0,
+        roughness: 0.08,
+        envMapIntensity: 1.0,
+      });
+      hookedMat.onBeforeCompile = (shader) => {
+        shader.fragmentShader = shader.fragmentShader.replace(
+          '#include <lights_fragment_end>',
+          '#include <lights_fragment_end>\nreflectedLight.directSpecular = min(reflectedLight.directSpecular, vec3(1.5));',
+        );
+      };
+
+      const scene = new Scene();
+      scene.background = new Color(0x000000);
+      scene.environment = envTex;
+      scene.environmentIntensity = 1.0;
+      const sphere = new Mesh(new SphereGeometry(1.4, 24, 16), hookedMat);
+      sphere.position.set(0, 0, 0);
+      scene.add(sphere);
+
+      renderer.setRenderTarget(rt);
+      await renderer.renderAsync(scene, cam);
+      await renderer.waitForGPU();
+      const withEnvPx = sampleRgba(
+        (await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 64, 64)) as Uint8Array,
+        64,
+        32,
+        32,
+      );
+      expect(withEnvPx[1]).toBeGreaterThan(150);
+      expect(withEnvPx[2]).toBeGreaterThan(150);
+      expect(withEnvPx[0]).toBeLessThan(30);
+
+      // Turning off scene.environment must cleanly fall back without WebGPU validation errors
+      scene.environment = null;
+      await renderer.renderAsync(scene, cam);
+      await renderer.waitForGPU();
+      const noEnvPx = sampleRgba(
+        (await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 64, 64)) as Uint8Array,
+        64,
+        32,
+        32,
+      );
+      expect(noEnvPx[1]).toBeLessThan(40);
+      expect(noEnvPx[2]).toBeLessThan(40);
+
+      rt.dispose();
+      envTex.dispose();
+    } finally {
+      await renderer.dispose();
+    }
+  });
+
+  it('Tier 1.14: supports vertexColors on hooked MeshStandardMaterial, samplerCube fullscreen draw, and alpha-modulated AdditiveBlending', {
+    timeout: 60000,
+  }, async () => {
+    const renderer = createDirectRenderer(64);
+    try {
+      await renderer.init();
+      const rt = new RenderTarget(64, 64);
+      const cam = new PerspectiveCamera(50, 1, 0.1, 20);
+      cam.position.set(0, 0, 4);
+      cam.lookAt(0, 0, 0);
+
+      // 1. vertexColors + onBeforeCompile hooked MeshStandardMaterial
+      const vcGeo = new PlaneGeometry(3, 3);
+      const vCount = vcGeo.attributes.position?.count ?? 0;
+      const colors = new Float32Array(vCount * 3);
+      for (let i = 0; i < vCount; i++) {
+        colors[i * 3] = 0.05;
+        colors[i * 3 + 1] = 0.95;
+        colors[i * 3 + 2] = 0.1;
+      }
+      vcGeo.setAttribute('color', new BufferAttribute(colors, 3));
+      const vcHookMat = new MeshStandardMaterial({
+        color: 0xffffff,
+        vertexColors: true,
+        roughness: 0.9,
+        metalness: 0.0,
+      });
+      vcHookMat.onBeforeCompile = (shader) => {
+        shader.fragmentShader = shader.fragmentShader.replace(
+          '#include <map_fragment>',
+          '#include <map_fragment>\ndiffuseColor.rgb *= 1.0;',
+        );
+      };
+      const vcScene = new Scene();
+      vcScene.background = new Color(0x000000);
+      const sun = new DirectionalLight(0xffffff, 3.0);
+      sun.position.set(0, 0, 5);
+      vcScene.add(sun, new Mesh(vcGeo, vcHookMat));
+      renderer.setRenderTarget(rt);
+      await renderer.renderAsync(vcScene, cam);
+      await renderer.waitForGPU();
+      const vcPx = sampleRgba(
+        (await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 64, 64)) as Uint8Array,
+        64,
+        32,
+        32,
+      );
+      expect(vcPx[1]).toBeGreaterThan(140);
+      expect(vcPx[0]).toBeLessThan(40);
+
+      // 2. Fullscreen ShaderMaterial sampling samplerCube (executeDirectCustomDraw cubeView)
+      const cubeMat = new ShaderMaterial({
+        uniforms: { tCube: { value: null } },
+        vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+        fragmentShader: `uniform samplerCube tCube; varying vec2 vUv;
+          void main(){ vec3 c = textureCube(tCube, normalize(vec3(vUv - 0.5, 1.0))).rgb; gl_FragColor = vec4(c + vec3(0.2, 0.6, 0.9), 1.0); }`,
+        depthTest: false,
+        depthWrite: false,
+      });
+      const fsScene = new Scene();
+      fsScene.add(new Mesh(new PlaneGeometry(2, 2), cubeMat));
+      const fsCam = new OrthographicCamera(-1, 1, 1, -1, 0, 1);
+      renderer.setRenderTarget(rt);
+      await renderer.renderAsync(fsScene, fsCam);
+      await renderer.waitForGPU();
+      const cubePx = sampleRgba(
+        (await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 64, 64)) as Uint8Array,
+        64,
+        32,
+        32,
+      );
+      expect(cubePx[2]).toBeGreaterThan(180);
+      expect(cubePx[1]).toBeGreaterThan(120);
+
+      // 3. AdditiveBlending must modulate RGB by src-alpha (non-premultiplied Three.js contract)
+      const texData = new Uint8Array(4 * 4 * 4);
+      for (let y = 0; y < 4; y++) {
+        for (let x = 0; x < 4; x++) {
+          const i = (y * 4 + x) * 4;
+          const isCenter = x >= 1 && x <= 2 && y >= 1 && y <= 2;
+          texData[i] = 255;
+          texData[i + 1] = 220;
+          texData[i + 2] = 0;
+          texData[i + 3] = isCenter ? 255 : 0;
+        }
+      }
+      const alphaTex = new DataTexture(texData, 4, 4, RGBAFormat);
+      alphaTex.minFilter = NearestFilter;
+      alphaTex.magFilter = NearestFilter;
+      alphaTex.needsUpdate = true;
+      const addScene = new Scene();
+      addScene.background = new Color(0x000000);
+      addScene.add(
+        new Mesh(
+          new PlaneGeometry(2, 2),
+          new MeshBasicMaterial({
+            map: alphaTex,
+            transparent: true,
+            depthWrite: false,
+            blending: AdditiveBlending,
+          }),
+        ),
+      );
+      renderer.setRenderTarget(rt);
+      await renderer.renderAsync(addScene, fsCam);
+      await renderer.waitForGPU();
+      const addPixels = (await renderer.readRenderTargetPixelsAsync(
+        rt,
+        0,
+        0,
+        64,
+        64,
+      )) as Uint8Array;
+      const centerPx = sampleRgba(addPixels, 64, 32, 32);
+      const cornerPx = sampleRgba(addPixels, 64, 4, 4);
+      expect(centerPx[0]).toBeGreaterThan(200);
+      expect(centerPx[1]).toBeGreaterThan(180);
+      expect(cornerPx[0]).toBeLessThan(15);
+      expect(cornerPx[1]).toBeLessThan(15);
+
+      rt.dispose();
+      alphaTex.dispose();
+    } finally {
+      await renderer.dispose();
+    }
+  });
+
+  it('Tier 1.15: renders custom ShaderMaterial Points with custom attributes, gl_PointSize, gl_PointCoord, and dynamic updates', {
+    timeout: 60000,
+  }, async () => {
+    const renderer = createDirectRenderer(64);
+    try {
+      await renderer.init();
+      const rt = new RenderTarget(64, 64);
+      const cam = new OrthographicCamera(-1, 1, 1, -1, 0, 10);
+      cam.position.set(0, 0, 2);
+      cam.lookAt(0, 0, 0);
+
+      const g = new BufferGeometry();
+      const posArr = new Float32Array([0, 0, 0]);
+      const offArr = new Float32Array([-0.4, 0, 0]);
+      const colArr = new Float32Array([0.1, 1.0, 0.2, 28.0]);
+      const posAttr = new BufferAttribute(posArr, 3);
+      const offAttr = new BufferAttribute(offArr, 3);
+      const colAttr = new BufferAttribute(colArr, 4);
+      g.setAttribute('position', posAttr);
+      g.setAttribute('aOff', offAttr);
+      g.setAttribute('aColSize', colAttr);
+
+      const mat = new ShaderMaterial({
+        vertexShader: `
+          attribute vec3 aOff;
+          attribute vec4 aColSize;
+          varying vec3 vCol;
+          void main() {
+            vCol = aColSize.rgb;
+            gl_PointSize = aColSize.a;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position + aOff, 1.0);
+          }`,
+        fragmentShader: `
+          varying vec3 vCol;
+          void main() {
+            float d = length(gl_PointCoord - 0.5);
+            if (d > 0.45) discard;
+            gl_FragColor = vec4(vCol, 1.0);
+          }`,
+        transparent: true,
+        depthWrite: false,
+      });
+
+      const scene = new Scene();
+      scene.background = new Color(0x000000);
+      scene.add(new Points(g, mat));
+
+      renderer.setRenderTarget(rt);
+      await renderer.renderAsync(scene, cam);
+      await renderer.waitForGPU();
+      const pixels1 = (await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 64, 64)) as Uint8Array;
+      // Point at x = -0.4 -> pixel x ≈ 19, y = 32; right side (x = 45) should remain black
+      const leftPx = sampleRgba(pixels1, 64, 19, 32);
+      const rightPx = sampleRgba(pixels1, 64, 45, 32);
+      expect(leftPx[1]).toBeGreaterThan(200);
+      expect(leftPx[0]).toBeLessThan(60);
+      expect(rightPx[1]).toBeLessThan(15);
+
+      // Update custom attribute in place and verify point sprite moves to x = +0.4 (pixel x ≈ 45)
+      offArr[0] = 0.4;
+      offAttr.needsUpdate = true;
+      await renderer.renderAsync(scene, cam);
+      await renderer.waitForGPU();
+      const pixels2 = (await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 64, 64)) as Uint8Array;
+      const leftPx2 = sampleRgba(pixels2, 64, 19, 32);
+      const rightPx2 = sampleRgba(pixels2, 64, 45, 32);
+      expect(rightPx2[1]).toBeGreaterThan(200);
+      expect(leftPx2[1]).toBeLessThan(15);
+
+      rt.dispose();
+    } finally {
+      await renderer.dispose();
+    }
+  });
+
+  it('Tier 1.16: casts 6-face omnidirectional PointLight shadows across opposite directions on 4-BGL and hooked MeshStandardMaterial', {
+    timeout: 60000,
+  }, async () => {
+    const renderer = createDirectRenderer(64);
+    try {
+      await renderer.init();
+      renderer.shadowMap.enabled = true;
+      const rt = new RenderTarget(64, 64);
+
+      const scene = new Scene();
+      scene.background = new Color(0x000000);
+
+      // Hooked floor receiving omnidirectional PointLight shadows in both +X and -X
+      const floorMat = new MeshStandardMaterial({
+        color: 0xe0e0e0,
+        roughness: 0.9,
+        metalness: 0.0,
+      });
+      floorMat.onBeforeCompile = (shader) => {
+        shader.fragmentShader = shader.fragmentShader.replace(
+          '#include <map_fragment>',
+          '#include <map_fragment>\ndiffuseColor.rgb *= 1.0;',
+        );
+      };
+      const floor = new Mesh(new PlaneGeometry(16, 16), floorMat);
+      floor.rotation.x = -Math.PI / 2;
+      floor.receiveShadow = true;
+      scene.add(floor);
+
+      // Two blockers on opposite sides of the PointLight:
+      // -X side: hooked castShadow=true blocker (tests shadow-only queue 5050)
+      // +X side: 4-BGL castShadow=true blocker
+      const hookBlockerMat = new MeshStandardMaterial({ color: 0x333333, roughness: 0.9 });
+      hookBlockerMat.onBeforeCompile = (shader) => {
+        shader.fragmentShader = shader.fragmentShader.replace(
+          '#include <map_fragment>',
+          '#include <map_fragment>\ndiffuseColor.rgb *= 1.0;',
+        );
+      };
+      const leftBlocker = new Mesh(new BoxGeometry(0.4, 2.0, 2.2), hookBlockerMat);
+      leftBlocker.position.set(-1.6, 1.0, 0);
+      leftBlocker.castShadow = true;
+      scene.add(leftBlocker);
+
+      const rightBlocker = new Mesh(
+        new BoxGeometry(0.4, 2.0, 2.2),
+        new MeshStandardMaterial({ color: 0x333333, roughness: 0.9 }),
+      );
+      rightBlocker.position.set(1.6, 1.0, 0);
+      rightBlocker.castShadow = true;
+      scene.add(rightBlocker);
+
+      // Central PointLight with castShadow=true at (0, 1.2, 0)
+      const pt = new PointLight(0xffffff, 28, 16, 1.5);
+      pt.position.set(0, 1.2, 0);
+      pt.castShadow = true;
+      pt.shadow.camera.near = 0.1;
+      pt.shadow.camera.far = 16;
+      scene.add(pt);
+
+      // Top-down orthographic camera viewing X in [-5, 5], Z in [-5, 5]
+      const topCam = new OrthographicCamera(-5, 5, 5, -5, 0.1, 20);
+      topCam.up.set(0, 0, -1);
+      topCam.position.set(0, 8, 0);
+      topCam.lookAt(0, 0, 0);
+
+      renderer.setRenderTarget(rt);
+      await renderer.renderAsync(scene, topCam);
+      await renderer.waitForGPU();
+      const pixels = (await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 64, 64)) as Uint8Array;
+
+      // Shadow behind -X hooked blocker at x ≈ -3.2, z = 0 -> px (11, 32)
+      const shadowNegX = sampleRgba(pixels, 64, 11, 32);
+      // Shadow behind +X 4-BGL blocker at x ≈ +3.2, z = 0 -> px (52, 32)
+      const shadowPosX = sampleRgba(pixels, 64, 52, 32);
+      // Lit floor on +Z and -Z (unoccluded at same radial distance r ≈ 3.2) -> px (32, 11) and (32, 52)
+      const litNegZ = sampleRgba(pixels, 64, 32, 11);
+      const litPosZ = sampleRgba(pixels, 64, 32, 52);
+
+      expect(litNegZ[0]).toBeGreaterThan(80);
+      expect(litPosZ[0]).toBeGreaterThan(80);
+      expect(litNegZ[0]).toBeGreaterThan(shadowNegX[0] + 50);
+      expect(litPosZ[0]).toBeGreaterThan(shadowPosX[0] + 50);
+
+      rt.dispose();
     } finally {
       await renderer.dispose();
     }

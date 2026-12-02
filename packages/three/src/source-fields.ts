@@ -19,6 +19,39 @@ const inherited = Symbol();
 const shapes = new Map<string, Map<number, FieldAccess>>();
 const byGetter = new WeakMap<() => unknown, FieldAccess>();
 
+function notifyListeners(listeners: Listeners | undefined): void {
+  if (typeof listeners === 'function') listeners();
+  else if (listeners) for (const notify of listeners.keys()) notify();
+}
+
+function addListener(current: Listeners | undefined, notify: Notify): Listeners {
+  if (!current) return notify;
+  const map = typeof current === 'function' ? new Map([[current, 1]]) : current;
+  map.set(notify, (map.get(notify) ?? 0) + 1);
+  return map;
+}
+
+function removeListener(
+  current: Listeners | undefined,
+  notify: Notify,
+): { readonly next: Listeners | undefined; readonly empty: boolean; readonly matched: boolean } {
+  if (typeof current === 'function')
+    return current === notify
+      ? { next: undefined, empty: true, matched: true }
+      : { next: current, empty: false, matched: false };
+  if (!current) return { next: undefined, empty: false, matched: false };
+  const count = current.get(notify);
+  if (count === undefined) return { next: current, empty: false, matched: false };
+  if (count > 1) current.set(notify, count - 1);
+  else current.delete(notify);
+  if (current.size === 0) return { next: undefined, empty: true, matched: true };
+  if (current.size === 1) {
+    for (const [listener, references] of current)
+      if (references === 1) return { next: listener, empty: false, matched: true };
+  }
+  return { next: current, empty: false, matched: true };
+}
+
 function fieldAccess(key: string, offset: number): FieldAccess {
   let offsets = shapes.get(key);
   if (!offsets) {
@@ -59,9 +92,7 @@ function fieldAccess(key: string, offset: number): FieldAccess {
       if (old === inherited)
         Object.defineProperty(this, key, { enumerable: true, get: access.get });
       row[offset + 1] = value;
-      const listeners = row[offset + 2] as Listeners;
-      if (typeof listeners === 'function') listeners();
-      else for (const notify of listeners.keys()) notify();
+      notifyListeners(row[offset + 2] as Listeners);
     },
   };
   offsets.set(offset, access);
@@ -140,10 +171,7 @@ export function observeField(
   if (descriptor && !('value' in descriptor)) {
     const access = descriptor.get && byGetter.get(descriptor.get);
     if (!access || access.key !== key || row?.[access.offset] !== access) return false;
-    const index = access.offset + 2;
-    let listeners = row[index] as Listeners;
-    if (typeof listeners === 'function') row[index] = listeners = new Map([[listeners, 1]]);
-    listeners.set(notify, (listeners.get(notify) ?? 0) + 1);
+    row[access.offset + 2] = addListener(row[access.offset + 2] as Listeners, notify);
     return true;
   }
   if (
@@ -191,20 +219,11 @@ export function releaseField(object: object, key: string, notify: Notify): void 
   for (let i = 0; i < row.length; i += stride) {
     const access = row[i] as FieldAccess | undefined;
     if (access?.key !== key) continue;
-    const listeners = row[i + 2] as Listeners;
-    if (typeof listeners === 'function') {
-      if (listeners !== notify) return;
-    } else {
-      const count = listeners.get(notify) ?? 0;
-      if (count > 1) listeners.set(notify, count - 1);
-      else listeners.delete(notify);
-      if (listeners.size) {
-        if (listeners.size === 1) {
-          for (const [listener, references] of listeners)
-            if (references === 1) row[i + 2] = listener;
-        }
-        return;
-      }
+    const removed = removeListener(row[i + 2] as Listeners, notify);
+    if (!removed.matched) return;
+    if (!removed.empty) {
+      row[i + 2] = removed.next;
+      return;
     }
     const current = Object.getOwnPropertyDescriptor(object, key);
     if (current?.get && byGetter.get(current.get) === access && current.configurable) {
@@ -270,9 +289,7 @@ function tupleLayout(keys: readonly string[]) {
       const old = this[slot];
       this[slot] = value;
       if (Object.is(old, value)) return;
-      const listeners = this[poseReaders]?.current;
-      if (typeof listeners === 'function') listeners();
-      else if (listeners) for (const listener of listeners.keys()) listener();
+      notifyListeners(this[poseReaders]?.current);
     }
     descriptors[slot] = { value: 0, configurable: true, writable: true };
     descriptors[key] = { get, set, enumerable: true, configurable: true };
@@ -316,13 +333,7 @@ function observePoseTuple(vector: object, quaternion: boolean, notify: Notify): 
   }
   storage[poseReaders] ??= { current: undefined };
   const cell = storage[poseReaders];
-  const listeners = cell.current;
-  if (!listeners) cell.current = notify;
-  else {
-    const readers = typeof listeners === 'function' ? new Map([[listeners, 1]]) : listeners;
-    readers.set(notify, (readers.get(notify) ?? 0) + 1);
-    cell.current = readers;
-  }
+  cell.current = addListener(cell.current, notify);
   return true;
 }
 
@@ -330,18 +341,10 @@ function releasePoseTuple(vector: object, quaternion: boolean, notify: Notify): 
   const storage = vector as PoseStorage;
   const cell = storage[poseReaders];
   if (cell === undefined) return;
-  const listeners = cell.current;
-  if (listeners instanceof Map) {
-    const count = listeners.get(notify);
-    if (count === undefined) return;
-    if (count > 1) listeners.set(notify, count - 1);
-    else listeners.delete(notify);
-    if (listeners.size === 1) {
-      for (const [reader, references] of listeners) if (references === 1) cell.current = reader;
-    }
-    if (listeners.size) return;
-  } else if (listeners !== notify) return;
-  cell.current = undefined;
+  const removed = removeListener(cell.current, notify);
+  if (!removed.matched) return;
+  cell.current = removed.next;
+  if (!removed.empty) return;
   Reflect.deleteProperty(vector, poseReaders);
   for (const { key, slot, get } of (quaternion ? xyzw : xyz).fields) {
     const field = Object.getOwnPropertyDescriptor(vector, key);

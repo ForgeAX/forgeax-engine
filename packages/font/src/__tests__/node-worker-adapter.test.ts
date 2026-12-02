@@ -34,7 +34,7 @@ vi.mock('node:worker_threads', () => ({
   },
 }));
 
-import { NodeWorkerAdapter } from '../node-worker-adapter.js';
+import { NodeWorkerAdapter } from '../atlas-generator.js';
 
 interface Deferred<T> {
   readonly promise: Promise<T>;

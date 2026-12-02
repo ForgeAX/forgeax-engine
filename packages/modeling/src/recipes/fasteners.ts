@@ -7,7 +7,7 @@ import { type FaceSelector, sel } from '../selectors';
 import { type ThreadGeometry, threadRadii, threadReach, threadSweep } from '../thread-sweep';
 import { specOf } from '../threads';
 import {
-  checkAll,
+  checkRanges,
   circle,
   finishPart,
   inRange,
@@ -115,9 +115,9 @@ export function hexBolt(options: HexBoltOptions): Result<RecipePart, ModelingErr
   const name = options.name ?? 'bolt';
   const size = METRIC_SIZES[options.size] === undefined ? undefined : metric(options.size);
   const segments = options.segments ?? 24;
-  const checked = checkAll([
-    () => inRange('size', size === undefined ? Number.NaN : size.d, [0.003, 0.024]),
-    () => inRange('segments', segments, HEX_BOLT_RANGES.segments, true),
+  const checked = checkRanges([
+    ['size', size === undefined ? Number.NaN : size.d, [0.003, 0.024]],
+    ['segments', segments, HEX_BOLT_RANGES.segments, true],
   ]);
   if (!checked.ok || size === undefined) return checked as Result<never, ModelingError>;
   const { d, pitch, s, k } = size;
@@ -208,9 +208,9 @@ export function hexNut(options: HexNutOptions): Result<RecipePart, ModelingError
   const name = options.name ?? 'nut';
   const size = METRIC_SIZES[options.size] === undefined ? undefined : metric(options.size);
   const segments = options.segments ?? 24;
-  const checked = checkAll([
-    () => inRange('size', size === undefined ? Number.NaN : size.d, [0.003, 0.024]),
-    () => inRange('segments', segments, HEX_BOLT_RANGES.segments, true),
+  const checked = checkRanges([
+    ['size', size === undefined ? Number.NaN : size.d, [0.003, 0.024]],
+    ['segments', segments, HEX_BOLT_RANGES.segments, true],
   ]);
   if (!checked.ok || size === undefined) return checked as Result<never, ModelingError>;
   const m = model();
@@ -235,9 +235,9 @@ export function washer(options: WasherOptions): Result<RecipePart, ModelingError
   const name = options.name ?? 'washer';
   const size = METRIC_SIZES[options.size] === undefined ? undefined : metric(options.size);
   const segments = options.segments ?? 24;
-  const checked = checkAll([
-    () => inRange('size', size === undefined ? Number.NaN : size.d, [0.003, 0.024]),
-    () => inRange('segments', segments, HEX_BOLT_RANGES.segments, true),
+  const checked = checkRanges([
+    ['size', size === undefined ? Number.NaN : size.d, [0.003, 0.024]],
+    ['segments', segments, HEX_BOLT_RANGES.segments, true],
   ]);
   if (!checked.ok || size === undefined) return checked as Result<never, ModelingError>;
   const inner = clearanceRadius(size.d / 2, segments, 0.04);

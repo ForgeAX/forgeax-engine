@@ -1,20 +1,27 @@
-import {
-  defineComponent,
-  defineResource,
-  defineSystem,
-  type EntityHandle,
-  type World,
-} from '@forgeax/engine-ecs';
+import { defineResource, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import type { Mat4 } from '@forgeax/engine-math';
-import type { BindGroup, RhiRenderPassEncoder, TextureFormat } from '@forgeax/engine-rhi';
+import type {
+  BindGroup,
+  BindGroupLayout,
+  Buffer,
+  PipelineLayout,
+  RenderPipeline,
+  RhiDevice,
+  RhiRenderPassEncoder,
+  ShaderModule,
+  TextureFormat,
+} from '@forgeax/engine-rhi';
+import type { Result } from '@forgeax/engine-types';
 import type { DeviceScope } from '../device/device-scope';
 import { DebugOverlayFailedError } from '../errors/render';
-import type { GpuBuffer } from '../gpu-resource';
+import { GpuBuffer } from '../gpu-resource';
 import type { RenderSystemInternals } from '../record/render-context';
 import type {
+  DebugOverlayBatch,
   DebugOverlayFailureCode,
   DebugOverlayInspection,
   DebugOverlayOutcome,
+  DebugOverlayShader,
   RenderDebugOverlay,
 } from '../render-contract';
 import {
@@ -22,25 +29,254 @@ import {
   RenderDebugOverlayPrepareOrder,
   RenderViewFrameOrder,
 } from '../system-order';
-import { type DebugOverlayHost, DebugOverlayResidency } from './debug-overlay-residency';
 import { ViewRecorder, ViewSubmission } from './render-views';
 import { RenderCleanup, RenderPrepare, renderSubmission } from './render-world';
-import { readViewField, readViewState, requireViewField } from './view-field';
+import {
+  addSimpleSystem,
+  attachViewStates,
+  defineViewStateComponent,
+  type PendingViewStates,
+  readViewField,
+  readViewState,
+  requireViewField,
+  requireViewState,
+} from './view-field';
 import { ViewFrame, type ViewFrameState } from './view-frame-systems';
 import { recordContext } from './view-record-context';
-import { ownerOf } from './view-settlement';
+import { requireViewOwner } from './view-settlement';
+
+const VERTEX_BUFFER_USAGE = 8 | 32;
+const UNIFORM_BUFFER_USAGE = 64 | 8;
+const OVERLAY_UNIFORM_BYTES = 64;
+const MIN_VERTEX_BUFFER_BYTES = 4096;
+
+interface DebugOverlayHost {
+  readonly device: RhiDevice;
+  readonly scope: DeviceScope;
+  readonly shaderModules:
+    | {
+        createShaderModule(input: {
+          readonly code: string;
+          readonly label?: string | undefined;
+        }): Result<ShaderModule, unknown>;
+      }
+    | undefined;
+}
+
+type OverlayStep<T, C extends DebugOverlayFailureCode> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly code: C; readonly cause: unknown };
+
+interface OverlayProgram {
+  readonly bindGroupLayout: BindGroupLayout;
+  readonly pipelineLayout: PipelineLayout;
+  readonly vertex: ShaderModule;
+  readonly fragment: ShaderModule;
+  readonly pipelines: Map<TextureFormat, RenderPipeline>;
+}
+
+interface OverlayBound {
+  readonly device: RhiDevice;
+  readonly scope: DeviceScope;
+  vertexBuffer: GpuBuffer | undefined;
+  vertexCapacity: number;
+  program: OverlayProgram | undefined;
+}
+
+const overlayFail = <C extends DebugOverlayFailureCode>(
+  code: C,
+  cause: unknown,
+): OverlayStep<never, C> => ({ ok: false, code, cause });
+
+class DebugOverlayResidency {
+  private bound: OverlayBound | undefined;
+
+  private bind(host: DebugOverlayHost): OverlayBound {
+    if (this.bound?.device === host.device && this.bound.scope === host.scope) return this.bound;
+    this.dispose();
+    this.bound = {
+      device: host.device,
+      scope: host.scope,
+      vertexBuffer: undefined,
+      vertexCapacity: 0,
+      program: undefined,
+    };
+    return this.bound;
+  }
+
+  upload(
+    host: DebugOverlayHost,
+    batch: DebugOverlayBatch,
+  ): OverlayStep<void, 'overlay-upload-failed'> {
+    const bound = this.bind(host);
+    const bytes = batch.bytes.byteLength;
+    try {
+      if (bound.vertexBuffer === undefined || bound.vertexCapacity < bytes) {
+        const size = Math.max(MIN_VERTEX_BUFFER_BYTES, bytes, bound.vertexCapacity * 2);
+        const created = host.device.createBuffer({
+          size,
+          usage: VERTEX_BUFFER_USAGE,
+          label: 'debug-overlay-vbo',
+        });
+        if (!created.ok) return overlayFail('overlay-upload-failed', created.error);
+        bound.vertexBuffer?.destroy();
+        bound.vertexBuffer = new GpuBuffer(host.device, created.value, host.scope);
+        bound.vertexCapacity = size;
+      }
+      const written = host.device.queue.writeBuffer(
+        bound.vertexBuffer.handle,
+        0,
+        batch.bytes,
+        0,
+        bytes,
+      );
+      return written.ok
+        ? { ok: true, value: undefined }
+        : overlayFail('overlay-upload-failed', written.error);
+    } catch (cause) {
+      return overlayFail('overlay-upload-failed', cause);
+    }
+  }
+
+  get vertexBuffer(): Buffer | undefined {
+    return this.bound?.vertexBuffer?.handle;
+  }
+
+  private program(
+    host: DebugOverlayHost,
+    shader: DebugOverlayShader,
+  ): OverlayStep<OverlayProgram, 'overlay-pipeline-failed'> {
+    const bound = this.bind(host);
+    if (bound.program !== undefined) return { ok: true, value: bound.program };
+    const factory = host.shaderModules;
+    if (factory === undefined)
+      return overlayFail(
+        'overlay-pipeline-failed',
+        new Error('the Renderer exposes no shader module factory'),
+      );
+    const vertex = factory.createShaderModule({
+      code: shader.vertexWgsl,
+      label: 'debug-overlay-vs',
+    });
+    if (!vertex.ok) return overlayFail('overlay-pipeline-failed', vertex.error);
+    const fragment = factory.createShaderModule({
+      code: shader.fragmentWgsl,
+      label: 'debug-overlay-fs',
+    });
+    if (!fragment.ok) return overlayFail('overlay-pipeline-failed', fragment.error);
+    const bgl = host.device.createBindGroupLayout({
+      label: 'debug-overlay-bind-group-layout',
+      entries: [
+        {
+          binding: 0,
+          visibility: 1,
+          buffer: { type: 'uniform', minBindingSize: OVERLAY_UNIFORM_BYTES },
+        },
+      ],
+    });
+    if (!bgl.ok) return overlayFail('overlay-pipeline-failed', bgl.error);
+    const layout = host.device.createPipelineLayout({
+      label: 'debug-overlay-pipeline-layout',
+      bindGroupLayouts: [bgl.value],
+    });
+    if (!layout.ok) return overlayFail('overlay-pipeline-failed', layout.error);
+    bound.program = {
+      bindGroupLayout: bgl.value,
+      pipelineLayout: layout.value,
+      vertex: vertex.value,
+      fragment: fragment.value,
+      pipelines: new Map(),
+    };
+    return { ok: true, value: bound.program };
+  }
+
+  pipelineFor(
+    host: DebugOverlayHost,
+    shader: DebugOverlayShader,
+    format: TextureFormat,
+  ): OverlayStep<RenderPipeline, 'overlay-pipeline-failed'> {
+    const program = this.program(host, shader);
+    if (!program.ok) return program;
+    const cached = program.value.pipelines.get(format);
+    if (cached !== undefined) return { ok: true, value: cached };
+    const created = host.device.createRenderPipeline({
+      label: 'debug-overlay-pso',
+      layout: program.value.pipelineLayout,
+      vertex: {
+        module: program.value.vertex,
+        entryPoint: shader.vertexEntry,
+        buffers: [
+          {
+            arrayStride: shader.vertexStrideBytes,
+            stepMode: 'vertex',
+            attributes: shader.attributes.map((attribute) => ({ ...attribute })),
+          },
+        ],
+      },
+      primitive: { topology: 'line-list' },
+      fragment: {
+        module: program.value.fragment,
+        entryPoint: shader.fragmentEntry,
+        targets: [{ format }],
+      },
+    });
+    if (!created.ok) return overlayFail('overlay-pipeline-failed', created.error);
+    program.value.pipelines.set(format, created.value);
+    return { ok: true, value: created.value };
+  }
+
+  viewBinding(
+    host: DebugOverlayHost,
+    shader: DebugOverlayShader,
+    scope: DeviceScope,
+  ): OverlayStep<
+    { readonly uniform: GpuBuffer; readonly bindGroup: BindGroup },
+    'overlay-upload-failed' | 'overlay-pipeline-failed'
+  > {
+    const program = this.program(host, shader);
+    if (!program.ok) return program;
+    const created = host.device.createBuffer({
+      size: OVERLAY_UNIFORM_BYTES,
+      usage: UNIFORM_BUFFER_USAGE,
+      label: 'debug-overlay-uniform',
+    });
+    if (!created.ok) return overlayFail('overlay-upload-failed', created.error);
+    const uniform = new GpuBuffer(host.device, created.value, scope);
+    const group = host.device.createBindGroup({
+      label: 'debug-overlay-bindgroup',
+      layout: program.value.bindGroupLayout,
+      entries: [
+        {
+          binding: 0,
+          resource: {
+            kind: 'buffer',
+            value: { buffer: created.value, offset: 0, size: OVERLAY_UNIFORM_BYTES },
+          },
+        },
+      ],
+    });
+    if (!group.ok) {
+      uniform.destroy();
+      return overlayFail('overlay-pipeline-failed', group.error);
+    }
+    return { ok: true, value: { uniform, bindGroup: group.value } };
+  }
+
+  dispose(): void {
+    const bound = this.bound;
+    this.bound = undefined;
+    if (bound?.scope.isAlive()) bound.vertexBuffer?.destroy();
+  }
+}
 
 export const RENDER_DEBUG_OVERLAY_PREPARE_SYSTEM = 'render-debug-overlay-prepare';
 export const RENDER_DEBUG_OVERLAY_DISCARD_SYSTEM = 'render-debug-overlay-discard';
 
 export const DebugOverlayHolder = defineResource<DebugOverlayHolderState>('DebugOverlayHolder');
 
-/** The Renderer's overlay state: its GPU residency and latest frame outcome. The source is `internals.debugOverlay`. */
 export interface DebugOverlayHolderState {
   readonly residency: DebugOverlayResidency;
-  /** The frame-level outcome of the latest prepare; `undefined` before the first overlay frame. */
   outcome: DebugOverlayOutcome | undefined;
-  /** Codes reported and not yet cleared by a frame without them. */
   readonly reported: Set<DebugOverlayFailureCode>;
   readonly failing: Set<DebugOverlayFailureCode>;
 }
@@ -53,10 +289,7 @@ interface ViewDebugOverlayState {
     | undefined;
 }
 
-/** A recording view's prepared overlay outcome; written only by `render-debug-overlay-prepare`. */
-export const ViewDebugOverlay = defineComponent('ViewDebugOverlay', {
-  state: 'unique<ViewDebugOverlay>',
-});
+export const ViewDebugOverlay = defineViewStateComponent('ViewDebugOverlay');
 
 export function debugOverlayHolderOf(
   world: World | undefined,
@@ -90,7 +323,6 @@ function viewStateOf(world: World, entity: EntityHandle): ViewDebugOverlayState 
   return readViewState<ViewDebugOverlayState>(world, entity, ViewDebugOverlay);
 }
 
-/** The view's overlay outcome prepared this Renderer frame; undefined when the prepare system did not run for it. */
 export function viewDebugOverlayOf(
   world: World,
   entity: EntityHandle | undefined,
@@ -100,26 +332,20 @@ export function viewDebugOverlayOf(
   return state?.frame === renderSubmission(world).frame ? state.outcome : undefined;
 }
 
-/** Detached projection for `Renderer.inspect().debugOverlay`. */
 export function inspectDebugOverlay(world: World | undefined): DebugOverlayInspection | undefined {
   const outcome = debugOverlayHolderOf(world)?.outcome;
   if (outcome === undefined) return undefined;
-  switch (outcome.kind) {
-    case 'none':
-      return { frame: outcome.frame, kind: 'none' };
-    case 'staged':
-      return {
-        frame: outcome.frame,
-        kind: 'staged',
-        vertexCount: outcome.vertexCount,
-        truncated: outcome.truncated,
-      };
-    case 'failed':
-      return { frame: outcome.frame, kind: 'failed', code: outcome.code };
-  }
+  if (outcome.kind === 'none') return { frame: outcome.frame, kind: 'none' };
+  if (outcome.kind === 'staged')
+    return {
+      frame: outcome.frame,
+      kind: 'staged',
+      vertexCount: outcome.vertexCount,
+      truncated: outcome.truncated,
+    };
+  return { frame: outcome.frame, kind: 'failed', code: outcome.code };
 }
 
-/** The one frame-level prepare: take the source once, upload once, report failures. */
 function prepareFrame(
   holder: DebugOverlayHolderState,
   internals: RenderSystemInternals | undefined,
@@ -139,13 +365,35 @@ function prepareFrame(
   return { kind: 'staged', frame, vertexCount: batch.vertexCount, truncated: batch.truncated };
 }
 
-/**
- * Register `render-debug-overlay-prepare` (RenderPrepare) and
- * `render-debug-overlay-discard` (RenderCleanup). The source is taken exactly
- * once per Renderer frame, so a frame that never draws still consumes its
- * geometry. A failure skips the overlay and is reported once per code; the
- * scene frame continues.
- */
+function resolveViewBinding(
+  holder: DebugOverlayHolderState,
+  internals: RenderSystemInternals,
+  state: ViewDebugOverlayState,
+  outcome: DebugOverlayOutcome,
+  frame: number,
+): { outcome: DebugOverlayOutcome; binding: ViewDebugOverlayState['binding'] } {
+  const scope = recordContext(internals).deviceScope;
+  let binding = state.binding;
+  if (binding?.scope !== scope || !scope.isAlive() || binding.uniform.device !== internals.device)
+    binding = undefined;
+  if (outcome.kind !== 'staged' || binding !== undefined) return { outcome, binding };
+  const created = holder.residency.viewBinding(
+    hostOf(internals),
+    internals.debugOverlay?.shader as NonNullable<typeof internals.debugOverlay>['shader'],
+    scope,
+  );
+  if (!created.ok)
+    return {
+      outcome: { kind: 'failed', frame, code: created.code, cause: created.cause },
+      binding: undefined,
+    };
+  binding = { ...created.value, scope };
+  scope._adopt('listener', binding, (owned) => {
+    if (state.binding === owned) state.binding = undefined;
+  });
+  return { outcome, binding };
+}
+
 export function registerDebugOverlaySystems(world: World): void {
   if (world.hasResource(DebugOverlayHolder)) return;
   const holder: DebugOverlayHolderState = {
@@ -155,134 +403,76 @@ export function registerDebugOverlaySystems(world: World): void {
     failing: new Set(),
   };
   world.insertResource(DebugOverlayHolder, holder);
-  world
-    .addSystem(
-      RenderPrepare,
-      defineSystem({
-        sets: [RenderDebugOverlayPrepareOrder],
-        commands: 'none',
-        name: RENDER_DEBUG_OVERLAY_PREPARE_SYSTEM,
-        after: [RenderViewFrameOrder],
-        queries: [{ read: [ViewRecorder, ViewFrame], optional: [ViewDebugOverlay] }],
-        fn: (world, [rows]) => {
-          const frame = renderSubmission(world).frame;
-          holder.failing.clear();
-          const staged: {
-            entity: EntityHandle;
-            internals: RenderSystemInternals;
-            existing: ViewDebugOverlayState | undefined;
-          }[] = [];
-
-          rows.forEach((row) => {
-            const entity = row.entity;
-
-            const view = world
-              .resolveUniqueRef<ViewFrameState>(requireViewField(world, entity, ViewFrame, 'state'))
-              .unwrap();
-            if (view.frame !== frame || view.result?.ok !== true || view.mode !== true) return;
-            staged.push({
-              entity: entity,
-              internals: ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state'))
-                .internals,
-              existing: viewStateOf(world, entity),
-            });
-          });
-          const outcome = prepareFrame(holder, staged[0]?.internals, frame);
-          if (
-            staged.length > 0 &&
-            (staged[0]?.internals.debugOverlay !== undefined || holder.outcome !== undefined)
-          )
-            holder.outcome = outcome;
-          const first: { entity: EntityHandle; state: ViewDebugOverlayState }[] = [];
-          for (const { entity, internals, existing } of staged) {
-            let viewOutcome = outcome;
-            const state: ViewDebugOverlayState = existing ?? { frame, outcome, binding: undefined };
-            const scope = recordContext(internals).deviceScope;
-            let binding = state.binding;
-            if (
-              binding?.scope !== scope ||
-              !scope.isAlive() ||
-              binding.uniform.device !== internals.device
-            )
-              binding = undefined;
-            if (outcome.kind === 'staged') {
-              if (binding === undefined) {
-                const created = holder.residency.viewBinding(
-                  hostOf(internals),
-                  internals.debugOverlay?.shader as NonNullable<
-                    typeof internals.debugOverlay
-                  >['shader'],
-                  scope,
-                );
-                if (created.ok) {
-                  binding = { ...created.value, scope };
-                  scope._adopt('listener', binding, (owned) => {
-                    if (state.binding === owned) state.binding = undefined;
-                  });
-                } else
-                  viewOutcome = { kind: 'failed', frame, code: created.code, cause: created.cause };
-              }
-            }
-            if (viewOutcome.kind === 'failed')
-              reportFailure(holder, internals, viewOutcome.code, viewOutcome.cause);
-            state.frame = frame;
-            state.outcome = viewOutcome;
-            state.binding = binding;
-            if (existing === undefined) first.push({ entity, state });
-          }
-          for (const { entity, state } of first)
-            world
-              .addComponent(entity, {
-                component: ViewDebugOverlay,
-                data: { state: world.allocUniqueRef('ViewDebugOverlay', state) },
-              })
-              .unwrap();
-          // A failure code stops being reported only after a frame without it.
-          for (const code of [...holder.reported])
-            if (!holder.failing.has(code)) holder.reported.delete(code);
-        },
-      }),
-    )
-    .unwrap();
-  world
-    .addSystem(
-      RenderCleanup,
-      defineSystem({
-        sets: [RenderDebugOverlayDiscardOrder],
-        commands: 'none',
-        name: RENDER_DEBUG_OVERLAY_DISCARD_SYSTEM,
-        queries: [{ read: [ViewDebugOverlay], optional: [ViewSubmission] }],
-        fn: (world, [views]) => {
-          const frame = renderSubmission(world).frame;
-
-          views.forEach((row) => {
-            const entity = row.entity;
-
-            if (
-              readViewField(world, entity, ViewSubmission, 'accepted') === true &&
-              requireViewField(world, entity, ViewSubmission, 'attempt') === frame
-            )
-              return;
-            // A view that did not draw this frame leaves no staged outcome behind.
-            const state = world
-              .resolveUniqueRef<ViewDebugOverlayState>(
-                requireViewField(world, entity, ViewDebugOverlay, 'state'),
-              )
-              .unwrap();
-            if (state.outcome.kind === 'staged') state.outcome = { kind: 'none', frame };
-          });
-          if (!renderSubmission(world).accepted && holder.outcome?.kind === 'staged')
-            holder.outcome = { kind: 'none', frame };
-        },
-      }),
-    )
-    .unwrap();
+  addSimpleSystem(world, RenderPrepare, {
+    set: RenderDebugOverlayPrepareOrder,
+    name: RENDER_DEBUG_OVERLAY_PREPARE_SYSTEM,
+    after: [RenderViewFrameOrder],
+    queries: [{ read: [ViewRecorder, ViewFrame], optional: [ViewDebugOverlay] }],
+    fn: (world, [rows]) => {
+      const frame = renderSubmission(world).frame;
+      holder.failing.clear();
+      const staged: {
+        entity: EntityHandle;
+        internals: RenderSystemInternals;
+        existing: ViewDebugOverlayState | undefined;
+      }[] = [];
+      rows.forEach((row) => {
+        const entity = row.entity;
+        const view = requireViewState<ViewFrameState>(world, entity, ViewFrame);
+        if (view.frame !== frame || view.result?.ok !== true || view.mode !== true) return;
+        staged.push({
+          entity,
+          internals: requireViewOwner(world, entity).internals,
+          existing: viewStateOf(world, entity),
+        });
+      });
+      const outcome = prepareFrame(holder, staged[0]?.internals, frame);
+      if (
+        staged.length > 0 &&
+        (staged[0]?.internals.debugOverlay !== undefined || holder.outcome !== undefined)
+      )
+        holder.outcome = outcome;
+      let first: PendingViewStates<ViewDebugOverlayState> | undefined;
+      for (const { entity, internals, existing } of staged) {
+        const state: ViewDebugOverlayState = existing ?? { frame, outcome, binding: undefined };
+        const resolved = resolveViewBinding(holder, internals, state, outcome, frame);
+        if (resolved.outcome.kind === 'failed')
+          reportFailure(holder, internals, resolved.outcome.code, resolved.outcome.cause);
+        state.frame = frame;
+        state.outcome = resolved.outcome;
+        state.binding = resolved.binding;
+        if (existing === undefined) {
+          first ??= [];
+          first.push({ entity, state });
+        }
+      }
+      attachViewStates(world, ViewDebugOverlay, first);
+      for (const code of [...holder.reported])
+        if (!holder.failing.has(code)) holder.reported.delete(code);
+    },
+  });
+  addSimpleSystem(world, RenderCleanup, {
+    set: RenderDebugOverlayDiscardOrder,
+    name: RENDER_DEBUG_OVERLAY_DISCARD_SYSTEM,
+    queries: [{ read: [ViewDebugOverlay], optional: [ViewSubmission] }],
+    fn: (world, [views]) => {
+      const frame = renderSubmission(world).frame;
+      views.forEach((row) => {
+        const entity = row.entity;
+        if (
+          readViewField(world, entity, ViewSubmission, 'accepted') === true &&
+          requireViewField(world, entity, ViewSubmission, 'attempt') === frame
+        )
+          return;
+        const state = requireViewState<ViewDebugOverlayState>(world, entity, ViewDebugOverlay);
+        if (state.outcome.kind === 'staged') state.outcome = { kind: 'none', frame };
+      });
+      if (!renderSubmission(world).accepted && holder.outcome?.kind === 'staged')
+        holder.outcome = { kind: 'none', frame };
+    },
+  });
 }
 
-/**
- * The `debug-overlay` pass: the prepared outcome of the view. Throws when
- * `render-debug-overlay-prepare` did not run; a failed outcome draws nothing.
- */
 export function consumeDebugOverlay(runtime: {
   readonly renderWorld?: World | undefined;
   readonly viewEntity?: EntityHandle | undefined;
@@ -296,7 +486,6 @@ export function consumeDebugOverlay(runtime: {
   return outcome;
 }
 
-/** Draw the staged batch into `pass`; any failure skips the overlay and is reported. */
 export function encodeDebugOverlay(
   runtime: RenderSystemInternals,
   pass: RhiRenderPassEncoder,
@@ -317,8 +506,7 @@ export function encodeDebugOverlay(
     holder.outcome = state.outcome;
     reportFailure(holder, runtime, code, cause);
   };
-  const host = hostOf(runtime);
-  const pipeline = holder.residency.pipelineFor(host, source.shader, format);
+  const pipeline = holder.residency.pipelineFor(hostOf(runtime), source.shader, format);
   if (!pipeline.ok) {
     skip(pipeline.code, pipeline.cause);
     return;
@@ -343,7 +531,6 @@ export function encodeDebugOverlay(
   pass.draw(outcome.vertexCount);
 }
 
-/** The `debugOverlay` field of `Renderer.inspect()`; empty until an overlay frame ran. */
 export function debugOverlayInspectionField(world: World | undefined): {
   readonly debugOverlay?: DebugOverlayInspection;
 } {

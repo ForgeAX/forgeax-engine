@@ -7,7 +7,6 @@ import type {
   RenderKernel,
 } from './contract.js';
 import { type KernelError, ok, type Result } from './errors.js';
-import { TsRenderKernel } from './ts-kernel.js';
 import { loadRenderKernelWasm, WasmRenderKernel } from './wasm-kernel.js';
 import {
   unwrapRhiWgpuHandle,
@@ -19,28 +18,69 @@ export * from './command-stream.js';
 export * from './contract.js';
 export * from './dynamic-texture.js';
 export * from './errors.js';
-export * from './graph/index.js';
+export * from './graph/builder.js';
+export { KernelGraphCache, type KernelGraphCacheStats } from './graph/cache.js';
+export {
+  CompiledKernelGraph,
+  type KernelGraphExecuteOptions,
+  SURFACE_SWAPCHAIN_TARGET,
+} from './graph/compiled.js';
+export type * from './graph/types.js';
 export * from './handles.js';
 export * from './hot-path.js';
-export * from './pipeline/index.js';
+export {
+  computeInterleavedBounds,
+  kernelMat4Invert,
+  kernelMat4LookAt,
+  kernelMat4Multiply,
+  kernelMat4Ortho,
+  kernelMat4Perspective,
+  packKernelMeshChannels,
+  packKernelMeshVertices,
+  packKernelSkinnedMeshChannels,
+} from './pipeline/math.js';
+export {
+  buildKernel4BglCustomSurfaceWgsl,
+  KERNEL_VERTEX_LAYOUT_DEBUG_LINES,
+  KERNEL_VERTEX_LAYOUT_SKINNED,
+  KERNEL_VERTEX_LAYOUT_STANDARD,
+  type Kernel4BglCustomSurfaceOptions,
+  WGSL_KERNEL_4BGL_DEPTH,
+  WGSL_KERNEL_4BGL_NORMAL,
+  WGSL_KERNEL_4BGL_PBR,
+  WGSL_KERNEL_4BGL_PBR_SKINNED,
+  WGSL_KERNEL_4BGL_UNLIT_PRIMITIVE,
+  WGSL_KERNEL_BLOOM_BLUR_V,
+  WGSL_KERNEL_BLOOM_COMPOSITE,
+  WGSL_KERNEL_BLOOM_EXTRACT_H,
+  WGSL_KERNEL_DEBUG_LINES,
+  WGSL_KERNEL_ENV_BACKGROUND,
+  WGSL_KERNEL_FXAA,
+  WGSL_KERNEL_SHADOW_DEPTH,
+  WGSL_KERNEL_SHADOW_SKINNED,
+  WGSL_KERNEL_SKYBOX,
+  WGSL_KERNEL_SSAO,
+  WGSL_KERNEL_SSAO_MSAA,
+  WGSL_KERNEL_TONEMAP_OUTPUT,
+  WGSL_KERNEL_UI_OVERLAY,
+  WGSL_KERNEL_UI_OVERLAY_STRAIGHT,
+  WGSL_KERNEL_UNIFORM_PBR,
+} from './pipeline/shaders.js';
+export * from './pipeline/standard-graph.js';
+export { KernelStandardSceneRenderer } from './pipeline/standard-renderer.js';
+export type * from './pipeline/types.js';
 export * from './pso-key.js';
 export * from './rhi-replay.js';
 export * from './scene-delta.js';
-export { TsRenderKernel } from './ts-kernel.js';
+export { KernelSceneMatrixPages, type KernelSceneMatrixSlot } from './scene-objects.js';
 export { loadRenderKernelWasm, WasmRenderKernel } from './wasm-kernel.js';
-export {
-  type RawWasmWgpuKernel,
-  unwrapRhiWgpuHandle,
-  type WasmWgpuKernelModule,
-  type WasmWgpuKernelOptions,
-  WasmWgpuRenderKernel,
-} from './wasm-wgpu-kernel.js';
+export * from './wasm-wgpu-kernel.js';
 
 export interface CreateRenderKernelOptions {
   readonly device: RhiDevice;
   /** Synchronous backend shader factory (e.g. `rhi.createShaderModuleImmediate` or recorder-wrapped). */
   readonly createShaderModuleImmediate?: KernelCreateShaderModuleImmediate;
-  /** 'ts' forces pure TypeScript kernel; 'wasm' requires Rust WASM kernel; 'auto' prefers WASM with TS fallback. */
+  /** Backend selection (`'auto'` prefers in-WASM `wgpu-wasm` closure when provided, else Rust WASM kernel). */
   readonly backend?: KernelBackendMode | 'auto';
   readonly wasmBytes?: BufferSource;
   /** Optional initialized `@forgeax/engine-wgpu-wasm` module to run the in-WASM closure on `rhi-wgpu` devices. */
@@ -52,10 +92,6 @@ export interface CreateRenderKernelOptions {
 export async function createRenderKernel(
   options: CreateRenderKernelOptions,
 ): Promise<Result<RenderKernel, KernelError>> {
-  const mode = options.backend ?? 'auto';
-  if (mode === 'ts') {
-    return ok(new TsRenderKernel(options.device, options.createShaderModuleImmediate));
-  }
   if (options.wgpuWasmModule && unwrapRhiWgpuHandle(options.device) !== undefined) {
     return ok(
       new WasmWgpuRenderKernel(options.device, options.wgpuWasmModule, {
@@ -64,10 +100,7 @@ export async function createRenderKernel(
     );
   }
   const wasmRes = await loadRenderKernelWasm(options.wasmBytes);
-  if (!wasmRes.ok) {
-    if (mode === 'wasm') return wasmRes;
-    return ok(new TsRenderKernel(options.device, options.createShaderModuleImmediate));
-  }
+  if (!wasmRes.ok) return wasmRes;
   return ok(
     new WasmRenderKernel(options.device, wasmRes.value, options.createShaderModuleImmediate),
   );

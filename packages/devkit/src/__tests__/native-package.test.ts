@@ -2,8 +2,7 @@ import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { nativeInstallerSource } from '../build/native-installer-source';
-import { buildNativeInstaller, planNativePackage } from '../native-package';
+import { buildNativeInstaller, nativeInstallerSource, planNativePackage } from '../native-package';
 
 const project = {
   root: resolve('fixtures/game'),

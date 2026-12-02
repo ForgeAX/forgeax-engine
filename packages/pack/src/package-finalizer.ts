@@ -3,11 +3,23 @@ import {
   type ArtifactDescriptor,
   type AssetEnvelopeV2,
   type CookReceipt,
+  err,
   type ImportedArtifactBody,
   isDeepFrozenJson,
+  ok,
+  type Result,
 } from '@forgeax/engine-types';
+import {
+  createMaterialArtifactDigest,
+  MATERIAL_RASTER_SOURCES_PATH,
+  type MaterialCookProgram,
+  type MaterialCookRasterSourceArtifact,
+  type SourceCookedMaterialRecord,
+  validateCookedMaterialRecord,
+  validateMaterialRasterSourcePublication,
+  validateSourceCookedMaterialRecord,
+} from './evidence/material-cook.js';
 import { encodeMaterialProgramWire } from './material-program-wire.js';
-import { compactRasterSourcePackageAssets } from './material-source-transport.js';
 
 export type PackageArtifactBody = ImportedArtifactBody;
 
@@ -358,9 +370,8 @@ function digest(assets: readonly PackageProductAsset[]): string {
         ([localKey, body]) => [`${asset.guid}/${localKey}`, body] as const,
       ),
     )
-    .sort(([left], [right]) => left.localeCompare(right))) {
+    .sort(([left], [right]) => left.localeCompare(right)))
     hash.update(key).update(artifact.bytes);
-  }
   return `sha256:${hash.digest('hex')}`;
 }
 
@@ -435,46 +446,42 @@ async function finalizeProduct(
   policy: PackageFinalizePolicy,
   digestBytes: (bytes: Uint8Array) => string,
 ): Promise<PackageFinalizeResult> {
-  if (product.sourceRevision.trim().length === 0) {
+  if (product.sourceRevision.trim().length === 0)
     return failure(
       'missing-source-revision',
       'a non-empty source revision',
       'rebuild the inventory and provide the producer source revision',
       {},
     );
-  }
   const seen = new Set<string>();
   for (const asset of product.assets) {
     const guid = asset.guid.toLowerCase();
-    if (seen.has(guid)) {
+    if (seen.has(guid))
       return failure(
         'duplicate-guid',
         'one terminal product row per GUID',
         'repair the inventory or producer output before finalization',
         { guid },
       );
-    }
     seen.add(guid);
     for (const [key, artifact] of Object.entries(asset.artifacts)) {
-      if (!safePath(key) || !(artifact.bytes instanceof Uint8Array)) {
+      if (!safePath(key) || !(artifact.bytes instanceof Uint8Array))
         return failure(
           'invalid-artifact',
           'asset-local artifact keys and byte bodies',
           'repair the producer artifact before finalization',
           { guid, key },
         );
-      }
     }
   }
   for (const guid of seen) {
-    if (!product.receipts.some((receipt) => receipt.guid.toLowerCase() === guid)) {
+    if (!product.receipts.some((receipt) => receipt.guid.toLowerCase() === guid))
       return failure(
         'missing-receipt',
         'one receipt for every terminal product GUID',
         'preserve the producer receipt when handing the product to engine-pack',
         { guid },
       );
-    }
   }
   const assets = [...product.assets].sort((left, right) => left.guid.localeCompare(right.guid));
   const document = packageDocument(assets, policy.artifactPath, digestBytes);
@@ -483,25 +490,23 @@ async function finalizeProduct(
     for (const asset of assets) {
       for (const [key, artifact] of Object.entries(asset.artifacts)) {
         const path = policy.artifactPath(asset.guid, key);
-        if (!safePath(path)) {
+        if (!safePath(path))
           return failure(
             'invalid-artifact',
             'package-relative artifact output paths',
             'repair the finalizer artifact path policy',
             { guid: asset.guid, key },
           );
-        }
         await policy.sink(path, artifact.bytes);
       }
     }
-    if (!safePath(policy.packagePath)) {
+    if (!safePath(policy.packagePath))
       return failure(
         'invalid-artifact',
         'a package-relative package path',
         'repair the finalizer package path policy',
         { key: policy.packagePath },
       );
-    }
     await policy.sink(policy.packagePath, packageBytes);
   }
   return {
@@ -590,4 +595,98 @@ function transportRevision(value: unknown, digestBytes: (bytes: Uint8Array) => s
   );
   writeJson(project(value), (chunk) => hash.update(chunk));
   return hash.digest('hex');
+}
+
+function materialSourceFailure(
+  guid: string,
+  expected: string,
+): Result<never, PackageFinalizerError> {
+  return err({
+    code: 'invalid-material-source',
+    expected,
+    hint: 'rebuild the material and raster source from the same Pack cook',
+    detail: { guid, key: MATERIAL_RASTER_SOURCES_PATH },
+  });
+}
+
+function compactMaterialAsset(
+  asset: PackageProductAsset,
+): Result<PackageProductAsset, PackageFinalizerError> {
+  if (asset.kind !== 'material' || asset.payload.cooked === undefined) return ok(asset);
+  const compiled = validateCookedMaterialRecord(asset.payload.cooked, (path, digest) => {
+    const body = asset.artifacts[path];
+    return body?.mediaType === 'text/wgsl' && createMaterialArtifactDigest(body.bytes) === digest
+      ? body.bytes
+      : undefined;
+  });
+  if (!compiled.ok)
+    return materialSourceFailure(asset.guid, `a valid cook at ${compiled.error.detail.field}`);
+  const rawBytes = asset.artifacts[MATERIAL_RASTER_SOURCES_PATH]?.bytes;
+  let parsedSource: unknown;
+  if (rawBytes !== undefined) {
+    try {
+      parsedSource = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBytes));
+    } catch {
+      parsedSource = undefined;
+    }
+  }
+  const publication = validateMaterialRasterSourcePublication(parsedSource, compiled.value);
+  if (!publication.ok)
+    return materialSourceFailure(
+      asset.guid,
+      `raster source matching ${publication.error.detail.field}`,
+    );
+  const removedPaths = new Set<string>();
+  const retainedPaths = new Set<string>();
+  const programs = compiled.value.programs.map((program: MaterialCookProgram) => {
+    const { path, digest, mediaType } = program.artifact;
+    if (
+      !program.selections.every(
+        ({ context, address, abi }) =>
+          context.pipeline !== 'ray' && address !== undefined && abi !== undefined,
+      )
+    ) {
+      retainedPaths.add(path);
+      return program;
+    }
+    removedPaths.add(path);
+    const artifact: MaterialCookRasterSourceArtifact = {
+      backing: 'raster-source',
+      path,
+      digest,
+      mediaType,
+    };
+    return { ...program, artifact };
+  });
+  const staged = validateSourceCookedMaterialRecord({
+    ...compiled.value,
+    schemaVersion: 'material-cook/6',
+    programs,
+  } satisfies SourceCookedMaterialRecord);
+  if (!staged.ok)
+    return materialSourceFailure(
+      asset.guid,
+      `valid raster source transport at ${staged.error.detail.field}`,
+    );
+  return ok({
+    ...asset,
+    payload: { ...asset.payload, cooked: staged.value },
+    artifacts: Object.fromEntries(
+      Object.entries(asset.artifacts).filter(
+        ([key]) => !removedPaths.has(key) || retainedPaths.has(key),
+      ),
+    ),
+  });
+}
+
+function compactRasterSourcePackageAssets(
+  assets: readonly PackageProductAsset[],
+): Result<readonly PackageProductAsset[], PackageFinalizerError> {
+  const compacted: PackageProductAsset[] = [];
+  for (const asset of assets) {
+    const ready = compactMaterialAsset(asset);
+    if (!ready.ok) return ready;
+    compacted.push(ready.value);
+  }
+  return ok(compacted);
 }

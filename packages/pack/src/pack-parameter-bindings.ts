@@ -53,19 +53,17 @@ export function applyPackParameterBindings(
     let cursor: unknown = result;
     const parents: Array<[Record<string, unknown>, string]> = [];
     for (const [index, part] of path.entries()) {
-      if (!object(cursor) || ['__proto__', 'prototype', 'constructor'].includes(part)) {
+      if (!object(cursor) || ['__proto__', 'prototype', 'constructor'].includes(part))
         return bindingError(
           parameter,
           `missing or unsupported container at ${path.slice(0, index).join('.')}`,
         );
-      }
       parents.push([cursor, part]);
       const present = Object.hasOwn(cursor, part);
       if (index === path.length - 1) {
         if (present) return bindingError(parameter, 'the target field already has an author value');
-      } else if (!present) {
+      } else if (!present)
         return bindingError(parameter, `missing target ${path.slice(0, index + 1).join('.')}`);
-      }
       cursor = cursor[part];
     }
     if (!Object.hasOwn(values, parameter.name))
@@ -86,14 +84,13 @@ export function validatePhaseOutputs(
   declared: ScriptablePackRuntimeOutputs,
   phase: 'build' | 'runtime',
 ): Result<PackOutputMap, PackAuthoringError> {
-  if (!object(generated) || Array.isArray(generated)) {
+  if (!object(generated) || Array.isArray(generated))
     return err({
       code: 'pack-parameter-invalid',
       expected: 'an asset output record',
       hint: 'return the generated assets in the successful Result value',
       detail: { phase },
     });
-  }
   const mismatch =
     Object.keys(generated).find((key) => Object.hasOwn(declared, key) === (phase === 'build')) ??
     (phase === 'runtime'

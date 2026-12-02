@@ -1,6 +1,4 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { sha256 } from '@noble/hashes/sha2.js';
-import { bytesToHex } from '@noble/hashes/utils.js';
+import { err, ok, type Result, sha256 } from '@forgeax/engine-types';
 import { type Node, parse } from 'acorn';
 
 export interface PackProgramSource {
@@ -67,8 +65,8 @@ export function createStaticPackProgramHost(
         throw new TypeError(`Static program import differs from its published package: ${name}`);
       }
     }
+    const names = Object.keys(program.modules);
     const entry = entries.find((candidate) => {
-      const names = Object.keys(program.modules);
       return (
         (candidate.entry === undefined || candidate.entry === program.entry) &&
         names.length === Object.keys(candidate.modules).length &&
@@ -129,11 +127,7 @@ export function packProgramModuleIdentity(
       );
     bindings.push([specifier, identity, supplied.url]);
   }
-  return ok(
-    `sha256:${bytesToHex(
-      sha256(new TextEncoder().encode(JSON.stringify([program.modules, bindings]))),
-    )}`,
-  );
+  return ok(`sha256:${sha256(JSON.stringify([program.modules, bindings]))}`);
 }
 
 /** Link a complete closure before making any module visible; cycles retain native ESM semantics. */
@@ -260,6 +254,18 @@ function localImport(filename: string, specifier: string): string | undefined {
   return resolved.startsWith(root) ? resolved.slice(root.length) : '';
 }
 
+function invalidProgramSource() {
+  return failure(
+    'pack-program-invalid',
+    '',
+    'expected entry, export, module texts and optional host import identities',
+  );
+}
+
+function programDigest(source: PackProgramSource) {
+  return `sha256:${sha256(JSON.stringify(source))}`;
+}
+
 /** Parse and seal JavaScript without evaluating, transpiling or bundling it. */
 export function preparePackProgram(
   input: PackProgramSource,
@@ -274,13 +280,8 @@ export function preparePackProgram(
     !record(input.modules) ||
     !Object.hasOwn(input.modules, input.entry) ||
     (input.imports !== undefined && !record(input.imports))
-  ) {
-    return failure(
-      'pack-program-invalid',
-      '',
-      'expected entry, export, module texts and optional host import identities',
-    );
-  }
+  )
+    return invalidProgramSource();
   const modules: Record<string, string> = {};
   const imports: Record<string, string> = {};
   for (const name of Object.keys(input.imports ?? {}).sort()) {
@@ -326,23 +327,53 @@ export function preparePackProgram(
     modules: Object.freeze(modules),
     ...(Object.keys(imports).length ? { imports: Object.freeze(imports) } : {}),
   };
-  const digest = `sha256:${bytesToHex(sha256(new TextEncoder().encode(JSON.stringify(source))))}`;
-  return ok(Object.freeze({ ...source, digest }));
+  return ok(Object.freeze({ ...source, digest: programDigest(source) }));
 }
 
+/** Seal one delivery graph for several selected entries without reparsing its modules. */
+export function preparePackProgramSelections(
+  graph: Pick<PackProgramSource, 'modules' | 'imports'>,
+  selections: Iterable<readonly [key: string, entry: string]>,
+  exportName: string,
+) {
+  const programs: [string, Pick<PackProgram, 'entry' | 'export' | 'digest'>][] = [];
+  for (const [key, entry] of selections) {
+    let digest: string;
+    if (programs.length === 0) {
+      const checked = preparePackProgram({ ...graph, entry, export: exportName });
+      if (!checked.ok) return checked;
+      const { modules, imports } = checked.value;
+      graph = imports ? { modules, imports } : { modules };
+      digest = checked.value.digest;
+    } else {
+      // Every owned module name has already passed the path and ESM checks.
+      if (typeof entry !== 'string' || !Object.hasOwn(graph.modules, entry))
+        return invalidProgramSource();
+      digest = programDigest({ entry, export: exportName, ...graph });
+    }
+    programs.push([key, { entry, export: exportName, digest }]);
+  }
+  return ok({ graph, programs });
+}
+
+// Only this realm's deeply frozen verification results can cross another host boundary unchanged.
+const verifiedPrograms = new WeakSet<PackProgram>();
+
 export function verifyPackProgram(value: PackProgram): Result<PackProgram, PackProgramError> {
+  if (verifiedPrograms.has(value)) return ok(value);
   if (!record(value) || typeof value.digest !== 'string')
     return failure('pack-program-invalid', '', 'missing program digest');
   const { digest, ...source } = value;
   const prepared = preparePackProgram(source);
   if (!prepared.ok) return prepared;
-  return digest === prepared.value.digest
-    ? prepared
-    : failure(
-        'pack-program-integrity-mismatch',
-        value.entry,
-        'program bytes do not match the recorded digest',
-      );
+  if (digest !== prepared.value.digest)
+    return failure(
+      'pack-program-integrity-mismatch',
+      value.entry,
+      'program bytes do not match the recorded digest',
+    );
+  verifiedPrograms.add(prepared.value);
+  return prepared;
 }
 
 /** Explicit execution; the returned export is validated by its domain owner. */

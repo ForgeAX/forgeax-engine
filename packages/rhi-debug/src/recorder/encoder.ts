@@ -217,113 +217,52 @@ export function createCommandEncoderProxy(
       return createRenderPassProxy(s, realPass, passHId);
     },
     beginComputePass(desc?: ComputePassDescriptor | undefined) {
-      const passHId = allocHandleId('computePass');
-      pushEvent(s, {
-        kind: 'beginComputePass',
-        cmdHandleId: cmdHId,
-        passHandleId: passHId,
-        timestampQuerySetHandleId:
-          desc?.timestampWrites === undefined
-            ? undefined
-            : getHandleId(s, desc.timestampWrites.querySet as object, 'querySet'),
-        desc:
-          desc === undefined
-            ? undefined
-            : {
-                ...(desc.label === undefined ? {} : { label: desc.label }),
-                timestampWrites: recordTimestampWrites(desc.timestampWrites),
-              },
-      });
-      const realPass = realEnc.beginComputePass(desc);
-      return createComputePassProxy(s, realPass, passHId);
+      const passHId = emitBeginComputePass(s, cmdHId, desc);
+      return createComputePassProxy(s, realEnc.beginComputePass(desc), passHId);
     },
     encodeEmptyComputePass(desc: ComputePassDescriptor) {
-      const passHId = allocHandleId('computePass');
-      pushEvent(s, {
-        kind: 'beginComputePass',
-        cmdHandleId: cmdHId,
-        passHandleId: passHId,
-        timestampQuerySetHandleId:
-          desc?.timestampWrites === undefined
-            ? undefined
-            : getHandleId(s, desc.timestampWrites.querySet as object, 'querySet'),
-        desc: {
-          ...(desc.label === undefined ? {} : { label: desc.label }),
-          timestampWrites: recordTimestampWrites(desc.timestampWrites),
-        },
-      });
+      const passHId = emitBeginComputePass(s, cmdHId, desc);
       realEnc.encodeEmptyComputePass(desc);
       pushEvent(s, { kind: 'endComputePass', passHandleId: passHId });
     },
-    // Passthrough copy/clear methods (event recording added where types permit)
     copyBufferToBuffer(...args: unknown[]) {
-      // Overloaded: 3-arg or 5-arg
-      if (typeof args[1] === 'number') {
-        // 5-arg form: (source, sourceOffset, destination, destinationOffset, size)
-        const sourceId = getHandleId(s, args[0] as object, 'buffer');
-        const destinationId = getHandleId(s, args[2] as object, 'buffer');
-        invalidateIndexBufferShadow(s, args[2] as object);
-        pushEvent(s, {
-          kind: 'copyBufferToBuffer',
-          cmdHandleId: cmdHId,
-          sourceHandleId: sourceId,
-          sourceOffset: args[1] as number,
-          destinationHandleId: destinationId,
-          destinationOffset: args[3] as number,
-          size: args[4] as number,
-        });
-        (realEnc.copyBufferToBuffer as (...args: unknown[]) => void)(...args);
-      } else {
-        // 3-arg form: (source, destination, size?)
-        const sourceId = getHandleId(s, args[0] as object, 'buffer');
-        const destinationId = getHandleId(s, args[1] as object, 'buffer');
-        invalidateIndexBufferShadow(s, args[1] as object);
-        const declaredSize = s.descriptorTable.get(sourceId)?.size;
-        const size =
-          (args[2] as number | undefined) ??
-          (typeof declaredSize === 'number' ? declaredSize : undefined);
-        if (size === undefined) {
-          throw RhiError.invalidDescriptor(
-            'a recorded source buffer size for an omitted copy size',
-            'create the buffer through the recording device or provide an explicit size',
-          );
-        }
-        pushEvent(s, {
-          kind: 'copyBufferToBuffer',
-          cmdHandleId: cmdHId,
-          sourceHandleId: sourceId,
-          sourceOffset: 0,
-          destinationHandleId: destinationId,
-          destinationOffset: 0,
-          size,
-        });
-        realEnc.copyBufferToBuffer(args[0] as Buffer, args[1] as Buffer, size);
+      const fiveArg = typeof args[1] === 'number';
+      const source = args[0] as Buffer;
+      const destination = (fiveArg ? args[2] : args[1]) as Buffer;
+      const sourceId = getHandleId(s, source as object, 'buffer');
+      const destinationId = getHandleId(s, destination as object, 'buffer');
+      invalidateIndexBufferShadow(s, destination as object);
+      const sourceOffset = fiveArg ? (args[1] as number) : 0;
+      const destinationOffset = fiveArg ? (args[3] as number) : 0;
+      const declaredSize = s.descriptorTable.get(sourceId)?.size;
+      const size = fiveArg
+        ? (args[4] as number)
+        : ((args[2] as number | undefined) ??
+          (typeof declaredSize === 'number' ? declaredSize : undefined));
+      if (size === undefined) {
+        throw RhiError.invalidDescriptor(
+          'a recorded source buffer size for an omitted copy size',
+          'create the buffer through the recording device or provide an explicit size',
+        );
       }
+      pushEvent(s, {
+        kind: 'copyBufferToBuffer',
+        cmdHandleId: cmdHId,
+        sourceHandleId: sourceId,
+        sourceOffset,
+        destinationHandleId: destinationId,
+        destinationOffset,
+        size,
+      });
+      if (fiveArg) (realEnc.copyBufferToBuffer as (...values: unknown[]) => void)(...args);
+      else realEnc.copyBufferToBuffer(source, destination, size);
     },
     copyBufferToTexture(source, destination, copySize) {
-      const { buffer } = source;
-      const bufId = getHandleId(s, buffer, 'buffer');
-      const texId = getHandleId(
-        s,
-        (destination as { texture: object }).texture as object,
-        'texture',
-      );
-      const dstPayload: Record<string, unknown> = { textureHandleId: texId };
-      if (destination.mipLevel !== undefined) dstPayload.mipLevel = destination.mipLevel;
-      if (destination.origin !== undefined) dstPayload.origin = destination.origin;
-      if (destination.aspect !== undefined) dstPayload.aspect = destination.aspect;
       pushEvent(s, {
         kind: 'copyBufferToTexture',
         cmdHandleId: cmdHId,
-        source: {
-          bufferHandleId: bufId,
-          ...(source.offset === undefined ? {} : { offset: source.offset }),
-          ...(source.bytesPerRow === undefined ? {} : { bytesPerRow: source.bytesPerRow }),
-          ...(source.rowsPerImage === undefined ? {} : { rowsPerImage: source.rowsPerImage }),
-        },
-        destination: dstPayload as Omit<GPUTexelCopyTextureInfo, 'texture'> & {
-          readonly textureHandleId: HandleId;
-        },
+        source: recordTexelBuffer(s, source),
+        destination: recordTexelTexture(s, destination),
         copySize,
       });
       realEnc.copyBufferToTexture(source, destination, copySize);
@@ -331,57 +270,21 @@ export function createCommandEncoderProxy(
     },
     copyTextureToBuffer(source, destination, copySize) {
       invalidateIndexBufferShadow(s, destination.buffer as object);
-      const texId = getHandleId(s, (source as { texture: object }).texture as object, 'texture');
-      const { buffer } = destination;
-      const bufId = getHandleId(s, buffer, 'buffer');
-      const srcPayload: Record<string, unknown> = { textureHandleId: texId };
-      if (source.mipLevel !== undefined) srcPayload.mipLevel = source.mipLevel;
-      if (source.origin !== undefined) srcPayload.origin = source.origin;
-      if (source.aspect !== undefined) srcPayload.aspect = source.aspect;
       pushEvent(s, {
         kind: 'copyTextureToBuffer',
         cmdHandleId: cmdHId,
-        source: srcPayload as Omit<GPUTexelCopyTextureInfo, 'texture'> & {
-          readonly textureHandleId: HandleId;
-        },
-        destination: {
-          bufferHandleId: bufId,
-          ...(destination.offset === undefined ? {} : { offset: destination.offset }),
-          ...(destination.bytesPerRow === undefined
-            ? {}
-            : { bytesPerRow: destination.bytesPerRow }),
-          ...(destination.rowsPerImage === undefined
-            ? {}
-            : { rowsPerImage: destination.rowsPerImage }),
-        },
+        source: recordTexelTexture(s, source),
+        destination: recordTexelBuffer(s, destination),
         copySize,
       });
       realEnc.copyTextureToBuffer(source, destination, copySize);
     },
     copyTextureToTexture(source, destination, copySize) {
-      const srcTexId = getHandleId(s, (source as { texture: object }).texture as object, 'texture');
-      const dstTexId = getHandleId(
-        s,
-        (destination as { texture: object }).texture as object,
-        'texture',
-      );
-      const srcPayload: Record<string, unknown> = { textureHandleId: srcTexId };
-      if (source.mipLevel !== undefined) srcPayload.mipLevel = source.mipLevel;
-      if (source.origin !== undefined) srcPayload.origin = source.origin;
-      if (source.aspect !== undefined) srcPayload.aspect = source.aspect;
-      const dstPayload: Record<string, unknown> = { textureHandleId: dstTexId };
-      if (destination.mipLevel !== undefined) dstPayload.mipLevel = destination.mipLevel;
-      if (destination.origin !== undefined) dstPayload.origin = destination.origin;
-      if (destination.aspect !== undefined) dstPayload.aspect = destination.aspect;
       pushEvent(s, {
         kind: 'copyTextureToTexture',
         cmdHandleId: cmdHId,
-        source: srcPayload as Omit<GPUTexelCopyTextureInfo, 'texture'> & {
-          readonly textureHandleId: HandleId;
-        },
-        destination: dstPayload as Omit<GPUTexelCopyTextureInfo, 'texture'> & {
-          readonly textureHandleId: HandleId;
-        },
+        source: recordTexelTexture(s, source),
+        destination: recordTexelTexture(s, destination),
         copySize,
       });
       realEnc.copyTextureToTexture(source, destination, copySize);
@@ -448,6 +351,65 @@ export function createCommandEncoderProxy(
       }
       return res;
     },
+  };
+}
+
+function emitBeginComputePass(
+  s: RecorderInternal,
+  cmdHId: HandleId,
+  desc?: ComputePassDescriptor | undefined,
+): HandleId {
+  const passHId = allocHandleId('computePass');
+  pushEvent(s, {
+    kind: 'beginComputePass',
+    cmdHandleId: cmdHId,
+    passHandleId: passHId,
+    timestampQuerySetHandleId:
+      desc?.timestampWrites === undefined
+        ? undefined
+        : getHandleId(s, desc.timestampWrites.querySet as object, 'querySet'),
+    desc:
+      desc === undefined
+        ? undefined
+        : {
+            ...(desc.label === undefined ? {} : { label: desc.label }),
+            timestampWrites: recordTimestampWrites(desc.timestampWrites),
+          },
+  });
+  return passHId;
+}
+
+function recordTexelTexture(
+  s: RecorderInternal,
+  info: {
+    readonly texture: unknown;
+    readonly mipLevel?: number | undefined;
+    readonly origin?: GPUOrigin3D | undefined;
+    readonly aspect?: GPUTextureAspect | undefined;
+  },
+): Omit<GPUTexelCopyTextureInfo, 'texture'> & { readonly textureHandleId: HandleId } {
+  return {
+    textureHandleId: getHandleId(s, info.texture as object, 'texture'),
+    ...(info.mipLevel === undefined ? {} : { mipLevel: info.mipLevel }),
+    ...(info.origin === undefined ? {} : { origin: info.origin }),
+    ...(info.aspect === undefined ? {} : { aspect: info.aspect }),
+  };
+}
+
+function recordTexelBuffer(
+  s: RecorderInternal,
+  info: {
+    readonly buffer: object;
+    readonly offset?: number | undefined;
+    readonly bytesPerRow?: number | undefined;
+    readonly rowsPerImage?: number | undefined;
+  },
+) {
+  return {
+    bufferHandleId: getHandleId(s, info.buffer, 'buffer'),
+    ...(info.offset === undefined ? {} : { offset: info.offset }),
+    ...(info.bytesPerRow === undefined ? {} : { bytesPerRow: info.bytesPerRow }),
+    ...(info.rowsPerImage === undefined ? {} : { rowsPerImage: info.rowsPerImage }),
   };
 }
 

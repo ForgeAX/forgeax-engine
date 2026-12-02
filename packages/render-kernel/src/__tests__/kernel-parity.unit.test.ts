@@ -1,5 +1,6 @@
 import { rhi as nullRhi } from '@forgeax/engine-rhi-null';
 import { describe, expect, it } from 'vitest';
+import { cmdHeader, PHYS_DEF_BINDING_SET } from '../command-stream.js';
 import {
   COLOR_DOMAIN_LINEAR_HDR,
   CULL_FLAG_COMPUTE_VISIBLE_BOUNDS,
@@ -25,6 +26,7 @@ import {
   TEXTURE_FORMAT_RGBA8_UNORM,
   TEXTURE_FORMAT_RGBA16_FLOAT,
 } from '../index.js';
+import { RhiPhysicalExecutor } from '../rhi-replay.js';
 
 const IDENTITY_VP = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 
@@ -318,30 +320,46 @@ function runReferenceScenario(kernel: RenderKernel) {
   return { sameSize1, sameSize2, resized, rev, cull, receipt };
 }
 
-describe('RenderKernel TS vs Rust WASM bit-identical parity', () => {
-  it('produces word-for-word identical physical command streams, cull summaries, and receipts', async () => {
-    const tsDev = await makeNullDevice();
-    const wasmDev = await makeNullDevice();
-    const tsKernel = (
+it('rejects a binding declaration that would read into the next physical command', async () => {
+  const executor = new RhiPhysicalExecutor(await makeNullDevice());
+  const emptySet = Uint32Array.of(cmdHeader(PHYS_DEF_BINDING_SET, 3), 2, 0);
+  const malformed = Uint32Array.of(cmdHeader(PHYS_DEF_BINDING_SET, 3), 1, 1, ...emptySet);
+  const emptyUniforms = new Uint8Array(0);
+  try {
+    expect(executor.executePhysicalStream(malformed, emptyUniforms)).toMatchObject({
+      ok: false,
+      error: { code: 'kernel-command-stream-malformed' },
+    });
+    expect(executor.executePhysicalStream(emptySet, emptyUniforms).ok).toBe(true);
+  } finally {
+    executor.dispose();
+  }
+});
+
+describe('RenderKernel Rust WASM core determinism, safety, and hot-path contracts', () => {
+  it('produces deterministic physical command streams, cull summaries, and receipts', async () => {
+    const devA = await makeNullDevice();
+    const devB = await makeNullDevice();
+    const kernelA = (
       await createRenderKernel({
-        device: tsDev,
-        createShaderModuleImmediate: nullRhi.createShaderModuleImmediate,
-        backend: 'ts',
-      })
-    ).unwrap();
-    const wasmKernel = (
-      await createRenderKernel({
-        device: wasmDev,
+        device: devA,
         createShaderModuleImmediate: nullRhi.createShaderModuleImmediate,
         backend: 'wasm',
       })
     ).unwrap();
-    expect(tsKernel.mode).toBe('ts');
-    expect(wasmKernel.mode).toBe('wasm');
+    const kernelB = (
+      await createRenderKernel({
+        device: devB,
+        createShaderModuleImmediate: nullRhi.createShaderModuleImmediate,
+        backend: 'auto',
+      })
+    ).unwrap();
+    expect(kernelA.mode).toBe('wasm');
+    expect(kernelB.mode).toBe('wasm');
 
     try {
-      const a = runReferenceScenario(tsKernel);
-      const b = runReferenceScenario(wasmKernel);
+      const a = runReferenceScenario(kernelA);
+      const b = runReferenceScenario(kernelB);
 
       expect(a.sameSize1).toBe(false);
       expect(a.sameSize2).toBe(false);
@@ -366,119 +384,126 @@ describe('RenderKernel TS vs Rust WASM bit-identical parity', () => {
       expect(b.receipt.submittedDrawCount).toBe(a.receipt.submittedDrawCount);
       expect(b.receipt.poolTextureCount).toBe(a.receipt.poolTextureCount);
       expect(Array.from(b.receipt.submittedBitmap)).toEqual(Array.from(a.receipt.submittedBitmap));
-      // Word-for-word identical resolved physical command stream!
       expect(Array.from(b.receipt.resolvedPhysicalCommands)).toEqual(
         Array.from(a.receipt.resolvedPhysicalCommands),
       );
     } finally {
-      tsKernel.dispose();
-      wasmKernel.dispose();
+      kernelA.dispose();
+      kernelB.dispose();
     }
   });
 
-  it('rejects pass read/write conflicts and stale handles symmetrically on both backends', async () => {
-    for (const backend of ['ts', 'wasm'] as const) {
-      const dev = await makeNullDevice();
-      const kernel = (await createRenderKernel({ device: dev, backend })).unwrap();
-      try {
-        const dyn = kernel.assets
-          .createDynamicTexture({ width: 16, height: 16, format: TEXTURE_FORMAT_RGBA8_UNORM })
-          .unwrap();
-        expect(kernel.assets.destroyDynamicTexture(dyn).ok).toBe(true);
-        const dup = kernel.assets.destroyDynamicTexture(dyn);
-        expect(dup.ok).toBe(false);
-        if (!dup.ok) expect(dup.error.code).toBe('kernel-handle-stale-generation');
+  it('rejects pass read/write conflicts, stale handles, and post-dispose calls cleanly', async () => {
+    const dev = await makeNullDevice();
+    const kernel = (await createRenderKernel({ device: dev, backend: 'wasm' })).unwrap();
+    try {
+      const dyn = kernel.assets
+        .createDynamicTexture({ width: 16, height: 16, format: TEXTURE_FORMAT_RGBA8_UNORM })
+        .unwrap();
+      // Unchanged revision returns false without error.
+      const px = new Uint8Array(16 * 16 * 4);
+      expect(kernel.assets.uploadDynamicTexture(dyn, 1, 16, 16, px).unwrap()).toBe(false);
+      expect(kernel.assets.uploadDynamicTexture(dyn, 1, 16, 16, px).unwrap()).toBe(false);
 
-        const rec = kernel.beginFrame(1, 64, 64).unwrap();
-        const rt = rec.acquireTempTexture(TEXTURE_FORMAT_RGBA8_UNORM, 64, 64, 1, 1, 1, 0x14);
-        rec.beginRenderPass({ colorAttachments: [{ texture: rt }] });
-        // Illegal: sampling the exact attachment currently being rendered to in the same pass!
-        rec.beginBindingSet().bindTexture(0, rt).finish();
-        rec.endRenderPass();
-        const bad = kernel.submitFrame(rec);
-        expect(bad.ok).toBe(false);
-        if (!bad.ok) expect(bad.error.code).toBe('kernel-pass-resource-conflict');
-      } finally {
-        kernel.dispose();
-      }
+      expect(kernel.assets.destroyDynamicTexture(dyn).ok).toBe(true);
+      const dup = kernel.assets.destroyDynamicTexture(dyn);
+      expect(dup.ok).toBe(false);
+      if (!dup.ok) expect(dup.error.code).toBe('kernel-handle-stale-generation');
+
+      // writeBuffer distinguishes stale generation from invalid handle.
+      const buf = kernel.assets.createBuffer({ size: 64, usage: 0x48 }).unwrap();
+      expect(kernel.assets.writeBuffer(buf, 0, new Uint8Array(16)).ok).toBe(true);
+      expect(kernel.assets.destroyBuffer(buf).ok).toBe(true);
+      const staleWrite = kernel.assets.writeBuffer(buf, 0, new Uint8Array(16));
+      expect(staleWrite.ok).toBe(false);
+      if (!staleWrite.ok) expect(staleWrite.error.code).toBe('kernel-handle-stale-generation');
+
+      const rec = kernel.beginFrame(1, 64, 64).unwrap();
+      const rt = rec.acquireTempTexture(TEXTURE_FORMAT_RGBA8_UNORM, 64, 64, 1, 1, 1, 0x14);
+      rec.beginRenderPass({ colorAttachments: [{ texture: rt }] });
+      // Illegal: sampling the exact attachment currently being rendered to in the same pass!
+      rec.beginBindingSet().bindTexture(0, rt).finish();
+      rec.endRenderPass();
+      const bad = kernel.submitFrame(rec);
+      expect(bad.ok).toBe(false);
+      if (!bad.ok) expect(bad.error.code).toBe('kernel-pass-resource-conflict');
+
+      // Disposing mid-frame rejects subsequent operations with kernel-disposed.
+      const midRec = kernel.beginFrame(2, 64, 64).unwrap();
+      kernel.dispose();
+      const afterSubmit = kernel.submitFrame(midRec);
+      expect(afterSubmit.ok).toBe(false);
+      if (!afterSubmit.ok) expect(afterSubmit.error.code).toBe('kernel-disposed');
+      const afterTex = kernel.assets.createTexture({
+        width: 4,
+        height: 4,
+        format: TEXTURE_FORMAT_RGBA8_UNORM,
+      });
+      expect(afterTex.ok).toBe(false);
+      if (!afterTex.ok) expect(afterTex.error.code).toBe('kernel-disposed');
+      const afterCull = kernel.cull({ viewProj: IDENTITY_VP, cameraPos: [0, 0, 0] });
+      expect(afterCull.ok).toBe(false);
+      if (!afterCull.ok) expect(afterCull.error.code).toBe('kernel-disposed');
+    } finally {
+      kernel.dispose();
     }
   });
 
-  it('matches TsHotPathAccel and WasmHotPathAccel bit-for-bit on bulk cull and transparent sort', async () => {
-    const tsAccel = await createRenderKernelHotPath('ts', 256);
-    const wasmAccel = await createRenderKernelHotPath('wasm', 256);
-    expect(tsAccel.mode).toBe('ts');
+  it('runs WasmHotPathAccel bulk cull, transparent sort, and non-pow2 / >8-camera growth safely', async () => {
+    // Non-power-of-two initialCapacity (300) exercises Rust vs JS capacity alignment on growth.
+    const wasmAccel = (await createRenderKernelHotPath(300)).unwrap();
     expect(wasmAccel.mode).toBe('wasm');
     try {
-      const count = 200;
-      const tb = tsAccel.borrowCullBuffers(count);
+      const count = 500;
       const wb = wasmAccel.borrowCullBuffers(count);
-      tb.cameraVp.set(IDENTITY_VP);
       wb.cameraVp.set(IDENTITY_VP);
+      const expectedVisible: number[] = [];
       for (let i = 0; i < count; i++) {
         const ab = i * 6;
         const mb = i * 16;
-        tb.localAabbs.set([-0.2, -0.2, -0.2, 0.2, 0.2, 0.2], ab);
         wb.localAabbs.set([-0.2, -0.2, -0.2, 0.2, 0.2, 0.2], ab);
-        const x = i % 3 === 0 ? 100.0 : (i % 7) * 0.1 - 0.3;
+        const inside = i % 3 !== 0;
+        const x = inside ? (i % 7) * 0.1 - 0.3 : 100.0;
         const z = 0.2 + (i % 5) * 0.1;
-        const mat = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, 0, z, 1];
-        tb.worldMatrices.set(mat, mb);
-        wb.worldMatrices.set(mat, mb);
-        tb.flags[i] = 1 | 2 | (i % 2 === 0 ? 4 : 0);
-        wb.flags[i] = tb.flags[i] as number;
-        tb.layerMasks[i] = 0xffff_ffff;
+        wb.worldMatrices.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, 0, z, 1], mb);
+        wb.flags[i] = 1 | 2 | (i % 2 === 0 ? 4 : 0);
         wb.layerMasks[i] = 0xffff_ffff;
+        if (inside) expectedVisible.push(i);
       }
-      const visTs = tsAccel.runTransformAndCull(count, 0xffff_ffff, false, true);
       const visWasm = wasmAccel.runTransformAndCull(count, 0xffff_ffff, false, true);
-      expect(Array.from(visWasm)).toEqual(Array.from(visTs));
-      expect(visTs.length).toBeGreaterThan(100);
+      expect(Array.from(visWasm)).toEqual(expectedVisible);
 
-      const tsSort = tsAccel.borrowSortBuffers(count);
-      const wasmSort = wasmAccel.borrowSortBuffers(count);
-      for (let i = 0; i < count; i++) {
-        const pos = [(i * 13) % 19, (i * 7) % 11, (i * 5) % 23];
-        tsSort.positions.set(pos, i * 3);
-        wasmSort.positions.set(pos, i * 3);
-        tsSort.layers[i] = i % 3;
-        wasmSort.layers[i] = i % 3;
-        tsSort.ties[i] = i;
-        wasmSort.ties[i] = i;
+      const wasmSort = wasmAccel.borrowSortBuffers(6);
+      // Layer 0: indices 0,1,2 at z=1,5,3 -> back-to-front [1,2,0]; Layer 1: 3,4,5 at z=2,4,4 (ties 10,5,9) -> [4,5,3].
+      wasmSort.positions.set([0, 0, 1, 0, 0, 5, 0, 0, 3, 0, 0, 2, 0, 0, 4, 0, 0, 4]);
+      wasmSort.layers.set([0, 0, 0, 1, 1, 1]);
+      wasmSort.ties.set([0, 1, 2, 10, 5, 9]);
+      const orderWasm = wasmAccel.runSortTransparent(6, 0, 0, 0);
+      expect(Array.from(orderWasm)).toEqual([1, 2, 0, 4, 5, 3]);
+
+      // Exercise >8 cameras (10 cameras) to verify frustumPlanes linear-memory capacity growth!
+      const camCount = 10;
+      const wwa = wasmAccel.borrowWorldAabbCullBuffers(count, camCount);
+      expect(wasmAccel.borrowWorldAabbCullBuffers(count, camCount)).toBe(wwa);
+      expect(wwa.frustumPlanes.length).toBeGreaterThanOrEqual(camCount * 24);
+      for (let c = 0; c < camCount; c++) {
+        const cx = c * 10;
+        wwa.frustumPlanes.set(
+          [1, 0, 0, 1 - cx, -1, 0, 0, 1 + cx, 0, 1, 0, 1, 0, -1, 0, 1, 0, 0, 1, 0, 0, 0, -1, 1],
+          c * 24,
+        );
       }
-      const orderTs = tsAccel.runSortTransparent(count, 0, 0, 0);
-      const orderWasm = wasmAccel.runSortTransparent(count, 0, 0, 0);
-      expect(Array.from(orderWasm)).toEqual(Array.from(orderTs));
-
-      // Verify multi-camera world-AABB culling parity & cached view stability (zero wrapper allocs)
-      const camPlanes = new Float32Array([
-        // Camera 0: box [-1, 1] x [-1, 1] x [0, 1]
-        1, 0, 0, 1, -1, 0, 0, 1, 0, 1, 0, 1, 0, -1, 0, 1, 0, 0, 1, 0, 0, 0, -1, 1,
-        // Camera 1: shifted box [9, 11] x [-1, 1] x [0, 1]
-        1, 0, 0, -9, -1, 0, 0, 11, 0, 1, 0, 1, 0, -1, 0, 1, 0, 0, 1, 0, 0, 0, -1, 1,
-      ]);
-      const twa = tsAccel.borrowWorldAabbCullBuffers(count, 2);
-      const wwa = wasmAccel.borrowWorldAabbCullBuffers(count, 2);
-      // Repeated borrow within capacity returns exact cached wrapper references
-      expect(tsAccel.borrowWorldAabbCullBuffers(count, 2)).toBe(twa);
-      expect(wasmAccel.borrowWorldAabbCullBuffers(count, 2)).toBe(wwa);
-      twa.frustumPlanes.set(camPlanes);
-      wwa.frustumPlanes.set(camPlanes);
+      let expectedMultiCamVisible = 0;
       for (let i = 0; i < count; i++) {
         const ab = i * 6;
-        const x = i % 3 === 0 ? 0.0 : i % 3 === 1 ? 10.0 : 50.0;
-        twa.worldAabbs.set([x - 0.2, -0.2, 0.2, x + 0.2, 0.2, 0.6], ab);
+        const inCam9 = i % 5 === 0;
+        const x = inCam9 ? 90.0 : 500.0;
+        if (inCam9) expectedMultiCamVisible++;
         wwa.worldAabbs.set([x - 0.2, -0.2, 0.2, x + 0.2, 0.2, 0.6], ab);
       }
-      const resTs = tsAccel.runCullWorldAabbs(count, 2);
-      const resWasm = wasmAccel.runCullWorldAabbs(count, 2);
-      expect(resWasm.visibleCount).toBe(resTs.visibleCount);
-      const words = Math.ceil(count / 32);
-      expect(Array.from(resWasm.bits.subarray(0, words))).toEqual(
-        Array.from(resTs.bits.subarray(0, words)),
-      );
+      const resWasm = wasmAccel.runCullWorldAabbs(count, camCount);
+      expect(resWasm.visibleCount).toBe(expectedMultiCamVisible);
     } finally {
-      tsAccel.dispose();
       wasmAccel.dispose();
     }
   });

@@ -18,7 +18,7 @@ import { startServer } from '@forgeax/engine-remote/server';
 import type { Renderer } from '@forgeax/engine-render';
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 
-import { createApp } from '../create-app';
+import { createAppFromAssemble as createApp } from '../app-assembly';
 import type { App } from '../types';
 
 // ---------------------------------------------------------------------------

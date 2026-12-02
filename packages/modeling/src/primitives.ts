@@ -3,17 +3,7 @@ import { pushAll } from './arrays';
 import { mergeFlags } from './crease';
 import { cos, hypot2, sin } from './dmath';
 import { type ModelingError, modelingError } from './errors';
-import {
-  facesVolume,
-  length,
-  newell,
-  orient2d,
-  rejectDerived,
-  resolveSegments,
-  type SegmentsOrTolerance,
-  segmentsFor,
-  type Tuple3,
-} from './geom';
+import { facesVolume, orient2d, type SegmentsOrTolerance, type Tuple3 } from './geom';
 import { EDGE_SEAM, EDGE_SHARP, type EditMesh, NONE } from './mesh';
 import {
   type Attribution,
@@ -345,92 +335,6 @@ export interface BoxOptions {
   readonly segments?: readonly [number, number, number];
 }
 
-export function appendBox(
-  mesh: EditMesh,
-  options: BoxOptions,
-  attribution: Attribution,
-): Result<RoleCounts, ModelingError> {
-  for (const [i, s] of options.size.entries()) {
-    const checked = requirePositive(`size[${i}]`, s);
-    if (!checked.ok) return checked;
-  }
-  const segments = options.segments ?? [1, 1, 1];
-  for (const [i, n] of segments.entries()) {
-    const checked = requireSegments(`segments[${i}]`, n, 1);
-    if (!checked.ok) return checked;
-  }
-  const [sx, sy, sz] = options.size;
-  const [cx, cy, cz] = options.center ?? [0, 0, 0];
-  const [nx, ny, nz] = segments;
-  const grid = new Map<string, number>();
-  const vertex = (i: number, j: number, k: number): number => {
-    const key = `${i},${j},${k}`;
-    let v = grid.get(key);
-    if (v === undefined) {
-      v = mesh.addVertex(
-        cx + (i / nx - 0.5) * sx,
-        cy + (j / ny - 0.5) * sy,
-        cz + (k / nz - 0.5) * sz,
-      );
-      grid.set(key, v);
-    }
-    return v;
-  };
-  const loops: number[][] = [];
-  for (let j = 0; j < ny; j++) {
-    for (let k = 0; k < nz; k++) {
-      loops.push([
-        vertex(nx, j, k),
-        vertex(nx, j + 1, k),
-        vertex(nx, j + 1, k + 1),
-        vertex(nx, j, k + 1),
-      ]);
-      loops.push([
-        vertex(0, j, k),
-        vertex(0, j, k + 1),
-        vertex(0, j + 1, k + 1),
-        vertex(0, j + 1, k),
-      ]);
-    }
-  }
-  for (let i = 0; i < nx; i++) {
-    for (let k = 0; k < nz; k++) {
-      loops.push([
-        vertex(i, ny, k),
-        vertex(i, ny, k + 1),
-        vertex(i + 1, ny, k + 1),
-        vertex(i + 1, ny, k),
-      ]);
-      loops.push([
-        vertex(i, 0, k),
-        vertex(i + 1, 0, k),
-        vertex(i + 1, 0, k + 1),
-        vertex(i, 0, k + 1),
-      ]);
-    }
-  }
-  for (let i = 0; i < nx; i++) {
-    for (let j = 0; j < ny; j++) {
-      loops.push([
-        vertex(i, j, nz),
-        vertex(i + 1, j, nz),
-        vertex(i + 1, j + 1, nz),
-        vertex(i, j + 1, nz),
-      ]);
-      loops.push([
-        vertex(i, j, 0),
-        vertex(i, j + 1, 0),
-        vertex(i + 1, j + 1, 0),
-        vertex(i + 1, j, 0),
-      ]);
-    }
-  }
-  const counts: RoleCounts = {};
-  const added = addFaces(mesh, loops, attribution, 'face', counts);
-  if (!added.ok) return added;
-  return ok(counts);
-}
-
 export interface PlaneOptions {
   /** Extent along X. */
   readonly width: number;
@@ -441,81 +345,9 @@ export interface PlaneOptions {
   readonly center?: Tuple3;
 }
 
-/** A quad grid in XY facing +Z. */
-export function appendPlane(
-  mesh: EditMesh,
-  options: PlaneOptions,
-  attribution: Attribution,
-): Result<RoleCounts, ModelingError> {
-  for (const name of ['width', 'height'] as const) {
-    const checked = requirePositive(name, options[name]);
-    if (!checked.ok) return checked;
-  }
-  const nx = options.widthSegments ?? 1;
-  const ny = options.heightSegments ?? 1;
-  for (const [name, n] of [
-    ['widthSegments', nx],
-    ['heightSegments', ny],
-  ] as const) {
-    const checked = requireSegments(name, n, 1);
-    if (!checked.ok) return checked;
-  }
-  const place = offsetBy(options.center);
-  const ids: number[] = [];
-  for (let j = 0; j <= ny; j++) {
-    for (let i = 0; i <= nx; i++) {
-      ids.push(
-        mesh.addVertex(
-          ...place((i / nx - 0.5) * options.width, (j / ny - 0.5) * options.height, 0),
-        ),
-      );
-    }
-  }
-  const at = (i: number, j: number) => ids[j * (nx + 1) + i] as number;
-  const loops: number[][] = [];
-  for (let j = 0; j < ny; j++) {
-    for (let i = 0; i < nx; i++)
-      loops.push([at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)]);
-  }
-  const counts: RoleCounts = {};
-  const added = addFaces(mesh, loops, attribution, 'face', counts);
-  if (!added.ok) return added;
-  return ok(counts);
-}
-
 export interface PolygonOptions {
   /** Counter-clockwise outline seen from the face normal side. */
   readonly points: readonly Tuple3[];
-}
-
-export function appendPolygon(
-  mesh: EditMesh,
-  options: PolygonOptions,
-  attribution: Attribution,
-): Result<RoleCounts, ModelingError> {
-  if (options.points.length < 3) {
-    return err(
-      modelingError('model-invalid-argument', 'a polygon has at least 3 points', {
-        count: options.points.length,
-      }),
-    );
-  }
-  for (const p of options.points) {
-    for (const c of p) {
-      const checked = requireFinite('points', c);
-      if (!checked.ok) return checked;
-    }
-  }
-  if (length(newell([...options.points])) <= 1e-12) {
-    return err(
-      modelingError('model-degenerate', 'a polygon has non-zero area', { points: options.points }),
-    );
-  }
-  const loop = options.points.map((p) => mesh.addVertex(p[0], p[1], p[2]));
-  const counts: RoleCounts = {};
-  const added = addFaces(mesh, [loop], attribution, 'face', counts);
-  if (!added.ok) return added;
-  return ok(counts);
 }
 
 // ---- revolved primitives ------------------------------------------------------------------
@@ -567,76 +399,6 @@ export type CylinderOptions = {
 } & MetricUv &
   SegmentsOrTolerance<{ readonly radialSegments: number }>;
 
-/**
- * Cylinder along +Y with n-gon caps and sharp cap rims; a zero
- * radius ends in a pole instead. Roles `side`, `top` and `bottom`.
- */
-export function appendCylinder(
-  mesh: EditMesh,
-  options: CylinderOptions,
-  attribution: Attribution,
-): Result<RoleCounts, ModelingError> {
-  for (const name of ['radiusTop', 'radiusBottom'] as const) {
-    const checked = requireFinite(name, options[name]);
-    if (!checked.ok) return checked;
-    if (options[name] < 0) {
-      return err(
-        modelingError('model-invalid-argument', `${name} is >= 0`, { [name]: options[name] }),
-      );
-    }
-  }
-  if (options.radiusTop === 0 && options.radiusBottom === 0) {
-    return err(
-      modelingError('model-invalid-argument', 'radiusTop or radiusBottom is greater than 0', {
-        radiusTop: 0,
-        radiusBottom: 0,
-      }),
-    );
-  }
-  const height = requirePositive('height', options.height);
-  if (!height.ok) return height;
-  const rows = options.heightSegments ?? 1;
-  const checkedRows = requireSegments('heightSegments', rows, 1);
-  if (!checkedRows.ok) return checkedRows;
-  const radial = resolveSegments(
-    'radialSegments',
-    options.radialSegments,
-    options.tolerance,
-    Math.max(options.radiusTop, options.radiusBottom),
-    3,
-  );
-  if (!radial.ok) return radial;
-  const { radiusTop: top, radiusBottom: bottom } = options;
-  const half = options.height / 2;
-  const profile: Point2[] = [];
-  const caps = !(options.openEnded ?? false);
-  if (caps && bottom > 0) profile.push([0, -half]);
-  for (let k = 0; k <= rows; k++) {
-    const t = k / rows;
-    const r = k === 0 ? bottom : k === rows ? top : bottom + (top - bottom) * t;
-    profile.push([r, k === rows ? half : -half + options.height * t]);
-  }
-  if (caps && top > 0) profile.push([0, half]);
-  return closedShellRoles(
-    mesh,
-    revolveSurface(
-      mesh,
-      profile,
-      {
-        name: 'radialSegments',
-        segments: radial.value,
-        angle: 360,
-        startAngle: 0,
-        uv: options.uv,
-      },
-      { side: 'side', start: 'bottom', end: 'top' },
-      attribution,
-      offsetBy(options.center),
-    ),
-    'report this input: a capped cylinder always encloses positive volume',
-  );
-}
-
 export type ConeOptions = {
   readonly radius: number;
   readonly height: number;
@@ -645,21 +407,6 @@ export type ConeOptions = {
   readonly center?: Tuple3;
 } & MetricUv &
   SegmentsOrTolerance<{ readonly radialSegments: number }>;
-
-/** Cone: apex at +height/2. Roles `side` and `bottom`. */
-export function appendCone(
-  mesh: EditMesh,
-  options: ConeOptions,
-  attribution: Attribution,
-): Result<RoleCounts, ModelingError> {
-  const radius = requirePositive('radius', options.radius);
-  if (!radius.ok) return radius;
-  return appendCylinder(
-    mesh,
-    { ...options, radiusTop: 0, radiusBottom: options.radius },
-    attribution,
-  );
-}
 
 export type SphereOptions = {
   readonly radius: number;
@@ -671,60 +418,6 @@ export type SphereOptions = {
     /** Segments from pole to pole (>= 2). */
     readonly heightSegments: number;
   }>;
-
-/** Sphere: quad bands with triangle fans at the poles; role `face`. */
-export function appendSphere(
-  mesh: EditMesh,
-  options: SphereOptions,
-  attribution: Attribution,
-): Result<RoleCounts, ModelingError> {
-  const radius = requirePositive('radius', options.radius);
-  if (!radius.ok) return radius;
-  const width = resolveSegments(
-    'widthSegments',
-    options.widthSegments,
-    options.tolerance,
-    options.radius,
-    3,
-  );
-  if (!width.ok) return width;
-  const follows = rejectDerived(
-    'heightSegments',
-    options.heightSegments,
-    options.tolerance,
-    'half of widthSegments',
-  );
-  if (!follows.ok) return follows;
-  const derived = options.tolerance !== undefined;
-  const h = derived ? Math.max(2, Math.ceil(width.value / 2)) : (options.heightSegments as number);
-  const rows = requireSegments('heightSegments', h, 2);
-  if (!rows.ok) return rows;
-  const r = options.radius;
-  const profile: Point2[] = [[0, -r]];
-  for (let k = 1; k < h; k++) {
-    const theta = (Math.PI * k) / h;
-    profile.push([r * sin(theta), -r * cos(theta)]);
-  }
-  profile.push([0, r]);
-  return closedShellRoles(
-    mesh,
-    revolveSurface(
-      mesh,
-      profile,
-      {
-        name: 'widthSegments',
-        segments: width.value,
-        angle: 360,
-        startAngle: 0,
-        uv: options.uv,
-      },
-      { side: 'face', start: 'face', end: 'face' },
-      attribution,
-      offsetBy(options.center),
-    ),
-    'report this input: a sphere always encloses positive volume',
-  );
-}
 
 export type TorusOptions = {
   /** Distance from the center to the middle of the tube. */
@@ -741,75 +434,6 @@ export type TorusOptions = {
     /** Segments along the ring. */
     readonly tubularSegments: number;
   }>;
-
-/** Torus: the ring lies in XY around +Z; role `face`. */
-export function appendTorus(
-  mesh: EditMesh,
-  options: TorusOptions,
-  attribution: Attribution,
-): Result<RoleCounts, ModelingError> {
-  for (const name of ['radius', 'tube'] as const) {
-    const checked = requirePositive(name, options[name]);
-    if (!checked.ok) return checked;
-  }
-  if (options.tube >= options.radius) {
-    return err(
-      modelingError('model-invalid-argument', 'tube is less than radius', {
-        radius: options.radius,
-        tube: options.tube,
-      }),
-    );
-  }
-  const sections = resolveSegments(
-    'radialSegments',
-    options.radialSegments,
-    options.tolerance,
-    options.tube,
-    3,
-  );
-  if (!sections.ok) return sections;
-  const angle = requireAngle(options.angle);
-  if (!angle.ok) return angle;
-  const follows = rejectDerived(
-    'tubularSegments',
-    options.tubularSegments,
-    options.tolerance,
-    'the outer ring radius, scaled by angle',
-  );
-  if (!follows.ok) return follows;
-  const derived = options.tolerance !== undefined;
-  const ring = derived
-    ? segmentsFor(options.radius + options.tube, options.tolerance as number, 3)
-    : ok(options.tubularSegments as number);
-  if (!ring.ok) return ring;
-  const tubular = derived ? Math.max(1, Math.ceil((ring.value * angle.value) / 360)) : ring.value;
-  const profile: Point2[] = [];
-  for (let k = 0; k < sections.value; k++) {
-    const v = (2 * Math.PI * k) / sections.value;
-    profile.push([options.radius + options.tube * cos(v), options.tube * sin(v)]);
-  }
-  profile.push(profile[0] as Point2);
-  const offset = offsetBy(options.center);
-  return closedShellRoles(
-    mesh,
-    revolveSurface(
-      mesh,
-      profile,
-      {
-        name: 'tubularSegments',
-        segments: tubular,
-        angle: angle.value,
-        startAngle: 90,
-        uv: options.uv,
-      },
-      { side: 'face', start: 'face', end: 'face' },
-      attribution,
-      // Rotate the +Y revolve axis onto +Z (x, y, z) -> (x, -z, y).
-      (x, y, z) => offset(x, -z, y),
-    ),
-    'report this input: a torus always encloses positive volume',
-  );
-}
 
 // ---- extruded outline ------------------------------------------------------------------------
 
@@ -880,7 +504,7 @@ function insideOutline(outline: readonly Point2[], p: Point2): boolean {
  * or another, and every hole lies inside the outline and outside the other holes.
  * Returns the outline counter-clockwise and the holes clockwise.
  */
-function readDomain(
+export function readExtrusionDomain(
   options: ExtrudePolygonOptions,
 ): Result<{ outline: Point2[]; holes: Point2[][] }, ModelingError> {
   const loops: Point2[][] = [];
@@ -971,7 +595,7 @@ export function appendExtrudePolygon(
   attribution: Attribution,
   place: Place = (x, y, z) => [x, y, z],
 ): Result<RoleCounts, ModelingError> {
-  const domain = readDomain(options);
+  const domain = readExtrusionDomain(options);
   if (!domain.ok) return domain;
   const depth = requirePositive('depth', options.depth);
   if (!depth.ok) return depth;

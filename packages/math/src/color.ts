@@ -60,28 +60,9 @@ export function clone(c: ColorLike): Color {
  * srgbChannelToLinear(-0.1); // → -0.1 (HDR / negative kept verbatim)
  * ```
  */
-function srgbChannelToLinear(v: number): number {
-  if (v <= 0) return v;
-  return decodeSrgb(v);
-}
+const srgbChannelToLinear = (v: number): number => (v <= 0 ? v : decodeSrgb(v));
+const linearChannelToSrgb = (v: number): number => (v <= 0 ? v : encodeSrgb(v));
 
-/** Single-channel linear → sRGB (component-level helper). */
-function linearChannelToSrgb(v: number): number {
-  if (v <= 0) return v;
-  return encodeSrgb(v);
-}
-
-/**
- * out = sRGB → linear conversion (RGB channels only; alpha passed through).
- *
- * @degrade NaN propagation / negatives returned verbatim (HDR-friendly); alpha is strictly untouched.
- *
- * @example
- * ```ts
- * color.srgbToLinear(out, color.create(NaN, -0.1, 0.5, 0.8));
- * // → out = (NaN, -0.1, ~0.214, 0.8); alpha 0.8 passed through unchanged.
- * ```
- */
 export function srgbToLinear(out: Color, c: ColorLike): Color {
   out[0] = srgbChannelToLinear(c[0] as number);
   out[1] = srgbChannelToLinear(c[1] as number);
@@ -90,17 +71,6 @@ export function srgbToLinear(out: Color, c: ColorLike): Color {
   return out;
 }
 
-/**
- * out = linear → sRGB conversion (RGB channels only; alpha passed through).
- *
- * @degrade NaN propagation / negatives returned verbatim; alpha is strictly untouched.
- *
- * @example
- * ```ts
- * color.linearToSrgb(out, color.create(NaN, -0.05, 0.5, 1));
- * // → out = (NaN, -0.05, ~0.735, 1); alpha is strictly untouched.
- * ```
- */
 export function linearToSrgb(out: Color, c: ColorLike): Color {
   out[0] = linearChannelToSrgb(c[0] as number);
   out[1] = linearChannelToSrgb(c[1] as number);
@@ -158,67 +128,62 @@ export type RgbMatrix3 = readonly [
   number,
 ];
 
-function xyToXyz(xy: readonly [number, number]): [number, number, number] {
-  return [xy[0] / xy[1], 1, (1 - xy[0] - xy[1]) / xy[1]];
-}
+const xyToXyz = (xy: readonly [number, number]): [number, number, number] => [
+  xy[0] / xy[1],
+  1,
+  (1 - xy[0] - xy[1]) / xy[1],
+];
 
 function multiply3(a: RgbMatrix3, b: RgbMatrix3): RgbMatrix3 {
   const out: number[] = [];
-  for (let row = 0; row < 3; row += 1) {
-    for (let col = 0; col < 3; col += 1) {
-      let sum = 0;
-      for (let k = 0; k < 3; k += 1) sum += (a[row * 3 + k] as number) * (b[k * 3 + col] as number);
-      out.push(sum);
-    }
-  }
+  for (let row = 0; row < 3; row++)
+    for (let col = 0; col < 3; col++)
+      out.push(
+        (a[row * 3] as number) * (b[col] as number) +
+          (a[row * 3 + 1] as number) * (b[3 + col] as number) +
+          (a[row * 3 + 2] as number) * (b[6 + col] as number),
+      );
   return out as unknown as RgbMatrix3;
 }
 
 function invert3(m: RgbMatrix3): RgbMatrix3 {
   const [a, b, c, d, e, f, g, h, i] = m;
-  const A = e * i - f * h;
-  const B = -(d * i - f * g);
-  const C = d * h - e * g;
+  const A = e * i - f * h,
+    B = f * g - d * i,
+    C = d * h - e * g;
   const det = a * A + b * B + c * C;
   return [
     A / det,
-    -(b * i - c * h) / det,
+    (c * h - b * i) / det,
     (b * f - c * e) / det,
     B / det,
     (a * i - c * g) / det,
-    -(a * f - c * d) / det,
+    (c * d - a * f) / det,
     C / det,
-    -(a * h - b * g) / det,
+    (b * g - a * h) / det,
     (a * e - b * d) / det,
   ];
 }
 
-/**
- * Derive the linear RGB -> CIE XYZ matrix from xy primaries (SMPTE RP 177):
- * columns are the primaries' XYZ scaled so RGB (1, 1, 1) maps to the white
- * point with Y = 1.
- */
 export function rgbToXyzMatrix(primaries: RgbPrimaries): RgbMatrix3 {
-  const r = xyToXyz(primaries.red);
-  const g = xyToXyz(primaries.green);
-  const b = xyToXyz(primaries.blue);
-  const w = xyToXyz(primaries.white);
-  const inverse = invert3([r[0], g[0], b[0], r[1], g[1], b[1], r[2], g[2], b[2]]);
-  const s = [
-    inverse[0] * w[0] + inverse[1] * w[1] + inverse[2] * w[2],
-    inverse[3] * w[0] + inverse[4] * w[1] + inverse[5] * w[2],
-    inverse[6] * w[0] + inverse[7] * w[1] + inverse[8] * w[2],
-  ] as const;
+  const r = xyToXyz(primaries.red),
+    g = xyToXyz(primaries.green),
+    b = xyToXyz(primaries.blue),
+    w = xyToXyz(primaries.white);
+  const inv = invert3([r[0], g[0], b[0], r[1], g[1], b[1], r[2], g[2], b[2]]);
+  const s0 = inv[0] * w[0] + inv[1] * w[1] + inv[2] * w[2];
+  const s1 = inv[3] * w[0] + inv[4] * w[1] + inv[5] * w[2];
+  const s2 = inv[6] * w[0] + inv[7] * w[1] + inv[8] * w[2];
   return [
-    r[0] * s[0],
-    g[0] * s[1],
-    b[0] * s[2],
-    r[1] * s[0],
-    g[1] * s[1],
-    b[1] * s[2],
-    r[2] * s[0],
-    g[2] * s[1],
-    b[2] * s[2],
+    r[0] * s0,
+    g[0] * s1,
+    b[0] * s2,
+    r[1] * s0,
+    g[1] * s1,
+    b[1] * s2,
+    r[2] * s0,
+    g[2] * s1,
+    b[2] * s2,
   ];
 }
 
@@ -287,20 +252,24 @@ const HEX_PATTERN = /^#([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA
  * color.fromHex(out, '#fff');      // → (0, 0, 0, 1) short form unsupported → silent fall-back
  * ```
  */
+function writeLinearSrgb(out: Color, r: number, g: number, b: number, a: number): Color {
+  out[0] = srgbChannelToLinear(r);
+  out[1] = srgbChannelToLinear(g);
+  out[2] = srgbChannelToLinear(b);
+  out[3] = a;
+  return out;
+}
+
 export function fromHex(out: Color, hex: string): Color {
   const match = typeof hex === 'string' ? HEX_PATTERN.exec(hex) : null;
-  if (match === null) {
-    out[0] = 0;
-    out[1] = 0;
-    out[2] = 0;
-    out[3] = 1;
-    return out;
-  }
-  out[0] = srgbChannelToLinear(Number.parseInt(match[1] as string, 16) / 255);
-  out[1] = srgbChannelToLinear(Number.parseInt(match[2] as string, 16) / 255);
-  out[2] = srgbChannelToLinear(Number.parseInt(match[3] as string, 16) / 255);
-  out[3] = match[4] !== undefined ? Number.parseInt(match[4], 16) / 255 : 1;
-  return out;
+  if (match === null) return cssFallback(out);
+  return writeLinearSrgb(
+    out,
+    Number.parseInt(match[1] as string, 16) / 255,
+    Number.parseInt(match[2] as string, 16) / 255,
+    Number.parseInt(match[3] as string, 16) / 255,
+    match[4] !== undefined ? Number.parseInt(match[4], 16) / 255 : 1,
+  );
 }
 
 const CSS_HEX_PATTERN = /^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
@@ -331,242 +300,129 @@ const CSS_NAMED_COLORS: Readonly<Record<string, string>> = {
   yellow: '#ffff00',
 };
 
-function clamp01(v: number): number {
-  return Math.min(1, Math.max(0, v));
+const clamp01 = (v: number): number => Math.min(1, Math.max(0, v));
+
+function parseCssUnit(token: string, rawScale: number, requirePercent = false): number | undefined {
+  const trimmed = token.trim();
+  const isPct = trimmed.endsWith('%');
+  if (requirePercent && !isPct) return undefined;
+  const raw = isPct ? trimmed.slice(0, -1).trim() : trimmed;
+  if (!CSS_DECIMAL_PATTERN.test(raw)) return undefined;
+  const value = Number(raw);
+  return Number.isFinite(value) ? clamp01(value / (isPct ? 100 : rawScale)) : undefined;
 }
 
-function parseCssChannel(token: string): number | undefined {
-  const trimmed = token.trim();
-  if (trimmed.endsWith('%')) {
-    const raw = trimmed.slice(0, -1).trim();
-    if (!CSS_DECIMAL_PATTERN.test(raw)) return undefined;
-    const value = Number(raw);
-    return Number.isFinite(value) ? clamp01(value / 100) : undefined;
-  }
-  if (!CSS_DECIMAL_PATTERN.test(trimmed)) return undefined;
-  const value = Number(trimmed);
-  return Number.isFinite(value) ? clamp01(value / 255) : undefined;
-}
-
-function parseCssAlpha(token: string): number | undefined {
-  const trimmed = token.trim();
-  if (trimmed.endsWith('%')) {
-    const raw = trimmed.slice(0, -1).trim();
-    if (!CSS_DECIMAL_PATTERN.test(raw)) return undefined;
-    const value = Number(raw);
-    return Number.isFinite(value) ? clamp01(value / 100) : undefined;
-  }
-  if (!CSS_DECIMAL_PATTERN.test(trimmed)) return undefined;
-  const value = Number(trimmed);
-  return Number.isFinite(value) ? clamp01(value) : undefined;
-}
+const HUE_UNITS: Readonly<Record<string, number>> = {
+  deg: 1,
+  grad: 0.9,
+  rad: 180 / Math.PI,
+  turn: 360,
+};
 
 function parseCssHue(token: string): number | undefined {
   const match = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|grad|rad|turn)?$/i.exec(token.trim());
-  if (match === null) return undefined;
-  const raw = Number(match[1] as string);
+  const raw = match ? Number(match[1]) : Number.NaN;
   if (!Number.isFinite(raw)) return undefined;
-  const unit = (match[2] ?? 'deg').toLowerCase();
-  const degrees =
-    unit === 'grad'
-      ? raw * 0.9
-      : unit === 'rad'
-        ? (raw * 180) / Math.PI
-        : unit === 'turn'
-          ? raw * 360
-          : raw;
+  const degrees = raw * (HUE_UNITS[(match?.[2] ?? 'deg').toLowerCase()] ?? 1);
   return ((degrees % 360) + 360) % 360;
-}
-
-function parseCssPercentage(token: string): number | undefined {
-  const trimmed = token.trim();
-  if (!trimmed.endsWith('%')) return undefined;
-  const raw = trimmed.slice(0, -1).trim();
-  if (!CSS_DECIMAL_PATTERN.test(raw)) return undefined;
-  const value = Number(raw);
-  return Number.isFinite(value) ? clamp01(value / 100) : undefined;
 }
 
 function splitCssColorArgs(
   body: string,
 ): { channels: [string, string, string]; alpha?: string } | undefined {
   const source = body.trim();
-  if (source.length === 0) return undefined;
+  if (!source) return undefined;
   if (source.includes(',')) {
     if (source.includes('/')) return undefined;
-    const parts = source.split(',').map((part) => part.trim());
-    if (parts.length !== 3 && parts.length !== 4) return undefined;
-    if (parts.some((part) => part.length === 0)) return undefined;
+    const p = source.split(',').map((part) => part.trim());
+    if ((p.length !== 3 && p.length !== 4) || p.some((part) => !part)) return undefined;
     return {
-      channels: [parts[0] as string, parts[1] as string, parts[2] as string],
-      ...(parts.length === 4 ? { alpha: parts[3] as string } : {}),
+      channels: p.slice(0, 3) as [string, string, string],
+      ...(p[3] !== undefined ? { alpha: p[3] } : {}),
     };
   }
-  const tokens = source.replaceAll('/', ' / ').split(/\s+/);
-  const slash = tokens.indexOf('/');
-  if (slash === -1) {
-    if (tokens.length !== 3) return undefined;
-    return { channels: [tokens[0] as string, tokens[1] as string, tokens[2] as string] };
-  }
-  if (slash !== 3 || tokens.length !== 5 || tokens[4] === undefined) return undefined;
-  return {
-    channels: [tokens[0] as string, tokens[1] as string, tokens[2] as string],
-    alpha: tokens[4],
-  };
+  const t = source.replaceAll('/', ' / ').split(/\s+/);
+  const slash = t.indexOf('/');
+  if (slash === -1) return t.length === 3 ? { channels: t as [string, string, string] } : undefined;
+  return slash === 3 && t.length === 5 && t[4] !== undefined
+    ? { channels: t.slice(0, 3) as [string, string, string], alpha: t[4] }
+    : undefined;
 }
 
 function hslToSrgb(hue: number, saturation: number, lightness: number): [number, number, number] {
-  const chroma = (1 - Math.abs(2 * lightness - 1)) * saturation;
+  const c = (1 - Math.abs(2 * lightness - 1)) * saturation;
   const h = hue / 60;
-  const x = chroma * (1 - Math.abs((h % 2) - 1));
-  const [r1, g1, b1] =
-    h < 1
-      ? [chroma, x, 0]
-      : h < 2
-        ? [x, chroma, 0]
-        : h < 3
-          ? [0, chroma, x]
-          : h < 4
-            ? [0, x, chroma]
-            : h < 5
-              ? [x, 0, chroma]
-              : [chroma, 0, x];
-  const m = lightness - chroma / 2;
+  const x = c * (1 - Math.abs((h % 2) - 1));
+  const [r1, g1, b1] = (
+    [
+      [c, x, 0],
+      [x, c, 0],
+      [0, c, x],
+      [0, x, c],
+      [x, 0, c],
+      [c, 0, x],
+    ] as const
+  )[Math.min(5, Math.floor(h))] as readonly [number, number, number];
+  const m = lightness - c / 2;
   return [r1 + m, g1 + m, b1 + m];
 }
 
 function cssFallback(out: Color): Color {
-  out[0] = 0;
-  out[1] = 0;
-  out[2] = 0;
+  out[0] = out[1] = out[2] = 0;
   out[3] = 1;
   return out;
 }
 
-/**
- * Write a Color from a deterministic CSS color string.
- *
- * Supports full and short hex, common named colors, rgb()/rgba() channel
- * numbers or percentages, and hsl()/hsla() with an optional alpha. RGB
- * channels are decoded to linear-sRGB; alpha is passed through unchanged.
- * Unsupported or malformed input silently falls back to opaque black.
- */
 export function fromCss(out: Color, css: string): Color {
   if (typeof css !== 'string') return cssFallback(out);
   const source = css.trim().toLowerCase();
-  const named = CSS_NAMED_COLORS[source];
-  if (named !== undefined) return fromHex(out, named);
+  if (CSS_NAMED_COLORS[source] !== undefined) return fromHex(out, CSS_NAMED_COLORS[source]);
   const fullHex = CSS_HEX_PATTERN.exec(source);
   if (fullHex !== null) {
-    const digits = fullHex[1] as string;
-    if (digits.length === 3 || digits.length === 4) {
-      const expanded = [...digits].map((channel) => `${channel}${channel}`).join('');
-      return fromHex(out, `#${expanded}`);
-    }
-    return fromHex(out, source);
+    const d = fullHex[1] as string;
+    return fromHex(out, d.length <= 4 ? `#${[...d].map((c) => c + c).join('')}` : source);
   }
-
   const rgb = CSS_RGB_PATTERN.exec(source);
+  const match = rgb ?? CSS_HSL_PATTERN.exec(source);
+  const args = match ? splitCssColorArgs(match[1] as string) : undefined;
+  const alpha = args ? (args.alpha === undefined ? 1 : parseCssUnit(args.alpha, 1)) : undefined;
+  if (!args || alpha === undefined) return cssFallback(out);
   if (rgb !== null) {
-    const args = splitCssColorArgs(rgb[1] as string);
-    if (args === undefined) return cssFallback(out);
-    const r = parseCssChannel(args.channels[0]);
-    const g = parseCssChannel(args.channels[1]);
-    const b = parseCssChannel(args.channels[2]);
-    const alpha = args.alpha === undefined ? 1 : parseCssAlpha(args.alpha);
-    if (r === undefined || g === undefined || b === undefined || alpha === undefined)
-      return cssFallback(out);
-    out[0] = srgbChannelToLinear(r);
-    out[1] = srgbChannelToLinear(g);
-    out[2] = srgbChannelToLinear(b);
-    out[3] = alpha;
-    return out;
+    const r = parseCssUnit(args.channels[0], 255),
+      g = parseCssUnit(args.channels[1], 255),
+      b = parseCssUnit(args.channels[2], 255);
+    return r !== undefined && g !== undefined && b !== undefined
+      ? writeLinearSrgb(out, r, g, b, alpha)
+      : cssFallback(out);
   }
-
-  const hsl = CSS_HSL_PATTERN.exec(source);
-  if (hsl !== null) {
-    const args = splitCssColorArgs(hsl[1] as string);
-    if (args === undefined) return cssFallback(out);
-    const hue = parseCssHue(args.channels[0]);
-    const saturation = parseCssPercentage(args.channels[1]);
-    const lightness = parseCssPercentage(args.channels[2]);
-    const alpha = args.alpha === undefined ? 1 : parseCssAlpha(args.alpha);
-    if (
-      hue === undefined ||
-      saturation === undefined ||
-      lightness === undefined ||
-      alpha === undefined
-    )
-      return cssFallback(out);
-    const [r, g, b] = hslToSrgb(hue, saturation, lightness);
-    out[0] = srgbChannelToLinear(r);
-    out[1] = srgbChannelToLinear(g);
-    out[2] = srgbChannelToLinear(b);
-    out[3] = alpha;
-    return out;
-  }
-  return cssFallback(out);
+  const hue = parseCssHue(args.channels[0]),
+    sat = parseCssUnit(args.channels[1], 100, true),
+    light = parseCssUnit(args.channels[2], 100, true);
+  if (hue === undefined || sat === undefined || light === undefined) return cssFallback(out);
+  const [r, g, b] = hslToSrgb(hue, sat, light);
+  return writeLinearSrgb(out, r, g, b, alpha);
 }
 
-/** Encode one linear component to sRGB, then clamp + ×255 + round. */
 function toHexByte(v: number, encodeLinear = true): string {
   if (Number.isNaN(v)) return '00';
-  const clamped = Math.max(0, Math.min(1, encodeLinear ? linearChannelToSrgb(v) : v));
-  const byte = Math.round(clamped * 255);
-  return byte.toString(16).padStart(2, '0');
+  return Math.round(clamp01(encodeLinear ? linearChannelToSrgb(v) : v) * 255)
+    .toString(16)
+    .padStart(2, '0');
 }
 
-/**
- * Serialize as hex string: alpha=1 → `#rrggbb`; alpha<1 → `#rrggbbaa`.
- *
- * @degrade Out-of-range components (HDR > 1 / negatives) are clamped to [0, 1] then rounded;
- * **truncated** rather than throwing (symmetric with fromHex's silent fall-back). NaN components →
- * literal '00' (same byte as 0.0; prevents the hex-string builder from throwing; alpha=NaN takes the
- * alpha=1 path, emitting the short `#rrggbb` form).
- *
- * @example
- * ```ts
- * color.toHex(color.create(2, -0.1, 0.5, 1));    // → '#ff00bc' (linear HDR/negative clamp)
- * color.toHex(color.create(1, 0, 0, 0.5));        // → '#ff000080'
- * color.toHex(color.create(NaN, 0, 0, NaN));      // → '#000000' (NaN→'00', alpha=NaN takes short form)
- * ```
- */
 export function toHex(c: ColorLike): string {
-  const r = toHexByte(c[0] as number);
-  const g = toHexByte(c[1] as number);
-  const b = toHexByte(c[2] as number);
-  const aValue = c[3] as number;
-  if (aValue >= 1 || Number.isNaN(aValue)) {
-    return `#${r}${g}${b}`;
-  }
-  const a = toHexByte(aValue, false);
-  return `#${r}${g}${b}${a}`;
+  const rgb = `#${toHexByte(c[0] as number)}${toHexByte(c[1] as number)}${toHexByte(c[2] as number)}`;
+  const a = c[3] as number;
+  return a >= 1 || Number.isNaN(a) ? rgb : `${rgb}${toHexByte(a, false)}`;
 }
 
 const LINEAR_RGB_SCRATCH = new Float32Array(4) as Color;
 
-/**
- * Linear `[r, g, b]` for a component colour field, from an sRGB source, matching
- * `THREE.Color` under ColorManagement: a `0xRRGGBB` number is `setHex`, a string is
- * `setStyle` (`#rgb`, `#rrggbb`, `rgb()`, `hsl()`, CSS names). Use it for every
- * `array<f32, 3>` colour (Fog, Skylight, lights, emissive) where Three code
- * passes a hex: `Fog.color = color.linearRgb(0xff9a6b)`.
- * Malformed input returns `[0, 0, 0]`. Already-linear tuples need no conversion.
- *
- * @example
- * ```ts
- * color.linearRgb(0xff8000); // → [1, ~0.216, 0]
- * color.linearRgb('#f80');   // → [1, ~0.246, 0]
- * ```
- */
 export function linearRgb(source: string | number): [number, number, number] {
   const out = LINEAR_RGB_SCRATCH;
   if (typeof source === 'number') {
     if (!Number.isFinite(source)) return [0, 0, 0];
-    const n = Math.trunc(source) & 0xffffff;
-    fromHex(out, `#${n.toString(16).padStart(6, '0')}`);
-  } else {
-    fromCss(out, source);
-  }
+    fromHex(out, `#${(Math.trunc(source) & 0xffffff).toString(16).padStart(6, '0')}`);
+  } else fromCss(out, source);
   return [out[0] as number, out[1] as number, out[2] as number];
 }

@@ -3,12 +3,12 @@ import { resolve } from 'node:path';
 import { RenderGraphBuilder } from '@forgeax/engine-render-graph';
 import type { RhiDevice, Texture, TextureFormat } from '@forgeax/engine-rhi';
 import { createShaderModule, rhi } from '@forgeax/engine-rhi-webgpu';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
 import {
-  createFullscreenPassResources,
-  emptyFullscreenPassResources,
+  createLegacyGtaoResources,
+  createLegacySsaoResources,
 } from '../assembly/webgpu-ready-passes';
-import { emptyEngineShaderModules } from '../assembly/webgpu-ready-shaders';
 import {
   GPU_TEXTURE_USAGE_COPY_SRC,
   GPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
@@ -121,20 +121,13 @@ async function rendererReadyPasses(device: RhiDevice) {
       },
     },
   );
-  const empty = emptyEngineShaderModules();
-  const modules = { ...empty, ssao, gtaoCompute };
   const provider = {
     createRenderPipeline: (descriptor: Record<string, unknown>) =>
       device.createRenderPipeline(descriptor as never),
   };
-  return createFullscreenPassResources(
-    device,
-    provider,
-    new Map(),
-    modules,
-    'rgba8unorm',
-    (descriptor) => device.createBuffer(descriptor),
-  );
+  const raster = createLegacySsaoResources(device, provider, new Map(), ssao, false, false);
+  const compute = createLegacyGtaoResources(device, gtaoCompute, false);
+  return { getLegacySsaoResources: () => raster, getLegacyGtaoResources: () => compute };
 }
 
 async function seedMaterialNormalsAndDepth(
@@ -289,7 +282,6 @@ async function runGraph(
   if (!added.ok) throw added.error;
   const compiled = value(graph.compile({ device, surfaceSize: size }));
   const perPassResources = {
-    ...emptyFullscreenPassResources(),
     ...resources,
     ssaoFilteringSampler: null,
     ssaoDepthSampler: null,
@@ -319,11 +311,14 @@ async function runGraph(
     camera: makeZeroCameraFallbackSnapshot(),
     bindGroupCounts: { createBindGroup: 0, keys: [] },
   } as unknown as _InternalRenderPipelineContext;
-  try {
-    const executionResult = compiled.execute(frame);
-    if (!executionResult.ok) throw executionResult.error;
-    value(device.queue.submit([value(frame.encoder.finish())]));
+  const binding = vi.spyOn(device, 'createBindGroup');
+  const submit = async (current: _InternalRenderPipelineContext) => {
+    value(compiled.execute(current));
+    value(device.queue.submit([value(current.encoder.finish())]));
     await device.queue.onSubmittedWorkDone();
+  };
+  try {
+    await submit(frame);
     const capture = async (texture: Texture, format: TextureFormat, bytesPerTexel: number) => {
       const bytesPerRow = Math.ceil((aoSize.width * bytesPerTexel) / 256) * 256;
       const buffer = value(
@@ -350,6 +345,13 @@ async function runGraph(
     };
     const rawBytes = await capture(rawTexture, 'rgba8unorm', 4);
     const blurredBytes = await capture(blurredTexture, 'r8unorm', 1);
+    frameState.installedPipelineConfig.ambientOcclusion.intensity = 0;
+    await submit({ ...frame, encoder: value(device.createCommandEncoder()) });
+    const unoccluded = await capture(rawTexture, 'rgba8unorm', 4);
+    expect(equalBytes(unoccluded.bytes, rawBytes.bytes)).toBe(false);
+    expect(
+      binding.mock.calls.filter(([descriptor]) => descriptor.label === 'gtao-compute-bind-group'),
+    ).toHaveLength(execution === 'compute' ? 1 : 0);
     return {
       passes: compiled.inspect().passes.map((pass) => ({ name: pass.name, kind: pass.kind })),
       raw: rawBytes,
@@ -358,6 +360,7 @@ async function runGraph(
       height: aoSize.height,
     };
   } finally {
+    binding.mockRestore();
     await compiled.retire();
   }
 }

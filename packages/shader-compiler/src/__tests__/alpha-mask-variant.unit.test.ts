@@ -2,9 +2,25 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { projectShaderConditionals } from '../conditionals';
+import { stockShaderVariants } from '../stock-shader-families';
 
-const read = (file: string) =>
-  readFileSync(fileURLToPath(new URL(`../../../shader/src/${file}`, import.meta.url)), 'utf8');
+const read = (file: string) => {
+  if (file === 'default-standard-pbr-skin.wgsl') {
+    const base = readFileSync(
+      fileURLToPath(new URL('../../../shader/src/default-standard-pbr.wgsl', import.meta.url)),
+      'utf8',
+    );
+    const variant = stockShaderVariants('default-standard-pbr.wgsl', base)?.find(
+      (entry) => entry.fileName === file,
+    );
+    if (variant === undefined) throw new Error(`Missing stock variant ${file}`);
+    return variant.source;
+  }
+  return readFileSync(
+    fileURLToPath(new URL(`../../../shader/src/${file}`, import.meta.url)),
+    'utf8',
+  );
+};
 
 function functionBody(source: string, name: string): string {
   const start = source.indexOf(`fn ${name}(`);

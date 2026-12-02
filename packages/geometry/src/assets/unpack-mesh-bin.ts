@@ -5,6 +5,10 @@ import {
   type MeshBinHeader,
 } from '@forgeax/engine-pack/mesh-bin-contract';
 import {
+  AssetError,
+  type AssetErrorDetail,
+  type AssetMeshBinContractFacts,
+  type AssetMeshBinContractViolationReason,
   err,
   ok,
   type Result,
@@ -13,6 +17,7 @@ import {
 } from '@forgeax/engine-types';
 import { validateMeshCardLayout } from '../mesh-card-artifact';
 import type { MeshCardLayout } from '../mesh-card-layout';
+import { isValidLodHysteresis } from '../mesh-data';
 import {
   interleavedMeshFiniteFailure,
   meshAttributeLayout,
@@ -21,12 +26,45 @@ import {
 import {
   deriveVertexLayoutProjectionFromMask,
   interleaveStaticMeshVertexStreams,
+  nonFiniteKind,
   projectStaticMeshVertexStreams,
   unpackInterleavedVertexAttributes,
   type VertexLayoutProjection,
   vertexAttributeArrayType,
 } from '../vertex-attribute-layout';
-import { MeshBinAssetError } from './mesh-bin-error';
+
+export class MeshBinAssetError extends AssetError {
+  readonly subject = 'mesh-bin' as const;
+  readonly sourceKey: string;
+  readonly actual: string;
+  readonly recovery = 're-cook the source with its Meta sidecar through the build-time importer';
+
+  constructor(args: {
+    readonly sourceKey: string;
+    readonly expected: string;
+    readonly actual: string;
+    readonly header?: Partial<MeshBinHeader> & { readonly byteLength?: number };
+    readonly reason?: AssetMeshBinContractViolationReason;
+    readonly expectedFacts?: AssetMeshBinContractFacts;
+    readonly actualFacts?: AssetMeshBinContractFacts;
+  }) {
+    const detail: AssetErrorDetail = {
+      code: 'mesh-bin-contract-violation',
+      sourceKey: args.sourceKey,
+      reason: args.reason ?? 'header-invalid',
+      expected: args.expectedFacts ?? { version: args.header?.version ?? 5, projectionVersion: 1 },
+      actual: { ...(args.header ?? {}), ...(args.actualFacts ?? {}) },
+    };
+    super({
+      code: 'mesh-bin-contract-violation',
+      expected: args.expected,
+      hint: 're-cook the source with its Meta sidecar through the build-time importer',
+      detail,
+    });
+    this.sourceKey = args.sourceKey;
+    this.actual = args.actual;
+  }
+}
 
 export interface UnpackedMeshBin {
   readonly version: MeshBinHeader['version'];
@@ -54,7 +92,7 @@ export interface UnpackedMeshBin {
 
 interface MeshBinLod {
   readonly meshRef: number;
-  readonly screenCoverage: number;
+  readonly screenSize: number;
 }
 
 type MeshBinFailure = ResultErr<MeshBinAssetError>;
@@ -109,6 +147,8 @@ interface MeshBinMetadata {
   morphTargetMasks?: unknown;
   lods?: readonly {
     readonly meshRef?: unknown;
+    readonly screenSize?: unknown;
+    /** Artifacts cooked before `screenSize`: twice the screen size. */
     readonly screenCoverage?: unknown;
   }[];
   lodHysteresis?: unknown;
@@ -243,29 +283,37 @@ function payloadLengthFailure(
   );
 }
 
+function copySection<T extends ArrayBufferView>(bytes: Uint8Array, offset: number, out: T): T {
+  new Uint8Array(out.buffer, out.byteOffset, out.byteLength).set(
+    bytes.subarray(offset, offset + out.byteLength),
+  );
+  return out;
+}
+
 /** Copies the length-checked vertex, morph, index and JSON sections out of the container. */
 function splitPayload(bytes: Uint8Array, header: MeshBinHeader): MeshBinPayload {
   let offset = MESH_BIN_HEADER_BYTES;
-  const vertexBytes = bytes.subarray(offset, offset + header.vertexBytes);
-  const vertices = new Float32Array(vertexBytes.byteLength / 4);
-  new Uint8Array(vertices.buffer).set(vertexBytes);
+  const vertices = copySection(bytes, offset, new Float32Array(header.vertexBytes / 4));
   offset += header.vertexBytes;
   const morphBytes = bytes.subarray(offset, offset + header.morphBytes);
   offset += header.morphBytes;
-  let indices: Uint16Array | Uint32Array | undefined;
-  if (header.indexCount > 0) {
-    const indexBytes = bytes.subarray(offset, offset + header.indexBytes);
-    if (header.indexWidth === 2) {
-      indices = new Uint16Array(header.indexCount);
-      new Uint8Array(indices.buffer).set(indexBytes);
-    } else {
-      indices = new Uint32Array(header.indexCount);
-      new Uint8Array(indices.buffer).set(indexBytes);
-    }
-    offset += header.indexBytes;
-  }
-  const jsonBytes = bytes.subarray(offset, offset + header.jsonBytes);
-  return { vertices, morphBytes, indices, jsonBytes };
+  const indices =
+    header.indexCount > 0
+      ? copySection(
+          bytes,
+          offset,
+          header.indexWidth === 2
+            ? new Uint16Array(header.indexCount)
+            : new Uint32Array(header.indexCount),
+        )
+      : undefined;
+  offset += header.indexBytes;
+  return {
+    vertices,
+    morphBytes,
+    indices,
+    jsonBytes: bytes.subarray(offset, offset + header.jsonBytes),
+  };
 }
 
 function hasMeshBinTables(meta: MeshBinMetadata): meta is MeshBinTables {
@@ -306,61 +354,53 @@ function parseMetadata(
   return ok(meta);
 }
 
-function isScreenCoverageBelow(value: unknown, previousCoverage: number): value is number {
-  return (
-    typeof value === 'number' &&
-    Number.isFinite(value) &&
-    value > 0 &&
-    value <= 1 &&
-    value < previousCoverage
-  );
+function isScreenSizeBelow(value: unknown, previous: number): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value < previous;
 }
 
+/**
+ * Artifacts cooked before the `screenSize` contract stored `screenCoverage`, the
+ * sphere diameter over half the view height; it reads as exactly half of it.
+ */
+export function binLodScreenSize(raw: {
+  readonly screenSize?: unknown;
+  readonly screenCoverage?: unknown;
+}): unknown {
+  if (raw.screenSize !== undefined || typeof raw.screenCoverage !== 'number') return raw.screenSize;
+  return raw.screenCoverage / 2;
+}
 function decodeLods(
   raw: MeshBinMetadata['lods'],
   header: MeshBinHeader,
   sourceKey: string,
 ): Result<readonly MeshBinLod[] | undefined, MeshBinAssetError> {
   if (raw === undefined) return ok(undefined);
-  if (!Array.isArray(raw) || raw.length > 7) {
-    return metadataFailure(
-      sourceKey,
+  const metaFail = (expected: string, actual: string) =>
+    metadataFailure(sourceKey, expected, actual, header);
+  if (!Array.isArray(raw) || raw.length > 7)
+    return metaFail(
       'LOD metadata to contain at most seven lower-detail levels',
       'lods is not an array or exceeds the level limit',
-      header,
     );
-  }
-  let previousCoverage = 1;
+  let previousSize = Number.POSITIVE_INFINITY;
   const decodedLods: MeshBinLod[] = [];
   for (const [lodIndex, rawLod] of raw.entries()) {
-    if (rawLod === null || typeof rawLod !== 'object') {
-      return metadataFailure(
-        sourceKey,
-        `LOD ${lodIndex} metadata object`,
-        'LOD entry is not an object',
-        header,
-      );
-    }
+    if (rawLod === null || typeof rawLod !== 'object')
+      return metaFail(`LOD ${lodIndex} metadata object`, 'LOD entry is not an object');
     const meshRef = rawLod.meshRef;
-    const screenCoverage = rawLod.screenCoverage;
-    if (!Number.isInteger(meshRef) || (meshRef as number) < 0) {
-      return metadataFailure(
-        sourceKey,
+    const screenSize = binLodScreenSize(rawLod);
+    if (!Number.isInteger(meshRef) || (meshRef as number) < 0)
+      return metaFail(
         `LOD ${lodIndex} meshRef to be a non-negative integer`,
         `meshRef=${String(meshRef)}`,
-        header,
       );
-    }
-    if (!isScreenCoverageBelow(screenCoverage, previousCoverage)) {
-      return metadataFailure(
-        sourceKey,
-        `LOD ${lodIndex} screenCoverage to be finite, in (0, 1], and strictly decreasing`,
-        `screenCoverage=${String(screenCoverage)}`,
-        header,
+    if (!isScreenSizeBelow(screenSize, previousSize))
+      return metaFail(
+        `LOD ${lodIndex} screenSize to be finite, positive and strictly decreasing`,
+        `screenSize=${String(screenSize)}`,
       );
-    }
-    decodedLods.push({ meshRef: meshRef as number, screenCoverage });
-    previousCoverage = screenCoverage;
+    decodedLods.push({ meshRef: meshRef as number, screenSize });
+    previousSize = screenSize;
   }
   return ok(decodedLods);
 }
@@ -371,20 +411,14 @@ function decodeLodHysteresis(
   sourceKey: string,
 ): Result<number | undefined, MeshBinAssetError> {
   if (value === undefined) return ok(undefined);
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value >= 1) {
-    return metadataFailure(
-      sourceKey,
-      'lodHysteresis to be finite and in [0, 1)',
-      `lodHysteresis=${String(value)}`,
-      header,
-    );
-  }
-  return ok(value);
-}
-
-function nonFiniteKind(component: number): 'nan' | 'positive-infinity' | 'negative-infinity' {
-  if (Number.isNaN(component)) return 'nan';
-  return component === Number.POSITIVE_INFINITY ? 'positive-infinity' : 'negative-infinity';
+  return isValidLodHysteresis(value)
+    ? ok(value)
+    : metadataFailure(
+        sourceKey,
+        'lodHysteresis to be finite and in [0, 1)',
+        `lodHysteresis=${String(value)}`,
+        header,
+      );
 }
 
 /** Every projected attribute must decode, and every numeric component must be finite. */
@@ -426,6 +460,13 @@ function decodeAttributes(
     );
   for (const attribute of projection.attributes) {
     const value = attributes[attribute.key];
+    const attrRef = { field: 'attribute' as const, attribute: attribute.key };
+    const attrActual = {
+      ...attrRef,
+      mask: header.mask,
+      stride: header.stride,
+      vertexCount: header.vertexCount,
+    };
     if (value === undefined)
       return fail(
         sourceKey,
@@ -434,19 +475,12 @@ function decodeAttributes(
         header,
         'attribute-invalid',
         {
-          field: 'attribute',
-          attribute: attribute.key,
+          ...attrRef,
           expectedLength:
             header.vertexCount *
             (attribute.byteLength / vertexAttributeArrayType(attribute.format).BYTES_PER_ELEMENT),
         },
-        {
-          field: 'attribute',
-          attribute: attribute.key,
-          mask: header.mask,
-          stride: header.stride,
-          vertexCount: header.vertexCount,
-        },
+        attrActual,
       );
     if (value instanceof ArrayBuffer) continue;
     for (let elementIndex = 0; elementIndex < value.length; elementIndex++) {
@@ -458,16 +492,8 @@ function decodeAttributes(
           `non-finite ${attribute.key}`,
           header,
           'payload-non-finite',
-          { field: 'attribute', attribute: attribute.key },
-          {
-            field: 'attribute',
-            attribute: attribute.key,
-            mask: header.mask,
-            stride: header.stride,
-            vertexCount: header.vertexCount,
-            elementIndex,
-            actualValue: nonFiniteKind(component),
-          },
+          attrRef,
+          { ...attrActual, elementIndex, actualValue: nonFiniteKind(component) },
         );
     }
   }
@@ -497,12 +523,11 @@ function decodeMorphTargets(
       ),
     );
   } catch (error) {
-    return fail(
+    return metadataFailure(
       sourceKey,
       'valid morph lane metadata and finite values',
       String(error),
       header,
-      'metadata-invalid',
     );
   }
 }
@@ -595,14 +620,11 @@ function unpackMeshBinBody(
   const metaResult = parseMetadata(jsonBytes, header, sourceKey);
   if (!metaResult.ok) return metaResult;
   const meta = metaResult.value;
+  const metaFail = (expected: string, actual: string) =>
+    metadataFailure(sourceKey, expected, actual, header);
   const split = header.version === 7;
   if (split && !admitsStaticStreamMetadata(meta))
-    return metadataFailure(
-      sourceKey,
-      'standalone rigid triangle metadata',
-      'incompatible static stream metadata',
-      header,
-    );
+    return metaFail('standalone rigid triangle metadata', 'incompatible static stream metadata');
   const { physical: physicalStorage, vertices } = decodeVertexStorage(
     storedVertices,
     projection.value,
@@ -623,21 +645,9 @@ function unpackMeshBinBody(
   const morphTargets = decodeMorphTargets(meta, morphBytes, header, sourceKey);
   if (!morphTargets.ok) return morphTargets;
   if (!morphWeightsMatch(meta.morphWeights, morphTargets.value))
-    return fail(
-      sourceKey,
-      'finite morph weights matching the target count',
-      'invalid morph weights',
-      header,
-      'metadata-invalid',
-    );
+    return metaFail('finite morph weights matching the target count', 'invalid morph weights');
   if (meta.cardLayout !== undefined && !validateMeshCardLayout(meta.cardLayout).ok)
-    return fail(
-      sourceKey,
-      'valid whole-mesh card layout',
-      'invalid card metadata',
-      header,
-      'metadata-invalid',
-    );
+    return metaFail('valid whole-mesh card layout', 'invalid card metadata');
   return ok({
     version: header.version,
     projection: projection.value,

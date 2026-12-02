@@ -251,6 +251,9 @@
     "packages/runtime/src/__tests__/capsule-shadow-webgl2.browser.test.ts": 19.469,
     "packages/runtime/src/__tests__/clamp-to-last.e2e.browser.test.ts": 22.782,
     "packages/runtime/src/__tests__/compatibility-scene.browser.test.ts": 70.486,
+    "packages/runtime/src/__tests__/diffuse-transmission-output.browser.test.ts": 4.96,
+    "packages/runtime/src/__tests__/instance-lod.browser.test.ts": 9.49,
+    "packages/runtime/src/__tests__/light-shafts-output.browser.test.ts": 5.64,
     "packages/runtime/src/__tests__/single-source-skybox.browser.test.ts": 51.398,
     "packages/runtime/src/__tests__/cpu-ui.browser.test.ts": 20.228,
     "packages/runtime/src/__tests__/cube-plane-shadow-contact-deferred.browser.test.ts": 156.351,
@@ -345,6 +348,7 @@
     "packages/runtime/src/__tests__/surface-standard-pipeline.browser.test.ts": 152.707,
     "packages/runtime/src/__tests__/terrain-portable.browser.test.ts": 52.106,
     "packages/runtime/src/__tests__/texture-dimensions.browser.test.ts": 5.797,
+    "packages/runtime/src/__tests__/texture-scroll-output.browser.test.ts": 2.95,
     "packages/runtime/src/__tests__/tsr-renderer.browser.test.ts": 49.249,
     "packages/runtime/src/__tests__/unlit-ao.browser.test.ts": 57.233,
     "packages/runtime/src/__tests__/vfx-mesh-lighting-publication.browser.test.ts": 95.189,
@@ -436,7 +440,7 @@
     "packages/wgpu-wasm/src/__tests__/native-external-image.browser.test.ts": 5.56,
     "packages/wgpu-wasm/src/__tests__/production-csp.browser.test.ts": 5.025
   },
-  "localSource": "2026-10-20, Node 22.22.3: five Three feature browser files, complete successful singleton children of run-split-vitest-browser.mjs --group-size=1 --group-concurrency=1. These entries replace the former combined-file cost; all include startup and cleanup.",
+  "localSource": "2026-10-20, Node 22.22.3: five Three feature browser files, complete successful singleton children of run-split-vitest-browser.mjs --group-size=1 --group-concurrency=1. These entries replace the former combined-file cost; all include startup and cleanup. 2026-11-29, Node 24: the diffuse-transmission, instance-LOD, LightShafts and texture-scroll output files, complete successful singleton children of the same runner through pnpm ci:focus --kind browser.",
   "coreProfile": {
     "sourceRuns": [44136739089, 44905218358, 46226237109],
     "executionPolicy": {

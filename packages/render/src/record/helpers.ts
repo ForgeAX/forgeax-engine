@@ -4,6 +4,24 @@ import { requireWaterValue } from '@forgeax/engine-water/internal';
 
 import { type Mat4, mat4 } from '@forgeax/engine-math';
 import type { AssetHandle, EquirectAsset, GpuTextureAsset } from '@forgeax/engine-types';
+
+/** Unwrap a Result or plain `{ ok, value | error }` mock object from unit-test RHI stubs. */
+export function unwrapRhi<T, E>(
+  result: { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: E },
+): T {
+  if (!result.ok) throw result.error;
+  return result.value;
+}
+
+/** Omit `undefined` entries so optional fields satisfy `exactOptionalPropertyTypes`. */
+export function pickDefined<T extends Record<string, unknown>>(
+  entries: T,
+): { [K in keyof T]?: Exclude<T[K], undefined> } {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(entries)) if (value !== undefined) out[key] = value;
+  return out as { [K in keyof T]?: Exclude<T[K], undefined> };
+}
+
 import { cameraLensProjection } from '../camera-projection';
 import { EquirectProjectionFailedError } from '../errors/render';
 import { isStandardPbrMaterialShader } from '../pbr-pipeline';
@@ -16,6 +34,7 @@ import type {
   SkyboxSnapshot,
   SkylightSnapshot,
 } from '../render-system-extract';
+import { describeSsrFallback, type SsrSpatialAdmission } from '../ssr/admission';
 import type { RenderFrameState } from './frame-snapshot';
 import type { RenderSystemInternals } from './render-context';
 
@@ -111,6 +130,28 @@ export function warnMultiSkybox(
         `Keep a single SkyboxBackground per scene.`,
     );
   }
+}
+
+/**
+ * Warn when a camera requests ScreenSpaceReflection and its view draws none. The message
+ * names the admission reason and the renderable that withholds the scene inputs; it
+ * repeats only when that reason changes.
+ */
+export function warnSsrFallbackOnly(
+  frameState: Pick<RenderFrameState, 'warnedSsrUnavailable'>,
+  internals: Pick<RenderSystemInternals, 'viewEntity'>,
+  admission: SsrSpatialAdmission,
+): void {
+  // Only a recorded view speaks for its camera; detached candidate recordings stay quiet.
+  if (internals.viewEntity === undefined) return;
+  const message = describeSsrFallback(admission);
+  if (message === undefined) {
+    if (admission.status === 'admitted') delete frameState.warnedSsrUnavailable;
+    return;
+  }
+  if (frameState.warnedSsrUnavailable === message) return;
+  frameState.warnedSsrUnavailable = message;
+  console.warn(`[forgeax] ${message}`);
 }
 
 /**

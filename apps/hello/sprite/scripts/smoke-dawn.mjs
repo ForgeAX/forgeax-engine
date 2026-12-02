@@ -297,7 +297,11 @@ const TONEMAP_VALUES = {
 
 let renderer;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: ENGINE_MANIFEST_URL });
+  const constructed = await constructRuntimeRendererHost(
+    mockCanvas,
+    { surfaceAlphaMode: 'premultiplied' },
+    { shaderManifestUrl: ENGINE_MANIFEST_URL },
+  );
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   var hostAssets = constructed.value.assets;

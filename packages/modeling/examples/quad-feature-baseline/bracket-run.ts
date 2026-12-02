@@ -4,7 +4,7 @@
 // bevels are not reproduced either. Dimensions are copied from examples/bracket/bracket.ts BRACKET_DEFAULTS.
 // Runs quad-dominant and blossom-row+split-3; writes summary.json and shaded + network renders.
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { filletPrism } from '../../src/brep/fillet-prism.ts';
+import { filletPrism } from '../../src/brep/fillet.ts';
 import { quadrangulate } from '../../src/brep/quad.ts';
 import { renderShape } from '../brep-kit/render.ts';
 

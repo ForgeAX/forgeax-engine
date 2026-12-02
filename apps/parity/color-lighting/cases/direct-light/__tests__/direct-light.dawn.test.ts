@@ -425,7 +425,10 @@ async function capturePipelineEvidence(
   const expectedRenderPath = sceneCase.pipeline?.renderPath ?? 'forward';
   const constructed = await constructRuntimeRendererHost(
     surface.canvas,
-    { standardProfile: { ...DEFAULT_STANDARD_PROFILE, renderPath: expectedRenderPath } },
+    {
+      surfaceAlphaMode: 'premultiplied',
+      standardProfile: { ...DEFAULT_STANDARD_PROFILE, renderPath: expectedRenderPath },
+    },
     { shaderManifestUrl: ENGINE_MANIFEST_URL },
   );
   if (!constructed.ok) {

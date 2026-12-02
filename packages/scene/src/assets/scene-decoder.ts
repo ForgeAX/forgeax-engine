@@ -29,6 +29,9 @@ type SceneWireRefResult =
   | { readonly ok: true; readonly value: SceneAsset }
   | { readonly ok: false; readonly reason: string };
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
 function resolveWireRef(
   refs: readonly string[],
   value: number,
@@ -44,16 +47,17 @@ function resolveWireRef(
   return { ok: true, value: guid };
 }
 
-function resolveInstanceSource(
-  source: unknown,
+function resolveWireGuid(
+  value: unknown,
   refs: readonly string[],
   location: string,
+  invalidMsg: string,
 ): { readonly ok: true; readonly value: string } | { readonly ok: false; readonly reason: string } {
-  if (typeof source === 'string' && source.length > 0) return { ok: true, value: source };
-  if (typeof source !== 'number' || !Number.isInteger(source)) {
-    return { ok: false, reason: `${location} must be a GUID or refs index` };
+  if (typeof value === 'string' && value.length > 0) return { ok: true, value };
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    return { ok: false, reason: `${location} ${invalidMsg}` };
   }
-  return resolveWireRef(refs, source, location);
+  return resolveWireRef(refs, value, location);
 }
 
 function resolveSkinGuids(
@@ -65,15 +69,12 @@ function resolveSkinGuids(
   if (skinGuids === undefined) return { ok: true, value: undefined };
   const resolved: string[] = [];
   for (let index = 0; index < skinGuids.length; index += 1) {
-    const value = skinGuids[index];
-    if (typeof value === 'string' && value.length > 0) {
-      resolved.push(value);
-      continue;
-    }
-    if (typeof value !== 'number' || !Number.isInteger(value)) {
-      return { ok: false, reason: `skinGuids[${index}] is not a GUID or refs index` };
-    }
-    const ref = resolveWireRef(refs, value, `skinGuids[${index}]`);
+    const ref = resolveWireGuid(
+      skinGuids[index],
+      refs,
+      `skinGuids[${index}]`,
+      'is not a GUID or refs index',
+    );
     if (!ref.ok) return ref;
     resolved.push(ref.value);
   }
@@ -86,104 +87,66 @@ function resolveSceneWireRefs(
 ): SceneWireRefResult {
   const normalized = normalizeLegacySceneAsset({ kind: 'scene', entities: payload.entities });
   const rawEntities = normalized.entities;
-  if (rawEntities === null || typeof rawEntities !== 'object' || Array.isArray(rawEntities)) {
-    return { ok: false, reason: 'entities must be a keyed object' };
-  }
+  if (!isRecord(rawEntities)) return { ok: false, reason: 'entities must be a keyed object' };
   const entities: Record<string, SceneEntity> = {};
-  for (const [key, rawEntity] of Object.entries(rawEntities as Record<string, unknown>)) {
-    const entity = rawEntity as
-      | {
-          readonly components?: unknown;
-          readonly instance?: {
-            readonly source?: unknown;
-            readonly overrides?: unknown;
-          };
-        }
-      | undefined;
-    if (
-      key.length === 0 ||
-      entity === undefined ||
-      entity === null ||
-      typeof entity !== 'object' ||
-      Array.isArray(entity)
-    ) {
+  for (const [key, rawEntity] of Object.entries(rawEntities)) {
+    if (key.length === 0 || !isRecord(rawEntity)) {
       return { ok: false, reason: `entities[${JSON.stringify(key)}] is malformed` };
     }
-    if (
-      entity.components === null ||
-      typeof entity.components !== 'object' ||
-      Array.isArray(entity.components)
-    ) {
+    if (!isRecord(rawEntity.components)) {
       return { ok: false, reason: `entities.${key}.components must be an object` };
     }
     const components: Record<string, Record<string, unknown>> = {};
-    for (const [componentName, rawFields] of Object.entries(
-      entity.components as Record<string, unknown>,
-    )) {
-      if (rawFields === null || typeof rawFields !== 'object' || Array.isArray(rawFields)) {
+    for (const [componentName, rawFields] of Object.entries(rawEntity.components)) {
+      if (!isRecord(rawFields)) {
         return {
           ok: false,
           reason: `entities.${key}.components.${componentName} must be an object`,
         };
       }
-      // Component schema lookup is World-local after the ECS core reduction.
-      // The runtime projection owns the World-local schema and converts
-      // authored GUID fields into managed asset handles. Keep this loader
-      // boundary POD-only instead of consulting a removed process-global ECS
-      // component registry.
-      components[componentName] = { ...(rawFields as Record<string, unknown>) };
+      components[componentName] = { ...rawFields };
     }
-    const instance = entity.instance;
+    const instance = rawEntity.instance;
     let resolvedInstance: SceneEntity['instance'];
     if (instance !== undefined) {
       if (instance === null || typeof instance !== 'object') {
         return { ok: false, reason: `entities.${key}.instance must be an object` };
       }
-      const source = resolveInstanceSource(
-        instance.source,
+      const inst = instance as { readonly source?: unknown; readonly overrides?: unknown };
+      const source = resolveWireGuid(
+        inst.source,
         refs,
         `entities.${key}.instance.source`,
+        'must be a GUID or refs index',
       );
       if (!source.ok) return source;
-      if (instance.overrides !== undefined && !Array.isArray(instance.overrides)) {
+      if (inst.overrides !== undefined && !Array.isArray(inst.overrides)) {
         return { ok: false, reason: `entities.${key}.instance.overrides must be an array` };
       }
       let overrides: NonNullable<SceneEntity['instance']>['overrides'] | undefined;
-      if (instance.overrides === undefined) {
-        overrides = undefined;
-      } else {
+      if (inst.overrides !== undefined) {
         const resolvedOverrides: SceneInstanceOverride[] = [];
-        for (const [index, rawOverride] of (instance.overrides as readonly unknown[]).entries()) {
+        for (const [index, rawOverride] of inst.overrides.entries()) {
           if (
-            rawOverride === null ||
-            typeof rawOverride !== 'object' ||
-            Array.isArray(rawOverride) ||
-            !Array.isArray((rawOverride as { readonly target?: unknown }).target) ||
-            (rawOverride as { readonly target: unknown[] }).target.length === 0 ||
-            (rawOverride as { readonly target?: unknown[] }).target?.some(
-              (part) => typeof part !== 'string' || part.length === 0,
-            )
+            !isRecord(rawOverride) ||
+            !Array.isArray(rawOverride.target) ||
+            rawOverride.target.length === 0 ||
+            rawOverride.target.some((part) => typeof part !== 'string' || part.length === 0)
           ) {
             return {
               ok: false,
               reason: `entities.${key}.instance.overrides[${index}] is malformed`,
             };
           }
-          const target = (rawOverride as { readonly target: readonly string[] }).target;
-          const rawComponents = (rawOverride as { readonly components?: unknown }).components;
-          if (
-            rawComponents === null ||
-            typeof rawComponents !== 'object' ||
-            Array.isArray(rawComponents)
-          ) {
+          if (!isRecord(rawOverride.components)) {
             return {
               ok: false,
               reason: `entities.${key}.instance.overrides[${index}].components is malformed`,
             };
           }
           resolvedOverrides.push({
-            target: [...target] as [string, ...string[]],
-            components: rawComponents as SceneEntity['components'],
+            target: [...rawOverride.target] as [string, ...string[]],
+            components: rawOverride.components as SceneEntity['components'],
           });
         }
         overrides = resolvedOverrides;
@@ -222,16 +185,17 @@ export const sceneAssetDecoder: AssetDecoder<SceneAsset> = {
   async decode({ envelope }): Promise<Result<SceneAsset, AssetLoadError>> {
     const payload = envelope.payload;
     if (
-      payload === null ||
-      typeof payload !== 'object' ||
-      Array.isArray(payload) ||
+      !isRecord(payload) ||
       payload.kind !== 'scene' ||
       payload.entities === null ||
       typeof payload.entities !== 'object'
     ) {
       return invalidScene(envelope.guid, 'scene payload is missing keyed entities');
     }
-    const resolved = resolveSceneWireRefs(payload, envelope.refs);
+    const resolved = resolveSceneWireRefs(
+      payload as { readonly entities: unknown; readonly skinGuids?: unknown },
+      envelope.refs,
+    );
     if (!resolved.ok) return invalidScene(envelope.guid, resolved.reason);
     return ok(resolved.value);
   },

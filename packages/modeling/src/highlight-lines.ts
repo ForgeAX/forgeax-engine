@@ -1,8 +1,8 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { maxOf, minOf, pushAll } from './arrays';
-import { atan2, cos, hypot3 } from './dmath';
+import { atan2, cos } from './dmath';
 import { type ModelingError, modelingError } from './errors';
-import type { Tuple3 } from './geom';
+import { cross, dot, length as norm, sub, type Tuple3 } from './geom';
 import {
   approximate,
   checkSurface,
@@ -11,6 +11,7 @@ import {
   parametersOf,
   surfaceDerivatives,
   surfaceDomain,
+  surfacePoint,
 } from './nurbs';
 import { reflectionPhase, type ZebraOptions } from './surface-analysis';
 
@@ -81,14 +82,6 @@ const MIN_POINTS = 8;
 /** Traced points closer than this share of the median spacing to the last kept one are dropped. */
 const SPACING = 0.5;
 
-const sub = (a: Tuple3, b: Tuple3): Tuple3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-const dot = (a: Tuple3, b: Tuple3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const cross = (a: Tuple3, b: Tuple3): Tuple3 => [
-  a[1] * b[2] - a[2] * b[1],
-  a[2] * b[0] - a[0] * b[2],
-  a[0] * b[1] - a[1] * b[0],
-];
-const norm = (a: Tuple3) => hypot3(a[0], a[1], a[2]);
 const distance = (a: Tuple3, b: Tuple3) => norm(sub(a, b));
 
 function invalid(expected: string, detail: Record<string, unknown>): ModelingError {
@@ -287,7 +280,7 @@ function tracePatch(
     }
     const [u, v] = at((lo + hi) / 2);
     const e = evaluate(surface, u, v) ?? {
-      p: (surfaceDerivatives(surface, u, v, 0)[0] as Tuple3[])[0] as Tuple3,
+      p: surfacePoint(surface, u, v),
       n: [0, 0, 0] as Tuple3,
     };
     const rim = (k: 0 | 1) => a[k] === b[k] && (a[k] === 0 || a[k] === CELLS);

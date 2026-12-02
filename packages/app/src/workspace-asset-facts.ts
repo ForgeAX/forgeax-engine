@@ -62,42 +62,55 @@ export function workspaceAssetKind(kind: string): string {
   return kind === 'particle-effect' ? 'vfx' : kind;
 }
 
-/** Walk declared sections, preserving strip restart boundaries and non-indexed ranges. */
-export function workspaceMeshTriangles(
-  mesh: MeshAsset,
-  visit: (a: number, b: number, c: number) => void,
-): void {
-  let vertexOffset = 0;
-  const restart = mesh.indices instanceof Uint16Array ? 0xffff : 0xffffffff;
-  for (const section of mesh.submeshes) {
-    const start = mesh.indices ? section.indexOffset : vertexOffset;
-    const count = mesh.indices ? section.indexCount : section.vertexCount;
-    vertexOffset += section.vertexCount;
-    const at = (offset: number) => mesh.indices?.[offset] ?? offset;
-    if (section.topology === 'triangle-list') {
-      for (let i = start; i + 2 < start + count; i += 3) visit(at(i), at(i + 1), at(i + 2));
-    } else if (section.topology === 'triangle-strip') {
-      let strip: number[] = [];
-      let parity = 0;
-      for (let i = start; i < start + count; i++) {
-        const c = at(i);
-        if (mesh.indices && c === restart) {
-          strip = [];
-          parity = 0;
-          continue;
-        }
-        if (strip.length === 2) {
-          const a = strip[0],
-            b = strip[1];
-          if (a !== undefined && b !== undefined && a !== b && b !== c && a !== c)
-            visit(parity % 2 ? b : a, parity % 2 ? a : b, c);
-          strip.shift();
-          parity++;
-        }
-        strip.push(c);
-      }
+type TriangleVisitor = (a: number, b: number, c: number) => void;
+
+function workspaceStripTriangles(
+  indices: MeshAsset['indices'],
+  start: number,
+  count: number,
+  visit: TriangleVisitor | undefined,
+): number {
+  if (!indices && !visit) return Math.max(0, count - 2);
+  let triangles = 0;
+  const restart = indices instanceof Uint16Array ? 0xffff : 0xffffffff;
+  let length = 0;
+  let a = 0;
+  let b = 0;
+  for (let i = start; i < start + count; i++) {
+    const c = indices?.[i] ?? i;
+    if (indices && c === restart) {
+      length = 0;
+      continue;
     }
+    if (length >= 2 && a !== b && b !== c && a !== c) {
+      triangles++;
+      visit?.(length % 2 ? b : a, length % 2 ? a : b, c);
+    }
+    a = b;
+    b = c;
+    length++;
   }
+  return triangles;
+}
+
+/** Count drawable triangles and optionally visit their indices, preserving strip winding and restart. */
+export function workspaceMeshTriangles(mesh: MeshAsset, visit?: TriangleVisitor): number {
+  let vertexOffset = 0;
+  let triangles = 0;
+  const indices = mesh.indices;
+  for (const section of mesh.submeshes) {
+    const start = indices ? section.indexOffset : vertexOffset;
+    const count = indices ? section.indexCount : section.vertexCount;
+    vertexOffset += section.vertexCount;
+    if (section.topology === 'triangle-list') {
+      triangles += Math.max(0, Math.floor(count / 3));
+      if (visit)
+        for (let i = start; i + 2 < start + count; i += 3)
+          visit(indices?.[i] ?? i, indices?.[i + 1] ?? i + 1, indices?.[i + 2] ?? i + 2);
+    } else if (section.topology === 'triangle-strip')
+      triangles += workspaceStripTriangles(indices, start, count, visit);
+  }
+  return triangles;
 }
 
 /** Detached, bounded facts from the payload retained by the preview owner. */
@@ -141,17 +154,14 @@ export function workspaceAssetFacts(payload: Asset): EngineWorkspaceAssetFacts |
 }
 
 function workspaceMeshFacts(payload: MeshAsset): WorkspaceMeshFacts {
-  let triangleCount = 0;
-  workspaceMeshTriangles(payload, () => {
-    triangleCount++;
-  });
+  const attributes = Object.keys(payload.attributes);
   return {
     kind: 'mesh',
     vertexCount:
       deriveVertexCount(payload.vertices, deriveVertexLayoutProjection(payload.attributes)) ?? null,
     indexCount: payload.indices?.length ?? 0,
-    triangleCount,
-    uvChannelCount: Object.keys(payload.attributes).filter((key) => /^uv[1-7]?$/.test(key)).length,
+    triangleCount: workspaceMeshTriangles(payload),
+    uvChannelCount: attributes.filter((key) => /^uv[1-7]?$/.test(key)).length,
     submeshes: structuredClone(payload.submeshes),
     materialSlots: structuredClone(payload.materialSlots),
     ...(payload.aabb ? { aabb: Array.from(payload.aabb) } : {}),
@@ -161,7 +171,7 @@ function workspaceMeshFacts(payload: MeshAsset): WorkspaceMeshFacts {
         : payload.indices instanceof Uint16Array
           ? 'uint16'
           : 'uint32',
-    attributes: Object.keys(payload.attributes),
+    attributes,
     geometryBytes: payload.vertices.byteLength + (payload.indices?.byteLength ?? 0),
     lodCount: 1 + (payload.lods?.length ?? 0),
     skinned:

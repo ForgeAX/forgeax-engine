@@ -1,3 +1,7 @@
+import { signedArea as area2, containsPoint as insidePolygon } from '../polygon2d';
+
+export { signedArea as area2 } from '../polygon2d';
+
 import { hypot2 } from '../dmath';
 import { tally } from './ops';
 import type { P2 } from './vec';
@@ -7,17 +11,6 @@ export interface RingDefect {
   readonly reason: string;
   readonly expected: string;
   readonly ids: Readonly<Record<string, number | readonly number[]>>;
-}
-
-/** Signed area of a closed ring in the plane: positive is counter-clockwise. */
-export function area2(points: readonly P2[]): number {
-  let a = 0;
-  for (let i = 0; i < points.length; i++) {
-    const p = points[i] as P2;
-    const q = points[(i + 1) % points.length] as P2;
-    a += p[0] * q[1] - q[0] * p[1];
-  }
-  return a / 2;
 }
 
 /** The ring without a repeated closing point, wound as requested. */
@@ -63,21 +56,6 @@ function segmentGap(a: P2, b: P2, c: P2, d: P2): number {
     pointSegment(c, a, b),
     pointSegment(d, a, b),
   );
-}
-
-function insidePolygon(p: P2, ring: readonly P2[]): boolean {
-  let inside = false;
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const a = ring[i] as P2;
-    const b = ring[j] as P2;
-    if (
-      a[1] > p[1] !== b[1] > p[1] &&
-      p[0] < ((b[0] - a[0]) * (p[1] - a[1])) / (b[1] - a[1]) + a[0]
-    ) {
-      inside = !inside;
-    }
-  }
-  return inside;
 }
 
 interface Seg {
@@ -163,7 +141,7 @@ export function ringDefect(
   const outline = rings[0] as readonly P2[];
   for (let h = 1; h < rings.length; h++) {
     const first = (rings[h] as readonly P2[])[0] as P2;
-    if (!insidePolygon(first, outline)) {
+    if (!insidePolygon(outline, first)) {
       return {
         reason: 'hole-outside-outline',
         expected: 'each hole strictly inside the outline',
@@ -171,7 +149,7 @@ export function ringDefect(
       };
     }
     for (let o = 1; o < rings.length; o++) {
-      if (o !== h && insidePolygon(first, rings[o] as readonly P2[])) {
+      if (o !== h && insidePolygon(rings[o] as readonly P2[], first)) {
         return {
           reason: 'hole-inside-hole',
           expected: 'holes that do not nest',

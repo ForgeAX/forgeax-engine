@@ -4,6 +4,7 @@ import type {
   RenderGraphBuilder,
   RenderGraphError,
 } from '@forgeax/engine-render-graph';
+import { SCENE_VELOCITY_RECONSTRUCTION_WGSL } from '@forgeax/engine-shader';
 import { ok, type Result } from '@forgeax/engine-types';
 import type { DepthPyramid } from '../depth-pyramid/graph';
 import { addSingleLayerMediumRawDepthProducer } from '../pipeline/single-layer-medium-passes';
@@ -17,7 +18,6 @@ import type {
   RenderPipelineTopology,
 } from '../render-pipeline';
 import { createRenderPipelineTarget } from '../render-pipeline';
-import type { RendererState } from '../render-system';
 import { addSsrSpatialPasses } from '../ssr/graph';
 import { addSsrHitColor } from '../ssr/hit-color';
 import type { SsrGBufferInput } from '../ssr/shader-layout';
@@ -26,6 +26,7 @@ import { FORWARD_PASS_SELECTOR } from '../systems/pass-selector';
 import {
   addTypedFullscreenPass,
   addTypedScenePass,
+  type TemporalSecondaryReactivity,
   type TypedScenePassOptions,
 } from '../typed-render-graph-primitives';
 import { addWaterFluidGraph } from './fluid-graph';
@@ -69,10 +70,12 @@ export interface WaterSlwGraphResources {
   readonly reflectionWeight?: RenderPipelineTarget;
   readonly foamSimulation: GraphTextureView;
   readonly reflection?: GraphTextureView;
+  readonly transmissionReactivity?: TemporalSecondaryReactivity;
 }
 
 const COMPOSITE_CAPTURE = 'forgeax.water-slw-capture-composite';
 const COMPOSITE_SSR = 'forgeax.water-slw-ssr-composite';
+const TRANSMISSION_REACTIVITY = 'forgeax.water-transmission-reactivity';
 
 function compositeSource(ssr: boolean): string {
   return `
@@ -98,13 +101,6 @@ ${ssr ? '@group(1) @binding(5) var waterSsr: texture_2d<f32>;' : ''}
 }`;
 }
 
-export function registerWaterSlwBuiltins(
-  renderer: Pick<RendererState, 'registerBuiltinPostProcess'>,
-): void {
-  for (const { name, ...entry } of WATER_SLW_POST_PROCESS_PROGRAMS)
-    renderer.registerBuiltinPostProcess(name, entry);
-}
-
 export const WATER_SLW_POST_PROCESS_PROGRAMS = [
   {
     name: COMPOSITE_CAPTURE,
@@ -116,7 +112,58 @@ export const WATER_SLW_POST_PROCESS_PROGRAMS = [
     source: compositeSource(true),
     reads: ['input', 'water-optics', 'water-capture-sky', 'water-reflection-weight', 'water-ssr'],
   },
+  {
+    name: TRANSMISSION_REACTIVITY,
+    reads: [
+      { key: 'input', sampleType: 'unfilterable-float' as const },
+      { key: 'opaque-velocity', sampleType: 'uint' as const },
+    ],
+    source: `${SCENE_VELOCITY_RECONSTRUCTION_WGSL}
+struct WaterReactivityVertex { @builtin(position) position: vec4f };
+@vertex fn vs_main(@builtin(vertex_index) index: u32) -> WaterReactivityVertex {
+  let uv = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
+  return WaterReactivityVertex(vec4f(uv * 2.0 - 1.0, 0.0, 1.0));
+}
+@group(1) @binding(0) var waterCoverage: texture_2d<f32>;
+@group(1) @binding(2) var opaqueVelocity: texture_2d<u32>;
+@fragment fn fs_main(in: WaterReactivityVertex) -> @location(0) f32 {
+  let pixel = vec2i(in.position.xy);
+  let coverage = textureLoad(waterCoverage, pixel, 0).a;
+  if (coverage <= 0.0) { return 0.0; }
+  let motion = textureLoad(opaqueVelocity, pixel, 0).r;
+  if (motion == 0u) { return 0.0; }
+  if (motion == SCENE_VELOCITY_INVALID_MOTION) { return coverage; }
+  let pixels = decodeSceneVelocity(motion) * vec2f(textureDimensions(opaqueVelocity));
+  // A subpixel source displacement changes transmitted radiance while the
+  // frontmost Water surface keeps its own geometry motion.
+  return coverage * smoothstep(0.0625, 0.5, length(pixels));
+}
+`,
+  },
 ] as const;
+
+function addWaterTransmissionReactivity(
+  input: WaterSlwGraphInputs,
+  coverage: RenderPipelineTarget,
+): Result<TemporalSecondaryReactivity | undefined, RenderGraphError> {
+  const { graph, width, height, sceneVelocity } = input;
+  if (input.topology.camera.antialias !== 'taa' || sceneVelocity?.format !== 'r32uint')
+    return ok(undefined);
+  const format = 'r8unorm';
+  const output = createRenderPipelineTarget(graph, 'water-transmission-reactivity', {
+    format,
+    size: { width, height },
+  });
+  if (!output.ok) return output;
+  const pass = addTypedFullscreenPass(graph, {
+    name: 'water-transmission-reactivity',
+    shader: TRANSMISSION_REACTIVITY,
+    input: coverage,
+    outputs: [output.value],
+    additionalReads: [{ key: 'opaque-velocity', target: sceneVelocity }],
+  });
+  return pass.ok ? ok({ view: output.value.view, width, height, format }) : pass;
+}
 
 /** Publish the full-resolution water backdrops for refraction and composition. */
 function copyWaterBackdrops(
@@ -375,6 +422,9 @@ export function addWaterSlwPasses(
     });
     if (!nearestDepth.ok) return nearestDepth;
     const addForwardWaterShading = () => {
+      // Read the opaque velocity version before Water writes receiver velocity.
+      const reactivity = addWaterTransmissionReactivity(input, coverage.value);
+      if (!reactivity.ok) return reactivity;
       const motion = input.sceneVelocity ?? input.opaqueTemporal;
       const shaded = addTypedScenePass(graph, {
         ...shared,
@@ -403,6 +453,7 @@ export function addWaterSlwPasses(
         coverage: coverage.value,
         sampledDepth: waterDepthView.value,
         foamSimulation,
+        ...(reactivity.value === undefined ? {} : { transmissionReactivity: reactivity.value }),
       });
     };
     if (input.forward === true) return addForwardWaterShading();

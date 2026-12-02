@@ -72,7 +72,7 @@ describe('diffuse GI quality tiers', () => {
     expect(fieldOf(medium).radiosity).toBe(true);
     expect(fieldOf(high).cards).toMatchObject({
       resolution: 32,
-      radiosity: { probeSpacing: 8, hemisphereResolution: 3, updateFactor: 64 },
+      radiosity: { probeSpacing: 4, hemisphereResolution: 3, updateFactor: 64 },
     });
     expect(fieldOf(epic).cards.radiosity).toEqual({
       probeSpacing: 4,
@@ -87,10 +87,10 @@ describe('diffuse GI quality tiers', () => {
       filterPasses: 3,
       irradiance: 'probe-octahedral',
       integration: 'screen-space',
-      interpolation: 'stochastic',
       shortRangeAoMode: 'half-scalar',
       maxFrames: 10,
     });
+    expect(DIFFUSE_GI_TIER_BUDGETS.high.probes?.interpolation).toBeUndefined();
     expect(DIFFUSE_GI_TIER_BUDGETS.epic.probes?.downsample).toBe(16);
     expect(DIFFUSE_GI_TIER_BUDGETS.epic.probes?.adaptiveCandidates).toBe(8);
     expect(DIFFUSE_GI_TIER_BUDGETS.epic.probes).toMatchObject({

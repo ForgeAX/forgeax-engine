@@ -1,3 +1,4 @@
+import { getOrInit } from '../assembly/bgl-helpers';
 import { selectEnvironment } from '../environment/frame';
 import {
   type AtmosphereLease,
@@ -11,6 +12,7 @@ import type { ViewLights } from '../world/render-lights';
 import { preparedPointsLinesSlots } from '../world/view-points-lines';
 import { prepareFrameLighting, writeHdrpClusterAndSsaoBuffers } from './frame-lighting';
 import type { RenderFrameState } from './frame-snapshot';
+import { unwrapRhi } from './helpers';
 import { createPointsLinesViewBuffer } from './points-lines-view-buffer';
 import type { PipelineState, RenderSystemInternals } from './render-context';
 import { CaptureScenePasses } from './scene-pass-work';
@@ -101,12 +103,7 @@ export function prepareTargetCaptureLighting<T extends CaptureLightingInput>(
   captureLights: ViewLights,
 ) {
   owner.lightingViews ??= new Map();
-  const targets = owner.lightingViews;
-  let group = targets.get(work.target);
-  if (group === undefined) {
-    group = { writers: [], used: 0 };
-    targets.set(work.target, group);
-  }
+  const group = getOrInit(owner.lightingViews, work.target, () => ({ writers: [], used: 0 }));
   if (group.writers.length > 0 && group.writers[0]?.runtime.device !== runtime.device) {
     for (const view of group.writers) retireView(view);
     group.writers.length = 0;
@@ -116,18 +113,19 @@ export function prepareTargetCaptureLighting<T extends CaptureLightingInput>(
   let view = group.writers[group.used];
   if (view === undefined) {
     const device = runtime.device;
-    const buffer = device.createBuffer({
-      label: 'capture-view',
-      size: VIEW_UNIFORM_BUFFER_SIZE,
-      usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-    });
-    if (!buffer.ok) throw buffer.error;
+    const buffer = unwrapRhi(
+      device.createBuffer({
+        label: 'capture-view',
+        size: VIEW_UNIFORM_BUFFER_SIZE,
+        usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
+      }),
+    );
     let pointsLines: ReturnType<typeof createPointsLinesViewBuffer>;
     try {
       pointsLines = createPointsLinesViewBuffer(device);
       pointsLines.ensureCapacity(pointsLinesSlots);
     } catch (error) {
-      device.destroyBuffer(buffer.value);
+      device.destroyBuffer(buffer);
       throw error;
     }
     view = {
@@ -139,7 +137,7 @@ export function prepareTargetCaptureLighting<T extends CaptureLightingInput>(
       }) as RenderSystemInternals,
       scenePasses: new CaptureScenePasses(work.faceCamera),
       state: { ...frameState },
-      viewBuffer: buffer.value,
+      viewBuffer: buffer,
       pointsLinesView: pointsLines,
     };
     group.writers.push(view);
@@ -166,11 +164,13 @@ export function prepareTargetCaptureLighting<T extends CaptureLightingInput>(
     const frozen = view.atmosphere.storage.environment;
     const current = frameState.environmentFrame ?? frozen;
     // The retained generation pins physical atmosphere and Sun, not independent Fog.
-    view.state.environmentFrame = selectEnvironment({
-      environments: frozen.source.kind === 'none' ? [] : [frozen.source],
-      suns: frozen.sun === undefined ? [] : [frozen.sun],
-      fogs: current.fog === undefined ? [] : [current.fog],
-    }).unwrap();
+    view.state.environmentFrame = unwrapRhi(
+      selectEnvironment({
+        environments: frozen.source.kind === 'none' ? [] : [frozen.source],
+        suns: frozen.sun === undefined ? [] : [frozen.sun],
+        fogs: current.fog === undefined ? [] : [current.fog],
+      }),
+    );
   }
   view.scenePasses.camera = work.faceCamera;
   const cascades = captureLights.cascades;
@@ -186,29 +186,24 @@ export function prepareTargetCaptureLighting<T extends CaptureLightingInput>(
     },
   };
   prepareCaptureClusterExtent(view);
-  const prepared = prepareFrameLighting(
-    view.runtime,
-    view.state,
-    captureLights,
-    work.faceCamera,
-    capturePipeline,
-  );
-  if (!prepared.ok) throw prepared.error;
-  const lighting = prepared.value.standard;
+  const lighting = unwrapRhi(
+    prepareFrameLighting(view.runtime, view.state, captureLights, work.faceCamera, capturePipeline),
+  ).standard;
   if (lighting.kind === 'clustered') {
-    const uploaded = writeHdrpClusterAndSsaoBuffers(
-      view.runtime,
-      view.state,
-      work.faceCamera,
-      lighting.prepared,
-      lighting.transport,
-      undefined,
-      pipeline.hdrpClusterMembershipPipeline !== null,
-      pipeline.hdrpClusterMembershipBindGroupLayout,
-      undefined,
-      pipeline,
+    unwrapRhi(
+      writeHdrpClusterAndSsaoBuffers(
+        view.runtime,
+        view.state,
+        work.faceCamera,
+        lighting.prepared,
+        lighting.transport,
+        undefined,
+        pipeline.hdrpClusterMembershipPipeline !== null,
+        pipeline.hdrpClusterMembershipBindGroupLayout,
+        undefined,
+        pipeline,
+      ),
     );
-    if (!uploaded.ok) throw uploaded.error;
   }
   return {
     runtime: view.runtime,

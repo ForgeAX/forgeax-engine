@@ -11,8 +11,8 @@ import type { Context } from '@forgeax/engine-plugin';
 import type { ToolApi, ToolExecutionContext } from '@forgeax/engine-tool-runtime';
 import type { createWorkspaceSelection } from './backend-lifetime.js';
 import type { DevKitHostBinding } from './host-binding.js';
+import { createProjectCatalogueTools } from './known-projects.js';
 import { createOperationHistoryTools } from './operation-history.js';
-import { createProjectCatalogueTools } from './project-catalogue-tools.js';
 import { createWorkspaceLiveTools } from './workspace-live-tools.js';
 import { runningWorkspaceTarget } from './workspace-preparation.js';
 import {
@@ -107,11 +107,10 @@ export const devKitWorkspacePlugin = {
       const status = runtime.project?.status;
       const accepted = status && status.phase !== 'preparing' ? status : undefined;
       const document = accepted?.document;
-      if (projectPage) {
+      if (projectPage)
         return document && source === `forgeax-workspace:${document.sessionId}:${document.targetId}`
           ? runtime
           : undefined;
-      }
       // Failed sessions keep their published identities for diagnostics.
       const targets = [
         document,
@@ -143,7 +142,7 @@ export const devKitWorkspacePlugin = {
               caller: context.caller,
               signal: context.signal,
             })))
-        ) {
+        )
           return {
             ok: false as const,
             error: {
@@ -152,7 +151,6 @@ export const devKitWorkspacePlugin = {
               hint: 'Use an admitted identity with permission for this target.',
             },
           };
-        }
         context.signal.throwIfAborted();
         if (tool.descriptor.id.startsWith('engine.history.')) {
           if (context.caller?.kind === 'frontend') {
@@ -224,10 +222,9 @@ export const devKitWorkspacePlugin = {
     const modelingProviders = import('./workspace-modeling-tools.js').then(
       ({ createWorkspaceModelingTools }) => {
         const handles = new Map<string, ReturnType<ToolApi['registerProvider']>>();
-        const byRealm = createWorkspaceModelingTools((context) => {
-          const session = forCaller(context.caller);
-          return session?.project?.project.root;
-        });
+        const byRealm = createWorkspaceModelingTools(
+          (context) => forCaller(context.caller)?.project?.project,
+        );
         for (const [realm, list] of byRealm) {
           const handle = api.registerProvider({
             providerId: `engine-workspace-modeling:${realm}:${ctx.fiber.uid}`,
@@ -263,9 +260,8 @@ export const devKitWorkspacePlugin = {
           typeof payload !== 'object' ||
           !('operation' in payload) ||
           typeof payload.operation !== 'string'
-        ) {
+        )
           throw new TypeError('Engine workspace call requires an operation');
-        }
         const owner = payload.operation.startsWith('model.')
           ? ((await modelingProviders).get(payload.operation) ?? provider)
           : provider;
@@ -276,14 +272,13 @@ export const devKitWorkspacePlugin = {
           caller,
           signal,
         }).terminal;
-        if (terminal.outcome === 'failed') {
+        if (terminal.outcome === 'failed')
           throw new DevKitWorkspaceError(
             terminal.failure.code,
             terminal.failure.expected,
             terminal.failure.hint,
             { failure: terminal.failure },
           );
-        }
         return terminal.result;
       },
     );

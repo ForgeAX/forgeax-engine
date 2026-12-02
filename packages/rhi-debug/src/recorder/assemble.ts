@@ -7,10 +7,11 @@ import {
   encodeTapeParts,
   sliceParts,
 } from '../protocol/codec';
-import { createdHandles, resourceKindForEvent } from '../protocol/event-semantics';
+import { createdHandles, handleAccess, resourceKindForEvent } from '../protocol/event-semantics';
 import type { BootstrapResource, Tape as V7Tape } from '../protocol/types';
 import type { DebugRhiInstance } from '../recorder';
-import type { HandleId, Tape as LegacyTape, RhiCallEvent } from '../types';
+import type { HandleId, RhiCallEvent } from '../types';
+import type { RecordedFrame } from './core';
 
 /**
  * A streamable `.rhitape` container. Buffers are borrowed, never copied:
@@ -54,21 +55,15 @@ export function tapeArtifact(
 }
 
 export function assembleTape(recorder: DebugRhiInstance): Result<EncodedTape, RhiDebugError> {
-  const legacy = recorder.getTape();
-  if (legacy === undefined) {
+  const frame = recorder.readFrame();
+  if (frame === undefined) {
     return debugFailure('capture-snapshot-failed', {
       stage: 'snapshot',
       cause: 'the recorder finalized without a frame event',
     });
   }
-  if ('code' in legacy) {
-    return err(legacy);
-  }
-  const tape = toV7Tape(
-    legacy,
-    hoistableCreates(legacy.events, recorder.bootstrapEvents()),
-    recorder.omittedSeeds(),
-  );
+  if ('code' in frame) return err(frame);
+  const tape = projectFrame(frame);
   const encoded = encodeTapeParts(tape, { contentHashes: true, compression: 'auto' });
   if (!encoded.ok) return err(encoded.error);
   const artifact = tapeArtifact(encoded.value.parts, encoded.value.byteLength);
@@ -94,157 +89,87 @@ function encodedCapture(artifact: TapeArtifact): EncodedTape {
   };
 }
 
-/**
- * Bootstrap resources are created before any frame command replays, so a bind
- * group that binds a TLAS after an in-frame build stays in the frame stream:
- * hoisted, it would bind the acceleration structure before that build.
- */
-function hoistableCreates(
-  events: readonly RhiCallEvent[],
-  bootstrapEvents: readonly RhiCallEvent[],
-): Set<RhiCallEvent> {
-  // Only prefix creations can move into bootstrap. Later-frame resources
-  // must keep their create event at its original position in the stream.
-  const bootstrapIds = new Set(bootstrapEvents.flatMap(createdHandles));
-  const hoistable = new Set<RhiCallEvent>();
-  for (const event of events) {
-    if (event.kind === 'frameMark') break;
-    if (createdHandles(event).some((handleId) => bootstrapIds.has(handleId))) hoistable.add(event);
-  }
+function projectFrame(frame: RecordedFrame): V7Tape {
+  const recipes = new Map<HandleId, RhiCallEvent>();
+  const reachable = new Set<HandleId>();
+  const initial = new Map<HandleId, string[]>();
+  const keptHashes = new Set<string>();
+  const events: RhiCallEvent[] = [];
+  let beforeFrameMark = true;
   let built = false;
-  for (const event of events) {
+  for (const event of frame.prefix) record(event);
+  for (const event of frame.events) record(event);
+
+  function record(event: RhiCallEvent) {
+    if (event.kind === 'frameMark') beforeFrameMark = false;
     if (event.kind === 'buildAccelerationStructures') built = true;
-    if (
+    if (event.kind === 'initialData') {
+      if (beforeFrameMark) {
+        const hashes = initial.get(event.handleId);
+        if (hashes === undefined) initial.set(event.handleId, [event.dataHash]);
+        else hashes.push(event.dataHash);
+      }
+      return;
+    }
+    // After an in-frame build, bindings of the rebuilt TLAS must stay in stream order.
+    const inFrameBinding =
       built &&
       event.kind === 'createBindGroup' &&
-      event.entries.some((entry) => entry.resourceKind === 'accelerationStructure')
-    )
-      hoistable.delete(event);
-  }
-  return hoistable;
-}
-
-function toV7Tape(
-  legacy: LegacyTape,
-  bootstrapEvents: ReadonlySet<RhiCallEvent>,
-  omittedSeeds: ReadonlySet<HandleId>,
-): V7Tape {
-  const firstFrame = legacy.events.findIndex((event) => event.kind === 'frameMark');
-  const boundary = firstFrame < 0 ? legacy.events.length : firstFrame;
-  const bootstrap: BootstrapResource[] = [];
-  const bootstrapIds = new Set<HandleId>();
-  const initialData = new Map<HandleId, string[]>();
-  for (const event of legacy.events.slice(0, boundary)) {
-    if (event.kind === 'initialData') {
-      const hashes = initialData.get(event.handleId) ?? [];
-      hashes.push(event.dataHash);
-      initialData.set(event.handleId, hashes);
-      continue;
+      event.entries.some((entry) => entry.resourceKind === 'accelerationStructure');
+    if (beforeFrameMark && !inFrameBinding) {
+      const [id] = createdHandles(event);
+      if (id !== undefined && frame.bootstrapCreates.get(id) !== undefined) {
+        if (!recipes.has(id)) recipes.set(id, event);
+        return;
+      }
     }
-    if (!bootstrapEvents.has(event)) continue;
-    const kind = resourceKindForEvent(event.kind);
-    const [handleId] = createdHandles(event);
-    if (handleId === undefined || kind === undefined || bootstrapIds.has(handleId)) continue;
-    bootstrapIds.add(handleId);
-    bootstrap.push({
-      handleId,
-      kind,
-      create: toJsonRecord(event),
-      initialData: [],
-    });
-  }
-  const allBlobs = Array.from(legacy.blobPool, ([hash, data]) => ({
-    hash,
-    bytes: new Uint8Array(data),
-    compression: 'none' as const,
-  }));
-  const referenced = collectReferencedHandleIds(legacy.events, bootstrapEvents);
-  const closure = collectBootstrapClosure(referenced, bootstrap);
-  const keptBootstrap = bootstrap
-    .filter((resource) => closure.has(resource.handleId))
-    .map((resource) => {
-      const hashes = initialData.get(resource.handleId) ?? [];
-      const slices = hashes.flatMap((hash) => {
-        const blob = legacy.blobPool.get(hash);
-        return blob === undefined ? [] : [{ hash, byteOffset: 0, byteLength: blob.byteLength }];
-      });
-      return omittedSeeds.has(resource.handleId)
-        ? { ...resource, initialData: slices, seed: 'omitted' as const }
-        : { ...resource, initialData: slices };
-    });
-  const events = legacy.events
-    .filter((event) => event.kind !== 'initialData' && !bootstrapEvents.has(event))
-    .map(toJsonSafe);
-  const keptHashes = new Set(
-    keptBootstrap.flatMap((resource) => resource.initialData.map((slice) => slice.hash)),
-  );
-  for (const event of events) {
+    for (const id of handleAccess(event).read) reachable.add(id);
     if ('dataHash' in event && typeof event.dataHash === 'string') keptHashes.add(event.dataHash);
+    events.push(event);
   }
-  const blobs = allBlobs.filter((blob) => keptHashes.has(blob.hash));
+  const bootstrap = buildBootstrap();
+  const blobs: V7Tape['blobs'][number][] = [];
+  for (const [hash, data] of frame.blobPool)
+    if (keptHashes.has(hash))
+      blobs.push({ hash, bytes: new Uint8Array(data), compression: 'none' });
   return {
     header: {
       formatVersion: 7,
-      rhiCaps: { ...legacy.rhiCapsRecorded },
+      rhiCaps: { ...frame.caps },
       eventCount: events.length,
       blobCount: blobs.length,
     },
-    bootstrap: keptBootstrap,
+    bootstrap,
     events,
     blobs,
   };
-}
 
-function collectReferencedHandleIds(
-  events: readonly RhiCallEvent[],
-  bootstrapEvents: ReadonlySet<RhiCallEvent>,
-): Set<HandleId> {
-  const ids = new Set<HandleId>();
-  for (const event of events) {
-    if (event.kind === 'initialData' || bootstrapEvents.has(event)) continue;
-    collectHandleStrings(event, ids);
+  function buildBootstrap(): BootstrapResource[] {
+    for (const id of reachable) {
+      const recipe = recipes.get(id);
+      if (recipe !== undefined)
+        for (const dependency of handleAccess(recipe).read) reachable.add(dependency);
+    }
+    const bootstrap: BootstrapResource[] = [];
+    for (const [handleId, recipe] of recipes) {
+      if (!reachable.has(handleId)) continue;
+      const kind = resourceKindForEvent(recipe.kind);
+      if (kind === undefined) continue;
+      const initialData: BootstrapResource['initialData'][number][] = [];
+      for (const hash of initial.get(handleId) ?? []) {
+        const blob = frame.blobPool.get(hash);
+        if (blob === undefined) continue;
+        keptHashes.add(hash);
+        initialData.push({ hash, byteOffset: 0, byteLength: blob.byteLength });
+      }
+      bootstrap.push({
+        handleId,
+        kind,
+        create: { ...recipe },
+        initialData,
+        ...(frame.omittedSeeds.has(handleId) ? { seed: 'omitted' as const } : {}),
+      });
+    }
+    return bootstrap;
   }
-  return ids;
-}
-
-function collectHandleStrings(value: unknown, ids: Set<HandleId>): void {
-  if (typeof value === 'string' && /^[a-zA-Z][a-zA-Z-]*:\S+$/.test(value)) {
-    ids.add(value);
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (const entry of value) collectHandleStrings(entry, ids);
-    return;
-  }
-  if (value !== null && typeof value === 'object') {
-    for (const entry of Object.values(value)) collectHandleStrings(entry, ids);
-  }
-}
-
-function collectBootstrapClosure(
-  referenced: ReadonlySet<HandleId>,
-  resources: readonly BootstrapResource[],
-): Set<HandleId> {
-  const byId = new Map(resources.map((resource) => [resource.handleId, resource]));
-  const closure = new Set<HandleId>();
-  const pending = [...referenced];
-  while (pending.length > 0) {
-    const handleId = pending.pop();
-    if (handleId === undefined || closure.has(handleId)) continue;
-    const resource = byId.get(handleId);
-    if (resource === undefined) continue;
-    closure.add(handleId);
-    const dependencies = new Set<HandleId>();
-    collectHandleStrings(resource.create, dependencies);
-    pending.push(...dependencies);
-  }
-  return closure;
-}
-
-function toJsonSafe(event: RhiCallEvent): RhiCallEvent {
-  return JSON.parse(JSON.stringify(event)) as RhiCallEvent;
-}
-
-function toJsonRecord(event: RhiCallEvent): Record<string, unknown> {
-  return JSON.parse(JSON.stringify(event));
 }

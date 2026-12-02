@@ -159,7 +159,7 @@ auto 在无 WebGPU adapter 时软件回退，hardware 要非软件适配器，so
 
 ### 脚本游玩
 
-project play <script> --json 是默认交互循环：启动临时游戏与私有 sandbox 浏览器，等首个就绪帧 html[data-forgeax-input="open"]，以 play helper 调用模块 default export，最终帧执行 dev verify（无 fatal、console/page 错误，非均匀 Canvas，健康执行；--require-ui 再要 #game-ui 子节点）。无需 dev start/revision/轮询/手写就绪等待。每次 play 固定启动成本：timings.openMs 是自身 Vite（新增/变化 Pack cooking 常 10–30 秒，否则数秒，浏览器并行启动），readyMs 是 Engine 到输入开放。每次新 browser profile；Pack 产品和 .forgeax/play/vite 优化依赖保留，一脚本覆盖多项检查。Pack 产品按内容和 Engine release 定址，不按位置：复制项目保留 .forgeax/ddc，project new 复用 Engine 包内模板及预烘焙缓存，FORGEAX_BUILD_CACHE_DIR 跨项目共享。
+project play <script> --json 是默认交互循环：启动临时游戏与私有 sandbox 浏览器，等首个就绪帧 html[data-forgeax-input="open"]，以 play helper 调用模块 default export，最终帧执行 dev verify（无 fatal、console/page 错误，非均匀 Canvas，健康执行；--require-ui 再要 #game-ui 子节点）。无需 dev start/revision/轮询/手写就绪等待。严格截图默认每张 15 秒。可用更长的数值 `package.json#forgeax.frameTimeoutMs` 延长，最多 120 秒。每次 play 固定启动成本：timings.openMs 是自身 Vite（新增/变化 Pack cooking 常 10–30 秒，否则数秒，浏览器并行启动），readyMs 是 Engine 到输入开放。每次新 browser profile；Pack 产品和 .forgeax/play/vite 优化依赖保留，一脚本覆盖多项检查。Pack 产品按内容和 Engine release 定址，不按位置：复制项目保留 .forgeax/ddc，project new 复用 Engine 包内模板及预烘焙缓存，FORGEAX_BUILD_CACHE_DIR 跨项目共享。
 
 ```js
 // scripts/playthrough.mjs (new empty projects include an editable example)
@@ -187,6 +187,8 @@ helper：step(name,run)、state(read?)、waitFor(predicate,{read,timeoutMs})、a
 失败：play-script-invalid、play-not-ready（含 busy）、play-step-failed（step/action/失败图/state/首个浏览器错误）、play-timeout、play-runtime-failed；后者 detail.reason 为 fatal、renderer-error（报告保留 rendererError）、browser-errors、flat-canvas、ui-missing、execution-unhealthy、execution-unavailable、final-frame-timeout。未改 empty 模板不绘内容，示例在游戏渲染前为 flat-canvas；dev verify 同场景因无相机拒绝。headless 或未聚焦 Chromium 拒绝指针锁，鼠标观察用游戏控制路径如 mouse.drag(a,b,{button:'right'})。
 
 代理契约：play 常 1–3 分钟，单次 shell 最长等待，不反复检查；游戏时间用 advance。stdout 结束输出一个 JSON，stderr 启动行/此前同脚本预计耗时，此后最多每 30 秒进度（排队也如此）。默认预算给 harness 至少 21 分钟（单 play 14，排队再至多 7），或降低 --timeout-ms。同项目 .forgeax/play/lock.json 串行；第二个等待（stderr 一行、timings.lockMs），一个 play 预算后报 play-not-ready/busy，指出 holder/lock 文件；无效脚本立即失败。--viewports 默认 1280x720,1280x600，在第一视口执行，再逐个 resize、截图并应用最终帧门禁；检查 HUD 重叠/裁切/被面板遮挡。
+
+仓内发布示例见 `apps/showcase/tide-gate-09`。标准入口 `forgeax project build` 保留所选 Worker 配置。构建后运行 `pnpm smoke:browser`，验证地标切换、步行和最终渲染帧。
 
 project play <script> --release [--dist <dir>] [--headers isolated|none] 对构建静态发布执行同脚本：先开发运行时迭代（可 --time-scale），再 --release 验构建，不能替代开发运行。先 project build，缺失报 play-not-ready/release-missing。play 独立 loopback server、私有浏览器、无开发 WebGPU flags。isolated 默认发送 preview 的 COOP/COEP/CORP；none 无 headers，普通静态站 crossOriginIsolated=false，App 用非隔离路径；普通站交付用 none，结果 headers 记录模式。所有非本机请求阻止并列 externalRequests，任一使 play-runtime-failed/external-request。输入/page/截图/viewports/require-ui/最终无 fatal、无浏览器错误、非均匀 Canvas 门禁同开发。发布保留游戏注册的只读 registerRead，state/waitFor/predicate hold 不变（数据可见于发行包）；无开发 host，advance 报 advance-failed、不查 execution health，拒绝 time-scale/session（tool-invalid-args）。用 play.release（--release 下 true）保护 advance，其余同脚本通用。
 

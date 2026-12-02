@@ -5,6 +5,7 @@ import {
   type SnapshotRef,
   TOOL_EVIDENCE_KINDS,
   type ToolEvidenceKind,
+  type ToolTerminal,
 } from './types.js';
 
 const PREVIEW_ROLE_KINDS = {
@@ -92,59 +93,59 @@ export function createArtifactManifest(manifest: ToolArtifactManifest): ToolArti
   };
 }
 
+const isNonEmptyStr = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
+const isNonNegSafeInt = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
+
+const manifestFail = (
+  manifest: { readonly identity?: { readonly runId?: unknown } } | undefined,
+  reason: string,
+  expected: string,
+  hint: string,
+) => ({
+  ok: false as const,
+  error: artifactManifestError(expected, hint, {
+    reason,
+    ...(typeof manifest?.identity?.runId === 'string' ? { runId: manifest.identity.runId } : {}),
+  }),
+});
+
 export function validateArtifactManifest(
   manifest: ToolArtifactManifest,
   required: readonly ToolEvidenceKind[],
 ): ArtifactManifestValidation {
-  const fail = (reason: string, expected: string): ArtifactManifestValidation => ({
-    ok: false,
-    error: artifactManifestError(
+  const fail = (reason: string, expected: string): ArtifactManifestValidation =>
+    manifestFail(
+      manifest,
+      reason,
       expected,
       'regenerate the complete manifest from the owning producers',
-      {
-        reason,
-        ...(typeof manifest?.identity?.runId === 'string'
-          ? { runId: manifest.identity.runId }
-          : {}),
-      },
-    ),
-  });
+    );
   if (manifest?.schemaVersion !== '1.0.0')
     return fail('unsupported schemaVersion', 'schemaVersion === "1.0.0"');
-  const identity = manifest.identity;
+  const id = manifest.identity;
   if (
-    identity === undefined ||
-    identity.runId.length === 0 ||
-    identity.snapshotDigest.length === 0 ||
-    identity.stepId.length === 0 ||
-    identity.captureId.length === 0 ||
-    !Number.isSafeInteger(identity.frameId) ||
-    identity.frameId < 0
+    !id ||
+    ![id.runId, id.snapshotDigest, id.stepId, id.captureId].every(isNonEmptyStr) ||
+    !isNonNegSafeInt(id.frameId)
   )
     return fail(
       'identity is incomplete',
       'runId/snapshotDigest/stepId/captureId and non-negative frameId',
     );
   const seen = new Set<ToolEvidenceKind>();
-  for (const artifact of manifest.artifacts) {
+  for (const a of manifest.artifacts) {
     if (
-      !isToolEvidenceKind(artifact.kind) ||
-      artifact.owner.length === 0 ||
-      artifact.uri.length === 0 ||
-      artifact.digest.length === 0 ||
-      !Number.isSafeInteger(artifact.byteLength) ||
-      artifact.byteLength < 0
+      !isToolEvidenceKind(a.kind) ||
+      ![a.owner, a.uri, a.digest].every(isNonEmptyStr) ||
+      !isNonNegSafeInt(a.byteLength)
     )
       return fail(
-        `invalid ${artifact.kind} artifact entry`,
+        `invalid ${a.kind} artifact entry`,
         'owner/uri/digest and byteLength are complete',
       );
-    if (seen.has(artifact.kind))
-      return fail(
-        `duplicate artifact kind '${artifact.kind}'`,
-        'one owner entry per evidence kind',
-      );
-    seen.add(artifact.kind);
+    if (seen.has(a.kind))
+      return fail(`duplicate artifact kind '${a.kind}'`, 'one owner entry per evidence kind');
+    seen.add(a.kind);
   }
   for (const kind of required)
     if (!seen.has(kind))
@@ -158,15 +159,12 @@ export function validateArtifactManifest(
 export function createPreviewArtifactManifest(
   manifest: PreviewArtifactManifest,
 ): PreviewArtifactManifest {
-  const result = validatePreviewArtifactManifest(manifest, []);
-  if (!result.ok) throw new TypeError('preview artifact manifest is invalid');
+  if (!validatePreviewArtifactManifest(manifest, []).ok)
+    throw new TypeError('preview artifact manifest is invalid');
   return {
     schemaVersion: '2.0.0',
     identity: { ...manifest.identity },
-    artifacts: manifest.artifacts.map((artifact) => ({
-      ...artifact,
-      derivedFrom: [...artifact.derivedFrom],
-    })),
+    artifacts: manifest.artifacts.map((a) => ({ ...a, derivedFrom: [...a.derivedFrom] })),
   };
 }
 
@@ -174,64 +172,43 @@ export function validatePreviewArtifactManifest(
   manifest: PreviewArtifactManifest,
   requiredRoles: readonly PreviewArtifactRole[],
 ): PreviewArtifactManifestValidation {
-  const fail = (reason: string): PreviewArtifactManifestValidation => ({
-    ok: false,
-    error: artifactManifestError(
+  const fail = (reason: string): PreviewArtifactManifestValidation =>
+    manifestFail(
+      manifest,
+      reason,
       'schemaVersion 2.0.0 with one complete identity and role per artifact',
       'regenerate the staged report and evidence from one lexical ToolRun',
-      {
-        reason,
-        ...(typeof manifest?.identity?.runId === 'string'
-          ? { runId: manifest.identity.runId }
-          : {}),
-      },
-    ),
-  });
+    );
   if (manifest?.schemaVersion !== '2.0.0') return fail('v1 manifest or unsupported schemaVersion');
-  const identity = manifest.identity;
+  const id = manifest.identity;
   if (
-    identity === undefined ||
-    [
-      identity.runId,
-      identity.snapshotDigest,
-      identity.subjectDigest,
-      identity.presentationDigest,
-      identity.captureId,
-    ].some((value) => typeof value !== 'string' || value.length === 0) ||
-    !Number.isSafeInteger(identity.frameId) ||
-    identity.frameId < 0
-  ) {
+    !id ||
+    ![id.runId, id.snapshotDigest, id.subjectDigest, id.presentationDigest, id.captureId].every(
+      isNonEmptyStr,
+    ) ||
+    !isNonNegSafeInt(id.frameId)
+  )
     return fail('identity is incomplete or stale');
-  }
   const seenRoles = new Set<PreviewArtifactRole>();
   const digests = new Set<string>();
-  for (const artifact of manifest.artifacts) {
-    if (seenRoles.has(artifact.role)) return fail(`duplicate role '${artifact.role}'`);
-    if (PREVIEW_ROLE_KINDS[artifact.role] !== artifact.kind) {
-      return fail(`role '${artifact.role}' does not match kind '${artifact.kind}'`);
-    }
+  for (const a of manifest.artifacts) {
+    if (seenRoles.has(a.role)) return fail(`duplicate role '${a.role}'`);
+    if (PREVIEW_ROLE_KINDS[a.role] !== a.kind)
+      return fail(`role '${a.role}' does not match kind '${a.kind}'`);
     if (
-      artifact.owner.length === 0 ||
-      artifact.uri.length === 0 ||
-      artifact.digest.length === 0 ||
-      artifact.mediaType.length === 0 ||
-      !Number.isSafeInteger(artifact.byteLength) ||
-      artifact.byteLength < 0 ||
-      artifact.derivedFrom.some((digest) => digest.length === 0)
-    ) {
-      return fail(`incomplete '${artifact.role}' artifact`);
-    }
-    seenRoles.add(artifact.role);
-    digests.add(artifact.digest);
+      ![a.owner, a.uri, a.digest, a.mediaType].every(isNonEmptyStr) ||
+      !isNonNegSafeInt(a.byteLength) ||
+      a.derivedFrom.some((d) => d.length === 0)
+    )
+      return fail(`incomplete '${a.role}' artifact`);
+    seenRoles.add(a.role);
+    digests.add(a.digest);
   }
-  for (const artifact of manifest.artifacts) {
-    if (artifact.derivedFrom.some((digest) => !digests.has(digest))) {
-      return fail(`'${artifact.role}' derivedFrom references an unpublished artifact`);
-    }
-  }
-  for (const role of requiredRoles) {
+  for (const a of manifest.artifacts)
+    if (a.derivedFrom.some((d) => !digests.has(d)))
+      return fail(`'${a.role}' derivedFrom references an unpublished artifact`);
+  for (const role of requiredRoles)
     if (!seenRoles.has(role)) return fail(`missing required role '${role}'`);
-  }
   return { ok: true, value: manifest };
 }
 
@@ -312,4 +289,21 @@ export function createSnapshotRef(input: SnapshotRef): SnapshotRef {
 
 export function validateArtifactRefs(value: unknown): value is readonly ArtifactRef[] {
   return Array.isArray(value) && value.every((entry) => artifactRefProblem(entry) === undefined);
+}
+
+export function terminalSnapshot<TResult>(
+  terminal: ToolTerminal<TResult>,
+): SnapshotRef | undefined {
+  return terminal.snapshotAfter;
+}
+
+export function isSnapshotRef(value: unknown): value is SnapshotRef {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    Number.isSafeInteger(Reflect.get(value, 'revision')) &&
+    Reflect.get(value, 'revision') >= 0 &&
+    typeof Reflect.get(value, 'digest') === 'string' &&
+    Reflect.get(value, 'digest').length > 0
+  );
 }

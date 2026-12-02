@@ -28,8 +28,9 @@ import {
   GPU_SCENE_PRIMITIVE_REACTIVE,
   GpuScene,
   type GpuSceneResourceFrame,
+  PrimitiveAllocations,
+  SlotWrite,
 } from '../gpu-scene';
-import { PrimitiveAllocations, SlotWrite } from '../gpu-scene-allocations';
 import { GPU_SCENE_LAYOUTS, gpuSceneFieldOffset } from '../gpu-scene-schema';
 import { SAME_INSTANCE_ORDINALS } from '../instance-generations';
 import { MaterialResource } from '../material-resource';

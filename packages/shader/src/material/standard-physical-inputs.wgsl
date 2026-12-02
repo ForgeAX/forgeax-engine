@@ -2,8 +2,8 @@
 #ifdef SHEEN_AVAILABLE
 #import forgeax_pbr::sheen::{SheenLayer}
 #endif
-#import forgeax_view::common::{sampleMaterialTextureBiased}
-#import forgeax_material::texture_coordinates::{materialUvLinear}
+#import forgeax_view::common::{view, sampleMaterialTextureBiased}
+#import forgeax_material::texture_coordinates::{materialUvLinear, materialUvOffset}
 #import forgeax_pbr::tbn::{applyTBN, decodeTangentSpaceNormalRg, scaleTangentSpaceNormal}
 
 // Composed with the selected MaterialParameters provider. Each layer evaluates
@@ -28,7 +28,7 @@ fn transformedMaterialUv(transform : vec4<f32>, metadata : vec4<f32>, rotation :
   if (metadata.x >= 6.0) { source = uvs[3].xy; }
   if (metadata.x >= 7.0) { source = uvs[3].zw; }
 #endif
-  return materialUvLinear(source, transform, rotation) + transform.xy;
+  return materialUvLinear(source, transform, rotation) + materialUvOffset(transform, rotation, view.fogHeightOpacity.w);
 }
 #endif
 

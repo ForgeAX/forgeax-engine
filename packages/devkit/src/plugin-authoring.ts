@@ -25,9 +25,8 @@ export async function pluginCreateCommand(
     if (
       (!scriptable && !path.endsWith('.pack.json')) ||
       !isFilesystemPathWithin(facts.value.root, path)
-    ) {
+    )
       throw new TypeError('plugin source path must be a project-local .pack.ts or .pack.json file');
-    }
     const inline = options.module === undefined;
     if (inline && !scriptable)
       throw new TypeError(

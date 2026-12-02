@@ -18,6 +18,8 @@ pub const F_LABEL: u32 = 16;
 pub const F_BORDER: u32 = 32;
 pub const F_UV: u32 = 64;
 const F_CREASE_SHIFT: u32 = 8;
+const REMESH_NORMAL_DOT: f64 = std::f64::consts::FRAC_1_SQRT_2;
+const REMESH_FLIP_CREASE_DOT: f64 = 0.9;
 const F_FEATURE_BITS: u32 = (1 << F_CREASE_SHIFT) - 1;
 
 #[inline]
@@ -229,7 +231,14 @@ struct WorkMesh {
     quadrics: Vec<Quadric>,
     src_positions: Vec<f64>,
     src_indices: Vec<u32>,
-    src_tri_face: Vec<i32>,
+    src_tri_uv0: Vec<[[f32; 2]; 3]>,
+}
+
+fn compare_position(a: Vec3, b: Vec3) -> Ordering {
+    a.into_iter()
+        .zip(b)
+        .find(|(a, b)| a != b)
+        .map_or(Ordering::Equal, |(a, b)| a.total_cmp(&b))
 }
 
 impl WorkMesh {
@@ -244,14 +253,43 @@ impl WorkMesh {
         let mut vert_map: HashMap<i32, usize> = HashMap::new();
         let mut pos = Vec::new();
 
-        for &f in faces {
-            if !mesh.is_face_alive(f) {
-                continue;
-            }
-            for v in mesh.face_vertices(f) {
+        // Mirror the editable mesh's canonical order without copying the mesh. Equal
+        // length edges enter the same split/collapse schedule regardless of face IDs.
+        let mut ordered: Vec<_> = selected
+            .iter()
+            .copied()
+            .filter(|&f| mesh.is_face_alive(f))
+            .map(|f| {
+                let mut corners: Vec<_> = mesh
+                    .face_halves(f)
+                    .into_iter()
+                    .map(|h| {
+                        let v = mesh.h_vert[h as usize];
+                        (h, v, mesh.position(v))
+                    })
+                    .collect();
+                if let Some((start, _)) = corners
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| compare_position(a.2, b.2))
+                {
+                    corners.rotate_left(start);
+                }
+                (f, corners)
+            })
+            .collect();
+        ordered.sort_unstable_by(|(fa, a), (fb, b)| {
+            a.iter()
+                .zip(b)
+                .map(|(a, b)| compare_position(a.2, b.2))
+                .find(|order| *order != Ordering::Equal)
+                .unwrap_or_else(|| a.len().cmp(&b.len()).then(fa.cmp(fb)))
+        });
+        for (_, corners) in &ordered {
+            for &(_, v, point) in corners {
                 vert_map.entry(v).or_insert_with(|| {
                     let idx = pos.len();
-                    pos.push(mesh.position(v));
+                    pos.push(point);
                     idx
                 });
             }
@@ -274,34 +312,24 @@ impl WorkMesh {
             quadrics: vec![Quadric::default(); n_v],
             src_positions: Vec::new(),
             src_indices: Vec::new(),
-            src_tri_face: Vec::new(),
+            src_tri_uv0: Vec::new(),
         };
 
         for p in &work.pos {
             work.src_positions.extend_from_slice(p);
         }
 
-        // Triangulate selected faces & track source triangles
-        for &f in faces {
-            if !mesh.is_face_alive(f) {
-                continue;
-            }
-            let fv = mesh.face_vertices(f);
-            if fv.len() < 3 {
-                continue;
-            }
-            let pts: Vec<Vec3> = fv.iter().map(|&v| mesh.position(v)).collect();
-            let indices = if fv.len() == 3 {
-                vec![0, 1, 2]
-            } else {
-                triangulate_loop(&pts).ok_or_else(|| {
-                    KernelError::invalid_value("face", "degenerate face cannot be triangulated")
-                })?
-            };
+        // Keep the UV corners of the exact source triangulation used by reprojection.
+        let has_uv0 = mesh.channels[CornerChannelKind::Uv0 as usize].is_some();
+        for (f, corners) in ordered {
+            let points: Vec<_> = corners.iter().map(|corner| corner.2).collect();
+            let indices = triangulate_loop(&points).ok_or_else(|| {
+                KernelError::invalid_value("face", "degenerate face cannot be triangulated")
+            })?;
             for ch in indices.chunks_exact(3) {
-                let va = vert_map[&fv[ch[0]]];
-                let vb = vert_map[&fv[ch[1]]];
-                let vc = vert_map[&fv[ch[2]]];
+                let va = vert_map[&corners[ch[0]].1];
+                let vb = vert_map[&corners[ch[1]].1];
+                let vc = vert_map[&corners[ch[2]].1];
                 if va == vb || vb == vc || vc == va {
                     continue;
                 }
@@ -315,7 +343,14 @@ impl WorkMesh {
                 work.vt[vc].push(ti);
                 work.src_indices
                     .extend_from_slice(&[va as u32, vb as u32, vc as u32]);
-                work.src_tri_face.push(f);
+                if has_uv0 {
+                    work.src_tri_uv0.push(std::array::from_fn(|k| {
+                        let uv = mesh
+                            .corner(CornerChannelKind::Uv0, corners[ch[k]].0)
+                            .unwrap_or(&[0.0, 0.0]);
+                        [uv[0], uv[1]]
+                    }));
+                }
             }
         }
 
@@ -358,6 +393,10 @@ impl WorkMesh {
                     }
                     if mesh.f_label[f1 as usize] != mesh.f_label[f2 as usize]
                         || mesh.f_role[f1 as usize] != mesh.f_role[f2 as usize]
+                        || mesh.f_tags
+                            [f1 as usize * mesh.tag_words..(f1 as usize + 1) * mesh.tag_words]
+                            != mesh.f_tags
+                                [f2 as usize * mesh.tag_words..(f2 as usize + 1) * mesh.tag_words]
                     {
                         bits |= F_LABEL;
                     }
@@ -471,7 +510,7 @@ impl WorkMesh {
         }
     }
 
-    fn can_collapse(&self, a: usize, b: usize) -> Option<(Vec3, f64)> {
+    fn collapse_class(&self, a: usize, b: usize) -> Option<Option<usize>> {
         if !self.alive[a] || !self.alive[b] || a == b {
             return None;
         }
@@ -484,7 +523,7 @@ impl WorkMesh {
         if ca == 2 && cb == 2 {
             return None;
         }
-        if ca == 1 && cb == 1 && (ebits & self.keep_mask) == 0 {
+        if ca != 0 && cb != 0 && (ebits & self.keep_mask) == 0 {
             return None;
         }
 
@@ -521,20 +560,25 @@ impl WorkMesh {
                 shared_tris += 1;
             }
         }
-        if nb_in_a.len() != shared_tris {
+        if shared_tris == 0 || nb_in_a.len() != shared_tris {
             return None;
         }
 
+        Some(if ca > cb {
+            Some(a)
+        } else if cb > ca {
+            Some(b)
+        } else {
+            None
+        })
+    }
+
+    fn can_collapse(&self, a: usize, b: usize) -> Option<(Vec3, f64)> {
+        let fixed = self.collapse_class(a, b)?;
         let mut q = self.quadrics[a];
         q.add(&self.quadrics[b]);
-        let pos = if ca == 2 {
-            self.pos[a]
-        } else if cb == 2 {
-            self.pos[b]
-        } else if ca == 1 && cb == 0 {
-            self.pos[a]
-        } else if cb == 1 && ca == 0 {
-            self.pos[b]
+        let pos = if let Some(v) = fixed {
+            self.pos[v]
         } else {
             let mid = scale(add(self.pos[a], self.pos[b]), 0.5);
             if let Some(opt) = q.solve_optimal() {
@@ -603,6 +647,193 @@ impl WorkMesh {
         Some((pos, err))
     }
 
+    fn neighbors(&self, v: usize) -> HashSet<usize> {
+        self.vt[v]
+            .iter()
+            .filter(|&&t| self.tri_alive[t])
+            .flat_map(|&t| self.tri[t])
+            .map(|u| u as usize)
+            .filter(|&u| u != v)
+            .collect()
+    }
+
+    fn improve_isotropic_valence(
+        &mut self,
+        surface: &TriSoupBvh,
+        max_error_squared: f64,
+        max_edge_squared: f64,
+    ) {
+        let mut edges = Vec::new();
+        let mut seen = HashSet::new();
+        for (triangle, &alive) in self.tri.iter().zip(&self.tri_alive) {
+            if !alive {
+                continue;
+            }
+            for i in 0..3 {
+                let a = triangle[i] as usize;
+                let b = triangle[(i + 1) % 3] as usize;
+                if seen.insert(ekey(a, b)) {
+                    edges.push((a, b));
+                }
+            }
+        }
+        let mut valence: Vec<_> = (0..self.pos.len())
+            .map(|v| self.neighbors(v).len() as i32)
+            .collect();
+        for (a, b) in edges {
+            let edge = ekey(a, b);
+            if self.flags.get(&edge).copied().unwrap_or(0) & (self.keep_mask | F_BORDER) != 0 {
+                continue;
+            }
+            let mut forward = None;
+            let mut backward = None;
+            for &t in &self.vt[a] {
+                if !self.tri_alive[t] {
+                    continue;
+                }
+                let row = self.tri[t].map(|v| v as usize);
+                let i = row.iter().position(|&v| v == a).unwrap();
+                if row[(i + 1) % 3] == b {
+                    forward = Some((t, row[(i + 2) % 3]));
+                } else if row[(i + 2) % 3] == b {
+                    backward = Some((t, row[(i + 1) % 3]));
+                }
+            }
+            let (Some((t, c)), Some((u, d))) = (forward, backward) else {
+                continue;
+            };
+            let diagonal = sub(self.pos[c], self.pos[d]);
+            if c == d
+                || dot(diagonal, diagonal) > max_edge_squared
+                || self.vt[c]
+                    .iter()
+                    .any(|&t| self.tri_alive[t] && self.tri[t].contains(&(d as isize)))
+            {
+                continue;
+            }
+            let deviation = |v| {
+                let ideal = if self.vfeat[v] & (F_BOUNDARY | F_BORDER) != 0 {
+                    4
+                } else {
+                    6
+                };
+                valence[v] - ideal
+            };
+            // Removing one edge at A and B and adding one at C and D must lower the
+            // sum of squared valence deviations by at least two.
+            if valence[a] <= 3
+                || valence[b] <= 3
+                || deviation(a) + deviation(b) - deviation(c) - deviation(d) <= 2
+            {
+                continue;
+            }
+            let normal = |[a, b, c]: [usize; 3]| {
+                normalize(cross(
+                    sub(self.pos[b], self.pos[a]),
+                    sub(self.pos[c], self.pos[a]),
+                ))
+            };
+            let n1 = normal([a, b, c]);
+            let n2 = normal([b, a, d]);
+            if dot(n1, n2) < REMESH_FLIP_CREASE_DOT {
+                continue;
+            }
+            let replacement = [[c, a, d], [d, b, c]];
+            if replacement.iter().any(|&row| {
+                let n = normal(row);
+                let [a, b, c] = row.map(|v| self.pos[v]);
+                let centroid = scale(add(add(a, b), c), 1.0 / 3.0);
+                dot(n, n1).min(dot(n, n2)) < REMESH_NORMAL_DOT
+                    || surface
+                        .nearest_filtered(centroid, max_error_squared, |_| true)
+                        .is_none()
+            }) {
+                continue;
+            }
+            self.flags.remove(&edge);
+            valence[a] -= 1;
+            valence[b] -= 1;
+            valence[c] += 1;
+            valence[d] += 1;
+            self.tri[t] = replacement[0].map(|v| v as isize);
+            self.tri[u] = replacement[1].map(|v| v as isize);
+            self.vt[b].retain(|&id| id != t);
+            self.vt[a].retain(|&id| id != u);
+            self.vt[d].push(t);
+            self.vt[c].push(u);
+        }
+    }
+
+    fn project_to_source(&self, position: Vec3, surface: &TriSoupBvh) -> Option<Vec3> {
+        let hit = surface.nearest_filtered(position, f64::INFINITY, |_| true)?;
+        let i = hit.triangle * 3;
+        let [a, b, c] = std::array::from_fn(|offset| {
+            let start = self.src_indices[i + offset] as usize * 3;
+            [
+                self.src_positions[start],
+                self.src_positions[start + 1],
+                self.src_positions[start + 2],
+            ]
+        });
+        Some(add(
+            a,
+            add(scale(sub(b, a), hit.u), scale(sub(c, a), hit.v)),
+        ))
+    }
+
+    fn change_stays_on_surface(
+        &self,
+        a: usize,
+        b: usize,
+        position: Vec3,
+        surface: &TriSoupBvh,
+        distance_squared: f64,
+        edge_squared: f64,
+    ) -> bool {
+        let vertices = [a, b];
+        for &v in &vertices[..if a == b { 1 } else { 2 }] {
+            for &t in &self.vt[v] {
+                if !self.tri_alive[t] {
+                    continue;
+                }
+                let ids = self.tri[t].map(|i| i as usize);
+                if a != b && ids.contains(&a) && ids.contains(&b) {
+                    continue;
+                }
+                let old = ids.map(|i| self.pos[i]);
+                let points = ids.map(|i| {
+                    if i == a || i == b {
+                        position
+                    } else {
+                        self.pos[i]
+                    }
+                });
+                for (i, &id) in ids.iter().enumerate() {
+                    if id != a && id != b {
+                        let edge = sub(points[i], position);
+                        let old_edge = sub(old[i], self.pos[v]);
+                        if dot(edge, edge) > edge_squared.max(dot(old_edge, old_edge)) {
+                            return false;
+                        }
+                    }
+                }
+                let old_normal = normalize(cross(sub(old[1], old[0]), sub(old[2], old[0])));
+                let normal = normalize(cross(sub(points[1], points[0]), sub(points[2], points[0])));
+                if dot(old_normal, normal) < REMESH_NORMAL_DOT {
+                    return false;
+                }
+                let center = scale(add(add(points[0], points[1]), points[2]), 1.0 / 3.0);
+                if surface
+                    .nearest_filtered(center, distance_squared, |_| true)
+                    .is_none()
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn collapse(&mut self, a: usize, b: usize, new_pos: Vec3) {
         self.pos[a] = new_pos;
         let mut q = self.quadrics[a];
@@ -615,24 +846,8 @@ impl WorkMesh {
         self.vfeat[a] |= self.vfeat[b];
 
         // Transfer b edge flags onto a
-        let b_edges: Vec<(usize, u32)> = self
-            .flags
-            .iter()
-            .filter_map(|(&k, &fl)| {
-                let u = (k >> 32) as usize;
-                let v = (k & 0xffff_ffff) as usize;
-                if u == b {
-                    Some((v, fl))
-                } else if v == b {
-                    Some((u, fl))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for (other, fl) in b_edges {
-            self.flags.remove(&ekey(b, other));
-            if other != a {
+        for other in self.neighbors(b) {
+            if let Some(fl) = self.flags.remove(&ekey(b, other)).filter(|_| other != a) {
                 self.flags
                     .entry(ekey(a, other))
                     .and_modify(|prev| *prev = merge_work_bits(*prev, fl))
@@ -730,42 +945,8 @@ fn commit_work_mesh(
         );
     }
 
-    // Build source triangle BVH and source corner channel values for attribute transfer
-    let has_uv0 = mesh.channels[CornerChannelKind::Uv0 as usize].is_some();
-    let mut src_tri_uvs: Vec<[[f32; 2]; 3]> = Vec::new();
-    if has_uv0 {
-        for &f in old_faces {
-            if !mesh.is_face_alive(f) {
-                continue;
-            }
-            let halves = mesh.face_halves(f);
-            if halves.len() < 3 {
-                continue;
-            }
-            let pts: Vec<Vec3> = halves
-                .iter()
-                .map(|&h| mesh.position(mesh.h_vert[h as usize]))
-                .collect();
-            let indices = if halves.len() == 3 {
-                vec![0, 1, 2]
-            } else {
-                triangulate_loop(&pts).unwrap_or_else(|| vec![0, 1, 2])
-            };
-            for ch in indices.chunks_exact(3) {
-                let u0 = mesh
-                    .corner(CornerChannelKind::Uv0, halves[ch[0]])
-                    .unwrap_or(&[0.0, 0.0]);
-                let u1 = mesh
-                    .corner(CornerChannelKind::Uv0, halves[ch[1]])
-                    .unwrap_or(&[0.0, 0.0]);
-                let u2 = mesh
-                    .corner(CornerChannelKind::Uv0, halves[ch[2]])
-                    .unwrap_or(&[0.0, 0.0]);
-                src_tri_uvs.push([[u0[0], u0[1]], [u1[0], u1[1]], [u2[0], u2[1]]]);
-            }
-        }
-    }
-    let src_bvh = if has_uv0 && !work.src_indices.is_empty() {
+    // Reproject UVs using the corner data captured with the source triangulation.
+    let src_bvh = if !work.src_tri_uv0.is_empty() {
         Some(TriSoupBvh::build(
             &work.src_positions,
             &work.src_indices,
@@ -851,7 +1032,7 @@ fn commit_work_mesh(
             for (k, &h) in halves.iter().enumerate() {
                 let p = work.pos[[wa, wb, wc][k]];
                 if let Some(nr) = bvh.nearest_filtered(p, f64::INFINITY, |_| true) {
-                    if let Some(uv_tri) = src_tri_uvs.get(nr.triangle) {
+                    if let Some(uv_tri) = work.src_tri_uv0.get(nr.triangle) {
                         let w0 = 1.0 - nr.u - nr.v;
                         let u = (w0 * (uv_tri[0][0] as f64)
                             + nr.u * (uv_tri[1][0] as f64)
@@ -1017,9 +1198,10 @@ pub fn isotropic_remesh(
     let hi_sq = hi_len * hi_len;
     let lo_sq = lo_len * lo_len;
 
-    for _iter in 0..opts.iterations.clamp(1, 20) {
+    let surface_error_squared = (opts.target_edge_length / 16.0).powi(2);
+    for _iter in 0..opts.iterations.clamp(1, 100) {
         // 1. Split edges > 4/3 L
-        let mut to_split: Vec<(usize, usize)> = Vec::new();
+        let mut to_split = Vec::new();
         let mut seen = HashSet::new();
         for t in 0..work.tri.len() {
             if !work.tri_alive[t] {
@@ -1030,13 +1212,16 @@ pub fn isotropic_remesh(
                 let b = work.tri[t][(k + 1) % 3] as usize;
                 if seen.insert(ekey(a, b)) {
                     let d = sub(work.pos[a], work.pos[b]);
-                    if dot(d, d) > hi_sq {
-                        to_split.push((a, b));
+                    let len_squared = dot(d, d);
+                    let flags = work.flags.get(&ekey(a, b)).copied().unwrap_or(0);
+                    if len_squared > hi_sq && flags & (work.pin_mask | F_BORDER) == 0 {
+                        to_split.push((len_squared, a.min(b), a.max(b)));
                     }
                 }
             }
         }
-        for (a, b) in to_split {
+        to_split.sort_unstable_by(|x, y| y.0.total_cmp(&x.0).then((x.1, x.2).cmp(&(y.1, y.2))));
+        for (_, a, b) in to_split {
             // Find up to 2 alive triangles sharing edge (a, b)
             let shared: Vec<usize> = work.vt[a]
                 .iter()
@@ -1111,21 +1296,52 @@ pub fn isotropic_remesh(
                 if seen.insert(ekey(a, b)) {
                     let d = sub(work.pos[a], work.pos[b]);
                     if dot(d, d) < lo_sq {
-                        short_edges.push((a, b));
+                        short_edges.push((dot(d, d), a.min(b), a.max(b)));
                     }
                 }
             }
         }
-        for (a, b) in short_edges {
+        short_edges.sort_unstable_by(|x, y| x.0.total_cmp(&y.0).then((x.1, x.2).cmp(&(y.1, y.2))));
+        for (_, a, b) in short_edges {
             if !work.alive[a] || !work.alive[b] {
                 continue;
             }
-            if let Some((pos, _)) = work.can_collapse(a, b) {
-                work.collapse(a, b, pos);
+            let delta = sub(work.pos[a], work.pos[b]);
+            if dot(delta, delta) >= lo_sq {
+                continue;
+            }
+            if let Some(fixed) = work.collapse_class(a, b) {
+                let mid = scale(add(work.pos[a], work.pos[b]), 0.5);
+                let (keep, remove, position) = match fixed {
+                    Some(v) => (v, if v == a { b } else { a }, work.pos[v]),
+                    None if work.vclass[a] == 1 => (a, b, mid),
+                    None => (
+                        a,
+                        b,
+                        work.project_to_source(mid, &target_bvh).unwrap_or(mid),
+                    ),
+                };
+                let candidates = [position, work.pos[keep], work.pos[remove]];
+                let count = if fixed.is_none() { candidates.len() } else { 1 };
+                if let Some(&candidate) = candidates[..count].iter().find(|&&point| {
+                    work.change_stays_on_surface(
+                        keep,
+                        remove,
+                        point,
+                        &target_bvh,
+                        surface_error_squared,
+                        0.81 * hi_sq,
+                    )
+                }) {
+                    work.collapse(keep, remove, candidate);
+                }
             }
         }
 
-        // 3. Tangential smoothing & BVH reprojection
+        // 3. Regularize connectivity without taking a shortcut across a ridge.
+        work.improve_isotropic_valence(&target_bvh, surface_error_squared, hi_sq);
+
+        // 4. Tangential smoothing & BVH reprojection
         let smooth_w = opts.smooth_weight.clamp(0.0, 1.0);
         if smooth_w > 0.0 {
             let old_pos = work.pos.clone();
@@ -1173,24 +1389,17 @@ pub fn isotropic_remesh(
                     let tan = sub(delta, scale(n, dot(delta, n)));
                     add(old_pos[v], scale(tan, smooth_w))
                 };
-                if let Some(nr) = target_bvh.nearest_filtered(p_move, f64::INFINITY, |_| true) {
-                    let i0 = (work.src_indices[nr.triangle * 3] as usize) * 3;
-                    let i1 = (work.src_indices[nr.triangle * 3 + 1] as usize) * 3;
-                    let i2 = (work.src_indices[nr.triangle * 3 + 2] as usize) * 3;
-                    let w0 = 1.0 - nr.u - nr.v;
-                    work.pos[v] = [
-                        w0 * work.src_positions[i0]
-                            + nr.u * work.src_positions[i1]
-                            + nr.v * work.src_positions[i2],
-                        w0 * work.src_positions[i0 + 1]
-                            + nr.u * work.src_positions[i1 + 1]
-                            + nr.v * work.src_positions[i2 + 1],
-                        w0 * work.src_positions[i0 + 2]
-                            + nr.u * work.src_positions[i1 + 2]
-                            + nr.v * work.src_positions[i2 + 2],
-                    ];
-                } else {
-                    work.pos[v] = p_move;
+                if let Some(projected) = work.project_to_source(p_move, &target_bvh) {
+                    if work.change_stays_on_surface(
+                        v,
+                        v,
+                        projected,
+                        &target_bvh,
+                        surface_error_squared,
+                        f64::INFINITY,
+                    ) {
+                        work.pos[v] = projected;
+                    }
                 }
             }
         }
@@ -1212,6 +1421,7 @@ pub fn cleanup_tiling(
     let (mut work, src_map) =
         WorkMesh::from_edit_mesh(mesh, faces, &PreserveConstraints::default(), &[], 0.0)?;
     let max_err_sq = max_error * max_error;
+    let mut collapsed = 0;
     for _pass in 0..iterations.clamp(1, 50) {
         let mut changed = 0usize;
         let mut short_edges = Vec::new();
@@ -1263,9 +1473,77 @@ pub fn cleanup_tiling(
                 }
             }
         }
+        collapsed += changed;
         if changed == 0 {
             break;
         }
     }
+    if collapsed == 0 {
+        return Err(KernelError::no_effect(
+            "cleanup.tiling",
+            "no eligible edges changed",
+        ));
+    }
     commit_work_mesh(mesh, faces, &work, &src_map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::geom::volume_about;
+    use crate::ops::cleanup::triangulate_faces;
+    use crate::ops::primitives::{append_box, Attribution};
+
+    #[test]
+    fn remesh_is_invariant_to_face_selection_order() {
+        use crate::ops::primitives::append_sphere;
+        let mut a = EditMesh::new();
+        append_sphere(&mut a, 1.0, 16, 8, [0.0; 3], Attribution::default()).unwrap();
+        let mut b = a.clone();
+        let faces = a.faces();
+        let reversed: Vec<_> = faces.iter().copied().rev().collect();
+        let opts = RemeshOptions {
+            target_edge_length: 0.6,
+            iterations: 4,
+            smooth_weight: 0.0,
+            ..Default::default()
+        };
+        let n = isotropic_remesh(&mut a, &faces, &opts).unwrap();
+        let m = isotropic_remesh(&mut b, &reversed, &opts).unwrap();
+        assert_eq!(n, m);
+        assert!((volume_about(&a, [0.0; 3]) - volume_about(&b, [0.0; 3])).abs() < 1e-12);
+    }
+
+    #[test]
+    fn isotropic_remesh_reduces_redundant_splits_on_a_closed_body() {
+        let mut mesh = EditMesh::new();
+        let faces = append_box(
+            &mut mesh,
+            [1.0, 0.8, 1.2],
+            [2; 3],
+            [0.0; 3],
+            Attribution::default(),
+        )
+        .unwrap();
+        triangulate_faces(&mut mesh, &faces).unwrap();
+        let faces = mesh.faces();
+        let triangles = isotropic_remesh(
+            &mut mesh,
+            &faces,
+            &RemeshOptions {
+                target_edge_length: 0.35,
+                iterations: 1,
+                smooth_weight: 0.1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(triangles <= 144, "remeshed triangles {triangles}");
+        assert!(mesh.edges().iter().all(|&e| !mesh.is_boundary_edge(e)));
+        let volume = volume_about(&mesh, [0.0; 3]);
+        assert!(
+            (volume / 0.96 - 1.0).abs() < 0.01,
+            "remeshed volume {volume}"
+        );
+    }
 }

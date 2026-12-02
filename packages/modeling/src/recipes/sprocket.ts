@@ -1,21 +1,25 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { pushAll } from '../arrays';
-import { acos } from '../brep/dmath-acos';
+import { acos } from '../brep/vec';
 import { atan2, cos, hypot2, sin } from '../dmath';
-import { type ModelingError, modelingError } from '../errors';
+import { invalidArgument, type ModelingError } from '../errors';
 import type { Tuple3 } from '../geom';
 import { type Model, model } from '../model';
 import type { Point2 } from '../primitives';
 import { sel } from '../selectors';
 import {
-  checkAll,
+  arc2d,
+  checkRanges,
   circle,
   degrees,
+  extrudedPart,
   finishPart,
   inRange,
+  polar,
   type Range,
   type RecipeNaming,
   type RecipePart,
+  scaled,
 } from './common';
 
 /** Seat arc segments over the 2 * seatHalfAngle span; 24 keeps seat chords within ~2 um of the arc. */
@@ -75,10 +79,6 @@ export const CHAIN_LINK_RANGES = {
   plateThicknessPitches: [0.05, 0.15],
 } as const satisfies Record<string, Range>;
 
-function scaled(unit: number, [min, max]: Range): Range {
-  return [min * unit, max * unit];
-}
-
 /** Samples on an arc so that no chord strays more than CHORD_TOLERANCE from it. */
 export function arcSegments(sweep: number, radius: number): number {
   const step = 2 * acos(1 - CHORD_TOLERANCE / radius);
@@ -94,9 +94,7 @@ function ccwTurn(from: number, to: number): number {
   return (((to - from) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
 }
 
-function pointAt(c: Point2, r: number, angle: number): Point2 {
-  return [c[0] + r * cos(angle), c[1] + r * sin(angle)];
-}
+const pointAt = (c: Point2, r: number, angle: number): Point2 => polar(r, angle, c);
 
 function polarAbout(c: Point2, p: Point2): number {
   return atan2(p[1] - c[1], p[0] - c[0]);
@@ -196,11 +194,11 @@ export function sprocket(options: SprocketOptions): Result<RecipePart, ModelingE
   const { teeth, pitch: p, width } = options;
   const roller = options.rollerDiameter ?? 0.5 * p;
   const bore = options.bore ?? 0;
-  const checked = checkAll([
-    () => inRange('teeth', teeth, SPROCKET_RANGES.teeth, true),
-    () => inRange('pitch', p, SPROCKET_RANGES.pitch),
-    () => inRange('rollerDiameter', roller, scaled(p, SPROCKET_RANGES.rollerPitches)),
-    () => inRange('width', width, scaled(p, SPROCKET_RANGES.widthPitches)),
+  const checked = checkRanges([
+    ['teeth', teeth, SPROCKET_RANGES.teeth, true],
+    ['pitch', p, SPROCKET_RANGES.pitch],
+    ['rollerDiameter', roller, scaled(p, SPROCKET_RANGES.rollerPitches)],
+    ['width', width, scaled(p, SPROCKET_RANGES.widthPitches)],
   ]);
   if (!checked.ok) return checked;
   const pitchRadius = p / (2 * sin(Math.PI / teeth));
@@ -215,13 +213,10 @@ export function sprocket(options: SprocketOptions): Result<RecipePart, ModelingE
   if (!bored.ok) return bored;
   const step = (2 * Math.PI) / teeth;
   const unfit = (land: string) =>
-    err(
-      modelingError(
-        'model-invalid-argument',
-        `tooth flanks reach the tip circle with ${land} and leave no tip between them`,
-        { teeth, rollerDiameter: roller, pitch: p },
-        'use fewer teeth or a smaller rollerDiameter; the flank follows the roller and tooth count',
-      ),
+    invalidArgument(
+      `tooth flanks reach the tip circle with ${land} and leave no tip between them`,
+      { teeth, rollerDiameter: roller, pitch: p },
+      'use fewer teeth or a smaller rollerDiameter; the flank follows the roller and tooth count',
     );
   const seats: { centre: Point2; theta: number; a: Flank; b: Flank }[] = [];
   for (let k = 0; k < teeth; k++) {
@@ -266,29 +261,21 @@ export function sprocket(options: SprocketOptions): Result<RecipePart, ModelingE
     const prev = seats[(k - 1 + teeth) % teeth] as (typeof seats)[number];
     extend([...seat.a.points].reverse());
     const psiA = seat.theta + Math.PI - seatHalf;
-    const arc: Point2[] = [];
-    for (let i = 0; i <= SEAT_SEGMENTS; i++) {
-      arc.push(pointAt(seat.centre, seatRadius, psiA + (2 * seatHalf * i) / SEAT_SEGMENTS));
-    }
-    extend(arc);
+    extend(arc2d(seatRadius, psiA, psiA + 2 * seatHalf, SEAT_SEGMENTS, seat.centre));
     extend(seat.b.points);
     const from = seat.b.end;
     const to = prev.a.end;
     const start = polarAbout(origin, from);
-    const n = arcSegments(land, tipRadius);
-    const tip: Point2[] = [];
-    for (let i = 0; i <= n; i++) tip.push(pointAt(origin, tipRadius, start - (land * i) / n));
+    const tip = arc2d(tipRadius, start, start - land, arcSegments(land, tipRadius));
     tip[0] = from;
-    tip[n] = to;
+    tip[tip.length - 1] = to;
     extend(tip);
   }
-  const m = model();
-  const holes: Point2[][] = bore > 0 ? [circle(bore / 2, 32)] : [];
-  m.extrudePolygon({ points: outline, holes, depth: width, label: name });
-  m.translate(sel.all(), [0, 0, -width / 2]);
-  return finishPart(
-    m,
+  return extrudedPart(
     name,
+    outline,
+    width,
+    bore,
     { hub: [0, 0, 0] },
     {
       teeth,
@@ -309,17 +296,10 @@ export function sprocket(options: SprocketOptions): Result<RecipePart, ModelingE
 /** Stadium plate outline along X: caps of radius `radius` centred on the pins at +-pitch / 2. */
 function plateOutline(pitch: number, radius: number): Point2[] {
   const h = pitch / 2;
-  const n = 16;
-  const points: Point2[] = [];
-  for (let k = 0; k <= n; k++) {
-    const a = -Math.PI / 2 + (Math.PI * k) / n;
-    points.push([h + radius * cos(a), radius * sin(a)]);
-  }
-  for (let k = 0; k <= n; k++) {
-    const a = Math.PI / 2 + (Math.PI * k) / n;
-    points.push([-h + radius * cos(a), radius * sin(a)]);
-  }
-  return points;
+  return [
+    ...arc2d(radius, -Math.PI / 2, Math.PI / 2, 16, [h, 0]),
+    ...arc2d(radius, Math.PI / 2, (3 * Math.PI) / 2, 16, [-h, 0]),
+  ];
 }
 
 /**
@@ -337,32 +317,26 @@ export function chainLink(options: ChainLinkOptions): Result<RecipePart, Modelin
   const roller = options.rollerDiameter ?? 0.5 * p;
   const t = options.plateThickness ?? 0.1 * p;
   if (options.kind !== 'outer' && options.kind !== 'inner') {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        "a chain link is 'outer' or 'inner'",
-        { kind: options.kind },
-        'choose the link kind',
-      ),
+    return invalidArgument(
+      "a chain link is 'outer' or 'inner'",
+      { kind: options.kind },
+      'choose the link kind',
     );
   }
-  const checked = checkAll([
-    () => inRange('pitch', p, CHAIN_LINK_RANGES.pitch),
-    () => inRange('rollerDiameter', roller, scaled(p, CHAIN_LINK_RANGES.rollerPitches)),
-    () => inRange('width', width, scaled(p, CHAIN_LINK_RANGES.widthPitches)),
-    () => inRange('plateThickness', t, scaled(p, CHAIN_LINK_RANGES.plateThicknessPitches)),
+  const checked = checkRanges([
+    ['pitch', p, CHAIN_LINK_RANGES.pitch],
+    ['rollerDiameter', roller, scaled(p, CHAIN_LINK_RANGES.rollerPitches)],
+    ['width', width, scaled(p, CHAIN_LINK_RANGES.widthPitches)],
+    ['plateThickness', t, scaled(p, CHAIN_LINK_RANGES.plateThicknessPitches)],
   ]);
   if (!checked.ok) return checked;
   const gap = PLATE_GAP * p;
   const length = width - 4 * t - 2 * gap;
   if (!(length > 0)) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'the link width holds two plates on each side of the rollers',
-        { width, plateThickness: t, width_min: 4 * t + 2 * gap },
-        'widen the link or thin its plates',
-      ),
+    return invalidArgument(
+      'the link width holds two plates on each side of the rollers',
+      { width, plateThickness: t, width_min: 4 * t + 2 * gap },
+      'widen the link or thin its plates',
     );
   }
   const rollerR = roller / 2;
@@ -460,9 +434,9 @@ export function chainPlacements(options: {
   readonly pitch: number;
 }): Result<ChainPlacement[], ModelingError> {
   const { links: n, pitch: p } = options;
-  const checked = checkAll([
-    () => inRange('links', n, SPROCKET_RANGES.teeth, true),
-    () => inRange('pitch', p, SPROCKET_RANGES.pitch),
+  const checked = checkRanges([
+    ['links', n, SPROCKET_RANGES.teeth, true],
+    ['pitch', p, SPROCKET_RANGES.pitch],
   ]);
   if (!checked.ok) return checked;
   const radius = p / (2 * sin(Math.PI / n));
@@ -540,29 +514,24 @@ export interface ChainDriveResult {
  */
 export function chainDrive(options: ChainDriveOptions): Result<ChainDriveResult, ModelingError> {
   const { teethA: zA, teethB: zB, links: n, pitch: p } = options;
-  const checked = checkAll([
-    () => inRange('teethA', zA, SPROCKET_RANGES.teeth, true),
-    () => inRange('teethB', zB, SPROCKET_RANGES.teeth, true),
-    () => inRange('pitch', p, SPROCKET_RANGES.pitch),
+  const checked = checkRanges([
+    ['teethA', zA, SPROCKET_RANGES.teeth, true],
+    ['teethB', zB, SPROCKET_RANGES.teeth, true],
+    ['pitch', p, SPROCKET_RANGES.pitch],
   ]);
   if (!checked.ok) return checked;
   const a = options.pinA ?? 2;
   const b = options.pinB ?? 5;
   if (a < 0 || a >= zA || b < 0 || b >= zB || !Number.isInteger(a) || !Number.isInteger(b)) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'pin indices within the tooth counts',
-        { pinA: a, pinB: b },
-        'choose integer pinA in [0, teethA) and pinB in [0, teethB)',
-      ),
+    return invalidArgument(
+      'pin indices within the tooth counts',
+      { pinA: a, pinB: b },
+      'choose integer pinA in [0, teethA) and pinB in [0, teethB)',
     );
   }
   const twiceK = n - zA + 2 * a - 2 * b;
   const refuse = (expected: string, hint: string) =>
-    err(
-      modelingError('model-invalid-argument', expected, { links: n, teethA: zA, teethB: zB }, hint),
-    );
+    invalidArgument(expected, { links: n, teethA: zA, teethB: zB }, hint);
   if (twiceK % 2 !== 0 || twiceK / 2 < 1) {
     return refuse(
       'a link count with the parity of teethA and at least zA - 2a + 2b + 2',

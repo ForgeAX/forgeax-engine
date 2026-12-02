@@ -716,7 +716,7 @@ export function addCurrentCameraOcclusion(
         if (plan.mipLevelCount > 1) issue(recording, reduce);
         issue(recording, cull);
         issue(recording, finalize);
-        issue(recording, readback);
+        if (view?.selectionReadbackDemanded === true) issue(recording, readback);
       } finally {
         active = view = depth = uniform = image = undefined;
       }

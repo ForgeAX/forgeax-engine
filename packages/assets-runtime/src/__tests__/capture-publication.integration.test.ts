@@ -381,6 +381,8 @@ it.each([
   expect(source.openPackage).toHaveBeenCalledTimes(1);
   expect(fallback).not.toHaveBeenCalled();
   expect(captured.rows).toEqual(input.rows);
+  expect(captured.rows[0]?.publication).toBe(captured.rows[1]?.publication);
+  expect(captured.rows[0]?.publication).not.toBe(input.rows[0]?.publication);
   expect(captured.rows.every((row) => row.packageId === undefined)).toBe(true);
   expect(captured.pack).toEqual(input.publication.pack);
   expect(decodePackBlob(defined(captured.blobs['mesh.bin.zst']))).toEqual(input.compressed);

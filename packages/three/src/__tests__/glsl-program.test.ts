@@ -151,6 +151,23 @@ describe('Three GLSL programs through the WebGL dialect', () => {
     expect(passed.fragment.wgsl).toMatch(/f\(t, t_sampler, true/);
   });
 
+  it('flips Y in texelFetch calls for flipped RenderTarget samplers only', async () => {
+    const { flipGlslTexelFetchY } = await import('../glsl-program');
+    const src = `
+      float fetchDepth(const ivec2 uv) { return texelFetch(tDepth, uv.xy, 0).r; }
+      float fetchOffset(const ivec2 p) { return texelFetch(tDepth, p - ivec2(0, 2), 0).r; }
+      float fetchStatic(const ivec2 p) { return texelFetch(tStatic, p, 0).r; }
+    `;
+    const flipped = flipGlslTexelFetchY(src, ['tDepth']);
+    expect(flipped).toContain(
+      'texelFetch(tDepth, ivec2((uv.xy).x, textureSize(tDepth, 0).y - 1 - (uv.xy).y), 0)',
+    );
+    expect(flipped).toContain(
+      'texelFetch(tDepth, ivec2((p - ivec2(0, 2)).x, textureSize(tDepth, 0).y - 1 - (p - ivec2(0, 2)).y), 0)',
+    );
+    expect(flipped).toContain('texelFetch(tStatic, p, 0)');
+  });
+
   it('packs Three values at the layout the compiler reports', async () => {
     // A raw GLSL ES 3.00 stage names its whole interface itself.
     const fragment = (

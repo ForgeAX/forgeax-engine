@@ -2,7 +2,7 @@ import { defineSystem, Update, World } from '@forgeax/engine-ecs';
 import type { Renderer } from '@forgeax/engine-render';
 import { RhiError } from '@forgeax/engine-rhi';
 import { describe, expect, it, vi } from 'vitest';
-import { createApp } from '../create-app';
+import { createAppFromAssemble as createApp } from '../app-assembly';
 import type { AppDispatchError } from '../types';
 import { testPlatform } from './platform-fixture';
 

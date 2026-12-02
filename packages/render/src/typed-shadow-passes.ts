@@ -22,6 +22,7 @@ import {
   shadowViewIdentityKey,
   shadowViewRasterAccesses,
 } from './gpu-driven/shadow-views';
+import { tryResult } from './gpu-resource';
 import {
   MIN_SHADOW_ARRAY_LAYERS,
   SHADOW_DEPTH_LAYER_USAGE,
@@ -47,12 +48,7 @@ import {
 } from './record/current-shadow-selection';
 import { waterMaterialRecordContext } from './record/main-pass';
 import type { _InternalRenderPipelineContext } from './record/render-context';
-import {
-  encodeDirectionalShadowPass,
-  encodePointShadowPass,
-  encodeSpotShadowPass,
-  encodeStaticShadowPass,
-} from './record/shadow-pass';
+import { encodeShadowPass, encodeStaticShadowPass } from './record/shadow-pass';
 import type { RenderPipelineFrame, RenderPipelineTopology } from './render-pipeline';
 import { createRenderPipelineTarget, type RenderPipelineTarget } from './render-pipeline';
 import { SHADOW_ATLAS_DEFAULT_LAYERS } from './shadow-atlas';
@@ -323,6 +319,10 @@ function shadowViewRaster(
   };
 }
 
+const tryGraph = <T>(
+  run: (u: <V>(result: Result<V, RenderGraphError>) => V) => T,
+): Result<T, RenderGraphError> => tryResult(run);
+
 function createShadowArrayTarget(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   label: string,
@@ -359,8 +359,61 @@ function shadowLayerTarget(
     resolve === undefined
       ? graph.view(target.texture, descriptor)
       : graph.importView(target.texture, descriptor, resolve);
-  if (!view.ok) return view;
-  return ok({ texture: target.texture, view: view.value, format: target.format, sampleCount: 1 });
+  return view.ok
+    ? ok({ texture: target.texture, view: view.value, format: target.format, sampleCount: 1 })
+    : view;
+}
+
+function importShadowDepthTarget(
+  graph: RenderGraphBuilder<RenderPipelineFrame>,
+  label: string,
+  size: number,
+  layers: number,
+  usage: number,
+  resolveTexture: (frame: RenderPipelineFrame) => Texture,
+  viewDesc: {
+    readonly dimension: '2d-array' | 'cube-array';
+    readonly arrayLayerCount?: number;
+  },
+  resolveView: () => import('@forgeax/engine-rhi').TextureView,
+  lifecycle?: Parameters<RenderGraphBuilder<RenderPipelineFrame>['importTexture']>[3],
+  residentView?: () => import('@forgeax/engine-rhi').TextureView | undefined,
+): Result<RenderPipelineTarget, RenderGraphError> {
+  return tryGraph((u) => {
+    const texture = u(
+      graph.importTexture(
+        label,
+        {
+          format: 'depth32float',
+          size: { width: size, height: size, depthOrArrayLayers: layers },
+          usage,
+        },
+        resolveTexture,
+        lifecycle,
+      ),
+    );
+    const view = u(
+      graph.importView(
+        texture,
+        {
+          label: `${label}.view`,
+          dimension: viewDesc.dimension,
+          aspect: 'depth-only',
+          ...(viewDesc.arrayLayerCount === undefined
+            ? {}
+            : { arrayLayerCount: viewDesc.arrayLayerCount }),
+        },
+        resolveView,
+      ),
+    );
+    return {
+      texture,
+      view,
+      format: 'depth32float' as const,
+      sampleCount: 1,
+      ...(residentView === undefined ? {} : { residentView }),
+    };
+  });
 }
 
 /**
@@ -377,42 +430,25 @@ function createRetainedShadowArrayTarget(
 ): Result<RenderPipelineTarget, RenderGraphError> {
   if (staticLayers === undefined)
     return createShadowArrayTarget(graph, label, size, layers, sampledLayerCount);
-  const texture = graph.importTexture(
+  return importShadowDepthTarget(
+    graph,
     label,
-    {
-      format: 'depth32float',
-      size: { width: size, height: size, depthOrArrayLayers: layers },
-      usage: SHADOW_DEPTH_LAYER_USAGE,
-    },
+    size,
+    layers,
+    SHADOW_DEPTH_LAYER_USAGE,
     () => staticLayers.texture(label, size, layers),
+    { dimension: '2d-array', arrayLayerCount: sampledLayerCount },
+    () => staticLayers.view(label, undefined, sampledLayerCount),
     {
       prepare: (current) =>
         staticLayers.prepareTexture(label, size, layers, current, sampledLayerCount),
       current: () => staticLayers.residentTexture(label, size, layers),
     },
-  );
-  if (!texture.ok) return texture;
-  const view = graph.importView(
-    texture.value,
-    {
-      label: `${label}.view`,
-      dimension: '2d-array',
-      aspect: 'depth-only',
-      arrayLayerCount: sampledLayerCount,
-    },
-    () => staticLayers.view(label, undefined, sampledLayerCount),
-  );
-  if (!view.ok) return view;
-  return ok({
-    texture: texture.value,
-    view: view.value,
-    format: 'depth32float',
-    sampleCount: 1,
-    residentView: () =>
+    () =>
       staticLayers.residentTexture(label, size, layers) === undefined
         ? undefined
         : staticLayers.residentView(label, undefined, sampledLayerCount),
-  });
+  );
 }
 
 /** The parent only receives the whole sampled array. The directional writer owns
@@ -425,13 +461,12 @@ function currentDirectionalTarget(
 ): Result<RenderPipelineTarget, RenderGraphError> {
   const label = 'directional-shadow-depth';
   const initialLayers = Math.max(MIN_SHADOW_ARRAY_LAYERS, initialCount);
-  const texture = graph.importTexture(
+  return importShadowDepthTarget(
+    graph,
     label,
-    {
-      format: 'depth32float',
-      size: { width: initialSize, height: initialSize, depthOrArrayLayers: initialLayers },
-      usage: SHADOW_DEPTH_LAYER_USAGE,
-    },
+    initialSize,
+    initialLayers,
+    SHADOW_DEPTH_LAYER_USAGE,
     (frame) => {
       const recording = frame as _InternalRenderPipelineContext;
       return owner.currentDirectionalTexture(
@@ -439,28 +474,53 @@ function currentDirectionalTarget(
         currentDirectionalShadowCount(recording),
       );
     },
+    { dimension: '2d-array' },
+    () => owner.view(label),
     {
       prepare: (current) => owner.prepareTexture(label, initialSize, initialLayers, current),
       current: () => owner.residentTexture(label, initialSize, initialLayers),
       resolvedExtent: (texture) => owner.extent(label, texture),
     },
-  );
-  if (!texture.ok) return texture;
-  const view = graph.importView(
-    texture.value,
-    { label: `${label}.view`, dimension: '2d-array', aspect: 'depth-only' },
-    () => owner.view(label),
-  );
-  if (!view.ok) return view;
-  return ok({
-    texture: texture.value,
-    view: view.value,
-    format: 'depth32float',
-    sampleCount: 1,
-    residentView: () =>
+    () =>
       owner.residentTexture(label, initialSize, initialLayers) === undefined
         ? undefined
         : owner.residentView(label),
+  );
+}
+
+function addShadowLayerCopyPass(
+  graph: RenderGraphBuilder<RenderPipelineFrame>,
+  name: string,
+  srcView: GraphTextureView,
+  dstView: GraphTextureView,
+  srcTexture: RenderPipelineTarget['texture'],
+  dstTexture: RenderPipelineTarget['texture'],
+  srcLayer: number,
+  dstLayer: number,
+  size: number,
+  executeIf: (frame: RenderPipelineFrame) => boolean,
+): Result<void, RenderGraphError> {
+  return graph.addCopyPass(name, {
+    accesses: [
+      { resource: srcView, usage: 'copy-src' },
+      { resource: dstView, usage: 'copy-dst' },
+    ],
+    executeIf,
+    encodeDirect: (encoder, _graphframe, resources) => {
+      encoder.copyTextureToTexture(
+        {
+          texture: resources.texture(srcTexture).unwrap(),
+          mipLevel: 0,
+          origin: { x: 0, y: 0, z: srcLayer },
+        },
+        {
+          texture: resources.texture(dstTexture).unwrap(),
+          mipLevel: 0,
+          origin: { x: 0, y: 0, z: dstLayer },
+        },
+        { width: size, height: size, depthOrArrayLayers: 1 },
+      );
+    },
   });
 }
 
@@ -529,166 +589,166 @@ function projectionAccesses(
  */
 export const MERGED_STATIC_HYSTERESIS_FRAMES = 8;
 
-function recordStaticLayeredShadowPass(
+function recordProjectedShadowPass(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
-  projectGpuDrivenShadow: ProjectGpuDrivenShadow | undefined,
+  options: ResolvedTypedShadowPassOptions,
   identity: ShadowViewIdentity,
-  name: string,
   target: RenderPipelineTarget,
-  staticArray: RenderPipelineTarget,
-  staticLayers: ShadowDepthLayers | undefined,
-  staticLabel: string,
-  layer: number,
+  staticArray: RenderPipelineTarget | undefined,
   size: number,
-  raster: ShadowViewRaster,
-  encode: ShadowPassEncoder,
   extraAccesses: readonly GraphAccess[],
-  reuseAdjacentShadow = false,
   singlePass = true,
-): Result<ShadowViewRaster, RenderGraphError> {
-  const staticIdentity: ShadowViewIdentity = Object.freeze(staticShadowViewIdentity(identity));
-  const staticProjection = projectGpuDrivenShadow?.(staticIdentity);
-  if (staticProjection !== undefined && !staticProjection.ok) return staticProjection;
-  const staticLayer = shadowLayerTarget(
-    graph,
-    staticArray,
-    `${name}-static-layer`,
-    layer,
-    staticLayers === undefined ? undefined : () => staticLayers.view(staticLabel, layer),
-  );
-  if (!staticLayer.ok) return staticLayer;
-  const staticTarget = skippableStaticLayer(retainedShadowLayer(staticLayers, staticLabel, layer));
-  const staticRaster = shadowViewRaster(graph, staticIdentity, undefined, staticTarget);
-  registerShadowPreparation(
-    graph,
-    identity,
-    (frame) =>
-      raster.reasonFor(
-        frame,
-        staticLayerEmptied(staticRaster.reasonFor(frame)) ? 'static-layer-changed' : undefined,
-      ) !== undefined,
-  );
-  const encodeStatic: ShadowPassEncoder = (pass, frame) =>
-    encodeStaticShadowPass(frame as never, pass, identity, undefined, reuseAdjacentShadow);
-  const staticAccesses = projectionAccesses(staticProjection);
-  let merged = false;
-  // Frames since the pool last reported this view moving; a light that pauses
-  // briefly keeps merging instead of rebuilding the layer it just discarded.
-  let sinceMoved = MERGED_STATIC_HYSTERESIS_FRAMES;
-  // A pool-proven content miss re-rasters only its dirty regions over the
-  // retained layer; any other miss clears it.
-  const staticAdded = recordShadowPass(
-    graph,
-    `${name}.static`,
-    staticLayer.value,
-    {
-      executeIf: (frame) => {
-        const rebuild = staticRaster.executeIf(frame) && staticRaster.dirtyRects() === undefined;
-        // The pool's view verdict, not the layer's: a layer this path skipped
-        // last frame reports no depth, yet a still-moving view stays merged.
-        const moving =
-          shadowViewCacheMiss(frame, staticIdentity) === 'view-changed' &&
-          raster.reasonFor(frame) !== undefined;
-        sinceMoved = moving ? 0 : Math.min(sinceMoved + 1, MERGED_STATIC_HYSTERESIS_FRAMES);
-        // Within the window a view merged last frame stays merged: its
-        // stale depth would otherwise force a static rebuild, a copy and the
-        // final raster on the first frame the light holds still. After it,
-        // the layer rebuilds only once the final view misses on its own: a
-        // view whose dynamic casters hold still never reads the split.
-        merged =
-          singlePass &&
-          rebuild &&
-          (moving ||
-            (merged &&
-              (sinceMoved < MERGED_STATIC_HYSTERESIS_FRAMES ||
-                raster.reasonFor(frame) === undefined)));
-        if (merged) staticTarget.discard();
-        return rebuild && !merged;
-      },
-      encode: staticRaster.encode,
-    },
-    encodeStatic,
-    staticAccesses,
-  );
-  if (!staticAdded.ok) return staticAdded;
-  const partialAdded = recordShadowPass(
-    graph,
-    `${name}.static-partial`,
-    staticLayer.value,
-    { executeIf: () => staticRaster.dirtyRects() !== undefined, encode: staticRaster.encode },
-    (pass, frame) =>
-      encodeStaticShadowPass(
-        frame as never,
-        pass,
-        identity,
-        {
-          rects: staticRaster.dirtyRects() ?? [],
-          size,
-        },
-        reuseAdjacentShadow,
+): Result<void | ShadowViewRaster, RenderGraphError> {
+  const { projectGpuDrivenShadow, staticLayers, reuseAdjacentShadow } = options;
+  const { kind, index, face = 0 } = identity;
+  const name = shadowRasterName(kind, index, face);
+  const layer = kind === 'point' ? index * 6 + face : index;
+  const retained =
+    kind === 'point'
+      ? undefined
+      : retainedShadowLayer(options.depthLayers, `${kind}-shadow-depth`, layer);
+  const raster = shadowViewRaster(graph, identity, options.shadowFeatures, retained);
+  const encode = shadowPassEncoder(options, identity);
+  if (staticArray === undefined)
+    return recordShadowPass(graph, name, target, raster, encode, extraAccesses);
+  return tryGraph((u) => {
+    const staticLabel = `${kind}-shadow-static`;
+    const staticIdentity: ShadowViewIdentity = Object.freeze(staticShadowViewIdentity(identity));
+    const staticProjection = projectGpuDrivenShadow?.(staticIdentity);
+    if (staticProjection !== undefined) u(staticProjection);
+    const staticLayer = u(
+      shadowLayerTarget(
+        graph,
+        staticArray,
+        `${name}-static-layer`,
+        layer,
+        staticLayers === undefined ? undefined : () => staticLayers.view(staticLabel, layer),
       ),
-    staticAccesses,
-    'load',
-  );
-  if (!partialAdded.ok) return partialAdded;
-  let rasterFinal = false;
-  const copied = graph.addCopyPass(`${name}.static-copy`, {
-    accesses: [
-      { resource: staticLayer.value.view, usage: 'copy-src' },
-      { resource: target.view, usage: 'copy-dst' },
-    ],
-    // A static layer rebuilt from an empty target changes the composed
-    // layer even when the final view's own cache hits.
-    // While merged the final layer already holds static and dynamic depth;
-    // the static layer it left empty is no reason to raster it again.
-    executeIf: (frame) => {
-      rasterFinal = raster.executeIf(
-        frame,
-        !merged && staticLayerEmptied(staticRaster.reason()) ? 'static-layer-changed' : undefined,
-      );
-      return rasterFinal && !merged;
-    },
-    encodeDirect: (encoder, _graphframe, resources) => {
-      const source = resources.texture(staticArray.texture);
-      if (!source.ok) throw source.error;
-      const destination = resources.texture(target.texture);
-      if (!destination.ok) throw destination.error;
-      encoder.copyTextureToTexture(
-        { texture: source.value, mipLevel: 0, origin: { x: 0, y: 0, z: layer } },
-        { texture: destination.value, mipLevel: 0, origin: { x: 0, y: 0, z: layer } },
-        { width: size, height: size, depthOrArrayLayers: 1 },
-      );
-    },
-  });
-  if (!copied.ok) return copied;
-  const single = recordShadowPass(
-    graph,
-    `${name}.single`,
-    target,
-    // Each view's ledger slot counts its own casters in the shared pass.
-    { executeIf: () => rasterFinal && merged, encode: (_frame, pass, both) => both(pass) },
-    (pass, frame, resources) => {
-      staticRaster.encode(
-        frame,
-        pass,
-        (counted) => encodeStatic(counted, frame, resources),
+    );
+    const staticTarget = skippableStaticLayer(
+      retainedShadowLayer(staticLayers, staticLabel, layer),
+    );
+    const staticRaster = shadowViewRaster(graph, staticIdentity, undefined, staticTarget);
+    registerShadowPreparation(
+      graph,
+      identity,
+      (frame) =>
+        raster.reasonFor(
+          frame,
+          staticLayerEmptied(staticRaster.reasonFor(frame)) ? 'static-layer-changed' : undefined,
+        ) !== undefined,
+    );
+    const encodeStatic: ShadowPassEncoder = (pass, frame) =>
+      encodeStaticShadowPass(frame as never, pass, identity, undefined, reuseAdjacentShadow);
+    const staticAccesses = projectionAccesses(staticProjection);
+    let merged = false;
+    // Frames since the pool last reported this view moving; a light that pauses
+    // briefly keeps merging instead of rebuilding the layer it just discarded.
+    let sinceMoved = MERGED_STATIC_HYSTERESIS_FRAMES;
+    // A pool-proven content miss re-rasters only its dirty regions over the
+    // retained layer; any other miss clears it.
+    u(
+      recordShadowPass(
+        graph,
         `${name}.static`,
-      );
-      raster.encode(frame, pass, (counted) => encode(counted, frame, resources), name);
-    },
-    [...staticAccesses, ...extraAccesses],
-  );
-  if (!single.ok) return single;
-  const recorded = recordShadowPass(
-    graph,
-    name,
-    target,
-    { executeIf: () => rasterFinal && !merged, encode: raster.encode },
-    encode,
-    extraAccesses,
-    'load',
-  );
-  return recorded.ok ? ok(staticRaster) : recorded;
+        staticLayer,
+        {
+          executeIf: (frame) => {
+            const rebuild =
+              staticRaster.executeIf(frame) && staticRaster.dirtyRects() === undefined;
+            const moving =
+              shadowViewCacheMiss(frame, staticIdentity) === 'view-changed' &&
+              raster.reasonFor(frame) !== undefined;
+            sinceMoved = moving ? 0 : Math.min(sinceMoved + 1, MERGED_STATIC_HYSTERESIS_FRAMES);
+            merged =
+              singlePass &&
+              rebuild &&
+              (moving ||
+                (merged &&
+                  (sinceMoved < MERGED_STATIC_HYSTERESIS_FRAMES ||
+                    raster.reasonFor(frame) === undefined)));
+            if (merged) staticTarget.discard();
+            return rebuild && !merged;
+          },
+          encode: staticRaster.encode,
+        },
+        encodeStatic,
+        staticAccesses,
+      ),
+    );
+    u(
+      recordShadowPass(
+        graph,
+        `${name}.static-partial`,
+        staticLayer,
+        { executeIf: () => staticRaster.dirtyRects() !== undefined, encode: staticRaster.encode },
+        (pass, frame) =>
+          encodeStaticShadowPass(
+            frame as never,
+            pass,
+            identity,
+            { rects: staticRaster.dirtyRects() ?? [], size },
+            reuseAdjacentShadow,
+          ),
+        staticAccesses,
+        'load',
+      ),
+    );
+    let rasterFinal = false;
+    u(
+      addShadowLayerCopyPass(
+        graph,
+        `${name}.static-copy`,
+        staticLayer.view,
+        target.view,
+        staticArray.texture,
+        target.texture,
+        layer,
+        layer,
+        size,
+        (frame) => {
+          rasterFinal = raster.executeIf(
+            frame,
+            !merged && staticLayerEmptied(staticRaster.reason())
+              ? 'static-layer-changed'
+              : undefined,
+          );
+          return rasterFinal && !merged;
+        },
+      ),
+    );
+    u(
+      recordShadowPass(
+        graph,
+        `${name}.single`,
+        target,
+        // Each view's ledger slot counts its own casters in the shared pass.
+        { executeIf: () => rasterFinal && merged, encode: (_frame, pass, both) => both(pass) },
+        (pass, frame, resources) => {
+          staticRaster.encode(
+            frame,
+            pass,
+            (counted) => encodeStatic(counted, frame, resources),
+            `${name}.static`,
+          );
+          raster.encode(frame, pass, (counted) => encode(counted, frame, resources), name);
+        },
+        [...staticAccesses, ...extraAccesses],
+      ),
+    );
+    u(
+      recordShadowPass(
+        graph,
+        name,
+        target,
+        { executeIf: () => rasterFinal && !merged, encode: raster.encode },
+        encode,
+        extraAccesses,
+        'load',
+      ),
+    );
+    return staticRaster;
+  });
 }
 
 export interface CurrentShadowViews {
@@ -802,11 +862,10 @@ function featureShadowEncoder(
 }
 
 function shadowPassAccesses(
-  shadowProjection: Result<ShadowViewGraphProjection | undefined, RenderGraphError> | undefined,
-  shadowFeatures: RenderFeatureShadowDraws<RenderPipelineFrame> | undefined,
-  waterInfoTargets?: WaterInfoGraphTargets,
-  fluid?: TypedShadowPassOptions['surfaceFluidSimulation'],
+  options: ResolvedTypedShadowPassOptions,
+  shadowProjection?: Result<ShadowViewGraphProjection | undefined, RenderGraphError>,
 ): GraphAccess[] {
+  const { shadowFeatures, waterInfoTargets, surfaceFluidSimulation: fluid } = options;
   return [
     ...projectionAccesses(shadowProjection),
     ...(shadowFeatures?.accesses ?? []),
@@ -864,70 +923,40 @@ function createStaticShadowArrayTarget(
   return createRetainedShadowArrayTarget(graph, options.staticLayers, label, size, layers);
 }
 
-function addDirectionalCascadePass(
-  graph: RenderGraphBuilder<RenderPipelineFrame>,
+function shadowPassEncoder(
   options: ResolvedTypedShadowPassOptions,
-  directionalTarget: RenderPipelineTarget,
-  directionalStatic: RenderPipelineTarget | undefined,
-  mapSize: number,
-  cascade: number,
-  staticLayerShared: boolean,
-): Result<DirectionalCascadeWork, RenderGraphError> {
-  const { projectGpuDrivenShadow, shadowFeatures, reuseAdjacentShadow } = options;
-  const identity = directionalShadowViewIdentity(cascade);
-  const shadowProjection = projectGpuDrivenShadow?.(identity, options.cameraPyramid);
-  if (shadowProjection !== undefined && !shadowProjection.ok) return shadowProjection;
-  const layer = shadowLayerTarget(
-    graph,
-    directionalTarget,
-    `directional-shadow-cascade-${cascade}`,
-    cascade,
-  );
-  if (!layer.ok) return layer;
-  const raster = shadowViewRaster(
-    graph,
-    identity,
-    shadowFeatures,
-    retainedShadowLayer(options.depthLayers, 'directional-shadow-depth', cascade),
-  );
-  const encode: ShadowPassEncoder = (pass, frame, resources) =>
-    encodeDirectionalShadowPass(
+  identity: ShadowViewIdentity,
+  terrainReceiver?: TerrainShadowReceiver,
+): ShadowPassEncoder {
+  return (pass, frame, resources) =>
+    encodeShadowPass(
       waterShadowFrame(frame, resources, options),
       pass,
-      cascade,
-      featureShadowEncoder(shadowFeatures, pass, frame, resources),
-      undefined,
-      reuseAdjacentShadow,
+      identity,
+      featureShadowEncoder(options.shadowFeatures, pass, frame, resources),
+      options.reuseAdjacentShadow,
+      terrainReceiver,
     );
-  const accesses = shadowPassAccesses(
-    shadowProjection,
-    shadowFeatures,
-    options.waterInfoTargets,
-    options.surfaceFluidSimulation,
-  );
-  const added =
-    directionalStatic !== undefined
-      ? recordStaticLayeredShadowPass(
-          graph,
-          projectGpuDrivenShadow,
-          identity,
-          `shadowCascade${cascade}`,
-          layer.value,
-          directionalStatic,
-          options.staticLayers,
-          'directional-shadow-static',
-          cascade,
-          mapSize,
-          raster,
-          encode,
-          accesses,
-          reuseAdjacentShadow,
-          // Terrain receiver families copy this static layer.
-          !staticLayerShared,
-        )
-      : recordShadowPass(graph, `shadowCascade${cascade}`, layer.value, raster, encode, accesses);
-  if (!added.ok) return added;
-  return ok({ accesses, staticRaster: added.value ?? undefined });
+}
+
+function prepareProjectedShadowLayer(
+  graph: RenderGraphBuilder<RenderPipelineFrame>,
+  options: ResolvedTypedShadowPassOptions,
+  identity: ShadowViewIdentity,
+  arrayTarget: RenderPipelineTarget,
+  layerLabel: string,
+  layerIndex: number,
+  useCameraPyramid: boolean,
+): Result<{ layer: RenderPipelineTarget; accesses: readonly GraphAccess[] }, RenderGraphError> {
+  return tryGraph((u) => {
+    const shadowProjection = options.projectGpuDrivenShadow?.(
+      identity,
+      useCameraPyramid ? options.cameraPyramid : undefined,
+    );
+    if (shadowProjection !== undefined) u(shadowProjection);
+    const layer = u(shadowLayerTarget(graph, arrayTarget, layerLabel, layerIndex));
+    return { layer, accesses: shadowPassAccesses(options, shadowProjection) };
+  });
 }
 
 function addTerrainReceiverCascadePass(
@@ -941,73 +970,59 @@ function addTerrainReceiverCascadePass(
   cascade: number,
   cascadeWork: DirectionalCascadeWork | undefined,
 ): Result<void, RenderGraphError> {
-  const { shadowFeatures, reuseAdjacentShadow } = options;
-  const name = `shadowCascade${cascade}.terrain-${receiver.entityKey}`;
-  const layer = shadowLayerTarget(graph, directionalTarget, `${name}.depth`, physicalLayer);
-  if (!layer.ok) return layer;
-  const identity = Object.freeze({
-    kind: 'directional' as const,
-    index: cascade,
-    terrainReceiver: receiver,
-  });
-  const raster = shadowViewRaster(
-    graph,
-    identity,
-    shadowFeatures,
-    retainedShadowLayer(options.depthLayers, 'directional-shadow-depth', physicalLayer),
-  );
-  const encode: ShadowPassEncoder = (pass, frame, resources) =>
-    encodeDirectionalShadowPass(
-      waterShadowFrame(frame, resources, options),
-      pass,
-      cascade,
-      featureShadowEncoder(shadowFeatures, pass, frame, resources),
-      receiver,
-      reuseAdjacentShadow,
+  return tryGraph((u) => {
+    const name = `shadowCascade${cascade}.terrain-${receiver.entityKey}`;
+    const layer = u(shadowLayerTarget(graph, directionalTarget, `${name}.depth`, physicalLayer));
+    const identity = Object.freeze({
+      kind: 'directional' as const,
+      index: cascade,
+      terrainReceiver: receiver,
+    });
+    const raster = shadowViewRaster(
+      graph,
+      identity,
+      options.shadowFeatures,
+      retainedShadowLayer(options.depthLayers, 'directional-shadow-depth', physicalLayer),
     );
-  if (directionalStatic === undefined) {
-    return recordShadowPass(graph, name, layer.value, raster, encode, cascadeWork?.accesses ?? []);
-  }
-  let rasterFinal = false;
-  // This layer contains only GPU settled casters. Canonical Terrain is
-  // a CPU residual and cannot contribute its front faces to it.
-  const sourceLayer = shadowLayerTarget(graph, directionalStatic, `${name}.gpu-static`, cascade);
-  if (!sourceLayer.ok) return sourceLayer;
-  const copied = graph.addCopyPass(`${name}.static-copy`, {
-    accesses: [
-      { resource: sourceLayer.value.view, usage: 'copy-src' },
-      { resource: layer.value.view, usage: 'copy-dst' },
-    ],
-    executeIf: (frame) => {
-      // The copied layer can be empty after a rejected submit even
-      // when the logical GPU pool hits. Its actual producer, ordered
-      // before this copy by the resource read, owns that decision.
-      const staticChanged = cascadeWork?.staticRaster?.reason() !== undefined;
-      rasterFinal = raster.executeIf(frame, staticChanged ? 'static-layer-changed' : undefined);
-      return rasterFinal;
-    },
-    encodeDirect: (encoder, _graphframe, resources) => {
-      const source = resources.texture(directionalStatic.texture);
-      if (!source.ok) throw source.error;
-      const target = resources.texture(directionalTarget.texture);
-      if (!target.ok) throw target.error;
-      encoder.copyTextureToTexture(
-        { texture: source.value, origin: { x: 0, y: 0, z: cascade } },
-        { texture: target.value, origin: { x: 0, y: 0, z: physicalLayer } },
-        { width: mapSize, height: mapSize, depthOrArrayLayers: 1 },
-      );
-    },
+    const encode = shadowPassEncoder(options, directionalShadowViewIdentity(cascade), receiver);
+    if (directionalStatic === undefined) {
+      u(recordShadowPass(graph, name, layer, raster, encode, cascadeWork?.accesses ?? []));
+      return;
+    }
+    let rasterFinal = false;
+    const sourceLayer = u(
+      shadowLayerTarget(graph, directionalStatic, `${name}.gpu-static`, cascade),
+    );
+    u(
+      addShadowLayerCopyPass(
+        graph,
+        `${name}.static-copy`,
+        sourceLayer.view,
+        layer.view,
+        directionalStatic.texture,
+        directionalTarget.texture,
+        cascade,
+        physicalLayer,
+        mapSize,
+        (frame) => {
+          const staticChanged = cascadeWork?.staticRaster?.reason() !== undefined;
+          rasterFinal = raster.executeIf(frame, staticChanged ? 'static-layer-changed' : undefined);
+          return rasterFinal;
+        },
+      ),
+    );
+    u(
+      recordShadowPass(
+        graph,
+        name,
+        layer,
+        { executeIf: () => rasterFinal, encode: raster.encode },
+        encode,
+        cascadeWork?.accesses ?? [],
+        'load',
+      ),
+    );
   });
-  if (!copied.ok) return copied;
-  return recordShadowPass(
-    graph,
-    name,
-    layer.value,
-    { executeIf: () => rasterFinal, encode: raster.encode },
-    encode,
-    cascadeWork?.accesses ?? [],
-    'load',
-  );
 }
 
 function addDirectionalShadowObservation(
@@ -1017,10 +1032,8 @@ function addDirectionalShadowObservation(
   return graph.addCopyPass('directional-shadow-observation', {
     accesses: [{ resource: directionalTarget.view, usage: 'copy-src' }],
     encodeDirect: (_graphencoder, frame, resources) => {
-      const internal = frame as _InternalRenderPipelineContext;
-      const texture = resources.texture(directionalTarget.texture);
-      if (!texture.ok) throw texture.error;
-      internal.pipelineState.perPassResources.shadowTexture = texture.value;
+      (frame as _InternalRenderPipelineContext).pipelineState.perPassResources.shadowTexture =
+        resources.texture(directionalTarget.texture).unwrap();
     },
   });
 }
@@ -1031,67 +1044,85 @@ function addDirectionalShadowPasses(
   options: ResolvedTypedShadowPassOptions,
 ): Result<RenderPipelineTarget, RenderGraphError> {
   const { mapSize, cascadeCount, staticLayer = true, terrainReceivers = [] } = directional;
-  if (options.currentViews?.directional === true && options.depthLayers !== undefined) {
-    const current = currentDirectionalTarget(graph, options.depthLayers, mapSize, cascadeCount);
-    if (!current.ok) return current;
-    const recorded = addCurrentShadowRasters(graph, 'directional', current.value, options);
-    if (!recorded.ok) return recorded;
-    const observed = addDirectionalShadowObservation(graph, current.value);
-    return observed.ok ? current : observed;
-  }
-  const usedLayerCount = cascadeCount * (1 + terrainReceivers.length);
-  const target = createRetainedShadowArrayTarget(
-    graph,
-    options.depthLayers,
-    'directional-shadow-depth',
-    mapSize,
-    Math.max(MIN_SHADOW_ARRAY_LAYERS, usedLayerCount),
-    usedLayerCount,
-  );
-  if (!target.ok) return target;
-  const directionalTarget = target.value;
-  const staticTarget = createStaticShadowArrayTarget(
-    graph,
-    options,
-    staticLayer,
-    'directional-shadow-static',
-    mapSize,
-    Math.max(MIN_SHADOW_ARRAY_LAYERS, cascadeCount),
-  );
-  if (!staticTarget.ok) return staticTarget;
-  const directionalStatic = staticTarget.value;
-  const cascadeWork: DirectionalCascadeWork[] = [];
-  for (let cascade = 0; cascade < cascadeCount; cascade += 1) {
-    const added = addDirectionalCascadePass(
-      graph,
-      options,
-      directionalTarget,
-      directionalStatic,
-      mapSize,
-      cascade,
-      terrainReceivers.length > 0,
+  return tryGraph((u) => {
+    if (options.currentViews?.directional === true && options.depthLayers !== undefined) {
+      const current = u(
+        currentDirectionalTarget(graph, options.depthLayers, mapSize, cascadeCount),
+      );
+      u(addCurrentShadowRasters(graph, 'directional', current, options));
+      u(addDirectionalShadowObservation(graph, current));
+      return current;
+    }
+    const usedLayerCount = cascadeCount * (1 + terrainReceivers.length);
+    const directionalTarget = u(
+      createRetainedShadowArrayTarget(
+        graph,
+        options.depthLayers,
+        'directional-shadow-depth',
+        mapSize,
+        Math.max(MIN_SHADOW_ARRAY_LAYERS, usedLayerCount),
+        usedLayerCount,
+      ),
     );
-    if (!added.ok) return added;
-    cascadeWork.push(added.value);
-  }
-  for (const [rootIndex, receiver] of terrainReceivers.entries()) {
-    for (let cascade = 0; cascade < cascadeCount; cascade += 1) {
-      const added = addTerrainReceiverCascadePass(
+    const directionalStatic = u(
+      createStaticShadowArrayTarget(
         graph,
         options,
-        directionalTarget,
-        directionalStatic,
+        staticLayer,
+        'directional-shadow-static',
         mapSize,
-        receiver,
-        cascadeCount * (rootIndex + 1) + cascade,
-        cascade,
-        cascadeWork[cascade],
+        Math.max(MIN_SHADOW_ARRAY_LAYERS, cascadeCount),
+      ),
+    );
+    const cascadeWork: DirectionalCascadeWork[] = [];
+    for (let cascade = 0; cascade < cascadeCount; cascade += 1) {
+      const identity = directionalShadowViewIdentity(cascade);
+      const { layer, accesses } = u(
+        prepareProjectedShadowLayer(
+          graph,
+          options,
+          identity,
+          directionalTarget,
+          `directional-shadow-cascade-${cascade}`,
+          cascade,
+          true,
+        ),
       );
-      if (!added.ok) return added;
+      const staticRaster =
+        u(
+          recordProjectedShadowPass(
+            graph,
+            options,
+            identity,
+            layer,
+            directionalStatic,
+            mapSize,
+            accesses,
+            terrainReceivers.length === 0,
+          ),
+        ) ?? undefined;
+      cascadeWork.push({ accesses, staticRaster });
     }
-  }
-  const observation = addDirectionalShadowObservation(graph, directionalTarget);
-  return observation.ok ? ok(directionalTarget) : observation;
+    for (const [rootIndex, receiver] of terrainReceivers.entries()) {
+      for (let cascade = 0; cascade < cascadeCount; cascade += 1) {
+        u(
+          addTerrainReceiverCascadePass(
+            graph,
+            options,
+            directionalTarget,
+            directionalStatic,
+            mapSize,
+            receiver,
+            cascadeCount * (rootIndex + 1) + cascade,
+            cascade,
+            cascadeWork[cascade],
+          ),
+        );
+      }
+    }
+    u(addDirectionalShadowObservation(graph, directionalTarget));
+    return directionalTarget;
+  });
 }
 
 function importPointShadowAtlas(
@@ -1102,19 +1133,14 @@ function importPointShadowAtlas(
     'point-shadow-atlas',
     {
       format: 'depth32float',
-      size: {
-        width: faceSize,
-        height: faceSize,
-        depthOrArrayLayers: 24,
-      },
+      size: { width: faceSize, height: faceSize, depthOrArrayLayers: 24 },
       usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT_AND_TEXTURE_BINDING | GPU_TEXTURE_USAGE_COPY_DST,
     },
     (frame) => {
-      const internal = frame as _InternalRenderPipelineContext;
-      const atlas = internal.frameState.pointShadowAtlas?.getTexture();
-      if (atlas === null || atlas === undefined) {
-        throw new PointShadowAtlasUninitializedError();
-      }
+      const atlas = (
+        frame as _InternalRenderPipelineContext
+      ).frameState.pointShadowAtlas?.getTexture();
+      if (atlas == null) throw new PointShadowAtlasUninitializedError();
       return atlas;
     },
   );
@@ -1123,72 +1149,30 @@ function importPointShadowAtlas(
 function addPointShadowFacePass(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   options: ResolvedTypedShadowPassOptions,
-  atlas: RenderPipelineTarget['texture'],
+  point: RenderPipelineTarget,
   pointStatic: RenderPipelineTarget | undefined,
-  faceSize: number,
   pointIndex: number,
   face: number,
-): Result<void | ShadowViewRaster, RenderGraphError> {
-  const { projectGpuDrivenShadow, shadowFeatures, reuseAdjacentShadow } = options;
-  const shadowProjection = projectGpuDrivenShadow?.({
-    kind: 'point',
-    index: pointIndex,
-    face,
-  });
-  if (shadowProjection !== undefined && !shadowProjection.ok) return shadowProjection;
-  const identity = captureShadowViewIdentity({ kind: 'point', index: pointIndex, face });
-  const faceView = graph.view(atlas, {
-    label: `point-shadow-${pointIndex}-${face}`,
-    dimension: '2d',
-    aspect: 'depth-only',
-    baseArrayLayer: pointIndex * 6 + face,
-    arrayLayerCount: 1,
-  });
-  if (!faceView.ok) return faceView;
-  const faceTarget: RenderPipelineTarget = {
-    texture: atlas,
-    view: faceView.value,
-    format: 'depth32float',
-    sampleCount: 1,
-  };
-  const raster = shadowViewRaster(graph, identity, shadowFeatures);
-  const encode: ShadowPassEncoder = (pass, frame, resources) =>
-    encodePointShadowPass(
-      waterShadowFrame(frame, resources, options),
-      pass,
-      pointIndex,
-      face,
-      featureShadowEncoder(shadowFeatures, pass, frame, resources),
-      reuseAdjacentShadow,
-    );
-  const accesses = shadowPassAccesses(
-    shadowProjection,
-    shadowFeatures,
-    options.waterInfoTargets,
-    options.surfaceFluidSimulation,
-  );
-  const name = `point-shadow-${pointIndex}-${face}`;
-  return pointStatic !== undefined
-    ? recordStaticLayeredShadowPass(
+  faceSize: number,
+): Result<void, RenderGraphError> {
+  return tryGraph((u) => {
+    const identity = captureShadowViewIdentity({ kind: 'point', index: pointIndex, face });
+    const { layer, accesses } = u(
+      prepareProjectedShadowLayer(
         graph,
-        projectGpuDrivenShadow,
+        options,
         identity,
-        name,
-        faceTarget,
-        pointStatic,
-        options.staticLayers,
-        'point-shadow-static',
+        point,
+        `point-shadow-${pointIndex}-${face}`,
         pointIndex * 6 + face,
-        faceSize,
-        raster,
-        encode,
-        accesses,
-        reuseAdjacentShadow,
-      )
-    : recordShadowPass(graph, name, faceTarget, raster, encode, accesses);
+        false,
+      ),
+    );
+    u(recordProjectedShadowPass(graph, options, identity, layer, pointStatic, faceSize, accesses));
+  });
 }
 
-type AtlasShadowKind = 'directional' | 'point' | 'spot';
+type AtlasShadowKind = ShadowViewIdentity['kind'];
 
 function activeShadowLayers(frame: RenderPipelineFrame, kind: AtlasShadowKind): number {
   const internal = frame as _InternalRenderPipelineContext;
@@ -1250,19 +1234,7 @@ function addCurrentShadowRasters(
       const inputs = resources as GraphResourceResolver;
       const water = waterShadowFrame(frame, inputs, options);
       const features = featureShadowEncoder(options.shadowFeatures, pass, frame, inputs);
-      if (kind === 'point')
-        encodePointShadowPass(water, pass, layer, face, features, options.reuseAdjacentShadow);
-      else if (kind === 'spot')
-        encodeSpotShadowPass(water, pass, layer, features, options.reuseAdjacentShadow);
-      else
-        encodeDirectionalShadowPass(
-          water,
-          pass,
-          layer,
-          features,
-          undefined,
-          options.reuseAdjacentShadow,
-        );
+      encodeShadowPass(water, pass, identity, features, options.reuseAdjacentShadow);
     };
     const view =
       kind === 'point'
@@ -1318,12 +1290,7 @@ function addCurrentShadowRasters(
     },
     accesses: [
       { resource: target.view, usage: 'depth-stencil-write' },
-      ...shadowPassAccesses(
-        undefined,
-        options.shadowFeatures,
-        options.waterInfoTargets,
-        options.surfaceFluidSimulation,
-      ),
+      ...shadowPassAccesses(options),
     ],
     commandsDirect(frame, resolved, issue, serial) {
       recording = frame as _InternalRenderPipelineContext;
@@ -1379,103 +1346,77 @@ function addPointShadowPasses(
   shadow: RenderPipelineTopology['shadow'],
   options: ResolvedTypedShadowPassOptions,
 ): Result<RenderPipelineTarget, RenderGraphError> {
-  const texture = importPointShadowAtlas(graph, shadow.pointFaceSize);
-  if (!texture.ok) return texture;
-  const cube = graph.view(texture.value, {
-    label: 'point-shadow-atlas.cube-array',
-    dimension: 'cube-array',
-    aspect: 'depth-only',
-    arrayLayerCount: 24,
-  });
-  if (!cube.ok) return cube;
-  const point: RenderPipelineTarget = {
-    texture: texture.value,
-    view: cube.value,
-    format: 'depth32float',
-    sampleCount: 1,
-  };
-  if (options.currentViews?.point === true)
-    return addCurrentShadowRasters(graph, 'point', point, options);
-  const staticTarget = createStaticShadowArrayTarget(
-    graph,
-    options,
-    (shadow.pointStaticMask ?? 0) !== 0,
-    'point-shadow-static',
-    shadow.pointFaceSize,
-    // Sized to the held cube layers; resizing carries the retained faces across.
-    (32 - Math.clz32(shadow.pointStaticMask ?? 0)) * 6,
-  );
-  if (!staticTarget.ok) return staticTarget;
-  for (let pointIndex = 0; pointIndex < shadow.pointCount; pointIndex += 1) {
-    for (let face = 0; face < 6; face += 1) {
-      const added = addPointShadowFacePass(
+  return tryGraph((u) => {
+    const texture = u(importPointShadowAtlas(graph, shadow.pointFaceSize));
+    const cube = u(
+      graph.view(texture, {
+        label: 'point-shadow-atlas.cube-array',
+        dimension: 'cube-array',
+        aspect: 'depth-only',
+        arrayLayerCount: 24,
+      }),
+    );
+    const point: RenderPipelineTarget = {
+      texture,
+      view: cube,
+      format: 'depth32float',
+      sampleCount: 1,
+    };
+    if (options.currentViews?.point === true)
+      return u(addCurrentShadowRasters(graph, 'point', point, options));
+    const staticMask = shadow.pointStaticMask ?? 0;
+    const staticTarget = u(
+      createStaticShadowArrayTarget(
         graph,
         options,
-        texture.value,
-        ((shadow.pointStaticMask ?? 0) & (1 << pointIndex)) !== 0 ? staticTarget.value : undefined,
+        staticMask !== 0,
+        'point-shadow-static',
         shadow.pointFaceSize,
-        pointIndex,
-        face,
-      );
-      if (!added.ok) return added;
+        (32 - Math.clz32(staticMask)) * 6,
+      ),
+    );
+    for (let pointIndex = 0; pointIndex < shadow.pointCount; pointIndex += 1) {
+      const pointStatic = (staticMask & (1 << pointIndex)) !== 0 ? staticTarget : undefined;
+      for (let face = 0; face < 6; face += 1)
+        u(
+          addPointShadowFacePass(
+            graph,
+            options,
+            point,
+            pointStatic,
+            pointIndex,
+            face,
+            shadow.pointFaceSize,
+          ),
+        );
     }
-  }
-  return ok(point);
+    return point;
+  });
 }
 
 function addSpotShadowPass(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
-  shadow: RenderPipelineTopology['shadow'],
   options: ResolvedTypedShadowPassOptions,
-  spot: RenderPipelineTarget,
+  activeSpot: RenderPipelineTarget,
   spotStatic: RenderPipelineTarget | undefined,
   spotIndex: number,
-): Result<void | ShadowViewRaster, RenderGraphError> {
-  const { projectGpuDrivenShadow, shadowFeatures, reuseAdjacentShadow } = options;
-  const identity = captureShadowViewIdentity({ kind: 'spot', index: spotIndex });
-  const shadowProjection = projectGpuDrivenShadow?.(identity, options.cameraPyramid);
-  if (shadowProjection !== undefined && !shadowProjection.ok) return shadowProjection;
-  const layer = shadowLayerTarget(graph, spot, `spot-shadow-layer-${spotIndex}`, spotIndex);
-  if (!layer.ok) return layer;
-  const name = `spot-shadow-${spotIndex}`;
-  const raster = shadowViewRaster(
-    graph,
-    identity,
-    shadowFeatures,
-    retainedShadowLayer(options.depthLayers, 'spot-shadow-depth', spotIndex),
-  );
-  const encode: ShadowPassEncoder = (pass, frame, resources) =>
-    encodeSpotShadowPass(
-      waterShadowFrame(frame, resources, options),
-      pass,
-      spotIndex,
-      featureShadowEncoder(shadowFeatures, pass, frame, resources),
-      reuseAdjacentShadow,
-    );
-  const accesses = shadowPassAccesses(
-    shadowProjection,
-    shadowFeatures,
-    options.waterInfoTargets,
-    options.surfaceFluidSimulation,
-  );
-  return spotStatic !== undefined
-    ? recordStaticLayeredShadowPass(
+  mapSize: number,
+): Result<void, RenderGraphError> {
+  return tryGraph((u) => {
+    const identity = captureShadowViewIdentity({ kind: 'spot', index: spotIndex });
+    const { layer, accesses } = u(
+      prepareProjectedShadowLayer(
         graph,
-        projectGpuDrivenShadow,
+        options,
         identity,
-        name,
-        layer.value,
-        spotStatic,
-        options.staticLayers,
-        'spot-shadow-static',
+        activeSpot,
+        `spot-shadow-layer-${spotIndex}`,
         spotIndex,
-        shadow.spotMapSize,
-        raster,
-        encode,
-        accesses,
-        reuseAdjacentShadow,
-      )
-    : recordShadowPass(graph, name, layer.value, raster, encode, accesses);
+        true,
+      ),
+    );
+    u(recordProjectedShadowPass(graph, options, identity, layer, spotStatic, mapSize, accesses));
+  });
 }
 
 function addSpotShadowPasses(
@@ -1483,41 +1424,43 @@ function addSpotShadowPasses(
   shadow: RenderPipelineTopology['shadow'],
   options: ResolvedTypedShadowPassOptions,
 ): Result<RenderPipelineTarget, RenderGraphError> {
-  const spot = createRetainedShadowArrayTarget(
-    graph,
-    options.depthLayers,
-    'spot-shadow-depth',
-    shadow.spotMapSize,
-    SPOT_SHADOW_LAYERS,
-    options.currentViews?.spot === true ? SPOT_SHADOW_LAYERS : shadow.spotCount,
-  );
-  if (!spot.ok) return spot;
-  const activeSpot = spot.value;
-  if (options.currentViews?.spot === true)
-    return addCurrentShadowRasters(graph, 'spot', activeSpot, options);
-  const spotStatic = createStaticShadowArrayTarget(
-    graph,
-    options,
-    (shadow.spotStaticMask ?? 0) !== 0,
-    'spot-shadow-static',
-    shadow.spotMapSize,
-    Math.max(MIN_SHADOW_ARRAY_LAYERS, 32 - Math.clz32(shadow.spotStaticMask ?? 0)),
-  );
-  if (!spotStatic.ok) return spotStatic;
-  // Pass i writes tile i, the layer the Render World holds for one casting
-  // spot; the receiver samples it through `shadowAtlasTile == i`.
-  for (let spotIndex = 0; spotIndex < shadow.spotCount; spotIndex += 1) {
-    const added = addSpotShadowPass(
-      graph,
-      shadow,
-      options,
-      activeSpot,
-      ((shadow.spotStaticMask ?? 0) & (1 << spotIndex)) !== 0 ? spotStatic.value : undefined,
-      spotIndex,
+  return tryGraph((u) => {
+    const activeSpot = u(
+      createRetainedShadowArrayTarget(
+        graph,
+        options.depthLayers,
+        'spot-shadow-depth',
+        shadow.spotMapSize,
+        SPOT_SHADOW_LAYERS,
+        options.currentViews?.spot === true ? SPOT_SHADOW_LAYERS : shadow.spotCount,
+      ),
     );
-    if (!added.ok) return added;
-  }
-  return ok(activeSpot);
+    if (options.currentViews?.spot === true)
+      return u(addCurrentShadowRasters(graph, 'spot', activeSpot, options));
+    const staticMask = shadow.spotStaticMask ?? 0;
+    const spotStatic = u(
+      createStaticShadowArrayTarget(
+        graph,
+        options,
+        staticMask !== 0,
+        'spot-shadow-static',
+        shadow.spotMapSize,
+        Math.max(MIN_SHADOW_ARRAY_LAYERS, 32 - Math.clz32(staticMask)),
+      ),
+    );
+    for (let spotIndex = 0; spotIndex < shadow.spotCount; spotIndex += 1)
+      u(
+        addSpotShadowPass(
+          graph,
+          options,
+          activeSpot,
+          (staticMask & (1 << spotIndex)) !== 0 ? spotStatic : undefined,
+          spotIndex,
+          shadow.spotMapSize,
+        ),
+      );
+    return activeSpot;
+  });
 }
 
 export function addTypedShadowPasses(
@@ -1530,37 +1473,31 @@ export function addTypedShadowPasses(
     water: topology.water === true,
   };
   const shadow = topology.shadow;
-  if (
-    options.currentReceiverDepth !== undefined &&
-    (shadow.directional !== 'disabled' || shadow.pointCount > 0 || shadow.spotCount > 0)
-  ) {
-    const selected = addCurrentShadowSelection(
-      graph,
-      shadow.directional === 'disabled' ? 0 : shadow.directional.cascadeCount,
-      options.currentReceiverDepth,
-      options.currentViews?.directional === true,
-    );
-    if (!selected.ok) return selected;
-  }
-  let directional: RenderPipelineTarget | undefined;
-  if (topology.shadow.directional !== 'disabled') {
-    const added = addDirectionalShadowPasses(graph, topology.shadow.directional, resolvedOptions);
-    if (!added.ok) return added;
-    directional = added.value;
-  }
-  let point: RenderPipelineTarget | undefined;
-  if (topology.shadow.pointCount > 0) {
-    const added = addPointShadowPasses(graph, topology.shadow, resolvedOptions);
-    if (!added.ok) return added;
-    point = added.value;
-  }
-  let spot: RenderPipelineTarget | undefined;
-  if (shadow.spotCount > 0) {
-    const result = addSpotShadowPasses(graph, shadow, resolvedOptions);
-    if (!result.ok) return result;
-    spot = result.value;
-  }
-  return ok({ directional, spot, point });
+  return tryGraph((u) => {
+    if (
+      options.currentReceiverDepth !== undefined &&
+      (shadow.directional !== 'disabled' || shadow.pointCount > 0 || shadow.spotCount > 0)
+    ) {
+      u(
+        addCurrentShadowSelection(
+          graph,
+          shadow.directional === 'disabled' ? 0 : shadow.directional.cascadeCount,
+          options.currentReceiverDepth,
+          options.currentViews?.directional === true,
+        ),
+      );
+    }
+    return {
+      directional:
+        shadow.directional === 'disabled'
+          ? undefined
+          : u(addDirectionalShadowPasses(graph, shadow.directional, resolvedOptions)),
+      point:
+        shadow.pointCount > 0 ? u(addPointShadowPasses(graph, shadow, resolvedOptions)) : undefined,
+      spot:
+        shadow.spotCount > 0 ? u(addSpotShadowPasses(graph, shadow, resolvedOptions)) : undefined,
+    };
+  });
 }
 
 /** One shadow target another graph rastered this frame, as its executing graph resolved it. */
@@ -1600,73 +1537,64 @@ export function importSharedShadowTargets(
     label: string,
     size: number,
     layers: number,
-    format: 'depth32float' | 'rg16float',
     dimension: '2d-array' | 'cube-array',
     usage: number,
-  ): Result<RenderPipelineTarget, RenderGraphError> => {
-    const texture = graph.importTexture(
+  ) =>
+    importShadowDepthTarget(
+      graph,
       `${label}.shared`,
-      { format, size: { width: size, height: size, depthOrArrayLayers: layers }, usage },
+      size,
+      layers,
+      usage,
       () => resolved(kind).texture,
-    );
-    if (!texture.ok) return texture;
-    const view = graph.importView(
-      texture.value,
-      {
-        label: `${label}.shared.view`,
-        dimension,
-        aspect: format === 'depth32float' ? 'depth-only' : 'all',
-        arrayLayerCount: layers,
-      },
+      { dimension, arrayLayerCount: layers },
       () => resolved(kind).view,
     );
-    if (!view.ok) return view;
-    return ok({ texture: texture.value, view: view.value, format, sampleCount: 1 });
-  };
-  let directional: RenderPipelineTarget | undefined;
-  if (shadow.directional !== 'disabled') {
-    const { mapSize, cascadeCount, terrainReceivers = [] } = shadow.directional;
-    const imported = importArray(
-      'directional',
-      'directional-shadow-depth',
-      mapSize,
-      Math.max(MIN_SHADOW_ARRAY_LAYERS, cascadeCount * (1 + terrainReceivers.length)),
-      'depth32float',
-      '2d-array',
-      SHADOW_DEPTH_LAYER_USAGE,
-    );
-    if (!imported.ok) return imported;
-    directional = imported.value;
-  }
-  let point: RenderPipelineTarget | undefined;
-  if (shadow.pointCount > 0) {
-    const imported = importArray(
-      'point',
-      'point-shadow-atlas',
-      shadow.pointFaceSize,
-      24,
-      'depth32float',
-      'cube-array',
-      GPU_TEXTURE_USAGE_RENDER_ATTACHMENT_AND_TEXTURE_BINDING | GPU_TEXTURE_USAGE_COPY_DST,
-    );
-    if (!imported.ok) return imported;
-    point = imported.value;
-  }
-  let spot: RenderPipelineTarget | undefined;
-  if (shadow.spotCount > 0) {
-    const result = importArray(
-      'spot',
-      'spot-shadow-depth',
-      shadow.spotMapSize,
-      SPOT_SHADOW_LAYERS,
-      'depth32float',
-      '2d-array',
-      SHADOW_DEPTH_LAYER_USAGE,
-    );
-    if (!result.ok) return result;
-    spot = result.value;
-  }
-  return ok({ directional, spot, point });
+  return tryGraph((u) => ({
+    directional:
+      shadow.directional === 'disabled'
+        ? undefined
+        : u(
+            importArray(
+              'directional',
+              'directional-shadow-depth',
+              shadow.directional.mapSize,
+              Math.max(
+                MIN_SHADOW_ARRAY_LAYERS,
+                shadow.directional.cascadeCount *
+                  (1 + (shadow.directional.terrainReceivers?.length ?? 0)),
+              ),
+              '2d-array',
+              SHADOW_DEPTH_LAYER_USAGE,
+            ),
+          ),
+    point:
+      shadow.pointCount > 0
+        ? u(
+            importArray(
+              'point',
+              'point-shadow-atlas',
+              shadow.pointFaceSize,
+              24,
+              'cube-array',
+              GPU_TEXTURE_USAGE_RENDER_ATTACHMENT_AND_TEXTURE_BINDING | GPU_TEXTURE_USAGE_COPY_DST,
+            ),
+          )
+        : undefined,
+    spot:
+      shadow.spotCount > 0
+        ? u(
+            importArray(
+              'spot',
+              'spot-shadow-depth',
+              shadow.spotMapSize,
+              SPOT_SHADOW_LAYERS,
+              '2d-array',
+              SHADOW_DEPTH_LAYER_USAGE,
+            ),
+          )
+        : undefined,
+  }));
 }
 
 /**
@@ -1695,11 +1623,10 @@ export function addPlanarReflectionPass(
       if (record === undefined) return;
       const resolved: Partial<Record<keyof TypedShadowTargets, ResolvedShadowTarget>> = {};
       for (const [kind, target] of targets) {
-        const texture = resources.texture(target.texture);
-        if (!texture.ok) throw texture.error;
-        const view = resources.textureView(target.view);
-        if (!view.ok) throw view.error;
-        resolved[kind] = { texture: texture.value, view: view.value };
+        resolved[kind] = {
+          texture: resources.texture(target.texture).unwrap(),
+          view: resources.textureView(target.view).unwrap(),
+        };
       }
       issue(recording, { kind: 'copy', name: 'planar-reflection', encode: () => record(resolved) });
     },

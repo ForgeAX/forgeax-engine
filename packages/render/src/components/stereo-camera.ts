@@ -70,17 +70,10 @@ export interface StereoEyeSnapshot {
   readonly side: StereoEye;
 }
 
+const STEREO_LAYOUTS: readonly StereoLayout[] = ['side-by-side', 'top-bottom', 'anaglyph'];
+
 export function stereoLayoutFromU32(value: number): StereoLayout | undefined {
-  switch (value) {
-    case StereoLayoutValue['side-by-side']:
-      return 'side-by-side';
-    case StereoLayoutValue['top-bottom']:
-      return 'top-bottom';
-    case StereoLayoutValue.anaglyph:
-      return 'anaglyph';
-    default:
-      return undefined;
-  }
+  return STEREO_LAYOUTS[value];
 }
 
 /** Validate StereoCamera against its Camera. Throws the structured render error. */
@@ -91,31 +84,20 @@ export function resolveStereoCamera(
     readonly planarReflection: boolean;
   },
 ): StereoCameraSnapshot {
+  function fail(field: StereoCameraInvalidField, value: unknown, expected: string): never {
+    throw new StereoCameraInvalidError(field, value, expected);
+  }
   if (!Number.isFinite(data.eyeSeparation) || data.eyeSeparation < 0)
-    throw new StereoCameraInvalidError(
-      'eyeSeparation',
-      data.eyeSeparation,
-      'a finite distance >= 0',
-    );
+    fail('eyeSeparation', data.eyeSeparation, 'a finite distance >= 0');
   if (!Number.isFinite(data.convergence) || data.convergence <= camera.near)
-    throw new StereoCameraInvalidError(
-      'convergence',
-      data.convergence,
-      `a finite distance > Camera.near (${camera.near})`,
-    );
+    fail('convergence', data.convergence, `a finite distance > Camera.near (${camera.near})`);
   const layout = stereoLayoutFromU32(data.layout);
-  if (layout === undefined)
-    throw new StereoCameraInvalidError('layout', data.layout, 'a StereoLayoutValue');
+  if (layout === undefined) fail('layout', data.layout, 'a StereoLayoutValue');
   if (camera.projection !== 'perspective')
-    throw new StereoCameraInvalidError('projection', camera.projection, 'a perspective Camera');
-  if (camera.target)
-    throw new StereoCameraInvalidError('target', 'RenderTarget', 'a screen Camera (target 0)');
+    fail('projection', camera.projection, 'a perspective Camera');
+  if (camera.target) fail('target', 'RenderTarget', 'a screen Camera (target 0)');
   if (camera.planarReflection)
-    throw new StereoCameraInvalidError(
-      'planarReflection',
-      'PlanarReflection',
-      'a Camera without PlanarReflection',
-    );
+    fail('planarReflection', 'PlanarReflection', 'a Camera without PlanarReflection');
   return {
     eyeSeparation: data.eyeSeparation,
     convergence: data.convergence,

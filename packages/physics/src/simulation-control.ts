@@ -1,5 +1,5 @@
 import { defineResource, type World } from '@forgeax/engine-ecs';
-import { PhysicsError } from './errors.js';
+import { PhysicsError } from '@forgeax/engine-types';
 
 /** Application-owned automatic-step policy. No resource means normal simulation. */
 export interface PhysicsSimulationControl {

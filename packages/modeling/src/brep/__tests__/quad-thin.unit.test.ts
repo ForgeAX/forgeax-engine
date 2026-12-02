@@ -3,7 +3,7 @@ import { buildBracket } from '../../../examples/planar-boolean/bracket';
 import { booleanSolids } from '../boolean';
 import { box } from '../build';
 import { quadrangulate } from '../quad';
-import { THIN_MIN_ROWS, thinWallEdges } from '../quad-thin';
+import { THIN_MIN_ROWS, thinWallEdges } from '../quad-counts';
 import type { Shape } from '../types';
 
 const must = <T>(r: { ok: true; value: T } | { ok: false; error: unknown }): T => {

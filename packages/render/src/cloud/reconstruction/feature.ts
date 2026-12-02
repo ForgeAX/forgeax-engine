@@ -11,7 +11,7 @@ import type {
   RenderFeaturePlanContext,
 } from '../../features/types';
 import { SkyPass } from '../../record/gpu-pass-timing/sky-pass-names';
-import { createAnalyticCloudFeature } from '../analytic-feature';
+import { cloudFullscreenWork, createAnalyticCloudFeature } from '../analytic-feature';
 import { CLOUD_DEPTH_RANGE_QUARTER } from '../contracts';
 import type { ExtractedCookedCloudLayer } from '../extract';
 import {
@@ -433,6 +433,9 @@ function mode0ProbeWork(
       };
     return { ...resource, name };
   });
+  const sampledTrace = work.passes.find(
+    (pass) => pass.kind === 'raster' && pass.name === SkyPass.cloudSampledTrace,
+  );
   return {
     scope: work.scope,
     resources: probeResources,
@@ -446,14 +449,8 @@ function mode0ProbeWork(
           storeOp: 'store',
         })),
         sampledTargets:
-          work.passes.find(
-            (pass) => pass.kind === 'raster' && pass.name === SkyPass.cloudSampledTrace,
-          )?.kind === 'raster'
-            ? work.passes.flatMap((pass) =>
-                pass.kind === 'raster' && pass.name === SkyPass.cloudSampledTrace
-                  ? (pass.sampledTargets ?? [])
-                  : [],
-              )
+          sampledTrace?.kind === 'raster'
+            ? (sampledTrace.sampledTargets ?? [])
             : ['motion-input', 'depth'],
         draws: [
           {
@@ -515,81 +512,35 @@ function mode0StageWork(
       ? { key, sampleType: 'unfilterable-float' as const }
       : key,
   );
-  return {
-    scope: { view: id },
-    resources: [
-      {
-        kind: 'fullscreen-program',
-        name,
-        source,
-        usesView: true,
-        ...(ueDepthKm ? { fragmentEntryPoint: blend ? 'fs_ue_blend' : 'fs_ue_mode' } : {}),
-        reads: [...reads, { key: 'depth', sampleType: 'depth' }],
-        params: { byteSize: stageParams.byteLength, defaultValue: stageParams },
-        paramsSource: 'current-view',
-        frameParams: stageParams,
-      },
-      {
-        kind: 'graphics-program',
-        name: `${name}.pipeline`,
-        program: {
-          shader: name,
-          vertexLayout: 'none',
-          sampleCount: 1,
-          colorFormats: reconstruct
-            ? [transportFormat, transportFormat, ueDepthKm ? 'rgba16float' : 'rgba32float']
-            : [blend ? 'rgba16float' : transportFormat],
-          renderState: {
-            depthWriteEnabled: false,
-            depthCompare: 'always',
-            ...(blend ? { blend: MODE0_SCENE_BLEND } : {}),
-          },
-        },
-      },
-      {
-        kind: 'graphics-bindings',
-        name: `${name}.view`,
-        program: `${name}.pipeline`,
-        values: { group: 0, view: true },
-      },
-      {
-        kind: 'graphics-bindings',
-        name: `${name}.inputs`,
-        program: `${name}.pipeline`,
-        values: {
-          group: 1,
-          fullscreen: true,
-          shader: name,
-          input: inputs[0] ?? '',
-          depth: 'depth',
-          additionalTextures: inputs.slice(1),
-        },
-      },
-    ],
-    passes: [
-      // Reconstruction synthesizes neutral history in shader when there is no accepted page.
-      {
-        kind: 'raster',
-        name,
-        colorAttachments: targets.map((target) => ({
-          target,
-          ...(reconstruct ? cloudMode0Clear(target, ueDepthKm) : {}),
-          loadOp: blend ? 'load' : 'clear',
-          storeOp: 'store',
-        })),
-        sampledTargets: [...inputs, 'depth'],
-        draws: [
-          {
-            program: `${name}.pipeline`,
-            bindings: [`${name}.view`, `${name}.inputs`],
-            vertexData: [],
-            vertexLayout: 'none',
-            draw: { kind: 'draw', vertexCount: 3, instanceCount: 1 },
-          },
-        ],
-      },
-    ],
-  };
+  return cloudFullscreenWork({
+    view: id,
+    passName: name,
+    shaderName: name,
+    pipelineName: `${name}.pipeline`,
+    viewBindingName: `${name}.view`,
+    inputsBindingName: `${name}.inputs`,
+    source,
+    usesView: true,
+    ...(ueDepthKm ? { fragmentEntryPoint: blend ? 'fs_ue_blend' : 'fs_ue_mode' } : {}),
+    reads: [...reads, { key: 'depth', sampleType: 'depth' }],
+    params: stageParams,
+    colorFormats: reconstruct
+      ? [transportFormat, transportFormat, ueDepthKm ? 'rgba16float' : 'rgba32float']
+      : [blend ? 'rgba16float' : transportFormat],
+    ...(blend ? { blend: MODE0_SCENE_BLEND } : {}),
+    inputValues: {
+      input: inputs[0] ?? '',
+      depth: 'depth',
+      additionalTextures: inputs.slice(1),
+    },
+    colorAttachments: targets.map((target) => ({
+      target,
+      ...(reconstruct ? cloudMode0Clear(target, ueDepthKm) : {}),
+      loadOp: blend ? 'load' : 'clear',
+      storeOp: 'store',
+    })),
+    sampledTargets: [...inputs, 'depth'],
+  });
 }
 
 function removeObsoleteHistory(
@@ -707,6 +658,29 @@ function mode0Receipt(
 
 function isMode0ProbeLayer(layer: ExtractedCookedCloudLayer): boolean {
   return layer.status === 'sampled' && (layer.diagnostic[0] === 1 || layer.diagnostic[0] === 2);
+}
+
+function settleMode0Inspection(
+  data: FrameData,
+  view: string,
+  accepted: ResourceStamp | undefined,
+): void {
+  const inspection = data.inspection[view];
+  if (inspection?.mode0 === undefined) return;
+  data.inspection = {
+    ...data.inspection,
+    [view]: {
+      ...inspection,
+      resourceStage: accepted === undefined ? 'none' : 'accepted',
+      candidateGeneration: undefined,
+      mode0: {
+        ...inspection.mode0,
+        historyValid: accepted !== undefined,
+        acceptedFrame: accepted?.frameNumber,
+        acceptedPhase: accepted?.phase,
+      },
+    },
+  };
 }
 
 /** Mode 0 uses the Renderer-owned half-resolution ping-pong targets and submit fence. */
@@ -861,22 +835,7 @@ export function createMode0CloudFeature(
             if (adoption !== undefined)
               recordAdoption(receipt.resource.frameNumber, receipt.view, adoption);
           }
-          const inspection = data.inspection[receipt.view];
-          if (inspection?.mode0 !== undefined)
-            data.inspection = {
-              ...data.inspection,
-              [receipt.view]: {
-                ...inspection,
-                resourceStage: 'accepted',
-                candidateGeneration: undefined,
-                mode0: {
-                  ...inspection.mode0,
-                  historyValid: true,
-                  acceptedFrame: receipt.resource.frameNumber,
-                  acceptedPhase: receipt.resource.phase,
-                },
-              },
-            };
+          settleMode0Inspection(data, receipt.view, receipt.resource);
         } else abortCloudHistory(receipt.state, receipt.candidate);
       }
       pending.delete(data);
@@ -884,22 +843,7 @@ export function createMode0CloudFeature(
     onFrameAborted(data) {
       for (const receipt of pending.get(data) ?? []) {
         abortCloudHistory(receipt.state, receipt.candidate);
-        const inspection = data.inspection[receipt.view];
-        if (inspection?.mode0 !== undefined)
-          data.inspection = {
-            ...data.inspection,
-            [receipt.view]: {
-              ...inspection,
-              resourceStage: receipt.state.accepted === undefined ? 'none' : 'accepted',
-              candidateGeneration: undefined,
-              mode0: {
-                ...inspection.mode0,
-                historyValid: receipt.state.accepted !== undefined,
-                acceptedFrame: receipt.state.accepted?.resource.frameNumber,
-                acceptedPhase: receipt.state.accepted?.resource.phase,
-              },
-            },
-          };
+        settleMode0Inspection(data, receipt.view, receipt.state.accepted?.resource);
       }
       pending.delete(data);
     },

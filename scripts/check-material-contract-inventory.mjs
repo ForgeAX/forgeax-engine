@@ -80,7 +80,12 @@ for (const directory of [join(root, 'apps'), join(root, 'packages')]) {
       );
       sourceRelative = relative(root, sourcePath).replaceAll('\\', '/');
     } catch (error) {
-      if (!asset.sourceKey.includes(':') || error?.code !== 'ENOENT') throw error;
+      if (error?.code === 'ENOENT' && asset.sourceKey === 'default-standard-pbr-skin.wgsl') {
+        moduleIds = ['forgeax_material::pbr-skin'];
+        sourceRelative = relative(root, sourcePath).replaceAll('\\', '/');
+      } else if (!asset.sourceKey.includes(':') || error?.code !== 'ENOENT') {
+        throw error;
+      }
     }
     const passes = asset.payload?.passes ?? [];
     materialPackages.push({

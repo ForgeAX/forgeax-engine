@@ -25,7 +25,7 @@ function parseError(
   });
 }
 
-function sameRevision(left: ResourceRevision, right: ResourceRevision): boolean {
+export function sameRevision(left: ResourceRevision, right: ResourceRevision): boolean {
   return (
     left.digest === right.digest &&
     left.observedAt === right.observedAt &&
@@ -46,9 +46,8 @@ export function checkExpectedRevision(
   if (
     actualRevisions.length > 0 &&
     actualRevisions.every((revision) => sameRevision(revision, expectedRevision))
-  ) {
+  )
     return undefined;
-  }
   return parseError(
     requireObservation
       ? 'static catalog entries to carry the expected producer revision'
@@ -78,36 +77,32 @@ function scopedSnapshotError(
   raw: unknown,
   expectedScope: Pick<RuntimeAssetBinding, 'scopeId' | 'generation'>,
 ): AssetError | undefined {
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw))
     return parseError(
       'scoped catalog snapshot to be an object with schema, scopeId, generation, authority, and entries',
     );
-  }
   const snapshot = raw as Record<string, unknown>;
   if (
     snapshot.schemaVersion !== 'runtime-catalog-snapshot-v1' ||
     typeof snapshot.scopeId !== 'string' ||
     typeof snapshot.generation !== 'number' ||
     !Number.isSafeInteger(snapshot.generation)
-  ) {
+  )
     return parseError('scoped catalog snapshot to satisfy its runtime schema');
-  }
   if (
     snapshot.scopeId !== expectedScope.scopeId ||
     snapshot.generation !== expectedScope.generation
-  ) {
+  )
     return parseError('scoped catalog snapshot to match the active scope and generation', {
       expectedScope,
       actualScope: { scopeId: snapshot.scopeId, generation: snapshot.generation },
     });
-  }
-  if (snapshot.authority !== 'authoritative') {
+  if (snapshot.authority !== 'authoritative')
     return parseError(
       'scoped catalog snapshot authority to be authoritative before identity lookup',
       { authority: snapshot.authority, diagnostics: snapshot.diagnostics },
       'repair the active game catalog before loading assets',
     );
-  }
   return undefined;
 }
 
@@ -177,7 +172,7 @@ export async function fetchCatalog(
   >
 > {
   const read = await readPackage(fetch, url, jsonOf, requestInit);
-  if (!read.ok) {
+  if (!read.ok)
     return err(
       new AssetError({
         code: 'asset-fetch-failed',
@@ -186,7 +181,6 @@ export async function fetchCatalog(
         detail: { field: 'request', value: url, reason: read.error.observed },
       }),
     );
-  }
   const raw = read.value;
   const parsed = parseCatalog(raw, resolveUrl, expectedRevision, expectedScope);
   if (!parsed.ok) return parsed;

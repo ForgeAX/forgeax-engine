@@ -1,16 +1,4 @@
-import {
-  type BindGroupLayoutDescriptor,
-  isShaderEntryPointReads,
-  type ShaderEntryPointReads,
-} from './runtime-contracts.js';
-/**
- * Producer-published material program facts shared by Pack and runtime
- * rendering.  This is deliberately a data-only contract: it describes the
- * interface selected by a program, but does not grant GPU-driven admission by
- * itself.  Render prepare still validates the facts against the current mesh,
- * resources and device generation.
- */
-
+import { isNonEmptyString, isNonNegInt, isRecord, isUniqueValues } from './_guards.js';
 import { MATERIAL_RESOURCE_KINDS, type MaterialResourceKind } from './derive-paramschema.js';
 import type { MaterialColorOutput } from './material/asset.js';
 import {
@@ -21,11 +9,14 @@ import {
   deriveMaterialDynamicInputLayout,
   isMaterialSurfaceAbiVersion,
   isMaterialSurfaceModel,
-  type MaterialDynamicFieldType,
   type MaterialDynamicInputLayout,
-  type MaterialDynamicInputSchema,
   type MaterialSurfaceModel,
 } from './material/surface-model.js';
+import {
+  type BindGroupLayoutDescriptor,
+  isShaderEntryPointReads,
+  type ShaderEntryPointReads,
+} from './runtime-contracts.js';
 
 export const MATERIAL_SCENE_ADDRESS_UNIT_BYTES = 16 as const;
 
@@ -41,6 +32,7 @@ const BINDING_CONTRACTS = [
   'render-standard-material-and-scene-depth',
   'render-lit-material-and-scene-depth',
   'post-process',
+  'post-process-color',
   'render-material',
 ] as const;
 export type MaterialProgramBindingContract = (typeof BINDING_CONTRACTS)[number];
@@ -78,6 +70,20 @@ export const MATERIAL_POST_PROCESS_SCENE_LAYOUT = Object.freeze({
     },
   ]),
 }) satisfies BindGroupLayoutDescriptor;
+
+export const MATERIAL_POST_PROCESS_COLOR_LAYOUT = Object.freeze({
+  entries: Object.freeze(
+    MATERIAL_POST_PROCESS_SCENE_LAYOUT.entries.filter(
+      (entry) => entry.binding !== MATERIAL_POST_PROCESS_SCENE_INPUTS.depth,
+    ),
+  ),
+}) satisfies BindGroupLayoutDescriptor;
+
+export function isPostProcessBinding(
+  value: unknown,
+): value is 'post-process' | 'post-process-color' {
+  return value === 'post-process' || value === 'post-process-color';
+}
 
 export interface MaterialPostProcessContract {
   readonly placement: 'after-tonemap';
@@ -278,98 +284,67 @@ export function isCurrentOutputPostProcessAbi(
   abi: MaterialProgramAbi | undefined,
 ): abi is MaterialProgramAbi {
   return (
-    abi?.bindings === 'post-process' &&
+    abi !== undefined &&
+    isPostProcessBinding(abi.bindings) &&
     abi.vertexInputs.length === 0 &&
-    abi.sceneDepth === 'before-pass' &&
+    (abi.bindings === 'post-process'
+      ? abi.sceneDepth === 'before-pass'
+      : abi.sceneDepth === undefined) &&
     isMaterialPostProcessContract(abi.postProcess)
   );
 }
 
+const DYNAMIC_LIMIT_KEYS = [
+  'maxRecords',
+  'maxDomains',
+  'maxPageBytes',
+  'maxBindings',
+  'maxEventsPerSample',
+] as const;
+
 function isDynamicInputLayout(value: unknown): value is MaterialDynamicInputLayout {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const layout = value as Record<string, unknown>;
+  if (!isRecord(value)) return false;
   if (
-    typeof layout.name !== 'string' ||
-    typeof layout.stride !== 'number' ||
-    !Number.isSafeInteger(layout.stride) ||
-    layout.stride <= 0 ||
-    layout.stride % 16 !== 0 ||
-    !Array.isArray(layout.fields) ||
-    typeof layout.identity !== 'string' ||
-    layout.identity.length === 0
+    typeof value.name !== 'string' ||
+    !isNonNegInt(value.stride) ||
+    value.stride <= 0 ||
+    value.stride % 16 !== 0 ||
+    !Array.isArray(value.fields) ||
+    !isNonEmptyString(value.identity) ||
+    DYNAMIC_LIMIT_KEYS.some((field) => !Number.isSafeInteger(value[field]))
   )
     return false;
-  const limits = [
-    'maxRecords',
-    'maxDomains',
-    'maxPageBytes',
-    'maxBindings',
-    'maxEventsPerSample',
-  ] as const;
-  if (limits.some((field) => !Number.isSafeInteger(layout[field]))) return false;
-  const fields = layout.fields.map((field) => {
-    if (field === null || typeof field !== 'object' || Array.isArray(field)) return undefined;
-    const candidate = field as Record<string, unknown>;
+  const fields: MaterialDynamicInputLayout['fields'][number][] = [];
+  for (const field of value.fields) {
     if (
-      typeof candidate.name === 'string' &&
-      typeof candidate.type === 'string' &&
-      Number.isSafeInteger(candidate.offset) &&
-      (candidate.offset as number) >= 0 &&
-      Number.isSafeInteger(candidate.size) &&
-      (candidate.size as number) > 0 &&
-      Number.isSafeInteger(candidate.alignment) &&
-      (candidate.alignment as number) > 0
-    ) {
-      return {
-        name: candidate.name,
-        type: candidate.type,
-        offset: candidate.offset as number,
-        size: candidate.size as number,
-        alignment: candidate.alignment as number,
-      };
-    }
-    return undefined;
-  });
-  if (fields.some((field) => field === undefined)) return false;
-  const fieldTypes = new Set<MaterialDynamicFieldType>([
-    'f32',
-    'u32',
-    'vec2<f32>',
-    'vec3<f32>',
-    'vec4<f32>',
-  ]);
-  if (
-    fields.some(
-      (field) => field !== undefined && !fieldTypes.has(field.type as MaterialDynamicFieldType),
+      !isRecord(field) ||
+      typeof field.name !== 'string' ||
+      typeof field.type !== 'string' ||
+      !isNonNegInt(field.offset) ||
+      !isNonNegInt(field.size) ||
+      field.size <= 0 ||
+      !isNonNegInt(field.alignment) ||
+      field.alignment <= 0
     )
-  ) {
-    return false;
+      return false;
+    fields.push(field as unknown as MaterialDynamicInputLayout['fields'][number]);
   }
-  const schema: MaterialDynamicInputSchema = {
-    name: layout.name,
-    fields: fields.map((field) => ({
-      name: field?.name ?? '',
-      type: field?.type as MaterialDynamicFieldType,
-    })),
-    maxRecords: layout.maxRecords as number,
-    maxDomains: layout.maxDomains as number,
-    maxPageBytes: layout.maxPageBytes as number,
-    maxBindings: layout.maxBindings as number,
-    maxEventsPerSample: layout.maxEventsPerSample as number,
-  };
-  const derived = deriveMaterialDynamicInputLayout(schema);
-  if (!derived.ok || derived.value.stride !== layout.stride) return false;
+  const derived = deriveMaterialDynamicInputLayout({
+    name: value.name,
+    fields: fields.map(({ name, type }) => ({ name, type })),
+    maxRecords: value.maxRecords as number,
+    maxDomains: value.maxDomains as number,
+    maxPageBytes: value.maxPageBytes as number,
+    maxBindings: value.maxBindings as number,
+    maxEventsPerSample: value.maxEventsPerSample as number,
+  });
   if (
-    derived.value.maxRecords !== schema.maxRecords ||
-    derived.value.maxDomains !== schema.maxDomains ||
-    derived.value.maxPageBytes !== schema.maxPageBytes ||
-    derived.value.maxBindings !== schema.maxBindings ||
-    derived.value.maxEventsPerSample !== schema.maxEventsPerSample ||
-    derived.value.identity !== layout.identity ||
+    !derived.ok ||
+    derived.value.stride !== value.stride ||
+    derived.value.identity !== value.identity ||
     derived.value.fields.length !== fields.length
-  ) {
+  )
     return false;
-  }
   return derived.value.fields.every((field, index) => {
     const candidate = fields[index];
     return (
@@ -385,80 +360,86 @@ function isDynamicInputLayout(value: unknown): value is MaterialDynamicInputLayo
 
 const SURFACE_MODULE_RE = /^[A-Za-z_][A-Za-z0-9_.-]*(?:::[A-Za-z_][A-Za-z0-9_.-]*)*$/;
 
-/** Validate the Surface model portion of a published material ABI. */
-export function isMaterialSurfaceProgramAbi(value: unknown): value is MaterialSurfaceProgramAbi {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const surface = value as Record<string, unknown>;
-  if (
-    !isMaterialSurfaceModel(surface.model) ||
-    !isMaterialSurfaceAbiVersion(surface.model, surface.abiVersion) ||
-    typeof surface.module !== 'string' ||
-    !SURFACE_MODULE_RE.test(surface.module) ||
-    typeof surface.inputAbi !== 'string' ||
-    typeof surface.outputAbi !== 'string' ||
-    !Array.isArray(surface.passes)
-  )
-    return false;
-  const passes = surface.passes as unknown[];
-  if (
-    surface.model === 'single-layer-water' &&
-    (surface.inputAbi !== 'SingleLayerWaterSurfaceInput' ||
-      surface.outputAbi !== 'SingleLayerWaterSurfaceData')
-  )
-    return false;
-  if (surface.deformation !== undefined && !isMaterialDeformationProgramAbi(surface.deformation))
-    return false;
-  const expectedPasses = MATERIAL_SURFACE_MODEL_PASSES[surface.model];
-  if (
-    passes.length !== expectedPasses.length ||
-    passes.some((pass, index) => pass !== expectedPasses[index])
-  )
-    return false;
-  const validDynamicInput = () => {
-    if (surface.dynamicInput === undefined) return true;
-    if (surface.dynamicInput === null || typeof surface.dynamicInput !== 'object') return false;
-    const dynamic = surface.dynamicInput as Record<string, unknown>;
-    if (
-      isDynamicInputLayout(dynamic.layout) &&
-      dynamic.group === 3 &&
-      dynamic.binding === 3 &&
-      dynamic.readOnly === true &&
-      typeof dynamic.accessor === 'string' &&
-      dynamic.accessor === `read_${(dynamic.layout as { name: string }).name}`
-    ) {
-      return true;
-    }
-    return false;
-  };
-  return validDynamicInput();
+function isValidSurfaceDynamicInput(dynamicInput: unknown): boolean {
+  if (dynamicInput === undefined) return true;
+  if (!isRecord(dynamicInput)) return false;
+  return (
+    isDynamicInputLayout(dynamicInput.layout) &&
+    dynamicInput.group === 3 &&
+    dynamicInput.binding === 3 &&
+    dynamicInput.readOnly === true &&
+    dynamicInput.accessor === `read_${dynamicInput.layout.name}`
+  );
 }
 
-const validIndex = (candidate: unknown): candidate is number =>
-  typeof candidate === 'number' && Number.isSafeInteger(candidate) && candidate >= 0;
+/** Validate the Surface model portion of a published material ABI. */
+export function isMaterialSurfaceProgramAbi(value: unknown): value is MaterialSurfaceProgramAbi {
+  if (!isRecord(value)) return false;
+  if (
+    !isMaterialSurfaceModel(value.model) ||
+    !isMaterialSurfaceAbiVersion(value.model, value.abiVersion) ||
+    typeof value.module !== 'string' ||
+    !SURFACE_MODULE_RE.test(value.module) ||
+    typeof value.inputAbi !== 'string' ||
+    typeof value.outputAbi !== 'string' ||
+    !Array.isArray(value.passes)
+  )
+    return false;
+  if (
+    value.model === 'single-layer-water' &&
+    (value.inputAbi !== 'SingleLayerWaterSurfaceInput' ||
+      value.outputAbi !== 'SingleLayerWaterSurfaceData')
+  )
+    return false;
+  if (value.deformation !== undefined && !isMaterialDeformationProgramAbi(value.deformation))
+    return false;
+  const expectedPasses = MATERIAL_SURFACE_MODEL_PASSES[value.model];
+  if (
+    value.passes.length !== expectedPasses.length ||
+    value.passes.some((pass, index) => pass !== expectedPasses[index])
+  )
+    return false;
+  return isValidSurfaceDynamicInput(value.dynamicInput);
+}
+
 const validInputs = (inputs: unknown): boolean =>
   Array.isArray(inputs) &&
   inputs.every(
     (input) =>
-      input !== null &&
-      typeof input === 'object' &&
-      typeof (input as { semantic?: unknown }).semantic === 'string' &&
-      validIndex((input as { location?: unknown }).location) &&
-      typeof (input as { format?: unknown }).format === 'string',
+      isRecord(input) &&
+      typeof input.semantic === 'string' &&
+      isNonNegInt(input.location) &&
+      typeof input.format === 'string',
   ) &&
-  new Set(inputs.map((input) => (input as { location: number }).location)).size === inputs.length;
+  isUniqueValues(inputs.map((input) => (input as { location: number }).location));
 
 function validGeometryInputs(inputs: unknown, frame: unknown): boolean {
-  const packed = frame as Record<string, unknown> | undefined;
   const validPacked =
-    packed === undefined ||
-    (packed !== null &&
-      typeof packed === 'object' &&
-      typeof packed.directEntry === 'string' &&
-      packed.directEntry.length > 0 &&
-      (packed.sceneIndexEntry === undefined ||
-        (typeof packed.sceneIndexEntry === 'string' && packed.sceneIndexEntry.length > 0)) &&
-      validInputs(packed.vertexInputs));
+    frame === undefined ||
+    (isRecord(frame) &&
+      isNonEmptyString(frame.directEntry) &&
+      (frame.sceneIndexEntry === undefined || isNonEmptyString(frame.sceneIndexEntry)) &&
+      validInputs(frame.vertexInputs));
   return validInputs(inputs) && validPacked;
+}
+
+function validProgramContracts(value: Record<string, unknown>): boolean {
+  return (
+    (value.gbuffer === undefined || value.gbuffer === STANDARD_GBUFFER_V2_LAYOUT) &&
+    (value.compactGbuffer === undefined ||
+      value.compactGbuffer === STANDARD_GBUFFER_COMPACT_LAYOUT) &&
+    (value.forwardFog === undefined || value.forwardFog === 'height-vertex/1') &&
+    (value.positionBounds === undefined ||
+      value.positionBounds === 'standard-input' ||
+      value.positionBounds === 'standard-surface') &&
+    (value.entryPoints === undefined || isShaderEntryPointReads(value.entryPoints)) &&
+    (value.bindings === undefined || isMaterialProgramBindingContract(value.bindings)) &&
+    (value.systemInputs === undefined || isMaterialProgramSystemInputs(value.systemInputs)) &&
+    (value.sceneDepth === undefined ||
+      value.sceneDepth === 'read-only' ||
+      value.sceneDepth === 'before-pass') &&
+    (value.postProcess === undefined || isMaterialPostProcessContract(value.postProcess))
+  );
 }
 
 /**
@@ -469,122 +450,72 @@ function validGeometryInputs(inputs: unknown, frame: unknown): boolean {
  * resident geometry, resources and device generation.
  */
 export function isMaterialProgramAbi(value: unknown): value is MaterialProgramAbi {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const abi = value as Record<string, unknown>;
-  const row = abi.materialRow;
-  const reflection = abi.reflection;
-  const generation = abi.generation;
+  if (!isRecord(value)) return false;
   const validRow = (candidate: unknown): boolean => {
-    if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate))
-      return false;
-    const materialRow = candidate as {
-      byteLength?: unknown;
-      fields?: unknown;
-      addressUnitBytes?: unknown;
-    };
-    const byteLength = materialRow.byteLength;
+    if (!isRecord(candidate)) return false;
+    const { byteLength, fields, addressUnitBytes } = candidate;
     if (
-      abi.sceneIndexEntry !== undefined &&
-      materialRow.addressUnitBytes !== MATERIAL_SCENE_ADDRESS_UNIT_BYTES
+      value.sceneIndexEntry !== undefined &&
+      addressUnitBytes !== MATERIAL_SCENE_ADDRESS_UNIT_BYTES
     )
       return false;
     if (
-      typeof byteLength !== 'number' ||
-      !Number.isSafeInteger(byteLength) ||
-      byteLength < 0 ||
+      !isNonNegInt(byteLength) ||
       byteLength % 16 !== 0 ||
-      !Array.isArray(materialRow.fields) ||
-      !materialRow.fields.every((field) => typeof field === 'string')
-    ) {
+      !Array.isArray(fields) ||
+      !fields.every((field) => typeof field === 'string')
+    )
       return false;
-    }
-    if (byteLength === 0 && (abi.sceneIndexEntry !== undefined || materialRow.fields.length !== 0))
+    if (byteLength === 0 && (value.sceneIndexEntry !== undefined || fields.length !== 0))
       return false;
-    return new Set(materialRow.fields).size === materialRow.fields.length;
+    return isUniqueValues(fields);
   };
   const validResources = (resources: unknown): boolean =>
     Array.isArray(resources) &&
     resources.every(
       (resource) =>
-        resource !== null &&
-        typeof resource === 'object' &&
-        typeof (resource as { name?: unknown }).name === 'string' &&
-        (resource as { name: string }).name.length > 0 &&
-        typeof (resource as { parameter?: unknown }).parameter === 'string' &&
-        (resource as { parameter: string }).parameter.length > 0 &&
-        (MATERIAL_RESOURCE_KINDS as readonly unknown[]).includes(
-          (resource as { kind?: unknown }).kind,
-        ) &&
-        validIndex((resource as { group?: unknown }).group) &&
-        validIndex((resource as { binding?: unknown }).binding),
+        isRecord(resource) &&
+        isNonEmptyString(resource.name) &&
+        isNonEmptyString(resource.parameter) &&
+        (MATERIAL_RESOURCE_KINDS as readonly unknown[]).includes(resource.kind) &&
+        isNonNegInt(resource.group) &&
+        isNonNegInt(resource.binding),
     ) &&
-    new Set(
+    isUniqueValues(
       resources.map((resource) => {
         const candidate = resource as { group: number; binding: number };
         return `${candidate.group}:${candidate.binding}`;
       }),
-    ).size === resources.length;
-  const validSurface = abi.surface === undefined || isMaterialSurfaceProgramAbi(abi.surface);
-  const validProgramContracts = () =>
-    (abi.gbuffer === undefined || abi.gbuffer === STANDARD_GBUFFER_V2_LAYOUT) &&
-    (abi.compactGbuffer === undefined || abi.compactGbuffer === STANDARD_GBUFFER_COMPACT_LAYOUT) &&
-    (abi.forwardFog === undefined || abi.forwardFog === 'height-vertex/1') &&
-    (abi.positionBounds === undefined ||
-      abi.positionBounds === 'standard-input' ||
-      abi.positionBounds === 'standard-surface') &&
-    (abi.entryPoints === undefined || isShaderEntryPointReads(abi.entryPoints)) &&
-    (abi.bindings === undefined || isMaterialProgramBindingContract(abi.bindings)) &&
-    (abi.systemInputs === undefined || isMaterialProgramSystemInputs(abi.systemInputs)) &&
-    (abi.sceneDepth === undefined ||
-      abi.sceneDepth === 'read-only' ||
-      abi.sceneDepth === 'before-pass') &&
-    (abi.postProcess === undefined || isMaterialPostProcessContract(abi.postProcess));
-  const validProgramIdentity = () =>
-    validProgramContracts() &&
-    (abi.bindings === 'post-process') === (abi.postProcess !== undefined) &&
-    typeof abi.directEntry === 'string' &&
-    abi.directEntry.length > 0 &&
-    (abi.sceneIndexEntry === undefined ||
-      (typeof abi.sceneIndexEntry === 'string' && abi.sceneIndexEntry.length > 0)) &&
-    validRow(row);
-  const validProgramResources = () =>
-    validResources(abi.resourceSlots) &&
-    Array.isArray(abi.uvSets) &&
-    (abi.uvSets as unknown[]).every(
-      (uv) =>
-        uv !== null &&
-        typeof uv === 'object' &&
-        typeof (uv as { parameter?: unknown }).parameter === 'string' &&
-        Number.isSafeInteger((uv as { set?: unknown }).set) &&
-        ((uv as { set: number }).set ?? -1) >= 0,
+    );
+  const validResourcesAndGeometry = () =>
+    validResources(value.resourceSlots) &&
+    Array.isArray(value.uvSets) &&
+    value.uvSets.every(
+      (uv) => isRecord(uv) && typeof uv.parameter === 'string' && isNonNegInt(uv.set),
     ) &&
-    validGeometryInputs(abi.vertexInputs, abi.tangentFrame32) &&
-    abi.alphaMask !== null &&
-    typeof abi.alphaMask === 'object' &&
-    typeof (abi.alphaMask as { cutoff?: unknown }).cutoff === 'string' &&
-    typeof (abi.alphaMask as { source?: unknown }).source === 'string';
-  const validProgramReflection = () =>
-    reflection !== null &&
-    typeof reflection === 'object' &&
-    typeof (reflection as { layoutIdentity?: unknown }).layoutIdentity === 'string' &&
-    (reflection as { layoutIdentity: string }).layoutIdentity.length > 0 &&
-    validResources((reflection as { resourceSlots?: unknown }).resourceSlots) &&
-    validInputs((reflection as { vertexInputs?: unknown }).vertexInputs) &&
-    typeof abi.receiptIdentity === 'string' &&
-    abi.receiptIdentity.length > 0 &&
-    Number.isSafeInteger(generation) &&
-    typeof generation === 'number' &&
-    generation >= 1 &&
-    validSurface;
-  const validShape = validProgramIdentity() && validProgramResources() && validProgramReflection();
-  if (!validShape) return false;
-  const topResources = JSON.stringify(abi.resourceSlots);
-  const reflectionResources = JSON.stringify(
-    (reflection as { resourceSlots: unknown }).resourceSlots,
+    validGeometryInputs(value.vertexInputs, value.tangentFrame32) &&
+    isRecord(value.alphaMask) &&
+    typeof value.alphaMask.cutoff === 'string' &&
+    typeof value.alphaMask.source === 'string';
+  if (
+    !validProgramContracts(value) ||
+    isPostProcessBinding(value.bindings) !== (value.postProcess !== undefined) ||
+    !isNonEmptyString(value.directEntry) ||
+    (value.sceneIndexEntry !== undefined && !isNonEmptyString(value.sceneIndexEntry)) ||
+    !validRow(value.materialRow) ||
+    !validResourcesAndGeometry() ||
+    !isRecord(value.reflection) ||
+    !isNonEmptyString(value.reflection.layoutIdentity) ||
+    !isNonEmptyString(value.receiptIdentity) ||
+    !isNonNegInt(value.generation) ||
+    value.generation < 1 ||
+    (value.surface !== undefined && !isMaterialSurfaceProgramAbi(value.surface))
+  )
+    return false;
+  return (
+    JSON.stringify(value.resourceSlots) === JSON.stringify(value.reflection.resourceSlots) &&
+    JSON.stringify(value.vertexInputs) === JSON.stringify(value.reflection.vertexInputs)
   );
-  const topInputs = JSON.stringify(abi.vertexInputs);
-  const reflectionInputs = JSON.stringify((reflection as { vertexInputs: unknown }).vertexInputs);
-  return topResources === reflectionResources && topInputs === reflectionInputs;
 }
 
 /** Skin capability derives from the admitted vertex contract, not a second flag. */
@@ -595,4 +526,18 @@ export function materialProgramUsesSkin(
     abi?.vertexInputs.some((input) => input.semantic === 'skinIndex') === true &&
     abi.vertexInputs.some((input) => input.semantic === 'skinWeight')
   );
+}
+
+/** Engine lighting follows the complete author-owned material binding region. */
+export const MATERIAL_LIGHTING_INPUT_MODULE = 'forgeax_material::lighting_inputs';
+
+export function materialLightingInputBindings(userRegionBindingEnd: number) {
+  return {
+    skySh: userRegionBindingEnd,
+    irradianceSampler: userRegionBindingEnd + 1,
+    prefilterMap: userRegionBindingEnd + 2,
+    prefilterSampler: userRegionBindingEnd + 3,
+    brdfLut: userRegionBindingEnd + 4,
+    skylight: userRegionBindingEnd + 5,
+  } as const;
 }

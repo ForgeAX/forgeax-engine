@@ -12,6 +12,37 @@ const STANDARD_GBUFFER_SCREEN_TRACE_BACKFACE_DIFFUSE_BIT : u32 = 0x00020000u;
 const STANDARD_GBUFFER_SCREEN_TRACE_MASK : u32 =
   STANDARD_GBUFFER_SCREEN_TRACE_CLASSIFIED_BIT | STANDARD_GBUFFER_SCREEN_TRACE_BACKFACE_DIFFUSE_BIT;
 
+// Diffuse transmission (Unreal Two-Sided Foliage): the full layout stores the
+// factor in normal_roughness.y bits 24..31 and the tint in the custom-data
+// word (lighting_context.y) with a zero subsurface weight byte, so subsurface
+// readers never see it. A subsurface profile or the ordinary Subsurface
+// shading model (STANDARD_GBUFFER_SUBSURFACE_BIT) owns that word and wins.
+const STANDARD_GBUFFER_DIFFUSE_TRANSMISSION_SHIFT : u32 = 24u;
+const STANDARD_GBUFFER_DIFFUSE_TRANSMISSION_MASK : u32 = 0xff000000u;
+
+// Tint RGB use the reflectance square-root code; alpha carries the factor in
+// the compact custom data and stays zero in the full layout.
+fn encodeStandardDiffuseTransmission(transmission : vec4<f32>, factorByte : bool) -> u32 {
+  let value = clamp(transmission, vec4<f32>(0.0), vec4<f32>(1.0));
+  return pack4x8unorm(vec4<f32>(sqrt(value.rgb), select(0.0, value.a, factorByte)));
+}
+
+// Tint RGB and factor A, or zero when the pixel carries no transmission.
+fn decodeStandardDiffuseTransmission(normalY : u32, customData : u32) -> vec4<f32> {
+  let factor = f32(normalY >> STANDARD_GBUFFER_DIFFUSE_TRANSMISSION_SHIFT) / 255.0;
+  if (factor <= 0.0 || (normalY & STANDARD_GBUFFER_SUBSURFACE_BIT) != 0u || standardSubsurfaceActive(customData)) {
+    return vec4<f32>(0.0);
+  }
+  let tint = unpack4x8unorm(customData).rgb;
+  return vec4<f32>(tint * tint, factor);
+}
+
+fn decodeCompactDiffuseTransmission(material : u32, customData : u32) -> vec4<f32> {
+  if (((material >> 24u) & 15u) != COMPACT_TWO_SIDED_FOLIAGE) { return vec4<f32>(0.0); }
+  let value = unpack4x8unorm(customData);
+  return vec4<f32>(value.rgb * value.rgb, value.a);
+}
+
 fn encodeStandardGBufferNormal(normal : vec3<f32>, roughness : f32, occlusion : f32, directDfg : bool) -> vec2<u32> {
   let xyz = vec3<u32>(round(clamp(normalize(normal) * 0.5 + 0.5, vec3<f32>(0.0), vec3<f32>(1.0)) * 1023.0));
   let scalars = vec2<u32>(round(clamp(vec2<f32>(roughness, occlusion), vec2<f32>(0.0), vec2<f32>(1.0)) * 255.0));
@@ -175,6 +206,10 @@ fn encodeCompactBaseColor(baseColor : vec3<f32>, ao : f32) -> u32 {
 fn compactGBufferLit(word : u32) -> bool {
   let model = (word >> 24u) & 15u;
   return model == COMPACT_DEFAULT_LIT || model == COMPACT_SUBSURFACE || model == COMPACT_PREINTEGRATED_SKIN || model == COMPACT_SUBSURFACE_PROFILE || model == COMPACT_TWO_SIDED_FOLIAGE;
+}
+
+fn compactGBufferTwoSidedFoliage(word : u32) -> bool {
+  return ((word >> 24u) & 15u) == COMPACT_TWO_SIDED_FOLIAGE;
 }
 
 fn compactGBufferPreintegratedSkin(word : u32) -> bool {

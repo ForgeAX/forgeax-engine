@@ -9,6 +9,7 @@ import {
   type CompiledKernelGraphInfo,
   createRenderKernel,
   type FrameSubmitReceipt,
+  gpuTextureFormatToCode,
   type KernelAssetApi,
   type KernelCreateShaderModuleImmediate,
   type KernelReadbackResult,
@@ -23,21 +24,8 @@ import {
   ok,
   type RenderKernel,
   type RenderKernelExecutionTarget,
-  type SamplerId,
   type ShaderProgramId,
   type SurfaceId,
-  TEXTURE_FORMAT_DEPTH32_FLOAT,
-  TEXTURE_FORMAT_R8_UNORM,
-  TEXTURE_FORMAT_R16_FLOAT,
-  TEXTURE_FORMAT_R32_FLOAT,
-  TEXTURE_FORMAT_RG8_UNORM,
-  TEXTURE_FORMAT_RG16_FLOAT,
-  TEXTURE_FORMAT_RG32_FLOAT,
-  TEXTURE_FORMAT_RGBA8_UNORM,
-  TEXTURE_FORMAT_RGBA8_UNORM_SRGB,
-  TEXTURE_FORMAT_RGBA16_FLOAT,
-  TEXTURE_FORMAT_RGBA32_FLOAT,
-  type TextureFormatCode,
   type TextureId,
   type TextureOrTempId,
 } from '@forgeax/engine-render-kernel';
@@ -46,11 +34,16 @@ import {
   type BufferGeometry,
   type Camera,
   type Color,
+  CubeTexture,
   type DepthTexture,
   FloatType,
   HalfFloatType,
+  LinearMipmapLinearFilter,
+  LinearMipmapNearestFilter,
   type Material,
   type Mesh,
+  NearestMipmapLinearFilter,
+  NearestMipmapNearestFilter,
   type Object3D,
   RedFormat,
   type RenderTarget,
@@ -61,6 +54,8 @@ import {
 } from 'three/src/Three.Core.js';
 import { ThreeCompatibilityError } from '../compatibility-error';
 import type { ThreeFullscreenEntry } from '../fullscreen-pass';
+import type { RhiAdapterInfoSnapshot } from '../host/internal';
+import type { ThreeVolumetricFogOptions } from '../volumetric-fog-validate';
 import { ThreeDirectAssetCache } from './direct-asset-cache';
 import {
   extractDirectBackgroundTexture,
@@ -70,6 +65,7 @@ import {
 } from './direct-camera-env';
 import { ThreeDirectGlslBridge } from './direct-glsl-bridge';
 import { type DirectSceneSyncOutput, ThreeDirectSceneSink } from './direct-scene-sink';
+import { DirectVolumetricFogController } from './direct-volumetric-fog';
 
 type DirectRhiDevice = Parameters<typeof createRenderKernel>[0]['device'];
 type DirectRhiInstance = RecorderAttachment['backend']['rhi'];
@@ -89,7 +85,9 @@ const GPU_TEX_RENDER_ATTACHMENT = 0x10;
 export interface DirectKernelHostOptions {
   /** Optional pre-created execution target (e.g., NativeRenderKernel, WasmRenderKernel, WasmWgpuRenderKernel). */
   readonly kernel?: RenderKernelExecutionTarget | undefined;
-  /** Recorder attachment used to bootstrap a WebGPU/Dawn RenderKernel when `kernel` is omitted. */
+  /** Direct RHI instance used to bootstrap a WebGPU/Dawn RenderKernel without recorder overhead. */
+  readonly rhi?: DirectRhiInstance | undefined;
+  /** Optional recorder attachment used when RHI debug recording is explicitly opted in. */
   readonly recorder?: RecorderAttachment | undefined;
   readonly canvas?: HTMLCanvasElement | OffscreenCanvas | undefined;
   readonly alpha?: boolean | undefined;
@@ -112,12 +110,16 @@ export interface DirectKernelRenderOptions {
   readonly toneMapping: ToneMapping;
   readonly toneMappingExposure: number;
   readonly shadowMapEnabled: boolean;
+  readonly shadowMapAutoUpdate?: boolean | undefined;
   readonly updateMatrices: boolean;
   readonly renderTarget: RenderTarget | null;
+  readonly activeCubeFace?: number | undefined;
   readonly sampleCount?: 1 | 4 | undefined;
   readonly ao?: KernelStandardCameraInput['ao'] | undefined;
   readonly bloom?: KernelStandardCameraInput['bloom'] | undefined;
   readonly fxaa?: boolean | undefined;
+  readonly outputEffects?: KernelStandardCameraInput['outputEffects'] | undefined;
+  readonly volumetricFog?: readonly ThreeVolumetricFogOptions[] | undefined;
   readonly fullscreenPasses?: readonly ThreeFullscreenEntry[] | undefined;
   readonly readbackTicketId?: number | undefined;
   readonly userData?: unknown;
@@ -139,10 +141,12 @@ export interface DirectKernelInspectResult {
 interface DirectRenderTargetEntry {
   readonly textureIds: readonly TextureId[];
   readonly textures: readonly Texture[];
-  readonly formats: readonly TextureFormatCode[];
   readonly gpuFormats: readonly GPUTextureFormat[];
+  readonly mipLevelCounts: readonly number[];
+  readonly mipGenTextureIds: readonly TextureId[];
   readonly depthTextureId: TextureId | undefined;
   readonly depthTextureRef: DepthTexture | null;
+  readonly isCube: boolean;
   readonly width: number;
   readonly height: number;
 }
@@ -155,48 +159,54 @@ interface PreparedFullscreenStep {
   readonly uniformBytes: Uint8Array | undefined;
 }
 
-function resolveDirectTextureFormat(texture: Texture): TextureFormatCode {
+function resolveDirectTextureFormat(texture: Texture): GPUTextureFormat {
   const { format, type, colorSpace } = texture;
   if (format === RedFormat) {
-    if (type === FloatType) return TEXTURE_FORMAT_R32_FLOAT;
-    if (type === HalfFloatType) return TEXTURE_FORMAT_R16_FLOAT;
-    return TEXTURE_FORMAT_R8_UNORM;
+    if (type === FloatType) return 'r32float';
+    if (type === HalfFloatType) return 'r16float';
+    return 'r8unorm';
   }
   if (format === RGFormat) {
-    if (type === FloatType) return TEXTURE_FORMAT_RG32_FLOAT;
-    if (type === HalfFloatType) return TEXTURE_FORMAT_RG16_FLOAT;
-    return TEXTURE_FORMAT_RG8_UNORM;
+    if (type === FloatType) return 'rg32float';
+    if (type === HalfFloatType) return 'rg16float';
+    return 'rg8unorm';
   }
-  if (type === FloatType) return TEXTURE_FORMAT_RGBA32_FLOAT;
-  if (type === HalfFloatType) return TEXTURE_FORMAT_RGBA16_FLOAT;
-  return colorSpace === SRGBColorSpace
-    ? TEXTURE_FORMAT_RGBA8_UNORM_SRGB
-    : TEXTURE_FORMAT_RGBA8_UNORM;
+  if (type === FloatType) return 'rgba32float';
+  if (type === HalfFloatType) return 'rgba16float';
+  return colorSpace === SRGBColorSpace ? 'rgba8unorm-srgb' : 'rgba8unorm';
 }
 
-function textureFormatCodeToGpuFormat(code: TextureFormatCode): GPUTextureFormat {
-  switch (code) {
-    case TEXTURE_FORMAT_R8_UNORM:
-      return 'r8unorm';
-    case TEXTURE_FORMAT_RG8_UNORM:
-      return 'rg8unorm';
-    case TEXTURE_FORMAT_RGBA8_UNORM_SRGB:
-      return 'rgba8unorm-srgb';
-    case TEXTURE_FORMAT_R16_FLOAT:
-      return 'r16float';
-    case TEXTURE_FORMAT_RG16_FLOAT:
-      return 'rg16float';
-    case TEXTURE_FORMAT_RGBA16_FLOAT:
-      return 'rgba16float';
-    case TEXTURE_FORMAT_R32_FLOAT:
-      return 'r32float';
-    case TEXTURE_FORMAT_RG32_FLOAT:
-      return 'rg32float';
-    case TEXTURE_FORMAT_RGBA32_FLOAT:
-      return 'rgba32float';
-    default:
-      return 'rgba8unorm';
+function isCubeRenderTarget(target: RenderTarget): boolean {
+  if ((target as { readonly isWebGLCubeRenderTarget?: boolean }).isWebGLCubeRenderTarget === true) {
+    return true;
   }
+  const tex = target.texture;
+  return (
+    tex instanceof CubeTexture ||
+    (tex as { readonly isCubeTexture?: boolean } | undefined)?.isCubeTexture === true
+  );
+}
+
+function textureUsesMipmapFilter(texture: Texture): boolean {
+  const f = texture.minFilter;
+  return (
+    f === LinearMipmapLinearFilter ||
+    f === LinearMipmapNearestFilter ||
+    f === NearestMipmapLinearFilter ||
+    f === NearestMipmapNearestFilter
+  );
+}
+
+function resolveRenderTargetMipCount(
+  texture: Texture,
+  format: GPUTextureFormat,
+  width: number,
+  height: number,
+): number {
+  if (texture.generateMipmaps !== true && !textureUsesMipmapFilter(texture)) return 1;
+  if (width <= 1 && height <= 1) return 1;
+  if (format === 'rgba32float' || format === 'rg32float' || format === 'r32float') return 1;
+  return Math.floor(Math.log2(Math.max(width, height))) + 1;
 }
 
 function renderTargetMatchesEntry(
@@ -204,15 +214,23 @@ function renderTargetMatchesEntry(
   target: RenderTarget,
   w: number,
   h: number,
-  formats: readonly TextureFormatCode[],
+  textures: readonly Texture[],
+  isCube: boolean,
 ): boolean {
-  if (entry.width !== w || entry.height !== h) return false;
-  if (entry.formats.length !== formats.length) return false;
+  if (entry.width !== w || entry.height !== h || entry.isCube !== isCube) return false;
+  if (entry.textures.length !== textures.length) return false;
   if (entry.depthTextureRef !== target.depthTexture) return false;
   const wantDepth = target.depthBuffer !== false || target.depthTexture !== null;
   if ((entry.depthTextureId !== undefined) !== wantDepth) return false;
-  for (let i = 0; i < formats.length; i++) {
-    if (entry.formats[i] !== formats[i] || entry.textures[i] !== target.textures[i]) {
+  for (let i = 0; i < textures.length; i++) {
+    const texture = textures[i] as Texture;
+    const fmt = resolveDirectTextureFormat(texture);
+    const neededMips = resolveRenderTargetMipCount(texture, fmt, w, h);
+    if (
+      entry.textures[i] !== texture ||
+      entry.gpuFormats[i] !== fmt ||
+      (entry.mipLevelCounts[i] ?? 1) < neededMips
+    ) {
       return false;
     }
   }
@@ -333,10 +351,13 @@ function extractDirectShaderMesh(scene: Object3D):
 function isDirectShaderQuadEligible(options: DirectKernelRenderOptions): boolean {
   return (
     options.readbackTicketId === undefined &&
+    (options.renderTarget === null || !isCubeRenderTarget(options.renderTarget)) &&
     options.sampleCount !== 4 &&
     options.ao?.enabled !== true &&
     options.bloom?.enabled !== true &&
     options.fxaa !== true &&
+    options.outputEffects === undefined &&
+    (options.volumetricFog === undefined || options.volumetricFog.length === 0) &&
     options.clippingPlane === undefined &&
     (options.fullscreenPasses === undefined || options.fullscreenPasses.length === 0)
   );
@@ -400,8 +421,7 @@ export class ThreeDirectKernelHost {
   private assetCache: ThreeDirectAssetCache | undefined;
   private sceneSink: ThreeDirectSceneSink | undefined;
   private glslBridge: ThreeDirectGlslBridge | undefined;
-  private bridgeDefaultTexId: TextureId | undefined;
-  private bridgeDefaultSmpId: SamplerId | undefined;
+  private volumetricFog: DirectVolumetricFogController | undefined;
   private hdrFormat: GPUTextureFormat = 'rgba16float';
   private outputFormat: GPUTextureFormat = 'rgba8unorm';
   private headless = true;
@@ -423,6 +443,8 @@ export class ThreeDirectKernelHost {
       }
     | undefined;
   private nextReadbackTicket = 1;
+  private adapterInfo: RhiAdapterInfoSnapshot | undefined;
+  private backendKind: 'webgpu' | 'wgpu-native' | 'wgpu-webgl2' | 'null' | undefined;
   private disposed = false;
 
   private readonly options: DirectKernelHostOptions;
@@ -433,6 +455,14 @@ export class ThreeDirectKernelHost {
 
   get isReady(): boolean {
     return this.standardRenderer !== undefined && !this.disposed;
+  }
+
+  get gpuAdapterInfo(): RhiAdapterInfoSnapshot | undefined {
+    return this.adapterInfo;
+  }
+
+  get gpuBackendKind(): 'webgpu' | 'wgpu-native' | 'wgpu-webgl2' | 'null' | undefined {
+    return this.backendKind;
   }
 
   get executionTarget(): RenderKernelExecutionTarget | undefined {
@@ -500,11 +530,31 @@ export class ThreeDirectKernelHost {
     this.outputFormat = outputFormat;
     this.hdrFormat = rendererRes.value.supportsScene4Bgl ? 'rgba16float' : 'rgba8unorm';
 
+    const assetsApi = target.assets as KernelAssetApi;
+    this.registerBuiltInFeatures(rendererRes.value, assetsApi);
+
+    const assetCache = new ThreeDirectAssetCache(rendererRes.value);
+    const sceneSink = new ThreeDirectSceneSink(target, rendererRes.value, assetCache);
+    this.glslBridge = new ThreeDirectGlslBridge(
+      assetsApi,
+      assetCache,
+      rendererRes.value.defaultWhiteTexture,
+      rendererRes.value.postSampler,
+    );
+    this.kernel = target;
+    this.standardRenderer = rendererRes.value;
+    this.assetCache = assetCache;
+    this.sceneSink = sceneSink;
+  }
+
+  private registerBuiltInFeatures(
+    renderer: KernelStandardSceneRenderer,
+    assetsApi: KernelAssetApi,
+  ): void {
     for (const feature of this.options.features ?? []) {
-      const regRes = rendererRes.value.registerFeature(feature);
+      const regRes = renderer.registerFeature(feature);
       if (!regRes.ok) throw regRes.error;
     }
-
     const beforeFeat = createFullscreenPostFeature(
       'three.direct.fullscreen-before-output',
       'before-post',
@@ -517,36 +567,29 @@ export class ThreeDirectKernelHost {
       this.outputFormat,
       () => this.activeAfterOutputSteps,
     );
-    const bReg = rendererRes.value.registerFeature(beforeFeat);
+    const bReg = renderer.registerFeature(beforeFeat);
     if (!bReg.ok) throw bReg.error;
-    const aReg = rendererRes.value.registerFeature(afterFeat);
+    const aReg = renderer.registerFeature(afterFeat);
     if (!aReg.ok) throw aReg.error;
+    const volFog = DirectVolumetricFogController.create(assetsApi, this.hdrFormat);
+    if (volFog !== undefined) {
+      const vReg = renderer.registerFeature(volFog.feature);
+      if (!vReg.ok) throw vReg.error;
+      this.volumetricFog = volFog;
+    }
+  }
 
-    const assetCache = new ThreeDirectAssetCache(rendererRes.value);
-    const sceneSink = new ThreeDirectSceneSink(target, rendererRes.value, assetCache);
-    const assetsApi = target.assets as KernelAssetApi;
-    const defTex = assetsApi.createTexture(
-      { width: 1, height: 1, format: TEXTURE_FORMAT_RGBA8_UNORM, label: 'three.direct.glsl-white' },
-      new Uint8Array([255, 255, 255, 255]),
-    );
-    if (!defTex.ok) throw defTex.error;
-    const defSmp = assetsApi.createSampler({
-      magFilter: 'linear',
-      minFilter: 'linear',
-      mipmapFilter: 'linear',
-      addressModeU: 'clamp-to-edge',
-      addressModeV: 'clamp-to-edge',
-      label: 'three.direct.glsl-default-smp',
-    });
-    if (!defSmp.ok) throw defSmp.error;
-
-    this.bridgeDefaultTexId = defTex.value;
-    this.bridgeDefaultSmpId = defSmp.value;
-    this.glslBridge = new ThreeDirectGlslBridge(assetsApi, assetCache, defTex.value, defSmp.value);
-    this.kernel = target;
-    this.standardRenderer = rendererRes.value;
-    this.assetCache = assetCache;
-    this.sceneSink = sceneSink;
+  private syncVolumetricFogFeature(
+    renderer: KernelStandardSceneRenderer,
+    activeMedia: readonly ThreeVolumetricFogOptions[] | undefined,
+  ): void {
+    if (this.volumetricFog === undefined) return;
+    if (this.volumetricFog.setActiveMedia(activeMedia)) {
+      renderer.setFeatureEnabled(
+        this.volumetricFog.featureName,
+        activeMedia !== undefined && activeMedia.length > 0,
+      );
+    }
   }
 
   private async bootstrapRhiKernel(
@@ -557,21 +600,22 @@ export class ThreeDirectKernelHost {
     readonly headless: boolean;
     readonly outputFormat: GPUTextureFormat;
   }> {
-    const recorder = this.options.recorder;
-    if (recorder === undefined) {
+    const rhi = this.options.rhi ?? this.options.recorder?.backend.rhi;
+    if (rhi === undefined) {
       throw new ThreeCompatibilityError(
         'renderer-not-ready',
         'ThreeDirectKernelHost.init',
         'Provide forgeax.kernel or a valid WebGPU backend.',
       );
     }
-    const rhi = recorder.backend.rhi;
     const adapterRes = await rhi.requestAdapter({});
     if (!adapterRes.ok) throw adapterRes.error;
     const deviceRes = await adapterRes.value.requestDevice({});
     if (!deviceRes.ok) throw deviceRes.error;
     const device = deviceRes.value;
     this.ownedDevice = device;
+    this.adapterInfo = adapterRes.value.info ?? device.adapterInfo;
+    this.backendKind = device.caps.backendKind;
 
     const rhiWithImmediate = rhi as typeof rhi & {
       readonly createShaderModuleImmediate?: KernelCreateShaderModuleImmediate;
@@ -654,65 +698,97 @@ export class ThreeDirectKernelHost {
     }
   }
 
+  private allocateRenderTargetTextures(
+    assets: KernelAssetApi,
+    w: number,
+    h: number,
+    gpuFormats: readonly GPUTextureFormat[],
+    mipLevelCounts: readonly number[],
+    wantDepth: boolean,
+    isCube: boolean,
+  ): { readonly textureIds: TextureId[]; readonly depthTextureId: TextureId | undefined } {
+    const textureIds: TextureId[] = [];
+    const attachmentCount = gpuFormats.length + Number(wantDepth);
+    for (let i = 0; i < attachmentCount; i++) {
+      const depth = i === gpuFormats.length;
+      const allocation = assets.createTexture({
+        width: w,
+        height: h,
+        format: gpuTextureFormatToCode(gpuFormats[i] ?? 'depth32float'),
+        arrayLayerCount: depth ? 1 : isCube ? 6 : 1,
+        mipLevelCount: depth ? 1 : (mipLevelCounts[i] ?? 1),
+        usage:
+          GPU_TEX_RENDER_ATTACHMENT |
+          GPU_TEX_TEXTURE_BINDING |
+          GPU_TEX_COPY_SRC |
+          (depth ? 0 : GPU_TEX_COPY_DST),
+        label: `three.direct.rt.${w}x${h}.${depth ? 'depth' : isCube ? `cube${i}` : `c${i}`}`,
+      });
+      if (!allocation.ok) {
+        for (const acquired of textureIds) assets.destroyTexture(acquired);
+        throw allocation.error;
+      }
+      textureIds.push(allocation.value);
+    }
+    for (const id of textureIds) this.liveTargetTextureIds.add(id);
+    const depthTextureId = wantDepth ? textureIds.pop() : undefined;
+    return { textureIds, depthTextureId };
+  }
+
   private ensureRenderTargetTexture(target: RenderTarget): DirectRenderTargetEntry {
     const existing = this.targetTextures.get(target);
     const w = Math.max(1, Math.floor(target.width));
     const h = Math.max(1, Math.floor(target.height));
     const targetTextures = target.textures.length > 0 ? target.textures : [target.texture];
-    const formats = targetTextures.map(resolveDirectTextureFormat);
-    if (existing !== undefined && renderTargetMatchesEntry(existing, target, w, h, formats)) {
+    const isCube = isCubeRenderTarget(target);
+    if (
+      existing !== undefined &&
+      renderTargetMatchesEntry(existing, target, w, h, targetTextures, isCube)
+    ) {
       return existing;
     }
 
     const assets = this.getAssets();
     if (existing !== undefined) {
+      this.targetTextures.delete(target);
       this.destroyRenderTargetEntry(existing);
     }
 
-    const textureIds: TextureId[] = [];
-    const gpuFormats: GPUTextureFormat[] = [];
-    for (let i = 0; i < targetTextures.length; i++) {
-      const fmt = formats[i] as TextureFormatCode;
-      const texRes = assets.createTexture({
-        width: w,
-        height: h,
-        format: fmt,
-        usage:
-          GPU_TEX_RENDER_ATTACHMENT | GPU_TEX_TEXTURE_BINDING | GPU_TEX_COPY_SRC | GPU_TEX_COPY_DST,
-        label: `three.direct.rt.${w}x${h}.c${i}`,
-      });
-      if (!texRes.ok) throw texRes.error;
-      textureIds.push(texRes.value);
-      gpuFormats.push(textureFormatCodeToGpuFormat(fmt));
-      this.liveTargetTextureIds.add(texRes.value);
-      this.assetCache?.bindRenderTargetTexture(targetTextures[i] as Texture, texRes.value, false);
-    }
-
-    let depthTextureId: TextureId | undefined;
+    const gpuFormats = targetTextures.map(resolveDirectTextureFormat);
+    const mipLevelCounts = targetTextures.map((tex, idx) =>
+      resolveRenderTargetMipCount(tex, gpuFormats[idx] as GPUTextureFormat, w, h),
+    );
     const wantDepth = target.depthBuffer !== false || target.depthTexture !== null;
-    if (wantDepth) {
-      const dRes = assets.createTexture({
-        width: w,
-        height: h,
-        format: TEXTURE_FORMAT_DEPTH32_FLOAT,
-        usage: GPU_TEX_RENDER_ATTACHMENT | GPU_TEX_TEXTURE_BINDING | GPU_TEX_COPY_SRC,
-        label: `three.direct.rt.${w}x${h}.depth`,
-      });
-      if (!dRes.ok) throw dRes.error;
-      depthTextureId = dRes.value;
-      this.liveTargetTextureIds.add(depthTextureId);
-      if (target.depthTexture !== null) {
-        this.assetCache?.bindRenderTargetTexture(target.depthTexture, depthTextureId, true);
-      }
+    const { textureIds, depthTextureId } = this.allocateRenderTargetTextures(
+      assets,
+      w,
+      h,
+      gpuFormats,
+      mipLevelCounts,
+      wantDepth,
+      isCube,
+    );
+
+    const mipGenTextureIds: TextureId[] = [];
+    for (let i = 0; i < textureIds.length; i++) {
+      const texId = textureIds[i] as TextureId;
+      const mips = mipLevelCounts[i] ?? 1;
+      this.assetCache?.bindRenderTargetTexture(targetTextures[i] as Texture, texId, false, mips);
+      if (mips > 1) mipGenTextureIds.push(texId);
+    }
+    if (depthTextureId !== undefined && target.depthTexture !== null) {
+      this.assetCache?.bindRenderTargetTexture(target.depthTexture, depthTextureId, true, 1);
     }
 
     const entry: DirectRenderTargetEntry = {
       textureIds,
       textures: [...targetTextures],
-      formats,
       gpuFormats,
+      mipLevelCounts,
+      mipGenTextureIds,
       depthTextureId,
       depthTextureRef: target.depthTexture,
+      isCube,
       width: w,
       height: h,
     };
@@ -895,50 +971,101 @@ export class ThreeDirectKernelHost {
     }
   }
 
+  private readonly customOpaqueScratch: KernelStandardCustomDraw[] = [];
+  private readonly customTransparentScratch: KernelStandardCustomDraw[] = [];
+  private readonly customTransparentPairs: { order: number; draw: KernelStandardCustomDraw }[] = [];
+  private readonly customAmbientScratch: [number, number, number] = [0.25, 0.27, 0.3];
+  private readonly customDrawsOut: {
+    opaque: readonly KernelStandardCustomDraw[];
+    transparent: readonly KernelStandardCustomDraw[];
+  } = { opaque: [], transparent: [] };
+
   private buildCustomDrawsForSync(
     sync: DirectSceneSyncOutput,
     camera: Camera,
+    width: number,
     height: number,
     activeColorFormats: readonly GPUTextureFormat[],
     hasDepth: boolean,
     shadowAtlas?: KernelStandardShadowAtlasState,
     fog?: KernelStandardFogInput,
+    envCube?: {
+      readonly envCubeTextureId?: TextureId;
+      readonly envCubeIntensity?: number;
+      readonly envCubeMipCount?: number;
+    },
   ): {
     readonly opaque: readonly KernelStandardCustomDraw[];
     readonly transparent: readonly KernelStandardCustomDraw[];
   } {
     const bridge = this.glslBridge;
+    const opaque = this.customOpaqueScratch;
+    const transparent = this.customTransparentScratch;
+    opaque.length = 0;
+    transparent.length = 0;
     if (bridge === undefined || sync.customGlslDraws.length === 0) {
-      return { opaque: [], transparent: [] };
+      this.customDrawsOut.opaque = opaque;
+      this.customDrawsOut.transparent = transparent;
+      return this.customDrawsOut;
     }
-    const opaque: KernelStandardCustomDraw[] = [];
-    const transparent: KernelStandardCustomDraw[] = [];
+    const pairs = this.customTransparentPairs;
+    let pairCount = 0;
     const sky = sync.skylight;
     const skyIntensity = sky.intensity ?? 1;
-    const ambientRgb: readonly [number, number, number] = [
-      Math.max(0.15, sky.skyColor[0] * skyIntensity),
-      Math.max(0.15, sky.skyColor[1] * skyIntensity),
-      Math.max(0.15, sky.skyColor[2] * skyIntensity),
-    ];
-    bridge.setSceneLighting(sync.lights, sky, camera, 1.0, shadowAtlas, fog);
+    const ambientRgb = this.customAmbientScratch;
+    ambientRgb[0] = Math.max(0.15, sky.skyColor[0] * skyIntensity);
+    ambientRgb[1] = Math.max(0.15, sky.skyColor[1] * skyIntensity);
+    ambientRgb[2] = Math.max(0.15, sky.skyColor[2] * skyIntensity);
+    bridge.setSceneLighting(sync.lights, sky, camera, 1.0, shadowAtlas, fog, envCube);
+    let hasNonZeroOpaqueOrder = false;
     for (let i = 0; i < sync.customGlslDraws.length; i++) {
       const cand = sync.customGlslDraws[i] as DirectSceneSyncOutput['customGlslDraws'][number];
+      if (!cand.mesh.layers.test(camera.layers)) continue;
       const draw = bridge.buildCustomMeshDraw(
         cand.material,
         cand.meshEntry,
         cand.submeshIndex,
         cand.worldMatrix,
         camera,
+        width,
         height,
         activeColorFormats,
         hasDepth,
         ambientRgb,
+        cand.pointsMesh,
+        cand.customLayout,
       );
       if (draw === undefined) continue;
-      if (cand.transparent) transparent.push(draw);
-      else opaque.push(draw);
+      const order = cand.mesh.renderOrder ?? 0;
+      (draw as { renderOrder?: number }).renderOrder = order;
+      if (cand.transparent) {
+        let pair = pairs[pairCount];
+        if (pair === undefined) {
+          pair = { order, draw };
+          pairs[pairCount] = pair;
+        } else {
+          pair.order = order;
+          pair.draw = draw;
+        }
+        pairCount++;
+      } else {
+        if (order !== 0) hasNonZeroOpaqueOrder = true;
+        opaque.push(draw);
+      }
     }
-    return { opaque, transparent };
+    if (hasNonZeroOpaqueOrder && opaque.length > 1) {
+      opaque.sort((a, b) => (a.renderOrder ?? 0) - (b.renderOrder ?? 0));
+    }
+    if (pairCount > 0) {
+      pairs.length = pairCount;
+      if (pairCount > 1) pairs.sort((a, b) => a.order - b.order);
+      for (let i = 0; i < pairCount; i++) {
+        transparent.push((pairs[i] as { order: number; draw: KernelStandardCustomDraw }).draw);
+      }
+    }
+    this.customDrawsOut.opaque = opaque;
+    this.customDrawsOut.transparent = transparent;
+    return this.customDrawsOut;
   }
 
   private resolveFrameOutputTargets(options: DirectKernelRenderOptions): {
@@ -968,7 +1095,9 @@ export class ThreeDirectKernelHost {
       options.sampleCount !== 4 &&
       options.ao?.enabled !== true &&
       options.bloom?.enabled !== true &&
-      options.fxaa !== true;
+      options.fxaa !== true &&
+      options.outputEffects === undefined &&
+      (options.volumetricFog === undefined || options.volumetricFog.length === 0);
     const activeColorFormats: readonly GPUTextureFormat[] =
       rtEntry !== undefined
         ? rtEntry.gpuFormats
@@ -978,27 +1107,46 @@ export class ThreeDirectKernelHost {
     return { rtEntry, width, height, outputTextureIds, activeColorFormats };
   }
 
-  private buildOutputTargetFields(target: {
-    readonly rtEntry: DirectRenderTargetEntry | undefined;
-    readonly outputTextureIds: readonly TextureOrTempId[] | undefined;
-  }): {
+  private buildOutputTargetFields(
+    target: {
+      readonly rtEntry: DirectRenderTargetEntry | undefined;
+      readonly outputTextureIds: readonly TextureOrTempId[] | undefined;
+    },
+    activeCubeFace?: number,
+  ): {
     readonly outputTextureId?: TextureOrTempId;
     readonly outputTextureIds?: readonly TextureOrTempId[];
     readonly outputTextureFormats?: readonly GPUTextureFormat[];
+    readonly outputColorLayer?: number;
     readonly outputDepthTextureId?: TextureId;
+    readonly postMipGenTextureIds?: readonly TextureId[];
   } {
     const firstId = target.outputTextureIds?.[0];
     if (target.outputTextureIds === undefined || firstId === undefined) return {};
     if (target.rtEntry === undefined) {
       return { outputTextureId: firstId };
     }
+    const activeMipGen: TextureId[] = [];
+    for (let i = 0; i < target.rtEntry.textureIds.length; i++) {
+      if (
+        (target.rtEntry.mipLevelCounts[i] ?? 1) > 1 &&
+        target.rtEntry.textures[i]?.generateMipmaps === true
+      ) {
+        activeMipGen.push(target.rtEntry.textureIds[i] as TextureId);
+      }
+    }
+    const cubeLayer = target.rtEntry.isCube
+      ? Math.max(0, Math.min(5, Math.floor(activeCubeFace ?? 0)))
+      : undefined;
     return {
       outputTextureId: firstId,
       outputTextureIds: target.outputTextureIds,
       outputTextureFormats: target.rtEntry.gpuFormats,
+      ...(cubeLayer === undefined ? {} : { outputColorLayer: cubeLayer }),
       ...(target.rtEntry.depthTextureId === undefined
         ? {}
         : { outputDepthTextureId: target.rtEntry.depthTextureId }),
+      ...(activeMipGen.length === 0 ? {} : { postMipGenTextureIds: activeMipGen }),
     };
   }
 
@@ -1025,6 +1173,7 @@ export class ThreeDirectKernelHost {
   private resolveDirectQuadTarget(options: DirectKernelRenderOptions):
     | {
         readonly rtEntry: DirectRenderTargetEntry | undefined;
+        readonly width: number;
         readonly height: number;
         readonly colorTargets: readonly TextureOrTempId[];
       }
@@ -1039,10 +1188,12 @@ export class ThreeDirectKernelHost {
     if (rtEntry !== undefined) {
       return rtEntry.textureIds.length === 0
         ? undefined
-        : { rtEntry, height, colorTargets: rtEntry.textureIds };
+        : { rtEntry, width, height, colorTargets: rtEntry.textureIds };
     }
     const surf = this.acquireCanvasSurfaceId(width, height);
-    return surf === undefined ? undefined : { rtEntry: undefined, height, colorTargets: [surf] };
+    return surf === undefined
+      ? undefined
+      : { rtEntry: undefined, width, height, colorTargets: [surf] };
   }
 
   private tryRenderDirectShaderQuad(
@@ -1071,7 +1222,7 @@ export class ThreeDirectKernelHost {
 
     const meshEntry = cache.ensureMesh(extracted.geometry, false, false);
     if (meshEntry === undefined) return undefined;
-    const { rtEntry, height, colorTargets } = target;
+    const { rtEntry, width, height, colorTargets } = target;
     const activeColorFormats: readonly GPUTextureFormat[] =
       rtEntry !== undefined ? rtEntry.gpuFormats : [this.outputFormat];
     const draw = bridge.buildCustomMeshDraw(
@@ -1080,6 +1231,7 @@ export class ThreeDirectKernelHost {
       0,
       extracted.mesh.matrixWorld.elements,
       camera,
+      width,
       height,
       activeColorFormats,
       rtEntry?.depthTextureId !== undefined,
@@ -1112,6 +1264,9 @@ export class ThreeDirectKernelHost {
         uniformSlot: draw.uniformSlot,
         uniformBytes: draw.uniformBytes,
         textures: draw.textures ?? [],
+        ...(rtEntry !== undefined && rtEntry.mipGenTextureIds.length > 0
+          ? { generateMips: true }
+          : {}),
         flush,
       });
       if (!execRes.ok) throw execRes.error;
@@ -1133,6 +1288,7 @@ export class ThreeDirectKernelHost {
   ): DirectKernelFrameSummary {
     const renderer = this.requireRenderer();
     const sink = this.sceneSink as ThreeDirectSceneSink;
+    this.assetCache?.setFrameTime(renderer.stats().framesSubmitted * 0.016);
     this.glslBridge?.beginFrame();
 
     const fastQuad = this.tryRenderDirectShaderQuad(scene, camera, options);
@@ -1156,13 +1312,16 @@ export class ThreeDirectKernelHost {
       ao: options.ao,
       bloom: options.bloom,
       fxaa: options.fxaa,
+      outputEffects: options.outputEffects,
       isRenderTarget: target.rtEntry !== undefined,
     });
 
     const syncRes = sink.syncScene(scene, {
       shadowMapEnabled: options.shadowMapEnabled,
+      shadowMapAutoUpdate: options.shadowMapAutoUpdate,
       updateMatrices: options.updateMatrices,
       cameraMatrixWorld: camera.matrixWorld.elements,
+      cameraLayerMask: camera.layers.mask >>> 0,
     });
     if (!syncRes.ok) throw syncRes.error;
     const sync = syncRes.value;
@@ -1174,6 +1333,7 @@ export class ThreeDirectKernelHost {
         : camInput;
 
     const fogInput = extractDirectFogInput(scene);
+    const envFields = this.resolveEnvironmentCube(scene);
     const shadowAtlas =
       sync.customGlslDraws.length > 0
         ? renderer.prepareShadowAtlas(finalCamInput, sync.lights)
@@ -1182,24 +1342,29 @@ export class ThreeDirectKernelHost {
     const customDraws = this.buildCustomDrawsForSync(
       sync,
       camera,
+      target.width,
       target.height,
       target.activeColorFormats,
       true,
       shadowAtlas,
       fogInput,
+      envFields,
     );
     const bgTex = extractDirectBackgroundTexture(scene);
     const backgroundTextureId =
       bgTex !== undefined ? this.assetCache?.ensureTexture(bgTex)?.textureId : undefined;
-    const envFields = this.resolveEnvironmentCube(scene);
 
     this.syncFullscreenPostFeatures(
       renderer,
       target.rtEntry !== undefined ? undefined : options.fullscreenPasses,
       target.height,
     );
+    this.syncVolumetricFogFeature(
+      renderer,
+      target.rtEntry !== undefined ? undefined : options.volumetricFog,
+    );
 
-    const outputFields = this.buildOutputTargetFields(target);
+    const outputFields = this.buildOutputTargetFields(target, options.activeCubeFace);
 
     const submitRes = renderer.renderExternalSceneFrame({
       width: target.width,
@@ -1214,6 +1379,7 @@ export class ThreeDirectKernelHost {
       hasTransparent: sync.hasTransparent,
       skinnedObjectCount: sync.skinnedObjectCount,
       shadowCastersRevision: sync.shadowCastersRevision,
+      ...(options.shadowMapAutoUpdate === false ? { skipShadowRender: true } : {}),
       ...(sync.overrideMode === undefined ? {} : { overrideMode: sync.overrideMode }),
       ...(customDraws.opaque.length === 0 ? {} : { customOpaqueDraws: customDraws.opaque }),
       ...(customDraws.transparent.length === 0
@@ -1253,6 +1419,10 @@ export class ThreeDirectKernelHost {
     const rbRes = await renderer.readbackTicket(ticketId);
     if (!rbRes.ok) throw rbRes.error;
     return rbRes.value;
+  }
+
+  registerEnvironmentCubemap(source: Texture, faceSize: number, rgba16fBytes: Uint8Array): void {
+    this.assetCache?.registerEnvironmentCubemap(source, faceSize, rgba16fBytes);
   }
 
   async readRenderTargetPixelsAsync(
@@ -1337,15 +1507,11 @@ export class ThreeDirectKernelHost {
     const assets = this.kernel?.assets as KernelAssetApi | undefined;
     if (assets !== undefined) {
       for (const texId of this.liveTargetTextureIds) assets.destroyTexture(texId);
-      if (this.bridgeDefaultTexId !== undefined) assets.destroyTexture(this.bridgeDefaultTexId);
-      if (this.bridgeDefaultSmpId !== undefined) assets.destroySampler(this.bridgeDefaultSmpId);
     }
     this.liveTargetTextureIds.clear();
-    this.bridgeDefaultTexId = undefined;
-    this.bridgeDefaultSmpId = undefined;
     this.glslBridge = undefined;
+    this.volumetricFog = undefined;
     this.sceneSink?.dispose();
-    this.assetCache?.dispose();
     this.standardRenderer?.dispose();
     this.ownedKernel?.dispose();
     this.canvasContext?.unconfigure();

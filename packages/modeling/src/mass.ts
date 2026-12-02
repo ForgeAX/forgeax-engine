@@ -1,8 +1,16 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { type Affine, applyPoint, invertRigid, multiply } from './affine';
 import { maxOf } from './arrays';
-import { type ModelingError, modelingError } from './errors';
-import { add, facePoints, facesArea, sub, type Tuple3, windingNumber } from './geom';
+import { failedPrecondition, invalidArgument, type ModelingError } from './errors';
+import {
+  add,
+  facePoints,
+  facesArea,
+  firstFaceVertex,
+  sub,
+  type Tuple3,
+  windingNumber,
+} from './geom';
 import type { EditMesh } from './mesh';
 import type {
   ActuationOptions,
@@ -68,7 +76,7 @@ export function solidProperties(
   density: number,
 ): Result<MassProperties, ModelingError> {
   if (!Number.isFinite(density) || density <= 0) {
-    return err(modelingError('model-invalid-argument', 'a positive density (kg/m^3)', { density }));
+    return invalidArgument('a positive density (kg/m^3)', { density });
   }
   // Only a closed shell encloses a volume: every edge of the set meets another face of it.
   const set = new Set(faces);
@@ -76,13 +84,10 @@ export function solidProperties(
     mesh.faceHalves(f).some((h) => !set.has(mesh.hFace[h ^ 1] as number)),
   );
   if (open || faces.length === 0) {
-    return err(
-      modelingError(
-        'model-precondition',
-        'faces that form a closed shell',
-        { faces: faces.length },
-        'mass properties need a closed solid; select whole parts',
-      ),
+    return failedPrecondition(
+      'faces that form a closed shell',
+      { faces: faces.length },
+      'mass properties need a closed solid; select whole parts',
     );
   }
   const shells = connectedShells(mesh, faces);
@@ -90,12 +95,12 @@ export function solidProperties(
   let volume = 0;
   // Moments about `origin` (the first shell's first point): the first moment and the second
   // moments, integral of x_i x_j over the solid.
-  const origin = facePoints(mesh, shells[0]?.[0] as number)[0] as Tuple3;
+  const origin = mesh.position(firstFaceVertex(mesh, shells[0]?.[0] as number));
   const first = [0, 0, 0];
   const second = [0, 0, 0, 0, 0, 0, 0, 0, 0];
   for (const [index, shell] of shells.entries()) {
     // Each shell integrates about its own point, then moves to `origin` exactly.
-    const local = facePoints(mesh, shell[0] as number)[0] as Tuple3;
+    const local = mesh.position(firstFaceVertex(mesh, shell[0] as number));
     let shellVolume = 0;
     const shellFirst = [0, 0, 0];
     const shellSecond = [0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -158,7 +163,7 @@ export function solidProperties(
     // An inward-facing shell inside another shell is a cavity: its negative volume subtracts.
     // One that nothing encloses is inside out.
     const others = shells.flatMap((other, k) => (k === index ? [] : other));
-    const probe = mesh.position(mesh.faceVertices(shell[0] as number)[0] as number);
+    const probe = mesh.position(firstFaceVertex(mesh, shell[0] as number));
     const cavity = shellVolume < 0 && others.length > 0 && windingNumber(mesh, others, probe) > 0.5;
     if (degenerate || (shellVolume < 0 && !cavity)) {
       bad.push({ shell: index, volume: shellVolume, faces: shell.length });
@@ -166,13 +171,10 @@ export function solidProperties(
     volume += shellVolume;
   }
   if (bad.length > 0) {
-    return err(
-      modelingError(
-        'model-precondition',
-        'closed shells that face outward, or inward as a cavity inside another shell',
-        { shells: bad },
-        "flip the inside-out shell's faces (model.flip) or select only outward-facing closed shells",
-      ),
+    return failedPrecondition(
+      'closed shells that face outward, or inward as a cavity inside another shell',
+      { shells: bad },
+      "flip the inside-out shell's faces (model.flip) or select only outward-facing closed shells",
     );
   }
   // The centre of mass relative to `origin`.

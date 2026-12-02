@@ -1,5 +1,4 @@
-import type { TextureGeneratorAsset } from './texture/generator.js';
-import type { GpuTextureAsset } from './texture/gpu-asset.js';
+import type { GpuTextureAsset, TextureGeneratorAsset } from './texture/generator.js';
 // Asset union and tileset contracts.
 
 import type { AnimationClip, AnimationGraph } from './animation-contracts.js';
@@ -184,8 +183,8 @@ export type Asset =
   | MaterialAsset
   | SceneAsset
   | SkeletonAsset
-  | import('./cloth.js').ClothAsset
-  | import('./cloth.js').SoftBodyAsset
+  | import('./core-contracts.js').ClothAsset
+  | import('./core-contracts.js').SoftBodyAsset
   | SkinAsset
   | AnimationClip
   // === 1 new variant (feat-20260713-animation-state-machine-plugin M2 / w13) ===

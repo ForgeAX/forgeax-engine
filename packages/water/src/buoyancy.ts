@@ -13,6 +13,13 @@ import {
   WaterQueryFlags,
   type WaterQueryResult,
 } from './contracts.js';
+import {
+  vecAdd as add,
+  vecCross as cross,
+  vecDot as dot,
+  vecScale as mul,
+  vecSub as sub,
+} from './mesh-transforms.js';
 import { beginWaterOperation, endWaterOperation } from './operation-observation.js';
 import { type WaterQueryBodySnapshot, waterSplineSample } from './query.js';
 import { requireWaterValue } from './required-value.js';
@@ -231,15 +238,6 @@ export type WaterBuoyancyStep = Readonly<{
 }>;
 
 const zero = (): Vec3 => [0, 0, 0];
-const add = (a: Vec3, b: Vec3): Vec3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
-const sub = (a: Vec3, b: Vec3): Vec3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-const mul = (a: Vec3, k: number): Vec3 => [a[0] * k, a[1] * k, a[2] * k];
-const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const cross = (a: Vec3, b: Vec3): Vec3 => [
-  a[1] * b[2] - a[2] * b[1],
-  a[2] * b[0] - a[0] * b[2],
-  a[0] * b[1] - a[1] * b[0],
-];
 const norm = (a: Vec3): Vec3 => mul(a, 1 / (Math.hypot(...a) || 1));
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 const failure = (
@@ -514,6 +512,61 @@ const QUERY_FLAGS =
   WaterQueryFlags.ComputeImmersionDepth |
   WaterQueryFlags.ComputeVelocity |
   WaterQueryFlags.IncludeWaves;
+
+const limitVec = (v: Vec3, max: number): Vec3 => (Math.hypot(...v) > max ? mul(norm(v), max) : v);
+
+function computeRiverAcceleration(
+  s: WaterBuoyancySettings,
+  dt: number,
+  solverSafe: boolean,
+  dynamics: PhysicsBodyDynamics,
+  velocityBody?: WaterQueryBodySnapshot,
+  velocityTrace?: WaterPontoonTrace,
+): Vec3 {
+  const spline = velocityTrace?.splineSample;
+  if (!s.applyRiverForces || velocityBody?.asset.type !== 'river' || !velocityTrace || !spline)
+    return zero();
+  const dx = velocityTrace.centerM[0] - spline.positionM[0],
+    dz = velocityTrace.centerM[2] - spline.positionM[2];
+  const shore = norm([dx, 0, dz]);
+  if (!solverSafe) {
+    const dir = add(
+      mul(spline.tangent, s.riverShoreFactor === 1 ? 0 : 1 - s.riverShoreFactor),
+      mul(shore, s.riverShoreFactor),
+    );
+    return Math.abs(dot(dynamics.linearVelocityMps, dir)) < spline.speedMps
+      ? limitVec(
+          mul(dir, (spline.speedMps / dt) * s.riverVelocityStrength),
+          s.maxRiverAccelerationMps2,
+        )
+      : zero();
+  }
+  const current = mul(spline.tangent, spline.speedMps * s.riverVelocityStrength);
+  const allowCurrent =
+    s.allowFastUpstream ||
+    Math.abs(dot(dynamics.linearVelocityMps, norm(current))) < spline.speedMps;
+  const dist = Math.hypot(dx, dz),
+    inward = mul(shore, -1),
+    pathWidth = Math.max(s.riverTraversalPathWidthM, 1e-8);
+  const lateral =
+    s.riverShoreFactor >= 0
+      ? mul(shore, s.riverShoreFactor)
+      : dist <= s.riverTraversalPathWidthM
+        ? mul(
+            inward,
+            (-dot(dynamics.linearVelocityMps, inward) /
+              Math.max(s.maxRiverAccelerationMps2, 1e-8)) *
+              ((2 * dist) / pathWidth) *
+              Math.abs(s.riverShoreFactor),
+          )
+        : mul(inward, (-s.riverShoreFactor * (dist - s.riverTraversalPathWidthM)) / pathWidth);
+  return add(
+    allowCurrent ? limitVec(mul(current, 1 / dt), s.maxRiverAccelerationMps2) : zero(),
+    allowCurrent || s.alwaysAllowLateralPush
+      ? limitVec(mul(lateral, 1 / dt), s.maxLateralAccelerationMps2)
+      : zero(),
+  );
+}
 
 /** The query and native pose belong to the force snapshot, before integration. */
 export function waterPontoonContact(
@@ -834,8 +887,7 @@ export function stepWaterBuoyancy(
       result,
     };
   });
-  let river = zero(),
-    drag = zero(),
+  let drag = zero(),
     angular = zero();
   const velocityIndex =
       input.solverSafe && selected[s.velocityPontoonIndex]?.asset.type !== 'river'
@@ -844,69 +896,14 @@ export function stepWaterBuoyancy(
             selected.findIndex((body) => body?.asset.type === 'river'),
           )
         : s.velocityPontoonIndex,
-    velocityBody = selected[velocityIndex],
-    velocityTrace = traces[velocityIndex];
-  const applyRiverAcceleration = (): void => {
-    if (s.applyRiverForces && velocityBody?.asset.type === 'river' && velocityTrace) {
-      const spline = velocityTrace.splineSample;
-      if (spline) {
-        const shore = norm([
-          velocityTrace.centerM[0] - spline.positionM[0],
-          0,
-          velocityTrace.centerM[2] - spline.positionM[2],
-        ]);
-        const direction = add(
-          mul(spline.tangent, s.riverShoreFactor === 1 ? 0 : 1 - s.riverShoreFactor),
-          mul(shore, s.riverShoreFactor),
-        );
-        if (
-          !input.solverSafe &&
-          Math.abs(dot(dynamics.linearVelocityMps, direction)) < spline.speedMps
-        ) {
-          river = mul(direction, (spline.speedMps / dt) * s.riverVelocityStrength);
-          const magnitude = Math.hypot(...river);
-          if (magnitude > s.maxRiverAccelerationMps2)
-            river = mul(river, s.maxRiverAccelerationMps2 / magnitude);
-        }
-        if (input.solverSafe) {
-          const current = mul(spline.tangent, spline.speedMps * s.riverVelocityStrength);
-          const allowCurrent =
-            s.allowFastUpstream ||
-            Math.abs(dot(dynamics.linearVelocityMps, norm(current))) < spline.speedMps;
-          const distance = Math.hypot(
-            velocityTrace.centerM[0] - spline.positionM[0],
-            velocityTrace.centerM[2] - spline.positionM[2],
-          );
-          const inward = mul(shore, -1);
-          let lateral =
-            s.riverShoreFactor >= 0
-              ? mul(shore, s.riverShoreFactor)
-              : mul(
-                  inward,
-                  (-s.riverShoreFactor * (distance - s.riverTraversalPathWidthM)) /
-                    Math.max(s.riverTraversalPathWidthM, 1e-8),
-                );
-          if (s.riverShoreFactor < 0 && distance <= s.riverTraversalPathWidthM)
-            lateral = mul(
-              inward,
-              (-dot(dynamics.linearVelocityMps, inward) /
-                Math.max(s.maxRiverAccelerationMps2, 1e-8)) *
-                ((2 * distance) / Math.max(s.riverTraversalPathWidthM, 1e-8)) *
-                Math.abs(s.riverShoreFactor),
-            );
-          const limit = (v: Vec3, max: number): Vec3 =>
-            Math.hypot(...v) > max ? mul(norm(v), max) : v;
-          river = add(
-            allowCurrent ? limit(mul(current, 1 / dt), s.maxRiverAccelerationMps2) : zero(),
-            allowCurrent || s.alwaysAllowLateralPush
-              ? limit(mul(lateral, 1 / dt), s.maxLateralAccelerationMps2)
-              : zero(),
-          );
-        }
-      }
-    }
-  };
-  applyRiverAcceleration();
+    river = computeRiverAcceleration(
+      s,
+      dt,
+      Boolean(input.solverSafe),
+      dynamics,
+      selected[velocityIndex],
+      traces[velocityIndex],
+    );
   if (s.applyDrag && traces.some((t) => t.inWater)) {
     const horizontal: Vec3 = [dynamics.linearVelocityMps[0], 0, dynamics.linearVelocityMps[2]],
       speed = Math.hypot(...horizontal),

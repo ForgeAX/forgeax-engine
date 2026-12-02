@@ -1,5 +1,6 @@
 // Asset and font error contracts.
 
+import { DomainError } from './domain-error.js';
 import type { VertexAttributeMap, VertexAttributePackDetail } from './media-contracts.js';
 
 // === Asset error model SSOT (feat-20260511-asset-system-v1 / D-P1 / w3) =========
@@ -99,12 +100,7 @@ export type AssetErrorCode = keyof typeof assetErrorHints;
  * }
  * ```
  */
-export class AssetError extends Error {
-  readonly code: AssetErrorCode;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail?: Readonly<AssetErrorDetail>;
-
+export class AssetError extends DomainError<AssetErrorCode, Readonly<AssetErrorDetail>> {
   constructor(args: {
     code: AssetErrorCode;
     expected: string;
@@ -112,14 +108,7 @@ export class AssetError extends Error {
     detail?: Readonly<AssetErrorDetail>;
   }) {
     const hint = args.hint ?? ASSET_ERROR_HINTS[args.code];
-    super(`[AssetError ${args.code}] expected: ${args.expected}; hint: ${hint}`);
-    this.name = 'AssetError';
-    this.code = args.code;
-    this.expected = args.expected;
-    this.hint = hint;
-    if (args.detail !== undefined) {
-      this.detail = args.detail;
-    }
+    super('AssetError', args.code, args.expected, hint, args.detail);
   }
 }
 
@@ -257,26 +246,14 @@ export type TextErrorCode =
  * `switch (err.code) { case 'unsupported-font-format': ... err.expected ... }`
  * — never by parsing `.message`.
  */
-export class FontError extends Error {
-  readonly code: FontErrorCode;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail?: Readonly<Record<string, unknown>>;
-
+export class FontError extends DomainError<FontErrorCode, Readonly<Record<string, unknown>>> {
   constructor(args: {
     code: FontErrorCode;
     expected: string;
     hint: string;
     detail?: Readonly<Record<string, unknown>>;
   }) {
-    super(`[FontError ${args.code}] expected: ${args.expected}; hint: ${args.hint}`);
-    this.name = 'FontError';
-    this.code = args.code;
-    this.expected = args.expected;
-    this.hint = args.hint;
-    if (args.detail !== undefined) {
-      this.detail = args.detail;
-    }
+    super('FontError', args.code, args.expected, args.hint, args.detail);
   }
 }
 
@@ -288,26 +265,14 @@ export class FontError extends Error {
  * `switch (err.code) { case 'glyph-layout-failed': ... err.hint ... }`
  * — never by parsing `.message`.
  */
-export class TextError extends Error {
-  readonly code: TextErrorCode;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail?: Readonly<Record<string, unknown>>;
-
+export class TextError extends DomainError<TextErrorCode, Readonly<Record<string, unknown>>> {
   constructor(args: {
     code: TextErrorCode;
     expected: string;
     hint: string;
     detail?: Readonly<Record<string, unknown>>;
   }) {
-    super(`[TextError ${args.code}] expected: ${args.expected}; hint: ${args.hint}`);
-    this.name = 'TextError';
-    this.code = args.code;
-    this.expected = args.expected;
-    this.hint = args.hint;
-    if (args.detail !== undefined) {
-      this.detail = args.detail;
-    }
+    super('TextError', args.code, args.expected, args.hint, args.detail);
   }
 }
 

@@ -11,6 +11,17 @@ import {
 } from './node-encode-wire.js';
 
 const GIB = 1024 ** 3;
+const STRIPPED_EXEC_FLAGS = new Set([
+  '--input-type',
+  '--eval',
+  '-e',
+  '--print',
+  '-p',
+  '--max-old-space-size',
+  '--max-semi-space-size',
+  '--stack-size',
+]);
+
 interface Task {
   readonly request: ImageEncodeRequest;
   readonly bytes: number;
@@ -33,18 +44,21 @@ export interface NodeImageEncoderPool {
   ): Promise<ImageEncodeResult>;
   dispose(): Promise<void>;
 }
+
 /** Node-only producer owner. Runtime/browser image entries never import this module. */
 export function createNodeImageEncoderPool(
   options: { readonly maxWorkers?: number; readonly memoryBudgetBytes?: number } = {},
 ): NodeImageEncoderPool {
   return new ImageEncoderPool(options);
 }
+
 function workerUrl(): URL {
   const built = new URL('./node-encode-worker.mjs', import.meta.url);
   return existsSync(fileURLToPath(built))
     ? built
     : new URL('../dist/node-encode-worker.mjs', import.meta.url);
 }
+
 /** V8 heap/stack limits belong to explicit child flags, not inherited caller flags. */
 function workerExecArgv(args: readonly string[]): string[] {
   const result: string[] = [];
@@ -52,16 +66,7 @@ function workerExecArgv(args: readonly string[]): string[] {
     const arg = args[index];
     if (arg === undefined) continue;
     const name = arg.split('=', 1)[0]?.replaceAll('_', '-');
-    if (
-      name === '--input-type' ||
-      name === '--eval' ||
-      name === '-e' ||
-      name === '--print' ||
-      name === '-p' ||
-      name === '--max-old-space-size' ||
-      name === '--max-semi-space-size' ||
-      name === '--stack-size'
-    ) {
+    if (name !== undefined && STRIPPED_EXEC_FLAGS.has(name)) {
       if (!arg.includes('=')) index++;
       continue;
     }
@@ -69,6 +74,7 @@ function workerExecArgv(args: readonly string[]): string[] {
   }
   return result;
 }
+
 function admission(options: { readonly maxWorkers?: number; readonly memoryBudgetBytes?: number }) {
   const physical = Math.min(totalmem(), process.constrainedMemory() || totalmem());
   const available = Math.min(physical / 4, freemem() / 2);
@@ -85,6 +91,7 @@ function admission(options: { readonly maxWorkers?: number; readonly memoryBudge
   );
   return { workers, inputBytes: budget - workers * GIB };
 }
+
 class ImageEncoderPool implements NodeImageEncoderPool {
   readonly maxWorkers: number;
   private readonly inputLimit: number;
@@ -99,30 +106,27 @@ class ImageEncoderPool implements NodeImageEncoderPool {
   private readonly slots = new Set<Slot>();
   private readonly retirements = new Set<Promise<unknown>>();
   private disposal?: Promise<void>;
+
   constructor(options: { readonly maxWorkers?: number; readonly memoryBudgetBytes?: number }) {
     const capacity = admission(options);
     this.maxWorkers = capacity.workers;
     this.inputLimit = capacity.inputBytes;
   }
+
   encode(
     pixels: Uint8Array,
     options: BasisEncodeOptions,
     request: { readonly signal?: AbortSignal } = {},
   ): Promise<ImageEncodeResult> {
+    const reject = (reason: string) => Promise.resolve(imageEncodeFailure(options.mode, reason));
     const bytes =
       pixels.byteLength + (options.levels ?? []).reduce((sum, level) => sum + level.byteLength, 0);
     if (this.closing || request.signal?.aborted)
-      return Promise.resolve(
-        imageEncodeFailure(options.mode, 'image encoding owner closed or request aborted'),
-      );
+      return reject('image encoding owner closed or request aborted');
     if (this.queue.length >= this.maxWorkers * 2)
-      return Promise.resolve(
-        imageEncodeFailure(options.mode, 'image encoding queue capacity exhausted'),
-      );
+      return reject('image encoding queue capacity exhausted');
     if (!Number.isSafeInteger(bytes) || bytes > this.inputLimit - this.inputBytes)
-      return Promise.resolve(
-        imageEncodeFailure(options.mode, 'image encoding input memory budget exhausted'),
-      );
+      return reject('image encoding input memory budget exhausted');
     const owned = {
       id: ++this.nextId,
       pixels: new Uint8Array(pixels),
@@ -143,30 +147,40 @@ class ImageEncoderPool implements NodeImageEncoderPool {
       this.pump();
     });
   }
+
   private settle(task: Task, result: ImageEncodeResult): void {
     task.detach();
     this.inputBytes -= task.bytes;
     task.finish(result);
   }
+
+  private settleFail(task: Task, reason: string): void {
+    this.settle(task, imageEncodeFailure(task.request.options.mode, reason));
+  }
+
+  private teardownSlot(slot: Slot, reason: string, pumpAfter: boolean): void {
+    const task = slot.task;
+    slot.task = undefined;
+    if (task !== undefined) this.settleFail(task, reason);
+    this.retire(slot);
+    if (pumpAfter) this.pump();
+  }
+
   private abort(task: Task): void {
     const index = this.queue.indexOf(task);
     if (index >= 0) {
       this.queue.splice(index, 1);
-      this.settle(
-        task,
-        imageEncodeFailure(task.request.options.mode, 'image encoding aborted before dispatch'),
-      );
+      this.settleFail(task, 'image encoding aborted before dispatch');
       return;
     }
-    for (const slot of this.slots)
+    for (const slot of this.slots) {
       if (slot.task === task) {
-        slot.task = undefined;
-        this.settle(task, imageEncodeFailure(task.request.options.mode, 'image encoding aborted'));
-        this.retire(slot);
-        this.pump();
+        this.teardownSlot(slot, 'image encoding aborted', true);
         return;
       }
+    }
   }
+
   private createSlot(): Slot {
     const worker = fork(workerUrl(), [], {
       execArgv: [...workerExecArgv(process.execArgv), '--max-old-space-size=1024'],
@@ -187,6 +201,7 @@ class ImageEncoderPool implements NodeImageEncoderPool {
     });
     return slot;
   }
+
   private complete(slot: Slot, response: ImageEncodeResponse): void {
     const task = slot.task;
     if (slot.retiring || task === undefined || response.id !== task.request.id) return;
@@ -195,21 +210,13 @@ class ImageEncoderPool implements NodeImageEncoderPool {
     this.settle(task, response.result);
     this.pump();
   }
+
   private fail(slot: Slot): void {
-    if (slot.retiring) return;
-    const task = slot.task;
-    slot.task = undefined;
-    if (task !== undefined)
-      this.settle(
-        task,
-        imageEncodeFailure(
-          task.request.options.mode,
-          'image encoder worker exited before completion',
-        ),
-      );
-    this.retire(slot);
-    this.pump();
+    if (!slot.retiring) {
+      this.teardownSlot(slot, 'image encoder worker exited before completion', true);
+    }
   }
+
   private retire(slot: Slot): void {
     if (slot.retiring) return;
     slot.retiring = true;
@@ -229,6 +236,7 @@ class ImageEncoderPool implements NodeImageEncoderPool {
     };
     void pending.then(finished, finished);
   }
+
   private pump(): void {
     if (this.closing) return;
     while (this.queue.length > 0) {
@@ -238,11 +246,7 @@ class ImageEncoderPool implements NodeImageEncoderPool {
           slot = this.createSlot();
         } catch {
           const task = this.queue.shift();
-          if (task)
-            this.settle(
-              task,
-              imageEncodeFailure(task.request.options.mode, 'image encoder worker could not start'),
-            );
+          if (task) this.settleFail(task, 'image encoder worker could not start');
           continue;
         }
       }
@@ -259,23 +263,15 @@ class ImageEncoderPool implements NodeImageEncoderPool {
       }
     }
   }
+
   dispose(): Promise<void> {
     if (this.disposal !== undefined) return this.disposal;
     this.closing = true;
-    for (const task of this.queue.splice(0))
-      this.settle(
-        task,
-        imageEncodeFailure(task.request.options.mode, 'image encoding owner disposed'),
-      );
+    for (const task of this.queue.splice(0)) {
+      this.settleFail(task, 'image encoding owner disposed');
+    }
     for (const slot of this.slots) {
-      const task = slot.task;
-      slot.task = undefined;
-      if (task)
-        this.settle(
-          task,
-          imageEncodeFailure(task.request.options.mode, 'image encoding owner disposed'),
-        );
-      this.retire(slot);
+      this.teardownSlot(slot, 'image encoding owner disposed', false);
     }
     this.disposal = Promise.allSettled([...this.retirements]).then(() => {});
     return this.disposal;

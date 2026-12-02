@@ -10,7 +10,7 @@ use crate::mesh::geom::{
     cross, dot, face_area, face_centroid, face_normal, normalize, signed_axis_vector, sub,
     unsigned_axis_vector, Vec3,
 };
-use crate::mesh::{EditMesh, EDGE_SEAM, EDGE_SHARP, FACE_MIRRORED, NONE};
+use crate::mesh::{dmath, EditMesh, EDGE_SEAM, EDGE_SHARP, FACE_MIRRORED, NONE};
 
 pub const FXSL_MAGIC: u32 = 0x4c53_5846; // "FXSL" little-endian
 pub const FXSL_VERSION: u8 = 1;
@@ -465,29 +465,10 @@ fn face_neighbors(mesh: &EditMesh, f: i32, smooth_only: bool) -> Vec<i32> {
     out
 }
 
-/// Walk quad-mesh edge ring starting at `start_edge`.
 fn edge_ring(mesh: &EditMesh, start_edge: i32) -> Vec<i32> {
-    let mut visited = HashSet::new();
-    visited.insert(start_edge);
-    let mut out = vec![start_edge];
-    for start_half in [start_edge * 2, start_edge * 2 + 1] {
-        let mut h = start_half;
-        loop {
-            let f = mesh.h_face[h as usize];
-            if f == NONE || mesh.f_len[f as usize] != 4 {
-                break;
-            }
-            let opp = mesh.h_next[mesh.h_next[h as usize] as usize];
-            let next_e = opp >> 1;
-            if !visited.insert(next_e) {
-                break;
-            }
-            out.push(next_e);
-            h = opp ^ 1;
-        }
-    }
-    out.sort_unstable();
-    out
+    crate::ops::cut::walk_edge_ring(mesh, start_edge, |_, _, _| {})
+        .into_iter()
+        .collect()
 }
 
 /// Walk valence-4 edge loop starting at `start_edge`.
@@ -610,7 +591,7 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
         SelectorNode::Facing { axis, degrees } => {
             let dir = signed_axis_vector(*axis)
                 .ok_or_else(|| KernelError::invalid_value("selector", "invalid signed axis"))?;
-            let limit = (degrees * std::f64::consts::PI / 180.0).cos();
+            let limit = dmath::cos(dmath::radians(*degrees));
             Ok(mesh
                 .faces()
                 .into_iter()
@@ -686,7 +667,7 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
                 .collect())
         }
         SelectorNode::Dihedral { greater, degrees } => {
-            let limit = (degrees * std::f64::consts::PI / 180.0).cos();
+            let limit = dmath::cos(dmath::radians(*degrees));
             Ok(mesh
                 .edges()
                 .into_iter()
@@ -713,7 +694,7 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
         SelectorNode::Parallel { axis, degrees } => {
             let dir = unsigned_axis_vector(*axis)
                 .ok_or_else(|| KernelError::invalid_value("selector", "invalid axis"))?;
-            let limit = (degrees * std::f64::consts::PI / 180.0).cos();
+            let limit = dmath::cos(dmath::radians(*degrees));
             Ok(mesh
                 .edges()
                 .into_iter()
@@ -727,7 +708,7 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
         SelectorNode::Perpendicular { axis, degrees } => {
             let dir = unsigned_axis_vector(*axis)
                 .ok_or_else(|| KernelError::invalid_value("selector", "invalid axis"))?;
-            let limit = (degrees * std::f64::consts::PI / 180.0).sin();
+            let limit = dmath::sin(dmath::radians(*degrees));
             Ok(mesh
                 .edges()
                 .into_iter()
@@ -951,15 +932,19 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
 pub fn resolve_fxsl(mesh: &EditMesh, bytes: &[u8]) -> Result<Vec<i32>, KernelError> {
     let decoded = decode_fxsl(bytes)?;
     let ids = eval_node(mesh, &decoded.root)?;
+    if ids.is_empty()
+        && !matches!(
+            decoded.cardinality,
+            Cardinality::Exactly(0) | Cardinality::AtLeast(0)
+        )
+    {
+        return Err(KernelError::selection_empty(
+            "selector",
+            "selector matched 0 elements",
+        ));
+    }
     match decoded.cardinality {
-        Cardinality::NonEmpty => {
-            if ids.is_empty() {
-                return Err(KernelError::selection_empty(
-                    "selector",
-                    "selector matched 0 elements",
-                ));
-            }
-        }
+        Cardinality::NonEmpty => {}
         Cardinality::Exactly(n) => {
             if ids.len() != n as usize {
                 return Err(KernelError::selection_count(

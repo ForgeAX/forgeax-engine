@@ -435,6 +435,10 @@ export function capturePublicationProgram(
   };
 }
 
+function shapeError(subject: string): never {
+  throw new RenderPublicationError({ reason: 'shape', subject });
+}
+
 /** Validate direct-source publication without changing its eager admission route. */
 function publicationSourceEntry(
   registry: ShaderRegistry,
@@ -452,12 +456,8 @@ function publicationSourceEntry(
         previous.value.program.entryPoints,
         shader.entryPoints ?? shader.receipt?.entryPoints,
       ))
-  ) {
-    throw new RenderPublicationError({
-      reason: 'shape',
-      subject: `conflicting immutable shader ${key}`,
-    });
-  }
+  )
+    shapeError(`conflicting immutable shader ${key}`);
   return previous.ok ? undefined : shader;
 }
 
@@ -469,17 +469,14 @@ function publicationRasterSourceEntry(
   sourceInputs: WeakMap<MaterialRasterSourceInputs, MaterialRasterSourceInputs>,
 ): MaterialShaderSourceEntry | undefined {
   if (row.shader.sourceEncoding !== 'raster-source' || row.artifact !== undefined)
-    throw new RenderPublicationError({ reason: 'shape', subject: 'invalid raster source backing' });
+    shapeError('invalid raster source backing');
   let inputs = sourceInputs.get(row.recipe?.inputs);
   if (inputs === undefined && validMaterialRasterSourceInputs(row.recipe?.inputs)) {
     inputs = structuredClone(row.recipe.inputs);
     sourceInputs.set(row.recipe.inputs, inputs);
   }
   if (inputs === undefined || !validMaterialRasterSourceSelection(row.recipe?.selection, inputs))
-    throw new RenderPublicationError({
-      reason: 'shape',
-      subject: `invalid raster source for ${row.key}`,
-    });
+    shapeError(`invalid raster source for ${row.key}`);
   const recipe = { inputs, selection: structuredClone(row.recipe.selection) };
   const { sourceEncoding: _encoding, ...shader } = row.shader;
   const entry = {
@@ -489,11 +486,7 @@ function publicationRasterSourceEntry(
     prepare: () => assets.prepareMaterialSourceProgram(recipe),
   };
   const accepted = assets.shaderRegistry.validateMaterialArtifactSource(row.key, entry);
-  if (!accepted.ok)
-    throw new RenderPublicationError({
-      reason: 'shape',
-      subject: `conflicting immutable shader ${row.key}`,
-    });
+  if (!accepted.ok) shapeError(`conflicting immutable shader ${row.key}`);
   return accepted.value ? undefined : entry;
 }
 
@@ -505,53 +498,30 @@ export function installPublicationPrograms(
   if (programs.length === 0) return;
   const added: MaterialRuntimeArtifact[] = [];
   let shaders: ShaderRegistry | undefined;
+  const ensureShaders = () => (shaders ??= new ShaderRegistry({ manifestUrl: undefined }));
   const keys = new Set<string>();
   const sourceInputs = new WeakMap<MaterialRasterSourceInputs, MaterialRasterSourceInputs>();
   const stageShader = (row: RenderPublication['programs'][number]) => {
     if ('recipe' in row) {
       const source = publicationRasterSourceEntry(assets, row, sourceInputs);
-      if (source !== undefined) {
-        shaders ??= new ShaderRegistry({ manifestUrl: undefined });
-        shaders.installMaterialArtifactSource(row.key, source);
-      }
+      if (source !== undefined) ensureShaders().installMaterialArtifactSource(row.key, source);
     } else if ('sourceEncoding' in row.shader) {
       if (row.shader.sourceEncoding !== 'utf8' || row.artifact?.digest === undefined)
-        throw new RenderPublicationError({
-          reason: 'shape',
-          subject: 'byte shader publication requires its complete artifact',
-        });
-      const evidence = { bytes: row.artifact.bytes, digest: row.artifact.digest };
+        shapeError('byte shader publication requires its complete artifact');
+      const evidence = { ...row.shader, bytes: row.artifact.bytes, digest: row.artifact.digest };
       // Validation only reads the row; canonical ABI facts are built for a new program alone.
-      const accepted = assets.shaderRegistry.validateMaterialArtifactBytes(row.key, {
-        ...row.shader,
-        ...evidence,
-      });
-      if (!accepted.ok)
-        throw new RenderPublicationError({
-          reason: 'shape',
-          subject: `conflicting immutable shader ${row.key}`,
-        });
-      if (!accepted.value) {
-        shaders ??= new ShaderRegistry({ manifestUrl: undefined });
-        shaders.installMaterialArtifactBytes(row.key, {
-          ...row.shader,
-          ...evidence,
-        });
-      }
+      const accepted = assets.shaderRegistry.validateMaterialArtifactBytes(row.key, evidence);
+      if (!accepted.ok) shapeError(`conflicting immutable shader ${row.key}`);
+      if (!accepted.value) ensureShaders().installMaterialArtifactBytes(row.key, evidence);
     } else {
       const source = publicationSourceEntry(assets.shaderRegistry, row.key, row.shader);
-      if (source !== undefined) {
-        shaders ??= new ShaderRegistry({ manifestUrl: undefined });
-        shaders.installMaterialArtifact(row.key, source, assets.shaderRegistry);
-      }
+      if (source !== undefined)
+        ensureShaders().installMaterialArtifact(row.key, source, assets.shaderRegistry);
     }
   };
   for (const row of programs) {
     if (keys.has(row.key) || (row.artifact !== undefined && row.artifact.key !== row.key))
-      throw new RenderPublicationError({
-        reason: 'shape',
-        subject: 'duplicate or mismatched program key',
-      });
+      shapeError('duplicate or mismatched program key');
     keys.add(row.key);
     if (row.artifact !== undefined) {
       // Keys are unique within a publication, so only the held artifact can conflict.
@@ -566,4 +536,6 @@ export function installPublicationPrograms(
   }
   if (shaders !== undefined) assets.shaderRegistry.installMaterialArtifactsFrom(shaders);
   for (const artifact of added) assets.materialArtifactRegistry.register(artifact).unwrap();
+  // A template program selected by the producer brings no sibling family with it.
+  assets.adoptReceivedMaterialPrograms(keys);
 }

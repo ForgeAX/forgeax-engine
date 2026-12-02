@@ -69,7 +69,7 @@ describe('app GPU pass timing forwarding', () => {
       fileURLToPath(new URL('../browser-local.ts', import.meta.url)),
       'utf8',
     );
-    expect(source).toContain('gpuPassTiming: opts.gpuPassTiming');
+    expect(source).toMatch(/rendererStartupFields\(opts, \[[^\]]*'gpuPassTiming'/);
     expect(source).not.toContain('createGpuPassTimingSession');
     expect(source).not.toContain('frameLatency');
   });

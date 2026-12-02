@@ -1,12 +1,13 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { minOf, pushAll } from './arrays';
-import { Heap } from './compute/chart-ts';
 import { measureUv, uvSelfOverlaps } from './compute/uv-ts';
+import { DistanceQueue } from './distance-queue';
 import { atan2, cos, hypot2 } from './dmath';
-import { type ModelingError, modelingError } from './errors';
-import { isRespectSharp, type NormalMode, shadingHard, UnionFind } from './finish';
+import { failedPrecondition, invalidArgument, type ModelingError } from './errors';
+import { isRespectSharp, type NormalMode, shadingHard } from './finish';
 import { dot, faceArea, faceCentroid, faceNormal, length, sub, type Tuple3 } from './geom';
-import { EDGE_SEAM, EDGE_SHARP, type EditMesh, NONE } from './mesh';
+import { EDGE_SEAM, EDGE_SHARP, type EditMesh, NONE, takeMeshState } from './mesh';
+import { UnionFind } from './mesh-topology';
 import { copyPairedCorners, mirrorPairs } from './mirror-pairing';
 import type { OpDiagnostic, RoleCounts } from './ops';
 import type { EdgeSelector } from './selectors';
@@ -246,11 +247,9 @@ export function planSeams(
     options.mirror !== 'unique' &&
     options.mirror !== 'mirrored'
   ) {
-    return err(
-      modelingError('model-invalid-argument', "mirror is 'unique' or 'mirrored'", {
-        mirror: options.mirror,
-      }),
-    );
+    return invalidArgument("mirror is 'unique' or 'mirrored'", {
+      mirror: options.mirror,
+    });
   }
   if (options.mirror === 'mirrored')
     return planMirrored(mesh, faces, options, context, diagnostics);
@@ -280,11 +279,9 @@ export function planSeams(
   const maxLength = options.maxLength ?? Number.POSITIVE_INFINITY;
   const avoidCost = options.avoidCost ?? AVOID_COST;
   if (options.respectSharp !== undefined && !isRespectSharp(options.respectSharp)) {
-    return err(
-      modelingError('model-invalid-argument', 'respectSharp is a boolean or a NormalMode', {
-        respectSharp: options.respectSharp,
-      }),
-    );
+    return invalidArgument('respectSharp is a boolean or a NormalMode', {
+      respectSharp: options.respectSharp,
+    });
   }
   for (const [name, value, min] of [
     ['hardAngle', hardAngle, 0],
@@ -297,26 +294,22 @@ export function planSeams(
     ['avoidCost', avoidCost, 1],
   ] as const) {
     if (!Number.isFinite(value) || value < min) {
-      return err(
-        modelingError('model-invalid-argument', `${name} is a finite number of at least ${min}`, {
-          [name]: value,
-        }),
-      );
+      return invalidArgument(`${name} is a finite number of at least ${min}`, {
+        [name]: value,
+      });
     }
   }
   if (!(maxLength > 0)) {
-    return err(
-      modelingError('model-invalid-argument', 'maxLength is a positive number', { maxLength }),
-    );
+    return invalidArgument('maxLength is a positive number', {
+      maxLength,
+    });
   }
   const edgeSet = (name: string, selector: EdgeSelector | undefined) => {
     if (selector === undefined) return ok(new Set<number>());
     if (selector.domain !== 'edge') {
-      return err(
-        modelingError('model-invalid-argument', `${name} is an edge selector`, {
-          [name]: selector.description,
-        }),
-      );
+      return invalidArgument(`${name} is an edge selector`, {
+        [name]: selector.description,
+      });
     }
     const found = selector.resolve(mesh);
     return found.ok ? ok(new Set(found.value)) : found;
@@ -344,21 +337,15 @@ export function planSeams(
       forced.value.has(e) ||
       (interiorSet.has(e) && ((mesh.eFlags[e] as number) & EDGE_SEAM) !== 0)
     ) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'a forbidden edge is also forced or already a seam',
-          {
-            code: 'conflict',
-            edge: e,
-          },
-        ),
-      );
+      return invalidArgument('a forbidden edge is also forced or already a seam', {
+        code: 'conflict',
+        edge: e,
+      });
     }
   }
   const snapshot = forbid.size > 0 ? mesh.clone() : undefined;
   const restore = (): void => {
-    if (snapshot !== undefined) mesh.assign(snapshot);
+    if (snapshot !== undefined) takeMeshState(mesh, snapshot);
   };
   for (const e of [...forced.value].sort((a, b) => a - b)) {
     if (interiorSet.has(e)) mesh.eFlags[e] = (mesh.eFlags[e] as number) | EDGE_SEAM;
@@ -494,14 +481,15 @@ export function planSeams(
   ): number[] => {
     const dist = new Map<number, number>();
     const via = new Map<number, [number, number]>();
-    const heap = new Heap();
+    const heap = new DistanceQueue();
     for (const s of sources) {
       dist.set(s, 0);
       heap.push(0, s);
     }
     let hit = NONE;
     while (heap.size > 0) {
-      const [d, v] = heap.pop();
+      const d = heap.minimum;
+      const v = heap.pop();
       if (d > (dist.get(v) as number)) continue;
       if (targets.has(v) && d > 0) {
         hit = v;
@@ -595,13 +583,14 @@ export function planSeams(
   ): number[] => {
     const dist = new Map<number, number>();
     const parent = new Map<number, [number, number]>();
-    const heap = new Heap();
+    const heap = new DistanceQueue();
     for (const v of boundary) {
       dist.set(v, 0);
       heap.push(0, v);
     }
     while (heap.size > 0) {
-      const [d, v] = heap.pop();
+      const d = heap.minimum;
+      const v = heap.pop();
       if (d > (dist.get(v) as number)) continue;
       for (const e of vertexEdges[v] as number[]) {
         if (!inner.has(e)) continue;
@@ -617,7 +606,7 @@ export function planSeams(
     const tree = new Set([...parent.values()].map(([, e]) => e));
     const seen = new Set<number>([island.faces[0] as number]);
     const cotree = new Set<number>();
-    const dual = new Heap();
+    const dual = new DistanceQueue();
     const push = (f: number) => {
       for (const h of mesh.faceHalves(f)) {
         const e = h >> 1;
@@ -626,7 +615,7 @@ export function planSeams(
     };
     push(island.faces[0] as number);
     while (dual.size > 0) {
-      const [, h] = dual.pop();
+      const h = dual.pop();
       const to = mesh.hFace[h ^ 1] as number;
       if (seen.has(to)) continue;
       seen.add(to);
@@ -664,10 +653,11 @@ export function planSeams(
     };
     const geodesic = (source: number) => {
       const dist = new Map<number, number>([[source, 0]]);
-      const heap = new Heap();
+      const heap = new DistanceQueue();
       heap.push(0, source);
       while (heap.size > 0) {
-        const [d, f] = heap.pop();
+        const d = heap.minimum;
+        const f = heap.pop();
         if (d > (dist.get(f) as number)) continue;
         for (const [g] of neighbors(f)) {
           const nd = d + length(sub(centroid.get(f) as Tuple3, centroid.get(g) as Tuple3));
@@ -1050,16 +1040,10 @@ export function planSeams(
   const opened = closed.flatMap((island) => bisect(island));
   if (closed.length > 0 && opened.length === 0 && forbid.size > 0) {
     restore();
-    return err(
-      modelingError(
-        'model-precondition',
-        'a closed island needs a cut and every cut edge is forbidden',
-        {
-          code: 'forbid-closed',
-          islands: closed.length,
-        },
-      ),
-    );
+    return failedPrecondition('a closed island needs a cut and every cut edge is forbidden', {
+      code: 'forbid-closed',
+      islands: closed.length,
+    });
   }
   const closedCuts = mark(opened.sort((a, b) => a - b));
   for (const e of opened) removable.add(e);
@@ -1118,12 +1102,9 @@ export function planSeams(
   }
   if (stuck && forbid.size > 0) {
     restore();
-    return err(
-      modelingError(
-        'model-precondition',
-        'an island exceeds maxStretch or maxLength and every cut that would split it is forbidden',
-        { code: 'forbid-unresolved', unresolved, forbidden: forbid.size },
-      ),
+    return failedPrecondition(
+      'an island exceeds maxStretch or maxLength and every cut that would split it is forbidden',
+      { code: 'forbid-unresolved', unresolved, forbidden: forbid.size },
     );
   }
   const mergedOk = mergeThin();

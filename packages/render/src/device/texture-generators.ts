@@ -47,7 +47,17 @@ import {
   textureGeneratorParameterLayout,
   validateTextureGenerator,
 } from '@forgeax/engine-types';
-import { GpuTexture } from '../gpu-resource';
+import {
+  bgBuf,
+  bglBuf,
+  bglSamp,
+  bglTex,
+  bgSamp,
+  bgView,
+  STAGE_C,
+  STAGE_F,
+} from '../assembly/bgl-helpers';
+import { definedProps, GpuTexture } from '../gpu-resource';
 import type { RenderResourceScope } from '../publication/resource-scope';
 import { type ResidencyLease, ResidencyLifetime } from './residency-lifetime';
 import type { GpuResourceNamespace } from './scoped-gpu-resources';
@@ -193,6 +203,10 @@ export class TextureGenerators {
   preparingHandle(handle: number, namespace: GpuResourceNamespace): boolean {
     return this.handles.get(handle, namespace)?.job !== undefined;
   }
+  private retireStateGroups(state: State): void {
+    if (state.current !== undefined) this.retireGroup(state.current);
+    if (state.candidate !== undefined) this.retireGroup(state.candidate);
+  }
   release(handle: number, namespace: GpuResourceNamespace): void {
     const state = this.handles.get(handle, namespace);
     if (state === undefined) return;
@@ -201,8 +215,7 @@ export class TextureGenerators {
     if (state.consumers.size !== 0) return;
     state.key = '';
     this.states.delete(state.guid, namespace);
-    if (state.current !== undefined) this.retireGroup(state.current);
-    if (state.candidate !== undefined) this.retireGroup(state.candidate);
+    this.retireStateGroups(state);
   }
 
   prune(live: ReadonlySet<number>): void {
@@ -215,8 +228,7 @@ export class TextureGenerators {
           }
         if (state.consumers.size === 0 && state.job === undefined) {
           this.states.delete(key, namespace);
-          if (state.current !== undefined) this.retireGroup(state.current);
-          if (state.candidate !== undefined) this.retireGroup(state.candidate);
+          this.retireStateGroups(state);
         }
       }
   }
@@ -335,36 +347,35 @@ export class TextureGenerators {
     return {
       reservedBytes: this.bytes,
       groups: [...this.states.entries()].flatMap(([, rows]) =>
-        [...rows].map(([guid, state]) => ({
-          guid: String(guid),
-          world: state.world,
-          status:
-            state.error !== undefined
-              ? ('failed' as const)
-              : state.job !== undefined
-                ? ('preparing' as const)
-                : state.candidate !== undefined
-                  ? state.candidate.submitted
-                    ? ('generating' as const)
-                    : ('queued' as const)
-                  : state.current !== undefined
-                    ? ('ready' as const)
-                    : ('preparing' as const),
-          hasAccepted: state.current !== undefined,
-          ...(state.current === undefined ? {} : { acceptedGeneration: state.current.generation }),
-          ...(state.candidate === undefined
-            ? {}
-            : { candidateGeneration: state.candidate.generation }),
-          ...(state.error === undefined
-            ? {}
-            : {
-                error: {
-                  code: state.error.code,
-                  expected: state.error.expected,
-                  hint: state.error.hint,
-                },
-              }),
-        })),
+        [...rows].map(([guid, state]) =>
+          definedProps({
+            guid: String(guid),
+            world: state.world,
+            status:
+              state.error !== undefined
+                ? ('failed' as const)
+                : state.job !== undefined
+                  ? ('preparing' as const)
+                  : state.candidate !== undefined
+                    ? state.candidate.submitted
+                      ? ('generating' as const)
+                      : ('queued' as const)
+                    : state.current !== undefined
+                      ? ('ready' as const)
+                      : ('preparing' as const),
+            hasAccepted: state.current !== undefined,
+            acceptedGeneration: state.current?.generation,
+            candidateGeneration: state.candidate?.generation,
+            error:
+              state.error === undefined
+                ? undefined
+                : {
+                    code: state.error.code,
+                    expected: state.error.expected,
+                    hint: state.error.hint,
+                  },
+          }),
+        ),
       ),
     };
   }
@@ -423,11 +434,10 @@ export class TextureGenerators {
       for (const release of releases) release();
       for (const group of groups) this.failGroup(group, cause);
       if (cause instanceof RhiError) throw cause;
-      throw new RhiError({
-        code: 'webgpu-runtime-error',
-        expected: 'the GPU texture generation graph to encode successfully',
-        hint: 'inspect the generator error and repair its current recipe before retrying',
-      });
+      throw RhiError.runtimeFailure(
+        'the GPU texture generation graph to encode successfully',
+        'inspect the generator error and repair its current recipe before retrying',
+      );
     }
     let completed = false;
     return {
@@ -884,26 +894,23 @@ function generatorLayoutEntry(
   global: ShaderReflectionBoundGlobal,
   unfilterable: boolean,
 ): BindGroupLayoutEntry {
-  const base = { binding: global.binding, visibility: 2 };
   if (global.resourceKind === 'buffer' && global.addressSpace === 'uniform')
-    return {
-      ...base,
-      buffer: {
-        type: 'uniform' as const,
-        minBindingSize: global.span ?? global.typeDescriptor?.byteSize ?? 0,
-      },
-    };
+    return bglBuf(
+      global.binding,
+      STAGE_F,
+      'uniform',
+      undefined,
+      global.span ?? global.typeDescriptor?.byteSize ?? 0,
+    );
   if (global.resourceKind === 'sampler')
-    return { ...base, sampler: { type: global.samplerType ?? 'filtering' } };
+    return bglSamp(global.binding, STAGE_F, global.samplerType ?? 'filtering');
   if (global.resourceKind === 'texture' && global.textureClass === 'sampled')
-    return {
-      ...base,
-      texture: {
-        sampleType: unfilterable ? 'unfilterable-float' : (global.sampleType ?? 'float'),
-        viewDimension: global.viewDimension ?? '2d',
-        multisampled: false,
-      },
-    };
+    return bglTex(
+      global.binding,
+      STAGE_F,
+      unfilterable ? 'unfilterable-float' : (global.sampleType ?? 'float'),
+      global.viewDimension ?? '2d',
+    );
   throw failure(`read-only uniform/texture/sampler binding ${global.name}`);
 }
 
@@ -935,10 +942,7 @@ function createLayerBindings(
     if (resource === undefined) throw failure(`loaded read resource ${read.name}`);
     if ('kind' in resource && resource.kind === 'sampler') {
       if (global.resourceKind !== 'sampler') throw failure(`sampler binding ${global.name}`);
-      bindings.push({
-        binding: global.binding,
-        resource: { kind: 'sampler', value: resource.sampler },
-      });
+      bindings.push(bgSamp(global.binding, resource.sampler));
     } else {
       if (global.resourceKind !== 'texture' || !('texture' in resource))
         throw failure(`texture binding ${global.name}`);
@@ -955,11 +959,12 @@ function createLayerBindings(
               mipLevelCount,
             }
           : { dimension, baseMipLevel, mipLevelCount };
-      const view = device.createTextureView(resource.texture.handle, viewDescriptor).unwrap();
-      bindings.push({
-        binding: global.binding,
-        resource: { kind: 'textureView', value: view },
-      });
+      bindings.push(
+        bgView(
+          global.binding,
+          device.createTextureView(resource.texture.handle, viewDescriptor).unwrap(),
+        ),
+      );
       const graph =
         'graph' in resource
           ? resource.graph
@@ -1130,10 +1135,7 @@ async function addVolumePass(
 
   const bindLayout = device
     .createBindGroupLayout({
-      entries: [
-        { binding: 0, visibility: 4, buffer: { type: 'storage' } },
-        { binding: 1, visibility: 4, buffer: { type: 'uniform', minBindingSize: 16 } },
-      ],
+      entries: [bglBuf(0, STAGE_C, 'storage'), bglBuf(1, STAGE_C, 'uniform', undefined, 16)],
     })
     .unwrap();
   const layout = device.createPipelineLayout({ bindGroupLayouts: [bindLayout] }).unwrap();
@@ -1150,13 +1152,7 @@ async function addVolumePass(
       device.createComputePipeline(descriptor))
   ).unwrap();
   const bindings = device
-    .createBindGroup({
-      layout: bindLayout,
-      entries: [
-        { binding: 0, resource: { kind: 'buffer', value: { buffer: data } } },
-        { binding: 1, resource: { kind: 'buffer', value: { buffer: params } } },
-      ],
-    })
+    .createBindGroup({ layout: bindLayout, entries: [bgBuf(0, data), bgBuf(1, params)] })
     .unwrap();
   const buffer = builder.importBuffer(`${name}/packed`, bufferDescriptor, () => data).unwrap();
   builder
@@ -1224,5 +1220,5 @@ function createUniformBinding(
   const buffer = device.createBuffer({ size, usage: 0x40 | 0x08 }).unwrap();
   buffers.push(buffer);
   device.queue.writeBuffer(buffer, 0, data).unwrap();
-  return { binding: global.binding, resource: { kind: 'buffer', value: { buffer } } };
+  return bgBuf(global.binding, buffer);
 }

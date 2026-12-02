@@ -113,6 +113,7 @@ describe('w7 type-level - 5 component schemas yield exact data shapes via ShapeO
       | 'target'
       | 'targetLayer'
       | 'postProcessing'
+      | 'postEffects'
     >();
     expectTypeOf<Data['fov']>().toEqualTypeOf<number>();
     expectTypeOf<Data['bloomQuality']>().toEqualTypeOf<number>();

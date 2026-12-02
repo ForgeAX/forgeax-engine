@@ -3,7 +3,6 @@ import { facePoints, meshVolume } from '../../geom';
 import type { EditMesh } from '../../mesh';
 import type { NurbsSurface } from '../../nurbs';
 import { type LoopEdge, ShapeAssembler } from '../assembler';
-import { delaunay } from '../delaunay';
 import { measure } from '../measure';
 import { MAX_TRIM_POINTS, tessellate } from '../tessellate';
 import { inTrim, windingNumber } from '../trim';
@@ -84,19 +83,6 @@ describe('windingNumber and inTrim', () => {
     expect(inTrim([band], [0.9 + 2 * Math.PI, 0.5], { u: 2 * Math.PI, v: 0 })).toBe(true);
     expect(inTrim([band], [0.9, 0.5], { u: 0, v: 0 })).toBe(true);
     expect(inTrim([band], [0.9 + 2 * Math.PI, 0.5], { u: 0, v: 0 })).toBe(false);
-  });
-});
-
-describe('delaunay', () => {
-  it('triangulates a unit square into two triangles with no point inside a circumcircle', () => {
-    const pts: [number, number][] = [
-      [0, 0],
-      [1, 0],
-      [1, 1],
-      [0, 1],
-    ];
-    const tris = delaunay(pts);
-    expect(tris).toHaveLength(2);
   });
 });
 

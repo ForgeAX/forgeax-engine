@@ -30,6 +30,11 @@ uniform vec4 fxDirectSpotMeta[${MAX_HOOKED_SPOT}];
 uniform sampler2D fxDirectShadowMap;
 uniform mat4 fxDirectShadowVP[${MAX_HOOKED_SHADOW_SLOTS}];
 uniform vec4 fxDirectShadowMeta;
+uniform vec4 fxDirectShadowGrid;
+uniform vec4 fxDirectPointShadowPos;
+uniform vec4 fxDirectPointShadowMeta;
+uniform samplerCube fxDirectEnvCube;
+uniform vec4 fxDirectEnvMeta;
 uniform vec4 fxDirectFogColor;
 uniform vec4 fxDirectFogParams;
 
@@ -58,13 +63,14 @@ float fxSampleShadowAtlas(int slot, vec3 wp, vec3 wn) {
   if (tuv.x < 0.002 || tuv.x > 0.998 || tuv.y < 0.002 || tuv.y > 0.998 || ndc.z < 0.0 || ndc.z > 1.0) {
     return 1.0;
   }
-  float tiled = fxDirectShadowMeta.y > 1.5 ? 1.0 : 0.0;
+  float cols = max(fxDirectShadowGrid.z, 1.0);
+  float rows = max(fxDirectShadowGrid.w, 1.0);
   float fs = float(slot);
-  vec2 tileOff = tiled > 0.5 ? vec2(mod(fs, 2.0) * 0.5, floor(fs * 0.5) * 0.5) : vec2(0.0);
-  float tileScale = tiled > 0.5 ? 0.5 : 1.0;
-  float texel = fxDirectShadowMeta.x;
-  vec2 minUv = tileOff + vec2(texel);
-  vec2 maxUv = tileOff + vec2(tileScale) - vec2(texel);
+  vec2 tileScale = vec2(1.0 / cols, 1.0 / rows);
+  vec2 tileOff = vec2(mod(fs, cols), floor(fs / cols)) * tileScale;
+  vec2 texel = fxDirectShadowGrid.xy;
+  vec2 minUv = tileOff + texel;
+  vec2 maxUv = tileOff + tileScale - texel;
   vec2 baseUv = tileOff + tuv * tileScale;
   float cmpZ = ndc.z - fxDirectShadowMeta.z;
   float vis = 0.0;
@@ -73,6 +79,49 @@ float fxSampleShadowAtlas(int slot, vec3 wp, vec3 wn) {
       vec2 suv = clamp(baseUv + vec2(float(ox), float(oy)) * texel * 1.5, minUv, maxUv);
       float d = texture2D(fxDirectShadowMap, suv).r;
       vis += cmpZ <= d ? 1.0 : 0.0;
+    }
+  }
+  return vis / 9.0;
+}
+
+float fxSamplePointShadowAtlas(vec3 wp, vec3 wn) {
+  if (fxDirectShadowMeta.w < 0.5 || fxDirectPointShadowPos.w < 0.0) return 1.0;
+  vec3 d = (wp + wn * 0.04) - fxDirectPointShadowPos.xyz;
+  vec3 ad = abs(d);
+  float face = 0.0;
+  float zEye = 1.0;
+  vec2 ndcXY = vec2(0.0);
+  if (ad.x >= ad.y && ad.x >= ad.z) {
+    if (d.x >= 0.0) { face = 0.0; zEye = d.x; ndcXY = vec2(d.z, d.y) / zEye; }
+    else { face = 1.0; zEye = -d.x; ndcXY = vec2(-d.z, d.y) / zEye; }
+  } else if (ad.y >= ad.x && ad.y >= ad.z) {
+    if (d.y >= 0.0) { face = 2.0; zEye = d.y; ndcXY = vec2(d.x, d.z) / zEye; }
+    else { face = 3.0; zEye = -d.y; ndcXY = vec2(d.x, -d.z) / zEye; }
+  } else {
+    if (d.z >= 0.0) { face = 4.0; zEye = d.z; ndcXY = vec2(-d.x, d.y) / zEye; }
+    else { face = 5.0; zEye = -d.z; ndcXY = vec2(d.x, d.y) / zEye; }
+  }
+  float nearZ = fxDirectPointShadowMeta.x;
+  float farZ = fxDirectPointShadowMeta.y;
+  if (zEye <= nearZ || zEye >= farZ) return 1.0;
+  vec2 tuv = clamp(vec2(ndcXY.x * 0.5 + 0.5, 0.5 - ndcXY.y * 0.5), vec2(0.0), vec2(1.0));
+  float slot = fxDirectPointShadowPos.w + face;
+  float cols = max(fxDirectShadowGrid.z, 1.0);
+  float rows = max(fxDirectShadowGrid.w, 1.0);
+  vec2 tileScale = vec2(1.0 / cols, 1.0 / rows);
+  vec2 tileOff = vec2(mod(slot, cols), floor(slot / cols)) * tileScale;
+  vec2 texel = fxDirectShadowGrid.xy;
+  vec2 minUv = tileOff + texel;
+  vec2 maxUv = tileOff + tileScale - texel;
+  vec2 baseUv = tileOff + tuv * tileScale;
+  float ndcZ = (farZ * (zEye - nearZ)) / max(zEye * (farZ - nearZ), 1e-5);
+  float cmpZ = ndcZ - fxDirectPointShadowMeta.w;
+  float vis = 0.0;
+  for (int oy = -1; oy <= 1; oy++) {
+    for (int ox = -1; ox <= 1; ox++) {
+      vec2 suv = clamp(baseUv + vec2(float(ox), float(oy)) * texel * 1.5, minUv, maxUv);
+      float sd = texture2D(fxDirectShadowMap, suv).r;
+      vis += cmpZ <= sd ? 1.0 : 0.0;
     }
   }
   return vis / 9.0;
@@ -114,6 +163,24 @@ const HOOKED_STANDARD_LIGHT_EVAL = /* glsl */ `
         vec3 fxRad = fxDirectDirColor[li].rgb * (fxNdotL * fxSh);
         reflectedLight.directDiffuse += fxKd * fxDiff * fxRad;
         reflectedLight.directSpecular += fxSpec * fxRad;
+#ifdef USE_CLEARCOAT
+        float fxCcRough = clamp(material.clearcoatRoughness, 0.04, 1.0);
+        float fxCcA = fxCcRough * fxCcRough;
+        float fxCcA2 = fxCcA * fxCcA;
+        float fxCcK = ((fxCcRough + 1.0) * (fxCcRough + 1.0)) * 0.125;
+        vec3 fxCcN = normalize(geometryClearcoatNormal);
+        float fxCcNdotL = max(dot(fxCcN, fxL), 0.0);
+        float fxCcNdotV = max(dot(fxCcN, fxV), 0.001);
+        if (fxCcNdotL > 0.0) {
+          float fxCcNdotH = max(dot(fxCcN, fxH), 0.0);
+          float fxCcDen = fxCcNdotH * fxCcNdotH * (fxCcA2 - 1.0) + 1.0;
+          float fxCcD = fxCcA2 / max(PI * fxCcDen * fxCcDen, 1e-6);
+          float fxCcG = (fxCcNdotV / max(fxCcNdotV * (1.0 - fxCcK) + fxCcK, 1e-5)) *
+                        (fxCcNdotL / max(fxCcNdotL * (1.0 - fxCcK) + fxCcK, 1e-5));
+          vec3 fxCcF = material.clearcoatF0 + (vec3(material.clearcoatF90) - material.clearcoatF0) * pow(clamp(1.0 - fxHdotV, 0.0, 1.0), 5.0);
+          clearcoatSpecularDirect += ((fxCcD * fxCcG * fxCcF) / max(4.0 * fxCcNdotV * fxCcNdotL, 0.001)) * (fxDirectDirColor[li].rgb * (fxCcNdotL * fxSh));
+        }
+#endif
       }
     }
   }
@@ -128,6 +195,9 @@ const HOOKED_STANDARD_LIGHT_EVAL = /* glsl */ `
     float fxNdotL = max(dot(fxN, fxL), 0.0);
     if (fxNdotL > 0.0) {
       float fxAtten = fxDistanceAtten(fxDist, fxDistSq, fxDirectPointPos[li].w, fxDirectPointColor[li].w);
+      if (fxAtten > 0.0 && fxDirectPointShadowPos.w >= 0.0 && li == int(floor(fxDirectPointShadowMeta.z + 0.5))) {
+        fxAtten *= fxSamplePointShadowAtlas(fxWorldPos, fxWorldN);
+      }
       if (fxAtten > 0.0) {
         vec3 fxH = normalize(fxL + fxV);
         float fxNdotH = max(dot(fxN, fxH), 0.0);
@@ -142,6 +212,24 @@ const HOOKED_STANDARD_LIGHT_EVAL = /* glsl */ `
         vec3 fxRad = fxDirectPointColor[li].rgb * (fxAtten * fxNdotL);
         reflectedLight.directDiffuse += fxKd * fxDiff * fxRad;
         reflectedLight.directSpecular += fxSpec * fxRad;
+#ifdef USE_CLEARCOAT
+        float fxCcRough = clamp(material.clearcoatRoughness, 0.04, 1.0);
+        float fxCcA = fxCcRough * fxCcRough;
+        float fxCcA2 = fxCcA * fxCcA;
+        float fxCcK = ((fxCcRough + 1.0) * (fxCcRough + 1.0)) * 0.125;
+        vec3 fxCcN = normalize(geometryClearcoatNormal);
+        float fxCcNdotL = max(dot(fxCcN, fxL), 0.0);
+        float fxCcNdotV = max(dot(fxCcN, fxV), 0.001);
+        if (fxCcNdotL > 0.0) {
+          float fxCcNdotH = max(dot(fxCcN, fxH), 0.0);
+          float fxCcDen = fxCcNdotH * fxCcNdotH * (fxCcA2 - 1.0) + 1.0;
+          float fxCcD = fxCcA2 / max(PI * fxCcDen * fxCcDen, 1e-6);
+          float fxCcG = (fxCcNdotV / max(fxCcNdotV * (1.0 - fxCcK) + fxCcK, 1e-5)) *
+                        (fxCcNdotL / max(fxCcNdotL * (1.0 - fxCcK) + fxCcK, 1e-5));
+          vec3 fxCcF = material.clearcoatF0 + (vec3(material.clearcoatF90) - material.clearcoatF0) * pow(clamp(1.0 - fxHdotV, 0.0, 1.0), 5.0);
+          clearcoatSpecularDirect += ((fxCcD * fxCcG * fxCcF) / max(4.0 * fxCcNdotV * fxCcNdotL, 0.001)) * (fxDirectPointColor[li].rgb * (fxCcNdotL * fxAtten));
+        }
+#endif
       }
     }
   }
@@ -179,6 +267,24 @@ const HOOKED_STANDARD_LIGHT_EVAL = /* glsl */ `
         vec3 fxRad = fxDirectSpotColor[li].rgb * (fxAtten * fxNdotL);
         reflectedLight.directDiffuse += fxKd * fxDiff * fxRad;
         reflectedLight.directSpecular += fxSpec * fxRad;
+#ifdef USE_CLEARCOAT
+        float fxCcRough = clamp(material.clearcoatRoughness, 0.04, 1.0);
+        float fxCcA = fxCcRough * fxCcRough;
+        float fxCcA2 = fxCcA * fxCcA;
+        float fxCcK = ((fxCcRough + 1.0) * (fxCcRough + 1.0)) * 0.125;
+        vec3 fxCcN = normalize(geometryClearcoatNormal);
+        float fxCcNdotL = max(dot(fxCcN, fxL), 0.0);
+        float fxCcNdotV = max(dot(fxCcN, fxV), 0.001);
+        if (fxCcNdotL > 0.0) {
+          float fxCcNdotH = max(dot(fxCcN, fxH), 0.0);
+          float fxCcDen = fxCcNdotH * fxCcNdotH * (fxCcA2 - 1.0) + 1.0;
+          float fxCcD = fxCcA2 / max(PI * fxCcDen * fxCcDen, 1e-6);
+          float fxCcG = (fxCcNdotV / max(fxCcNdotV * (1.0 - fxCcK) + fxCcK, 1e-5)) *
+                        (fxCcNdotL / max(fxCcNdotL * (1.0 - fxCcK) + fxCcK, 1e-5));
+          vec3 fxCcF = material.clearcoatF0 + (vec3(material.clearcoatF90) - material.clearcoatF0) * pow(clamp(1.0 - fxHdotV, 0.0, 1.0), 5.0);
+          clearcoatSpecularDirect += ((fxCcD * fxCcG * fxCcF) / max(4.0 * fxCcNdotV * fxCcNdotL, 0.001)) * (fxDirectSpotColor[li].rgb * (fxCcNdotL * fxAtten));
+        }
+#endif
       }
     }
   }
@@ -188,7 +294,31 @@ const HOOKED_STANDARD_LIGHT_EVAL = /* glsl */ `
   vec3 fxHemi = mix(fxDirectHemiGround.rgb, fxDirectHemiSky.rgb, fxHemiW) * fxDirectLightCounts.w;
   vec3 fxFIbl = fxF0 + (max(vec3(1.0 - fxRough), fxF0) - fxF0) * pow(clamp(1.0 - fxNdotV, 0.0, 1.0), 5.0);
   reflectedLight.indirectDiffuse += material.diffuseColor * (vec3(1.0) - fxFIbl) * fxHemi;
-  reflectedLight.indirectSpecular += fxHemi * fxFIbl * (1.0 - fxRough * 0.45) * fxDirectHemiSky.w;
+  vec3 fxEnvSpec = fxHemi;
+  if (fxDirectEnvMeta.x > 0.0) {
+    vec3 fxWorldV = normalize(cameraPosition - fxWorldPos);
+    vec3 fxEnvR = reflect(-fxWorldV, fxWorldN);
+    float fxEnvMip = clamp(fxRough * fxDirectEnvMeta.y, 0.0, fxDirectEnvMeta.y);
+    fxEnvSpec = textureLod(fxDirectEnvCube, fxEnvR, fxEnvMip).rgb * fxDirectEnvMeta.x;
+  }
+  reflectedLight.indirectSpecular += fxEnvSpec * fxFIbl * (1.0 - fxRough * 0.45) * fxDirectHemiSky.w;
+#ifdef USE_CLEARCOAT
+  {
+    vec3 fxCcN = normalize(geometryClearcoatNormal);
+    vec3 fxCcWorldN = normalize(inverseTransformDirection(fxCcN, viewMatrix));
+    float fxCcNdotV = max(dot(fxCcN, fxV), 0.001);
+    float fxCcR = clamp(material.clearcoatRoughness, 0.04, 1.0);
+    vec3 fxCcFIbl = material.clearcoatF0 + (vec3(material.clearcoatF90) - material.clearcoatF0) * pow(clamp(1.0 - fxCcNdotV, 0.0, 1.0), 5.0);
+    vec3 fxCcEnv = fxHemi;
+    if (fxDirectEnvMeta.x > 0.0) {
+      vec3 fxCcWorldV = normalize(cameraPosition - fxWorldPos);
+      vec3 fxCcRefl = reflect(-fxCcWorldV, fxCcWorldN);
+      float fxCcMip = clamp(fxCcR * fxDirectEnvMeta.y, 0.0, fxDirectEnvMeta.y);
+      fxCcEnv = textureLod(fxDirectEnvCube, fxCcRefl, fxCcMip).rgb * fxDirectEnvMeta.x;
+    }
+    clearcoatSpecularIndirect += fxCcEnv * fxCcFIbl * (1.0 - fxCcR * 0.45) * fxDirectHemiSky.w;
+  }
+#endif
 }
 `;
 
@@ -261,7 +391,11 @@ if (fxDirectFogColor.w > 0.5) {
 `;
 
 export function isLitHookedMaterialType(materialType: string): boolean {
-  return materialType === 'MeshStandardMaterial' || materialType === 'MeshLambertMaterial';
+  return (
+    materialType === 'MeshStandardMaterial' ||
+    materialType === 'MeshPhysicalMaterial' ||
+    materialType === 'MeshLambertMaterial'
+  );
 }
 
 export function injectDirectHookedVertexGlsl(vertexShader: string, materialType: string): string {
@@ -293,7 +427,7 @@ export function injectDirectHookedLightingGlsl(
       )
     : `${HOOKED_LIGHT_UNIFORM_DECLS}\n${fragmentShader}`;
   const evalSnippet =
-    materialType === 'MeshStandardMaterial'
+    materialType === 'MeshStandardMaterial' || materialType === 'MeshPhysicalMaterial'
       ? HOOKED_STANDARD_LIGHT_EVAL
       : HOOKED_LAMBERT_LIGHT_EVAL;
   const withLighting = withDecls.replace(
@@ -348,6 +482,12 @@ export class DirectHookedLightPacker {
   private readonly spotMeta = makeVec4Array(MAX_HOOKED_SPOT);
   private readonly shadowVps = makeMat4Array(MAX_HOOKED_SHADOW_SLOTS);
   private readonly shadowMeta: [number, number, number, number] = [1 / 1024, 1, 0.002, 0];
+  private readonly shadowGrid: [number, number, number, number] = [1 / 1024, 1 / 1024, 1, 1];
+  private readonly pointShadowPos: [number, number, number, number] = [0, 0, 0, -1];
+  private readonly pointShadowMeta: [number, number, number, number] = [0.1, 30, -1, 0.0025];
+  private readonly envMeta: [number, number, number, number] = [0, 0, 0, 0];
+  private baseEnvIntensity = 0;
+  private baseEnvMaxMip = 0;
   private readonly fogColor: [number, number, number, number] = [0, 0, 0, 0];
   private readonly fogParams: [number, number, number, number] = [0, 10, 100, 0];
 
@@ -365,12 +505,23 @@ export class DirectHookedLightPacker {
     owned.fxDirectSpotMeta = this.spotMeta;
     owned.fxDirectShadowVP = this.shadowVps;
     owned.fxDirectShadowMeta = this.shadowMeta;
+    owned.fxDirectShadowGrid = this.shadowGrid;
+    owned.fxDirectPointShadowPos = this.pointShadowPos;
+    owned.fxDirectPointShadowMeta = this.pointShadowMeta;
+    owned.fxDirectEnvMeta = this.envMeta;
     owned.fxDirectFogColor = this.fogColor;
     owned.fxDirectFogParams = this.fogParams;
   }
 
-  setEnvMapIntensity(envMapIntensity: number): void {
+  setEnvMapIntensity(envMapIntensity: number, overrideCubeMipCount?: number): void {
     this.hemiSky[3] = envMapIntensity;
+    if (overrideCubeMipCount !== undefined) {
+      this.envMeta[0] = 1.0;
+      this.envMeta[1] = Math.max(0, overrideCubeMipCount - 1);
+    } else {
+      this.envMeta[0] = this.baseEnvIntensity;
+      this.envMeta[1] = this.baseEnvMaxMip;
+    }
   }
 
   private packDirLight(
@@ -448,17 +599,45 @@ export class DirectHookedLightPacker {
   private packShadowAtlas(shadowAtlas: KernelStandardShadowAtlasState | undefined): boolean {
     if (shadowAtlas === undefined) {
       this.shadowMeta[3] = 0;
+      this.pointShadowPos[3] = -1;
+      this.pointShadowMeta[2] = -1;
       return false;
     }
-    this.shadowMeta[0] = 1 / Math.max(1, shadowAtlas.atlasDim);
+    const atlasW = Math.max(1, shadowAtlas.atlasWidth ?? shadowAtlas.atlasDim);
+    const atlasH = Math.max(1, shadowAtlas.atlasHeight ?? shadowAtlas.atlasDim);
+    this.shadowMeta[0] = 1 / atlasW;
     this.shadowMeta[1] = shadowAtlas.cascadeCount;
     this.shadowMeta[2] = 0.002;
     this.shadowMeta[3] = 1;
+    this.shadowGrid[0] = 1 / atlasW;
+    this.shadowGrid[1] = 1 / atlasH;
+    this.shadowGrid[2] = Math.max(
+      1,
+      shadowAtlas.atlasCols ?? (shadowAtlas.cascadeCount > 1 ? 2 : 1),
+    );
+    this.shadowGrid[3] = Math.max(
+      1,
+      shadowAtlas.atlasRows ?? (shadowAtlas.cascadeCount > 1 ? 2 : 1),
+    );
     for (let c = 0; c < MAX_HOOKED_SHADOW_SLOTS; c++) {
       const src = shadowAtlas.vps[Math.min(c, shadowAtlas.cascadeCount - 1)];
       if (src !== undefined) {
         (this.shadowVps[c] as Float32Array).set(src.subarray(0, 16), 0);
       }
+    }
+    const ps = shadowAtlas.pointShadow;
+    if (ps !== undefined) {
+      this.pointShadowPos[0] = ps.position[0];
+      this.pointShadowPos[1] = ps.position[1];
+      this.pointShadowPos[2] = ps.position[2];
+      this.pointShadowPos[3] = ps.baseSlot;
+      this.pointShadowMeta[0] = ps.near;
+      this.pointShadowMeta[1] = ps.far;
+      this.pointShadowMeta[2] = -1;
+      this.pointShadowMeta[3] = 0.0025;
+    } else {
+      this.pointShadowPos[3] = -1;
+      this.pointShadowMeta[2] = -1;
     }
     return true;
   }
@@ -482,18 +661,33 @@ export class DirectHookedLightPacker {
     envMapIntensity: number,
     shadowAtlas?: KernelStandardShadowAtlasState,
     fog?: KernelStandardFogInput,
+    envCube?: {
+      readonly envCubeIntensity?: number | undefined;
+      readonly envCubeMipCount?: number | undefined;
+    },
   ): void {
     const hasShadow = this.packShadowAtlas(shadowAtlas);
     this.packFog(fog);
+    const cubeIntensity = envCube?.envCubeIntensity ?? 0;
+    this.baseEnvIntensity = cubeIntensity > 0 ? cubeIntensity : 0;
+    this.baseEnvMaxMip = Math.max(0, (envCube?.envCubeMipCount ?? 1) - 1);
+    this.envMeta[0] = this.baseEnvIntensity;
+    this.envMeta[1] = this.baseEnvMaxMip;
+    this.envMeta[2] = 0;
+    this.envMeta[3] = 0;
     let dCount = 0;
     let pCount = 0;
     let sCount = 0;
+    const pointShadowGlobalIdx = shadowAtlas?.pointShadow?.lightIndex ?? -1;
     for (let i = 0; i < lights.length; i++) {
       const l = lights[i];
       if (l === undefined || l.intensity <= 0) continue;
       if (l.kind === 'directional' && dCount < MAX_HOOKED_DIR) {
         this.packDirLight(dCount++, l, viewMatrix, hasShadow);
       } else if (l.kind === 'point' && pCount < MAX_HOOKED_POINT) {
+        if (i === pointShadowGlobalIdx) {
+          this.pointShadowMeta[2] = pCount;
+        }
         this.packPointLight(pCount++, l, viewMatrix);
       } else if (l.kind === 'spot' && sCount < MAX_HOOKED_SPOT) {
         this.packSpotLight(sCount++, l, viewMatrix, hasShadow);

@@ -42,6 +42,13 @@ export interface FeatureSceneSdfSource {
   readonly sourceScope: RenderResourceScope;
 }
 
+function sdfError(
+  reason: ConstructorParameters<typeof SceneSdfUnavailableError>[0]['reason'],
+  cause?: unknown,
+): SceneSdfUnavailableError {
+  return new SceneSdfUnavailableError(cause === undefined ? { reason } : { reason, cause });
+}
+
 /** A demand-scoped Renderer producer. Candidate replacement commits only after
  * the same physical submission as its consuming simulation. */
 export function createFeatureSceneSdf(internals: RenderSystemInternals) {
@@ -50,20 +57,101 @@ export function createFeatureSceneSdf(internals: RenderSystemInternals) {
   const candidates = new Map<string, Region>();
   const failed = new Set<string>();
   const release = (region: Region) => region.lifetime.retire();
+  const clearTransaction = () => {
+    candidates.clear();
+    requested.clear();
+    failed.clear();
+  };
   let collisions: CollisionSceneRows | undefined;
   const collisionRows = (scope: RenderResourceScope) => {
     if (collisions?.scope !== scope) collisions = new CollisionSceneRows(scope);
     return collisions;
   };
   const sourceKey = (current: FeatureSceneSdfSource): SourceKey => {
-    const retained = current.retained;
-    if (retained === undefined || !retained.isCurrent() || !retained.isSourceCurrent())
-      throw new SceneSdfUnavailableError({ reason: 'missing-source' });
-    const scope = current.sourceScope;
-    if (scope === undefined) throw new SceneSdfUnavailableError({ reason: 'missing-source' });
-    // Mesh and Material frames carry adopted asset publications; the collision
-    // roster revision moves only when one of this World's contributions changed.
+    const { retained, sourceScope: scope } = current;
+    if (
+      retained === undefined ||
+      !retained.isCurrent() ||
+      !retained.isSourceCurrent() ||
+      scope === undefined
+    )
+      throw sdfError('missing-source');
     return [retained.identity, collisionRows(scope).sync(retained), scope];
+  };
+  const createRegion = (request: Request, refs: SourceKey, rangeKey: string): Region => {
+    const device = internals.device;
+    const align = device.limits.minStorageBufferOffsetAlignment;
+    if (!device.caps.compute || !device.caps.storageBuffer || align > 256 || 256 % align !== 0)
+      throw sdfError('capability');
+    const projection = collisionRows(refs[2]).project(request.descriptor);
+    const packed = packGlobalSdfComposition(projection.instances, {
+      ...request.descriptor,
+      coverageDistance: request.descriptor.maxDistance,
+    });
+    if (!packed.ok) throw sdfError('invalid-range', packed.error);
+    if (packed.value.grid.dimensions.some((v) => v < 2)) throw sdfError('invalid-range');
+    const factory = internals.immediateShaderModuleFactory ?? internals.shaderModuleFactory;
+    const module = factory?.createShaderModule({
+      code: GLOBAL_SDF_COMPOSE_WGSL,
+      label: 'scene-sdf.compose',
+    });
+    if (module === undefined || !module.ok) throw sdfError('preparing', module?.error);
+    const compose = createGlobalSdfCompositionRecorder(device, module.value).unwrap();
+    const owned: Buffer[] = [];
+    try {
+      const count = packed.value.voxelCount;
+      const size = 256 + count * 16;
+      if (size > device.limits.maxStorageBufferBindingSize || size > device.limits.maxBufferSize)
+        throw sdfError('budget');
+      const buffer = device
+        .createBuffer({ label: 'scene-sdf.grid-and-voxels', size, usage: 128 | 12 })
+        .unwrap();
+      owned.push(buffer);
+      const header = new Uint8Array(256);
+      header.set(packed.value.data.settings);
+      new DataView(header.buffer).setFloat32(
+        36,
+        projection.errorBound + Math.sqrt(3) * packed.value.grid.spacing,
+        true,
+      );
+      device.queue.writeBuffer(buffer, 0, header).unwrap();
+      const input = {} as Record<
+        keyof GlobalSdfCompositionInputs,
+        GlobalSdfCompositionInputs['voxels']
+      >;
+      for (const name of ['instances', 'fields', 'bounds', 'settings'] as const) {
+        const data = packed.value.data[name];
+        const storage = device
+          .createBuffer({
+            label: `scene-sdf.${name}`,
+            size: data.byteLength,
+            usage: (name === 'settings' ? 64 : 128) | 12,
+          })
+          .unwrap();
+        owned.push(storage);
+        device.queue.writeBuffer(storage, 0, data).unwrap();
+        input[name] = { buffer: storage, size: data.byteLength };
+      }
+      input.voxels = { buffer, offset: 256, size: count * 16 };
+      return {
+        device,
+        sourceKey: refs,
+        rangeKey,
+        input,
+        buffer,
+        size,
+        voxelCount: count,
+        compose: compose.record,
+        composed: false,
+        consumers: new Set(),
+        lifetime: new ResidencyLifetime(() => {
+          for (const ownedBuffer of owned) device.destroyBuffer(ownedBuffer);
+        }),
+      };
+    } catch (error) {
+      for (const ownedBuffer of owned) device.destroyBuffer(ownedBuffer);
+      throw error;
+    }
   };
   return {
     begin() {
@@ -79,9 +167,8 @@ export function createFeatureSceneSdf(internals: RenderSystemInternals) {
         ...descriptor,
         coverageDistance: descriptor.maxDistance,
       });
-      if (!normalized.ok || normalized.value.dimensions.some((v) => v < 2)) {
-        throw new SceneSdfUnavailableError({ reason: 'invalid-range' });
-      }
+      if (!normalized.ok || normalized.value.dimensions.some((v) => v < 2))
+        throw sdfError('invalid-range');
       const key = JSON.stringify([identity, request.name]);
       const refs = sourceKey(current);
       const rangeKey = JSON.stringify([
@@ -102,105 +189,10 @@ export function createFeatureSceneSdf(internals: RenderSystemInternals) {
           region.sourceKey[1] !== refs[1] ||
           region.sourceKey[2] !== refs[2])
       ) {
-        // All consumers in one transaction observe the same source. Keep the
-        // candidate reachable for rejection cleanup rather than overwriting it.
-        if (candidate !== undefined)
-          throw new SceneSdfUnavailableError({ reason: 'missing-source' });
+        if (candidate !== undefined) throw sdfError('missing-source');
         region = undefined;
       }
-      if (region === undefined) {
-        const device = internals.device;
-        if (
-          !device.caps.compute ||
-          !device.caps.storageBuffer ||
-          device.limits.minStorageBufferOffsetAlignment > 256 ||
-          256 % device.limits.minStorageBufferOffsetAlignment !== 0
-        )
-          throw new SceneSdfUnavailableError({ reason: 'capability' });
-        const projection = collisionRows(refs[2]).project(request.descriptor);
-        const packed = packGlobalSdfComposition(projection.instances, {
-          ...request.descriptor,
-          coverageDistance: request.descriptor.maxDistance,
-        });
-        if (!packed.ok)
-          throw new SceneSdfUnavailableError({
-            reason: 'invalid-range',
-            cause: packed.error,
-          });
-        if (packed.value.grid.dimensions.some((v) => v < 2))
-          throw new SceneSdfUnavailableError({ reason: 'invalid-range' });
-        const factory = internals.immediateShaderModuleFactory ?? internals.shaderModuleFactory;
-        const module = factory?.createShaderModule({
-          code: GLOBAL_SDF_COMPOSE_WGSL,
-          label: 'scene-sdf.compose',
-        });
-        if (module === undefined || !module.ok)
-          throw new SceneSdfUnavailableError({
-            reason: 'preparing',
-            cause: module?.error,
-          });
-        const compose = createGlobalSdfCompositionRecorder(device, module.value).unwrap();
-        const owned: Buffer[] = [];
-        try {
-          const count = packed.value.voxelCount;
-          const size = 256 + count * 16;
-          if (
-            size > device.limits.maxStorageBufferBindingSize ||
-            size > device.limits.maxBufferSize
-          )
-            throw new SceneSdfUnavailableError({ reason: 'budget' });
-          const buffer = device
-            .createBuffer({ label: 'scene-sdf.grid-and-voxels', size, usage: 128 | 12 })
-            .unwrap();
-          owned.push(buffer);
-          const header = new Uint8Array(256);
-          header.set(packed.value.data.settings);
-          // World-space conservative contact expansion includes local field
-          // error and interpolation across a full world-grid cell diagonal.
-          new DataView(header.buffer).setFloat32(
-            36,
-            projection.errorBound + Math.sqrt(3) * packed.value.grid.spacing,
-            true,
-          );
-          device.queue.writeBuffer(buffer, 0, header).unwrap();
-          const input = {} as Record<
-            keyof GlobalSdfCompositionInputs,
-            GlobalSdfCompositionInputs['voxels']
-          >;
-          for (const name of ['instances', 'fields', 'bounds', 'settings'] as const) {
-            const data = packed.value.data[name];
-            const storage = device
-              .createBuffer({
-                label: `scene-sdf.${name}`,
-                size: data.byteLength,
-                usage: (name === 'settings' ? 64 : 128) | 12,
-              })
-              .unwrap();
-            owned.push(storage);
-            device.queue.writeBuffer(storage, 0, data).unwrap();
-            input[name] = { buffer: storage, size: data.byteLength };
-          }
-          input.voxels = { buffer, offset: 256, size: count * 16 };
-          region = {
-            device,
-            sourceKey: refs,
-            rangeKey,
-            input,
-            buffer,
-            size,
-            voxelCount: count,
-            compose: compose.record,
-            composed: false,
-            consumers: new Set(),
-            lifetime: new ResidencyLifetime(() => {
-              for (const buffer of owned) device.destroyBuffer(buffer);
-            }),
-          };
-        } catch (error) {
-          for (const buffer of owned) device.destroyBuffer(buffer);
-          throw error;
-        }
-      }
+      region ??= createRegion(request, refs, rangeKey);
       candidates.set(rangeKey, region);
       requested.set(key, region);
       return { buffer: region.buffer, size: region.size };
@@ -275,17 +267,13 @@ export function createFeatureSceneSdf(internals: RenderSystemInternals) {
       for (const region of new Set(candidates.values())) {
         if (regions.get(region.rangeKey) !== region) release(region);
       }
-      candidates.clear();
-      requested.clear();
-      failed.clear();
+      clearTransaction();
     },
     dispose() {
       collisions = undefined;
       for (const region of new Set([...candidates.values(), ...regions.values()])) release(region);
-      candidates.clear();
-      requested.clear();
       regions.clear();
-      failed.clear();
+      clearTransaction();
     },
     detach(scope: RenderResourceScope) {
       if (collisions?.scope === scope) collisions = undefined;

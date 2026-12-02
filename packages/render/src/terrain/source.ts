@@ -3,7 +3,6 @@ import { type AssetChange, runtimeAssets } from '@forgeax/engine-assets-runtime/
 import type { World } from '@forgeax/engine-ecs';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import type { MaterialCookRasterContext } from '@forgeax/engine-pack/material-cook';
-import { GlobalTransform, readPresentationWorldMatrix, Transform } from '@forgeax/engine-scene';
 import {
   Terrain,
   terrainAxisEndpoint,
@@ -21,13 +20,13 @@ import type {
 } from '@forgeax/engine-types';
 import { Layer } from '../components/layer.js';
 import { ShadowParticipation } from '../components/shadow-participation.js';
-import { MaterialResource } from '../material-resource';
-import { type RenderResourceScope, renderAssetRevision } from '../publication/resource-scope';
 import {
-  type DispatchEntry,
-  defaultMaterialSnapshot,
-  type RenderableSnapshot,
-} from '../render-system-extract.js';
+  derivedRenderableSnapshot,
+  ScopedRootCache,
+  visitDerivedSourceEntities,
+} from '../glyph-source';
+import { type RenderResourceScope, renderAssetRevision } from '../publication/resource-scope';
+import type { DispatchEntry, RenderableSnapshot } from '../render-system-extract.js';
 
 /** Instance facts only. The asset owner supplies current content during section execution. */
 export interface TerrainRenderSource {
@@ -58,8 +57,6 @@ export interface TerrainDrawSection {
   /** This section's packed f32 mip chain, detached once per affected tile. */
   readonly heights: Uint8Array;
 }
-
-const rootMaterial = MaterialResource.from({ ...defaultMaterialSnapshot(), passes: [] });
 
 function fixedAsset(asset: TerrainAsset): TerrainDrawSource['asset'] {
   return {
@@ -176,19 +173,10 @@ class TerrainSections {
 }
 
 /** Renderer-owned geometry projection; the existing source change stream drives path copies. */
-export class TerrainSourceCache {
-  private source: RenderResourceScope | undefined;
-  private readonly roots = new Map<number, TerrainDrawSource>();
-  private rootsFor(source: RenderResourceScope): Map<number, TerrainDrawSource> {
-    if (this.source !== source) {
-      this.clear();
-      this.source = source;
-    }
-    return this.roots;
-  }
+export class TerrainSourceCache extends ScopedRootCache<TerrainDrawSource> {
   resolve(world: RenderResourceScope, handle: AssetHandle<'terrain'>): TerrainDrawSource {
     const roots = this.rootsFor(world);
-    const cached = roots?.get(handle);
+    const cached = roots.get(handle);
     if (cached !== undefined) return cached;
     const resolved = world.resolveAsset<TerrainAsset>(handle);
     if (!resolved.ok || resolved.value.kind !== 'terrain')
@@ -224,9 +212,8 @@ export class TerrainSourceCache {
     return result;
   }
 
-  adopt(world: RenderResourceScope, changes: readonly AssetChange[]): void {
+  override adopt(world: RenderResourceScope, changes: readonly AssetChange[]): void {
     const roots = this.rootsFor(world);
-    if (roots === undefined) return;
     for (const change of changes) {
       const before = roots.get(change.handle);
       if (before === undefined) continue;
@@ -273,14 +260,6 @@ export class TerrainSourceCache {
       });
     }
   }
-
-  detach(world: RenderResourceScope): void {
-    if (this.source === world) this.clear();
-  }
-  clear(): void {
-    this.roots.clear();
-    this.source = undefined;
-  }
 }
 
 export function terrainDrawSection(source: TerrainDrawSource, index: number): TerrainDrawSection {
@@ -316,87 +295,77 @@ export function extractTerrainSources(
   hidden?: Set<number>,
 ): void {
   if (world.components.resolve('Terrain') === undefined) return;
-  const query = world
-    .query({ read: [Terrain, Transform, GlobalTransform], optional: [Layer, ShadowParticipation] })
-    .unwrap();
-  const filter = selected === undefined ? undefined : selected;
-  for (const row of query) {
-    if (filter && !filter.has(row.entity)) continue;
-    const authorVisible = visibility?.effective(row.entity) !== 'hidden';
-    if (!authorVisible) {
-      hidden?.add(row.entity);
-      if (!retainHidden) continue;
-    }
-    const read = world[worldRead];
-    const terrainAsset = read.getFieldValue(row.entity, Terrain, 'asset') as AssetHandle<'terrain'>;
-    const lod0Diameter = read.getFieldValue(row.entity, Terrain, 'lod0Diameter') as number;
-    const forcedLod = read.getFieldValue(row.entity, Terrain, 'forcedLod') as number;
-    const transform = readPresentationWorldMatrix(world, row.entity);
-    if (transform === undefined) continue;
-    const layer = read.getFieldValue(row.entity, Layer, 'value') ?? 0;
-    const cast = read.getFieldValue(row.entity, ShadowParticipation, 'cast');
-    const receive = read.getFieldValue(row.entity, ShadowParticipation, 'receive');
-    const value = runtimeAssets(world.assets).resolveAsset<TerrainAsset>(terrainAsset);
-    if (!value.ok || value.value.kind !== 'terrain')
-      terrainSourceError('terrain-query-unavailable', 'asset', 'one loaded TerrainAsset');
-    const asset = value.value as TerrainAsset;
-    const matrix = transform;
-    if (!terrainTranslationValid(asset, matrix))
-      terrainSourceError(
-        'terrain-pose-unsupported',
-        'Transform',
-        'finite GPU world bounds, translation with exact identity rotation and unit scale',
-      );
-    if (
-      !Number.isFinite(lod0Diameter) ||
-      lod0Diameter <= 0 ||
-      !Number.isFinite(forcedLod) ||
-      forcedLod > Math.log2(asset.subsectionVertices) - 1
-    )
-      terrainSourceError(
-        'terrain-input-invalid',
-        'LOD',
-        'finite positive LOD0 diameter and a forced LOD within resident range',
-      );
-    const grids = asset.grids.map((value) => {
-      if (typeof value !== 'number')
-        terrainSourceError('terrain-query-unavailable', 'grids', 'admitted mesh references');
-      return value;
-    });
-    if (!grids[0])
-      terrainSourceError('terrain-input-invalid', 'grids', 'at least one complete subsection grid');
-    const [minHeight, maxHeight] = terrainHeightBounds(...asset.heightRange);
-    renderables.push({
-      layer,
-      ...(cast === 0 ? { shadowCaster: false as const } : {}),
-      assetHandle: Number(grids[0]),
-      transform: { world: new Float32Array(matrix) },
-      material: rootMaterial,
-      materials: [rootMaterial],
-      materialBindingSources: ['mesh-default'],
-      entityKey: row.entity,
-      ...(authorVisible ? {} : { authorVisible: false }),
-      ...(receive === 0 ? { shadowReceiver: false } : {}),
-      localAabb: new Float32Array([
-        0,
-        minHeight,
-        0,
-        terrainAxisEndpoint(
-          (asset.columns - asset.subsectionVertices) * asset.spacing,
-          (asset.subsectionVertices - 1) * asset.spacing,
+  const read = world[worldRead];
+  visitDerivedSourceEntities(
+    world,
+    Terrain,
+    selected,
+    visibility,
+    retainHidden,
+    hidden,
+    (entity, matrix, authorVisible) => {
+      const terrainAsset = read.getFieldValue(entity, Terrain, 'asset') as AssetHandle<'terrain'>;
+      const lod0Diameter = read.getFieldValue(entity, Terrain, 'lod0Diameter') as number;
+      const forcedLod = read.getFieldValue(entity, Terrain, 'forcedLod') as number;
+      const layer = read.getFieldValue(entity, Layer, 'value') ?? 0;
+      const cast = read.getFieldValue(entity, ShadowParticipation, 'cast');
+      const receive = read.getFieldValue(entity, ShadowParticipation, 'receive');
+      const value = runtimeAssets(world.assets).resolveAsset<TerrainAsset>(terrainAsset);
+      if (!value.ok || value.value.kind !== 'terrain')
+        terrainSourceError('terrain-query-unavailable', 'asset', 'one loaded TerrainAsset');
+      const asset = value.value as TerrainAsset;
+      if (!terrainTranslationValid(asset, matrix))
+        terrainSourceError(
+          'terrain-pose-unsupported',
+          'Transform',
+          'finite GPU world bounds, translation with exact identity rotation and unit scale',
+        );
+      if (
+        !Number.isFinite(lod0Diameter) ||
+        lod0Diameter <= 0 ||
+        !Number.isFinite(forcedLod) ||
+        forcedLod > Math.log2(asset.subsectionVertices) - 1
+      )
+        terrainSourceError(
+          'terrain-input-invalid',
+          'LOD',
+          'finite positive LOD0 diameter and a forced LOD within resident range',
+        );
+      const grids = asset.grids.map((grid) => {
+        if (typeof grid !== 'number')
+          terrainSourceError('terrain-query-unavailable', 'grids', 'admitted mesh references');
+        return grid;
+      });
+      if (!grids[0])
+        terrainSourceError(
+          'terrain-input-invalid',
+          'grids',
+          'at least one complete subsection grid',
+        );
+      const [minHeight, maxHeight] = terrainHeightBounds(...asset.heightRange);
+      const span = (asset.subsectionVertices - 1) * asset.spacing;
+      renderables.push(
+        derivedRenderableSnapshot(
+          entity,
+          matrix,
+          authorVisible,
+          layer,
+          {
+            assetHandle: Number(grids[0]),
+            ...(receive === 0 ? { shadowReceiver: false } : {}),
+            localAabb: new Float32Array([
+              0,
+              minHeight,
+              0,
+              terrainAxisEndpoint((asset.columns - asset.subsectionVertices) * asset.spacing, span),
+              maxHeight,
+              terrainAxisEndpoint((asset.rows - asset.subsectionVertices) * asset.spacing, span),
+            ]),
+            terrain: { handle: terrainAsset, lod0Diameter, forcedLod, layer },
+          },
+          cast !== 0,
         ),
-        maxHeight,
-        terrainAxisEndpoint(
-          (asset.rows - asset.subsectionVertices) * asset.spacing,
-          (asset.subsectionVertices - 1) * asset.spacing,
-        ),
-      ]),
-      terrain: {
-        handle: terrainAsset,
-        lod0Diameter: lod0Diameter,
-        forcedLod: forcedLod,
-        layer,
-      },
-    });
-  }
+      );
+    },
+  );
 }

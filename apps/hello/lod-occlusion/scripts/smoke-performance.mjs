@@ -886,7 +886,7 @@ async function createBenchmarkFixture(exactBuild, shaderManifestUrl) {
     const meshHandle = lod0Only
       ? worldAssets.create({
           ...rootMeshValue,
-          lods: [{ ...lods[0], screenCoverage: 1e-6 }],
+          lods: [{ ...lods[0], screenSize: 1e-6 }],
         }).unwrap()
       : rootMesh.value;
     const cameraEntity = populateBenchmarkWorld(world, meshHandle, plainMesh, options);

@@ -49,6 +49,7 @@ import type {
   RhiQueue,
   RhiRayQueryLimits,
   RhiRenderPipelineOps,
+  RhiTextureFormatCapabilityReceipt,
   Sampler,
   SamplerDescriptor,
   Texture,
@@ -59,13 +60,13 @@ import type {
   TlasDescriptor,
 } from '@forgeax/engine-rhi';
 import {
+  R32FLOAT_PROBE_STAGES,
   RhiError as RhiErrorClass,
   rayQueryUnsupported,
   validateRayQueryBindGroupLayout,
 } from '@forgeax/engine-rhi';
 import { err, ok } from '@forgeax/engine-types';
 import { Bookkeeper, isHandleDestroyed } from './bookkeeping';
-import { probeR32FloatCapability } from './internal/r32float-capability';
 import { createRenderBundleEncoder } from './pass-encoders';
 import { RhiNullQueue } from './queue';
 import { NullAccelerationStructures, nullRayQueryCaps } from './ray-query';
@@ -113,7 +114,7 @@ export class RhiNullDevice implements RhiDevice {
   private readonly encoderFactory: CommandEncoderFactory;
   private readonly deviceGeneration: number;
   private readonly enabledFeatures: RhiFeatures;
-  private r32FloatProbe: ReturnType<typeof probeR32FloatCapability> | undefined;
+  private r32FloatProbe: ReturnType<RhiDevice['probeTextureFormatCapability']> | undefined;
   /** @internal Acceleration-structure ledger shared with this device's command encoders. */
   readonly _accelerationStructures: NullAccelerationStructures;
 
@@ -152,8 +153,23 @@ export class RhiNullDevice implements RhiDevice {
     this.encoderFactory = encoderFactory;
   }
 
-  probeTextureFormatCapability(): ReturnType<typeof probeR32FloatCapability> {
-    this.r32FloatProbe ??= probeR32FloatCapability(this.deviceGeneration);
+  probeTextureFormatCapability(): ReturnType<RhiDevice['probeTextureFormatCapability']> {
+    this.r32FloatProbe ??= Promise.resolve(
+      ok<RhiTextureFormatCapabilityReceipt>({
+        profile: 'r32float-mip-sampled-storage',
+        verdict: 'structural-only',
+        evidence: 'structural',
+        deviceGeneration: this.deviceGeneration,
+        stages: R32FLOAT_PROBE_STAGES.map((stage) => ({
+          stage,
+          verdict: 'structural-only',
+          evidence: 'structural',
+        })),
+        sampleType: 'unfilterable-float',
+        usages: ['texture-binding', 'storage-binding', 'copy-src'],
+        probeExecutions: 1,
+      }),
+    );
     return this.r32FloatProbe;
   }
 

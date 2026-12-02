@@ -1,3 +1,4 @@
+import { AssetGuid as AssetGuidCodec } from '@forgeax/engine-pack/guid';
 import type {
   AssetGuid,
   MeshAsset,
@@ -10,10 +11,10 @@ import type {
 import { PROCEDURAL_FLOATS_PER_VERTEX } from '../box';
 import { admitsMeshCardLayout, validateMeshCardLayout } from '../mesh-card-artifact';
 import { validateMeshCollisionAttachment } from '../mesh-collision';
-import { prepareMeshData } from '../mesh-data';
+import { isValidLodHysteresis, prepareMeshData } from '../mesh-data';
 import { deriveVertexLayoutProjection } from '../vertex-attribute-layout';
 
-import { type UnpackedMeshBin, unpackMeshBinForAsset } from './unpack-mesh-bin';
+import { binLodScreenSize, type UnpackedMeshBin, unpackMeshBinForAsset } from './unpack-mesh-bin';
 
 type PackedMaterialSlots = readonly (UnpackedMeshBin['materialSlots'][number] & {
   /** Direct Pack JSON keeps the authoring GUID until the producer boundary. */
@@ -23,16 +24,8 @@ type PackedMaterialSlots = readonly (UnpackedMeshBin['materialSlots'][number] & 
 function parseGuid(value: unknown): AssetGuid | undefined {
   if (value instanceof Uint8Array && value.byteLength === 16) return value as AssetGuid;
   if (typeof value !== 'string') return undefined;
-  const compact = value.replaceAll('-', '');
-  if (!/^[0-9a-f]{32}$/i.test(compact)) return undefined;
-  const bytes = new Uint8Array(16);
-  for (let index = 0; index < bytes.length; index += 1) {
-    const pair = compact.slice(index * 2, index * 2 + 2);
-    const parsed = Number.parseInt(pair, 16);
-    if (!Number.isInteger(parsed)) return undefined;
-    bytes[index] = parsed;
-  }
-  return bytes as AssetGuid;
+  const parsed = AssetGuidCodec.parse(value);
+  return parsed.ok ? parsed.value : undefined;
 }
 
 function floatArray(value: unknown): Float32Array | undefined {
@@ -58,8 +51,11 @@ function integerArray(value: unknown): Uint16Array | undefined {
   return undefined;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 function morphTargets(value: unknown): readonly MorphTarget[] | undefined {
-  if (value === undefined) return undefined;
   if (!Array.isArray(value) || value.length === 0 || value.length > 8) return undefined;
   const targets: MorphTarget[] = [];
   for (const raw of value) {
@@ -69,9 +65,7 @@ function morphTargets(value: unknown): readonly MorphTarget[] | undefined {
       if (key !== 'position' && key !== 'normal' && key !== 'tangent') return undefined;
       const typed = floatArray(stream);
       if (typed === undefined) return undefined;
-      if (key === 'position') target.position = typed;
-      else if (key === 'normal') target.normal = typed;
-      else target.tangent = typed;
+      target[key] = typed;
     }
     if (Object.keys(target).length === 0) return undefined;
     targets.push(target);
@@ -112,23 +106,23 @@ function materialSlotsFor(
 function meshLods(raw: unknown, refs: readonly string[]): MeshAsset['lods'] | false {
   if (raw === undefined) return undefined;
   if (!Array.isArray(raw) || raw.length > 7) return false;
-  let previousCoverage = 1;
+  let previousSize = Number.POSITIVE_INFINITY;
   const lods: NonNullable<MeshAsset['lods']>[number][] = [];
   for (const row of raw) {
     if (row === null || typeof row !== 'object') return false;
     const reference = row.mesh ?? row.meshRef;
     const mesh = parseGuid(typeof reference === 'number' ? refs[reference] : reference);
-    const screenCoverage = row.screenCoverage;
+    const screenSize = binLodScreenSize(row);
     if (
       mesh === undefined ||
-      typeof screenCoverage !== 'number' ||
-      !Number.isFinite(screenCoverage) ||
-      screenCoverage <= 0 ||
-      screenCoverage >= previousCoverage
+      typeof screenSize !== 'number' ||
+      !Number.isFinite(screenSize) ||
+      screenSize <= 0 ||
+      screenSize >= previousSize
     )
       return false;
-    lods.push({ mesh, screenCoverage });
-    previousCoverage = screenCoverage;
+    lods.push({ mesh, screenSize });
+    previousSize = screenSize;
   }
   return lods;
 }
@@ -273,13 +267,6 @@ function admitsCardLayoutFor(
   );
 }
 
-function isLodHysteresis(value: unknown): value is number | undefined {
-  return (
-    value === undefined ||
-    (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value < 1)
-  );
-}
-
 /** Splits interleaved UV sets beyond the first into their own attribute streams. */
 function unpackExtraUvSets(
   attributes: VertexAttributeMap,
@@ -404,7 +391,8 @@ function meshFromParts(parts: MeshParts, refs: readonly string[]): MeshAsset | u
   if (morph === undefined) return undefined;
   const lods = meshLods(parts.lods, refs);
   const lodHysteresis = parts.lodHysteresis;
-  if (lods === false || !isLodHysteresis(lodHysteresis)) return undefined;
+  if (lods === false || (lodHysteresis !== undefined && !isValidLodHysteresis(lodHysteresis)))
+    return undefined;
   const collision = collisionFor(parts.collision, streams, materialSlots, morph.targets);
   if (collision !== undefined && !collision.ok) return undefined;
   const mesh: MeshAsset = {
@@ -458,35 +446,24 @@ export function normalizeMeshPayload(
   payload: unknown,
   refs: readonly string[],
 ): MeshAsset | undefined {
-  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return undefined;
-  const source = payload as Record<string, unknown>;
-  if (source.kind !== 'mesh' || source.distanceField !== undefined) return undefined;
-  const attributeStorage = source.attributeStorage;
+  if (!isRecord(payload)) return undefined;
+  if (payload.kind !== 'mesh' || payload.distanceField !== undefined) return undefined;
+  const attributeStorage = payload.attributeStorage;
   if (attributeStorage !== undefined && attributeStorage !== 'interleaved') return undefined;
-  const floatsPerVertex = meshPayloadFloatsPerVertex(source.attributes);
+  const { uvSetCount: _ignored, ...rest } = payload;
   return meshFromParts(
     {
+      ...rest,
       ...(attributeStorage === undefined ? {} : { attributeStorage }),
-      vertices: source.vertices,
-      ...(source.collision === undefined ? {} : { collision: source.collision }),
-      ...(source.cardLayout === undefined
-        ? {}
-        : { cardLayout: source.cardLayout as MeshCardLayout }),
-      ...(source.indices === undefined ? {} : { indices: source.indices }),
-      ...(source.attributes === undefined ? {} : { attributes: source.attributes }),
-      ...(source.aabb === undefined ? {} : { aabb: source.aabb }),
-      submeshes: Array.isArray(source.submeshes)
-        ? (source.submeshes as Record<string, unknown>[])
+      vertices: payload.vertices,
+      submeshes: Array.isArray(payload.submeshes)
+        ? (payload.submeshes as Record<string, unknown>[])
         : [],
-      ...(Array.isArray(source.materialSlots)
-        ? { materialSlots: source.materialSlots as PackedMaterialSlots }
+      ...(Array.isArray(payload.materialSlots)
+        ? { materialSlots: payload.materialSlots as PackedMaterialSlots }
         : {}),
-      ...(source.morphTargets === undefined ? {} : { morphTargets: source.morphTargets }),
-      ...(source.morphWeights === undefined ? {} : { morphWeights: source.morphWeights }),
-      floatsPerVertex,
-      lods: source.lods,
-      lodHysteresis: source.lodHysteresis,
-    },
+      floatsPerVertex: meshPayloadFloatsPerVertex(payload.attributes),
+    } as MeshParts,
     refs,
   );
 }

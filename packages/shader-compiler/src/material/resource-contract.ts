@@ -1,6 +1,7 @@
 import {
   type BindGroupLayoutDescriptor,
   err,
+  isPostProcessBinding,
   MATERIAL_POST_PROCESS_SCENE_INPUTS,
   type MaterialProgram,
   type MaterialProgramSystemInputs,
@@ -70,7 +71,8 @@ export function validateMaterialProgramBindings(
   systemInputs?: MaterialProgramSystemInputs,
 ): ShaderError | undefined {
   const contract = program.bindings ?? 'render-material';
-  if (contract === 'post-process') {
+  if (isPostProcessBinding(contract)) {
+    const usesDepth = contract === 'post-process';
     const validatePostProcessBindings = () => {
       const entries = groups[0]?.entries ?? [];
       const view = entries.find(
@@ -86,17 +88,18 @@ export function validateMaterialProgramBindings(
         (entry) => entry.binding === MATERIAL_POST_PROCESS_SCENE_INPUTS.passInputs,
       );
       if (
-        program.sceneDepth !== 'before-pass' ||
-        entries.length !== 4 ||
+        program.sceneDepth !== (usesDepth ? 'before-pass' : undefined) ||
+        entries.length !== (usesDepth ? 4 : 3) ||
         view?.buffer?.type !== 'uniform' ||
         passInputs?.buffer?.type !== 'uniform' ||
         color?.texture?.viewDimension !== '2d' ||
         (color.texture.sampleType !== 'float' &&
           color.texture.sampleType !== 'unfilterable-float') ||
-        depth?.texture?.viewDimension !== '2d' ||
-        depth.texture.sampleType !== 'depth' ||
+        (usesDepth
+          ? depth?.texture?.viewDimension !== '2d' || depth.texture.sampleType !== 'depth'
+          : depth !== undefined) ||
         color.texture.multisampled === true ||
-        depth.texture.multisampled === true ||
+        depth?.texture?.multisampled === true ||
         groups
           .slice(2)
           .some(

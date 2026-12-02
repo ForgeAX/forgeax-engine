@@ -721,37 +721,53 @@ export async function publishMaterials(
     });
     slots.push([slot, guid]);
   }
-  const packageUrl = 'case-pack://case/pack.json';
-  const sourcePath = 'case.pack';
-  const publication = createRuntimePackPublication({
-    scopeId: 'asset-runtime',
-    sourcePath,
-    sourceRevision: 'case',
-    packageUrl,
-    sourceKeys: new Map(),
-    pack: {
-      assets: entries.map(({ guid, asset, refs }) => ({
-        guid,
-        kind: asset.kind,
-        payload: asset,
-        refs,
-        artifacts: {},
-      })),
-    },
-  });
-  const body = JSON.stringify(encodeMaterialProgramWire(publication.pack), (_key, value) =>
-    ArrayBuffer.isView(value) ? Array.from(value as Uint8Array) : value,
-  );
+  // Materials share one package, so their common programs travel once. A
+  // package whose JSON body would exceed the maximum string length (a case
+  // with many Standard materials and every program sibling) splits in half.
+  const bodies = new Map<string, string>();
+  const catalog: NonNullable<Parameters<typeof createCatalogSource>[0]['entries']>[number][] = [];
+  const publish = (group: typeof entries): void => {
+    const index = bodies.size;
+    const packageUrl = index === 0 ? 'case-pack://case/pack.json' : `case-pack://case/pack-${index}.json`;
+    const sourcePath = index === 0 ? 'case.pack' : `case-${index}.pack`;
+    const publication = createRuntimePackPublication({
+      scopeId: 'asset-runtime',
+      sourcePath,
+      sourceRevision: 'case',
+      packageUrl,
+      sourceKeys: new Map(),
+      pack: {
+        assets: group.map(({ guid, asset, refs }) => ({
+          guid,
+          kind: asset.kind,
+          payload: asset,
+          refs,
+          artifacts: {},
+        })),
+      },
+    });
+    let body: string;
+    try {
+      body = JSON.stringify(encodeMaterialProgramWire(publication.pack), (_key, value) =>
+        ArrayBuffer.isView(value) ? Array.from(value as Uint8Array) : value,
+      );
+    } catch (error) {
+      if (!(error instanceof RangeError) || group.length < 2) throw error;
+      const half = Math.ceil(group.length / 2);
+      publish(group.slice(0, half));
+      publish(group.slice(half));
+      return;
+    }
+    bodies.set(packageUrl, body);
+    for (const { guid, asset } of group)
+      catalog.push({ guid, kind: asset.kind, packageUrl, sourcePath, publication: publication.publication });
+  };
+  publish(entries);
   assets.setCatalogSource(
     createCatalogSource({
-      entries: entries.map(({ guid, asset }) => ({
-        guid,
-        kind: asset.kind,
-        packageUrl,
-        sourcePath,
-        publication: publication.publication,
-      })),
-      fetch: async () => new Response(body),
+      entries: catalog,
+      fetch: async (url) =>
+        new Response(bodies.get(url) ?? null, { status: bodies.has(url) ? 200 : 404 }),
     }),
   );
   for (const [slot, guid] of slots) {

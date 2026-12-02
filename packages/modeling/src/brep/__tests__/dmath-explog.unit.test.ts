@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { exp, log, tan } from '../dmath-explog';
+import { exp, log, tan } from '../vec';
 
 function ulps(a: number, b: number): number {
   const view = new DataView(new ArrayBuffer(16));

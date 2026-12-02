@@ -6,17 +6,16 @@ export {
 } from './build/authored-runtime-packs.js';
 export { loadProjectCookers, type ProjectCookers } from './build/cookers.js';
 export { executionWorkerEntries } from './build/execution-workers.js';
-export { withBuildGpuDevice } from './build/gpu-device.js';
 export { preparePackProgramSource, prepareRuntimePackProgram } from './build/pack-program.js';
 export { discoverPluginAssets, publishedPluginInventory } from './build/plugin-assets.js';
 export { pluginProgramsBuild, pluginRuntimeProjection } from './build/plugin-programs.js';
-
 export type {
   StartupUiOptions,
   StartupUiScreen,
   StartupUiState,
   StartupUiTemplate,
 } from './host/startup-ui.js';
+export { withBuildGpuDevice } from './node-gpu.js';
 
 import type { CreateAppOptions, ExecutionWorkersOptions } from '@forgeax/engine-app';
 import type { ImporterRegistry } from '@forgeax/engine-import';

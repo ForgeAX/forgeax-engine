@@ -42,6 +42,7 @@ export {
 } from './errors.js';
 export {
   type ComposedMaterial,
+  composeMaterial,
   composeSurfaceSource,
   digestMaterialSourceClosure,
   type MaterialComposeCompiler,
@@ -55,7 +56,6 @@ export {
   type SurfaceCompositionStage,
   waterDeformationAbiSource,
 } from './material/compose.js';
-export { composeMaterial } from './material/compose-material.js';
 export {
   cookMaterialAsset,
   type GeneratedMaterialParameterProjection,
@@ -128,4 +128,5 @@ export {
   type ParsedReflection,
   parseReflection,
 } from './reflection.js';
+export { stockShaderVariants } from './stock-shader-families.js';
 export { createTextureGeneratorPackCooker } from './texture-generator-cooker.js';

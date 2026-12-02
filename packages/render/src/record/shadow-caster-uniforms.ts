@@ -1,5 +1,6 @@
 import type { Buffer, RhiQueue } from '@forgeax/engine-rhi';
 import type { ViewLights } from '../world/render-lights';
+import { unwrapRhi } from './helpers';
 
 export const SHADOW_CASTER_SLOT_STRIDE = 256;
 export const SHADOW_CASTER_BUFFER_SIZE = SHADOW_CASTER_SLOT_STRIDE * 8;
@@ -28,8 +29,7 @@ export function initializeShadowCasterUniforms(queue: RhiQueue, buffer: Buffer):
   for (let cascade = 0; cascade < 4; cascade++)
     words[directionalShadowCasterOffset(cascade) / 4] = cascade;
   for (let tile = 0; tile < 4; tile++) words[spotShadowCasterOffset(tile) / 4 + 1] = 1;
-  const initialized = queue.writeBuffer(buffer, 0, words);
-  if (!initialized.ok) throw initialized.error;
+  unwrapRhi(queue.writeBuffer(buffer, 0, words));
   return buffer;
 }
 
@@ -40,20 +40,14 @@ export function writeShadowCasterUniforms(
   lights: ViewLights,
 ): void {
   if (lights.directionalCsmConfig !== undefined) {
-    const clampNear = lights.directionalCsmConfig.shadowViewProjection === undefined;
-    const headers = DIRECTIONAL_HEADERS[clampNear ? 1 : 0];
+    const headers =
+      DIRECTIONAL_HEADERS[lights.directionalCsmConfig.shadowViewProjection === undefined ? 1 : 0];
     if (headers === undefined) throw new Error('Missing directional caster headers');
-    const uploaded = queue.writeBuffer(buffer, 0, headers);
-    if (!uploaded.ok) throw uploaded.error;
+    unwrapRhi(queue.writeBuffer(buffer, 0, headers));
   }
   for (const snapshot of lights.spot) {
     const tile = snapshot.shadowAtlasTile;
     if (tile < 0 || tile >= 4 || snapshot.lightViewProj === undefined) continue;
-    const matrix = queue.writeBuffer(
-      buffer,
-      spotShadowCasterOffset(tile) + 16,
-      snapshot.lightViewProj,
-    );
-    if (!matrix.ok) throw matrix.error;
+    unwrapRhi(queue.writeBuffer(buffer, spotShadowCasterOffset(tile) + 16, snapshot.lightViewProj));
   }
 }

@@ -5,7 +5,7 @@ import { type Model, model } from '../model';
 import type { Point2 } from '../primitives';
 import { sel } from '../selectors';
 import {
-  checkAll,
+  checkRanges,
   circle,
   finishPart,
   inRange,
@@ -83,12 +83,12 @@ export function hydraulicCylinder(
   const { bore, rod, stroke } = options;
   const extension = options.extension ?? 0.5;
   const segments = options.segments ?? 32;
-  const checked = checkAll([
-    () => inRange('bore', bore, HYDRAULIC_CYLINDER_RANGES.bore),
-    () => inRange('rod', rod, [bore * 0.3, bore * 0.7]),
-    () => inRange('stroke', stroke, [bore, bore * 20]),
-    () => inRange('extension', extension, HYDRAULIC_CYLINDER_RANGES.extension),
-    () => inRange('segments', segments, HYDRAULIC_CYLINDER_RANGES.segments, true),
+  const checked = checkRanges([
+    ['bore', bore, HYDRAULIC_CYLINDER_RANGES.bore],
+    ['rod', rod, [bore * 0.3, bore * 0.7]],
+    ['stroke', stroke, [bore, bore * 20]],
+    ['extension', extension, HYDRAULIC_CYLINDER_RANGES.extension],
+    ['segments', segments, HYDRAULIC_CYLINDER_RANGES.segments, true],
   ]);
   if (!checked.ok) return checked;
   const wall = 0.12 * bore;

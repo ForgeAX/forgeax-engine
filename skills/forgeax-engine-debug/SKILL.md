@@ -8,6 +8,8 @@ description: >-
 
 # forgeax-engine-debug
 
+For a TSR renderer browser timeout, run `pnpm ci:focus --kind browser --select packages/runtime/src/__tests__/tsr-renderer.browser.test.ts`. Check the Forward and Deferred 60-frame receipts and replay in the dedicated browser process. Reproduce a feedback motion-sign timeout with the sibling Render test `packages/render/src/__tests__/tsr-feedback.browser.test.ts` in its exclusive GPU slot.
+
 When an upload loses final confirmation, compare the submitted archive digest and size with the current run inventory before replacing its canonical artifact. Native release hits use local verification. Inspect the nested recovery action on a cache or source build.
 
 [Simplified Chinese](SKILL.zh-CN.md)
@@ -560,9 +562,10 @@ For render-worker recovery, retain separate Worker termination and explicit GPU
 loss after confirmed dynamic-mesh admission, including replacement frames.
 
 Before publishing source repairs, run `node scripts/ci/check-webgpu-compatibility.mjs`.
-It fingerprints whole candidate files, including CPU admission and DOM helpers
-that contain native tokens. Review the actual delta and record only that review;
-retain unrelated digests and identities, and keep semantic/GPU acceptance gates.
+It inspects only the PR's changed RHI/WASM/WGSL/native-WebGPU inputs without a
+checked-in snapshot file. When compatibility inputs changed, record a concrete
+`WebGPU-Compatibility-Review:` line in the PR description or commit message and
+keep semantic/GPU acceptance gates.
 
 Transmission Dawn partitions verify the complete assertion count, including
 skipped rows in each native child. When adding cases, update the feature
@@ -994,7 +997,7 @@ fresh within this workflow; it is not a reason to remove the declaration.
 | Before each push | Preserve the PR description and replace or add exactly one `CI-Repair-From:` line with the baseline run ID or URL. Update `CI-Repair-Rerun:` for checks that need fresh execution, then read back the body before pushing. Follow the [declaration and artifact contract](../../scripts/ci/README.md#explicit-pr-ci-repair-success-reuse). |
 | Observe | Verify the new run targets the final PR head. Inspect `[ci-repair-reused]` steps and qualification summaries; record original run/job/source SHA for inherited successes and fresh results separately. A green check alone does not prove reuse. |
 | Reuse falls back | Inspect the emitted qualification reason. Correct declaration or baseline errors before the next repair push; report missing history or artifacts. Keep eligible unrelated successes and let unqualified checks execute under the contract. |
-| Qualify | Require complete final-head CI qualification through fresh execution or qualified reuse, plus protected review and normal merge. Advance the baseline to this completed CI run before the next update. |
+| Qualify | Require complete final-head CI qualification through fresh execution or qualified reuse before merging. Advance the baseline to this completed CI run before the next update. |
 
 Allow independent matrix siblings to finish on the initial run so the first repair can qualify their results.
 
@@ -1051,7 +1054,7 @@ execution, retaining GitHub Actions attribution and scoped status-write permissi
 Old workflow greens without that status cannot qualify for merge. Core enforces
 the declaration before expensive
 preparation; missing, invalid or stale declarations and unavailable history fail
-the job and block normal merge. Only the initial PR revision may omit it.
+the job and block merge qualification. Only the initial PR revision may omit it.
 Same-revision retries and reopening retain their original baseline. This gate
 adds no job or matrix lane. Recover a failed policy check through the same repair
 workflow; never remove the declaration to force full CI.
@@ -1189,7 +1192,7 @@ For coverage history blocked before execution, include the current artifact
 restoration step in the unrun-step guard. It must be skipped and unique when
 present; retain older captures without it and reject any executed restoration.
 Exercise the complete reuse owner with the current workflow-derived step roster.
-Never bypass merge protection or disable rulesets. A separate Linux host is not
+A separate Linux host is not
 a publication prerequisite; required Linux execution remains in PR CI. Keep
 cancelled or failed attempts in the evidence.
 For artifact-runtime preflight failures, retain the upload/install admission

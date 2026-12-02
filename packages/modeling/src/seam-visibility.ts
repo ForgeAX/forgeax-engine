@@ -1,17 +1,10 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { TriangleBvh } from './compute/bvh';
-import { measureUv } from './compute/uv-ts';
-import { type ModelingError, modelingError } from './errors';
-import { dot, faceNormal, length, normalize, sub, type Tuple3, triangulateLoop } from './geom';
-import {
-  type CornerChannelName,
-  type EditMesh,
-  NONE,
-  PART_ROLES,
-  type PartRole,
-  partRole,
-} from './mesh';
-import { DEFAULT_VIEWS, FACING, fibonacci, MAX_VIEWS, RANGE } from './visibility-audit';
+import { ok, type Result } from '@forgeax/engine-types';
+import { channelIslands } from './compute/uv-ts';
+import { invalidArgument as fail, failedPrecondition, type ModelingError } from './errors';
+import { faceNormal, length, sub, type Tuple3 } from './geom';
+import { type CornerChannelName, type EditMesh, NONE, PART_ROLES, type PartRole } from './mesh';
+import { UnionFind } from './mesh-topology';
+import { DEFAULT_VIEWS, MAX_VIEWS, visibilityScene } from './visibility-audit';
 
 export interface SeamVisibilityOptions {
   /** UV channel whose islands define the seams (default 'uv0'). */
@@ -63,9 +56,6 @@ export interface SeamVisibilityReport {
 
 const MAX_CHAINS = 32;
 
-const fail = (message: string, detail: Record<string, unknown>) =>
-  err(modelingError('model-invalid-argument', message, detail));
-
 /**
  * Proxy for how well the UV seams are hidden: for each seam edge (interior edge whose two
  * sides disagree on a corner value of the channel) the share of the viewpoints that face it
@@ -92,159 +82,93 @@ export function measureSeamVisibility(
   const blocking = options.occluders ?? ['form', 'detail'];
   const unknown = blocking.filter((r) => !PART_ROLES.includes(r));
   if (unknown.length > 0)
-    return fail("occluders are 'form', 'detail' or 'tool'", { code: 'occluders', unknown });
+    return fail("occluders are 'form', 'detail' or 'tool'", {
+      code: 'occluders',
+      unknown,
+    });
 
   for (const v of mesh.vertices()) {
     const p = mesh.position(v);
     if (!(Number.isFinite(p[0]) && Number.isFinite(p[1]) && Number.isFinite(p[2])))
-      return err(
-        modelingError('model-precondition', 'every vertex position is finite', {
-          code: 'non-finite-position',
-          vertex: v,
-          position: p,
-          hint: 'repair or delete the vertex before measuring seam visibility',
-        }),
-      );
+      return failedPrecondition('every vertex position is finite', {
+        code: 'non-finite-position',
+        vertex: v,
+        position: p,
+        hint: 'repair or delete the vertex before measuring seam visibility',
+      });
   }
 
-  const found = measureUv(mesh, channel);
+  const found = channelIslands(mesh, channel);
   if (!found.ok) return found;
   const { faceIsland, islands } = found.value;
 
-  const value = (h: number) => mesh.corner(channel, h) as Float32Array;
-  const same = (a: number, b: number) => {
-    const x = value(a);
-    const y = value(b);
-    return x[0] === y[0] && x[1] === y[1];
-  };
-  const seams: number[] = [];
-  for (const e of mesh.edges()) {
-    const h = e * 2;
-    if ((mesh.hFace[h] as number) === NONE || (mesh.hFace[h + 1] as number) === NONE) continue;
-    if (!(same(h, mesh.hNext[h + 1] as number) && same(mesh.hNext[h] as number, h + 1)))
-      seams.push(e);
-  }
-
-  const positions: number[] = [];
-  const indices: number[] = [];
-  const triangleFace: number[] = [];
-  const lo: Tuple3 = [Infinity, Infinity, Infinity];
-  const hi: Tuple3 = [-Infinity, -Infinity, -Infinity];
-  for (const f of mesh.faces()) {
-    const points = mesh.faceVertices(f).map((v) => mesh.position(v));
-    for (const p of points)
-      for (let c = 0; c < 3; c++) {
-        lo[c] = Math.min(lo[c] as number, p[c] as number);
-        hi[c] = Math.max(hi[c] as number, p[c] as number);
-      }
-    if (!blocking.includes(partRole(mesh, f))) continue;
-    const tri = triangulateLoop(points);
-    if (tri === undefined) continue;
-    const base = positions.length / 3;
-    for (const p of points) positions.push(p[0], p[1], p[2]);
-    for (const i of tri) indices.push(base + i);
-    for (let t = 0; t < tri.length; t += 3) triangleFace.push(f);
-  }
-  const diagonal = Math.max(1e-9, length(sub(hi, lo)));
-  const center: Tuple3 = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2];
-  const bvh = indices.length === 0 ? undefined : new TriangleBvh(positions, indices);
-  const eyes = fibonacci(views).map(
-    (d): Tuple3 => [
-      center[0] + d[0] * RANGE * diagonal,
-      center[1] + d[1] * RANGE * diagonal,
-      center[2] + d[2] * RANGE * diagonal,
-    ],
-  );
-
-  const edgeLength = new Map<number, number>();
-  const edgeHidden = new Map<number, number>();
-  const edgeMid = new Map<number, Tuple3>();
-  for (const e of seams) {
-    const [a, b] = mesh.edgeVertices(e);
-    const pa = mesh.position(a);
-    const pb = mesh.position(b);
-    const mid: Tuple3 = [(pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2, (pa[2] + pb[2]) / 2];
-    const f0 = mesh.hFace[e * 2] as number;
-    const f1 = mesh.hFace[e * 2 + 1] as number;
-    const n0 = faceNormal(mesh, f0);
-    const n1 = faceNormal(mesh, f1);
-    let counted = 0;
-    let seen = 0;
-    for (const eye of eyes) {
-      const d = sub(eye, mid);
-      const dist = length(d);
-      const u = normalize(d);
-      if (dot(u, n0) < FACING && dot(u, n1) < FACING) continue;
-      counted++;
-      if (
-        bvh !== undefined &&
-        bvh.raycast(mid, u, dist, true, (t) => {
-          const f = triangleFace[t];
-          return f !== f0 && f !== f1;
-        }) !== undefined
-      )
-        continue;
-      seen++;
+  // Each UV boundary lists both halves of an interior seam. Preserve edge-id order for reductions and tie breaks.
+  const seamEdges: number[] = [];
+  for (const island of islands)
+    for (const h of island.boundary) {
+      if ((h & 1) === 0 && mesh.hFace[h ^ 1] !== NONE) seamEdges.push(h >> 1);
     }
-    edgeLength.set(e, length(sub(pa, pb)));
-    edgeHidden.set(e, counted === 0 ? 1 : 1 - seen / counted);
-    edgeMid.set(e, mid);
-  }
-
-  const pairOf = (e: number): [number, number] => {
-    const x = faceIsland[mesh.hFace[e * 2] as number] as number;
-    const y = faceIsland[mesh.hFace[e * 2 + 1] as number] as number;
-    return x <= y ? [x, y] : [y, x];
-  };
-  const parent = new Map<number, number>(seams.map((e) => [e, e]));
-  const root = (e: number): number => {
-    let r = e;
-    while (parent.get(r) !== r) r = parent.get(r) as number;
-    return r;
-  };
+  seamEdges.sort((a, b) => a - b);
+  const sample = visibilityScene(mesh, blocking, views);
+  const connected = new UnionFind(seamEdges.length);
   const atVertex = new Map<string, number>();
-  for (const e of seams) {
-    const [x, y] = pairOf(e);
-    for (const v of mesh.edgeVertices(e)) {
-      const key = `${x}:${y}:${v}`;
-      const other = atVertex.get(key);
-      if (other === undefined) atVertex.set(key, e);
-      else parent.set(root(e), root(other));
-    }
-  }
-  const groups = new Map<number, number[]>();
-  for (const e of seams) groups.set(root(e), [...(groups.get(root(e)) ?? []), e]);
-
-  let total = 0;
-  let hiddenLength = 0;
+  let total = 0,
+    hiddenLength = 0;
   const perIsland = islands.map(() => ({ border: 0, hidden: 0 }));
-  for (const e of seams) {
-    const len = edgeLength.get(e) as number;
-    const h = edgeHidden.get(e) as number;
-    total += len;
-    hiddenLength += len * h;
-    for (const island of pairOf(e)) {
-      const cell = perIsland[island] as { border: number; hidden: number };
-      cell.border += len;
-      cell.hidden += len * h;
+  const samples = seamEdges.map((edge, ordinal) => {
+    const [a, b] = mesh.edgeVertices(edge);
+    const pa = mesh.position(a),
+      pb = mesh.position(b);
+    const mid: Tuple3 = [(pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2, (pa[2] + pb[2]) / 2];
+    const f0 = mesh.hFace[edge * 2] as number,
+      f1 = mesh.hFace[edge * 2 + 1] as number;
+    const exposure = { facing: 0, seen: 0 };
+    sample(mid, f0, faceNormal(mesh, f0), exposure, undefined, f1, faceNormal(mesh, f1));
+    const hidden = exposure.facing === 0 ? 1 : 1 - exposure.seen / exposure.facing;
+    const edgeLength = length(sub(pa, pb));
+    const x = faceIsland[f0] as number,
+      y = faceIsland[f1] as number;
+    const pair: [number, number] = x <= y ? [x, y] : [y, x];
+    total += edgeLength;
+    hiddenLength += edgeLength * hidden;
+    for (const island of pair) {
+      const cell = perIsland[island] as (typeof perIsland)[number];
+      cell.border += edgeLength;
+      cell.hidden += edgeLength * hidden;
     }
+    for (const v of [a, b]) {
+      const key = `${pair[0]}:${pair[1]}:${v}`;
+      const other = atVertex.get(key);
+      if (other === undefined) atVertex.set(key, ordinal);
+      else connected.union(ordinal, other);
+    }
+    return { edge, mid, length: edgeLength, hidden, pair };
+  });
+  const groups = new Map<number, typeof samples>();
+  for (let i = 0; i < samples.length; i++) {
+    const key = connected.find(i),
+      sample = samples[i] as (typeof samples)[number];
+    const group = groups.get(key);
+    if (group) group.push(sample);
+    else groups.set(key, [sample]);
   }
-  const chains: SeamChain[] = [...groups.values()].map((list) => {
-    let len = 0;
-    let hid = 0;
-    let worst = list[0] as number;
-    for (const e of list) {
-      const l = edgeLength.get(e) as number;
-      len += l;
-      hid += l * (edgeHidden.get(e) as number);
-      if ((edgeHidden.get(e) as number) < (edgeHidden.get(worst) as number)) worst = e;
+  const chains: SeamChain[] = [...groups.values()].map((group) => {
+    let len = 0,
+      hid = 0,
+      worst = group[0] as (typeof samples)[number];
+    const edges: number[] = [];
+    for (const sample of group) {
+      edges.push(sample.edge);
+      len += sample.length;
+      hid += sample.length * sample.hidden;
+      if (sample.hidden < worst.hidden) worst = sample;
     }
     return {
-      edges: list,
+      edges,
       length: len,
       hidden: len === 0 ? 1 : hid / len,
-      islands: pairOf(list[0] as number),
-      worst: edgeMid.get(worst) as Tuple3,
+      islands: worst.pair,
+      worst: worst.mid,
     };
   });
   chains.sort(
@@ -253,25 +177,28 @@ export function measureSeamVisibility(
       (a.edges[0] as number) - (b.edges[0] as number),
   );
 
-  const boxes = islands.map(() => ({ u0: Infinity, v0: Infinity, u1: -Infinity, v1: -Infinity }));
-  for (const f of mesh.faces()) {
-    const box = boxes[faceIsland[f] as number] as (typeof boxes)[number];
-    for (const h of mesh.faceHalves(f)) {
-      const c = value(h);
-      box.u0 = Math.min(box.u0, c[0] as number);
-      box.v0 = Math.min(box.v0, c[1] as number);
-      box.u1 = Math.max(box.u1, c[0] as number);
-      box.v1 = Math.max(box.v1, c[1] as number);
-    }
-  }
+  const data = mesh.channels.get(channel);
   const byIsland = islands.map((island, i): SeamIslandScore => {
-    const b = boxes[i] as (typeof boxes)[number];
-    const w = (b.u1 - b.u0) * resolution;
-    const h = (b.v1 - b.v0) * resolution;
+    let u0 = Infinity,
+      v0 = Infinity,
+      u1 = -Infinity,
+      v1 = -Infinity;
+    if (data)
+      for (const h of island.element.keys()) {
+        const at = h * data.dim,
+          u = data.values[at] as number,
+          v = data.values[at + 1] as number;
+        u0 = Math.min(u0, u);
+        v0 = Math.min(v0, v);
+        u1 = Math.max(u1, u);
+        v1 = Math.max(v1, v);
+      }
+    const w = (u1 - u0) * resolution,
+      h = (v1 - v0) * resolution;
     const cell = perIsland[i] as { border: number; hidden: number };
     return {
       island: i,
-      faces: island.faces,
+      faces: island.faces.length,
       border: cell.border,
       hidden: cell.border === 0 ? 1 : cell.hidden / cell.border,
       thin: Math.min(w, h) < 6 || Math.max(w, h) / Math.max(1e-9, Math.min(w, h)) >= 6,
@@ -279,7 +206,7 @@ export function measureSeamVisibility(
   });
   return ok({
     views,
-    seams: seams.length,
+    seams: seamEdges.length,
     length: total,
     hiddenScore: total === 0 ? 1 : hiddenLength / total,
     visibleLength: total - hiddenLength,

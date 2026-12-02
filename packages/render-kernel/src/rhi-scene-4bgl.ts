@@ -460,7 +460,7 @@ export class RhiScene4BglState {
   }
 
   uploadViewUniforms(uniformData: Uint8Array): void {
-    const needed = Math.max(VIEW_UNIFORM_SLOT_STRIDE, (uniformData.byteLength + 255) & ~255);
+    const needed = ((uniformData.byteLength + 255) & ~255) + VIEW_UNIFORM_SLOT_STRIDE;
     if (needed > this.frameUniformCap) {
       const nextCap = nextPow2(needed, 4096);
       const nextRes = this.device.createBuffer({
@@ -708,12 +708,43 @@ export class RhiScene4BglState {
  * while automatically invalidating whenever any referenced Buffer/TextureView/Sampler
  * is reallocated with a new object identity.
  */
+export interface BindGroupLayoutProvider {
+  getBindGroupLayout(index: number): BindGroupLayout;
+}
+
+interface FlatBindGroupEntry {
+  readonly key: Int32Array;
+  readonly bg: BindGroup;
+}
+
+const MAX_FLAT_BG_CACHE_ENTRIES = 2048;
+
+function hashFlatKey(keyWords: Int32Array, len: number): number {
+  let h = 0x811c9dc5 | 0;
+  for (let i = 0; i < len; i++) {
+    h ^= keyWords[i] as number;
+    h = Math.imul(h, 0x01000193);
+  }
+  return h;
+}
+
+function flatKeysEqual(stored: Int32Array, probe: Int32Array, len: number): boolean {
+  if (stored.length !== len) return false;
+  for (let i = 0; i < len; i++) {
+    if (stored[i] !== probe[i]) return false;
+  }
+  return true;
+}
+
 export class FrameBindGroupCache {
   private readonly objIds = new WeakMap<object, number>();
+  private readonly layouts = new WeakMap<object, Map<number, BindGroupLayout>>();
   private readonly cache = new Map<string, BindGroup>();
+  private readonly flatBuckets = new Map<number, FlatBindGroupEntry | FlatBindGroupEntry[]>();
+  private flatCount = 0;
   private nextObjId = 1;
 
-  private idOf(obj: object): number {
+  idOf(obj: object): number {
     let id = this.objIds.get(obj);
     if (id === undefined) {
       id = this.nextObjId++;
@@ -722,11 +753,61 @@ export class FrameBindGroupCache {
     return id;
   }
 
+  lookupFlat(keyWords: Int32Array, len: number): BindGroup | undefined {
+    const h = hashFlatKey(keyWords, len);
+    const bucket = this.flatBuckets.get(h);
+    if (bucket === undefined) return undefined;
+    if (!Array.isArray(bucket)) {
+      return flatKeysEqual(bucket.key, keyWords, len) ? bucket.bg : undefined;
+    }
+    for (let i = 0; i < bucket.length; i++) {
+      const entry = bucket[i] as FlatBindGroupEntry;
+      if (flatKeysEqual(entry.key, keyWords, len)) return entry.bg;
+    }
+    return undefined;
+  }
+
+  storeFlat(keyWords: Int32Array, len: number, bg: BindGroup): void {
+    if (this.flatCount >= MAX_FLAT_BG_CACHE_ENTRIES) {
+      this.flatBuckets.clear();
+      this.flatCount = 0;
+    }
+    const h = hashFlatKey(keyWords, len);
+    const entry: FlatBindGroupEntry = { key: keyWords.slice(0, len), bg };
+    const existing = this.flatBuckets.get(h);
+    if (existing === undefined) {
+      this.flatBuckets.set(h, entry);
+    } else if (Array.isArray(existing)) {
+      existing.push(entry);
+    } else {
+      this.flatBuckets.set(h, [existing, entry]);
+    }
+    this.flatCount += 1;
+  }
+
+  getOrCreateLayout(
+    pso: object,
+    groupIndex: number,
+    provider: BindGroupLayoutProvider,
+  ): BindGroupLayout {
+    let byGroup = this.layouts.get(pso);
+    if (byGroup === undefined) {
+      byGroup = new Map();
+      this.layouts.set(pso, byGroup);
+    }
+    let layout = byGroup.get(groupIndex);
+    if (layout === undefined) {
+      layout = provider.getBindGroupLayout(groupIndex);
+      byGroup.set(groupIndex, layout);
+    }
+    return layout;
+  }
+
   getOrCreate(
     device: RhiDevice,
     pso: object,
     groupIndex: number,
-    layout: BindGroupLayout,
+    layoutOrProvider: BindGroupLayout | BindGroupLayoutProvider,
     entries: readonly import('@forgeax/engine-rhi').BindGroupEntry[],
   ): BindGroup | undefined {
     let key = `${this.idOf(pso)}:${groupIndex}`;
@@ -742,6 +823,11 @@ export class FrameBindGroupCache {
     const cached = this.cache.get(key);
     if (cached !== undefined) return cached;
     if (this.cache.size >= 512) this.cache.clear();
+    const layout =
+      typeof (layoutOrProvider as Partial<BindGroupLayoutProvider>).getBindGroupLayout ===
+      'function'
+        ? this.getOrCreateLayout(pso, groupIndex, layoutOrProvider as BindGroupLayoutProvider)
+        : (layoutOrProvider as BindGroupLayout);
     const bgRes = device.createBindGroup({ layout, entries });
     if (!bgRes.ok) return undefined;
     this.cache.set(key, bgRes.value);
@@ -750,5 +836,7 @@ export class FrameBindGroupCache {
 
   clear(): void {
     this.cache.clear();
+    this.flatBuckets.clear();
+    this.flatCount = 0;
   }
 }

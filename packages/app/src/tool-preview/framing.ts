@@ -21,9 +21,8 @@ export function fitToolPreviewCameraToAabb(
     !Number.isFinite(options.fov) ||
     options.fov <= 0 ||
     options.fov >= Math.PI
-  ) {
+  )
     throw new TypeError('tool preview camera framing requires a finite AABB, aspect, and FOV');
-  }
   const center: readonly [number, number, number] = [
     (minX + maxX) / 2,
     (minY + maxY) / 2,
@@ -37,9 +36,8 @@ export function fitToolPreviewCameraToAabb(
   const horizontalHalfFov = Math.atan(Math.tan(verticalHalfFov) * options.aspect);
   const limitingHalfFov = Math.min(verticalHalfFov, horizontalHalfFov);
   const padding = options.padding ?? 1.15;
-  if (!Number.isFinite(padding) || padding < 1) {
+  if (!Number.isFinite(padding) || padding < 1)
     throw new TypeError('tool preview camera framing padding must be finite and at least one');
-  }
   const distance = (radius / Math.sin(limitingHalfFov)) * padding;
   const depthMargin = radius * (padding - 1);
   return {

@@ -17,8 +17,12 @@
 //          wiki/typescript-branded-types §7.2 factory template;
 //          wiki/gl-matrix-overview Out-param four ironclad rules + degenerate-semantics anchor.
 
-import { EPS_NORMALIZE } from './_internal/epsilon';
-import { catmullRomScalar, lerp as scalarLerp, smoothDecayFactor } from './_internal/scalar';
+import {
+  catmullRomScalar,
+  EPS_NORMALIZE,
+  lerp as scalarLerp,
+  smoothDecayFactor,
+} from './_internal/scalar';
 import type { Vec2, Vec2Like } from './types';
 
 /** Create a Vec2 (zero vector by default). */

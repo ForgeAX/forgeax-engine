@@ -1,7 +1,8 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
+import { triangulatePolygonLoop } from '@forgeax/modeling-kernel';
 import { maxOf } from './arrays';
 import { atan2, hypot3 } from './dmath';
-import { type ModelingError, modelingError } from './errors';
+import { invalidArgument, type ModelingError, modelingError } from './errors';
 import type { EditMesh } from './mesh';
 import { orient2d } from './predicates';
 
@@ -9,27 +10,94 @@ export { orient2d };
 
 export type Tuple3 = [number, number, number];
 
-export function sub(a: Tuple3, b: Tuple3): Tuple3 {
+export function emptyBounds() {
+  return {
+    min: [Infinity, Infinity, Infinity] as Tuple3,
+    max: [-Infinity, -Infinity, -Infinity] as Tuple3,
+  };
+}
+
+/** Accumulate a packed xyz coordinate stream into the same bounds used by editable meshes. */
+export function packedBounds(positions: ArrayLike<number>, box = emptyBounds()) {
+  for (let i = 0; i < positions.length; i++) {
+    const axis = i % 3;
+    const x = positions[i] as number;
+    box.min[axis] = Math.min(box.min[axis] as number, x);
+    box.max[axis] = Math.max(box.max[axis] as number, x);
+  }
+  return box;
+}
+
+export function boundsDiagonal({ min, max }: ReturnType<typeof emptyBounds>): number {
+  const x = max[0] - min[0],
+    y = max[1] - min[1],
+    z = max[2] - min[2];
+  return Math.sqrt(x * x + y * y + z * z);
+}
+
+function includeVertex(mesh: EditMesh, v: number, box: ReturnType<typeof emptyBounds>): void {
+  const offset = 3 * v;
+  for (let axis = 0; axis < 3; axis++) {
+    const x = mesh.pos[offset + axis] as number;
+    box.min[axis] = Math.min(box.min[axis] as number, x);
+    box.max[axis] = Math.max(box.max[axis] as number, x);
+  }
+}
+
+/** Bounds of live vertices or a resolved vertex selection. An existing box accumulates operands. */
+export function vertexBounds(mesh: EditMesh, vertices?: readonly number[], box = emptyBounds()) {
+  if (vertices) for (const v of vertices) includeVertex(mesh, v, box);
+  else
+    for (let v = 0; v < mesh.vertexHighWater; v++)
+      if (mesh.isVertexAlive(v)) includeVertex(mesh, v, box);
+  return box;
+}
+
+/** Bounds of the two endpoints of each resolved edge. */
+export function edgeBounds(mesh: EditMesh, edges: readonly number[]) {
+  const box = emptyBounds();
+  for (const e of edges) {
+    includeVertex(mesh, mesh.hVert[e * 2] as number, box);
+    includeVertex(mesh, mesh.hVert[e * 2 + 1] as number, box);
+  }
+  return box;
+}
+
+/** Bounds of only the corners in a resolved face selection. */
+export function faceBounds(mesh: EditMesh, faces: readonly number[]) {
+  const box = emptyBounds();
+  for (const f of faces) {
+    const first = mesh.fHalf[f] as number;
+    let h = first;
+    do {
+      includeVertex(mesh, mesh.hVert[h] as number, box);
+      h = mesh.hNext[h] as number;
+    } while (h !== first);
+  }
+  return box;
+}
+
+export function sub(a: Readonly<Tuple3>, b: Readonly<Tuple3>): Tuple3 {
   return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 }
 
-export function add(a: Tuple3, b: Tuple3): Tuple3 {
+export function add(a: Readonly<Tuple3>, b: Readonly<Tuple3>): Tuple3 {
   return [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
 }
 
-export function scale(a: Tuple3, s: number): Tuple3 {
+export function scale(a: Readonly<Tuple3>, s: number): Tuple3 {
   return [a[0] * s, a[1] * s, a[2] * s];
 }
 
-export function dot(a: Tuple3, b: Tuple3): number {
+export function dot(a: Readonly<Tuple3>, b: Readonly<Tuple3>): number {
   return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
-export function cross(a: Tuple3, b: Tuple3): Tuple3 {
+export function cross(a: Readonly<Tuple3>, b: Readonly<Tuple3>): Tuple3 {
   return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 }
 
-export function length(a: Tuple3): number {
+export function length(a: Readonly<Tuple3>): number {
   return hypot3(a[0], a[1], a[2]);
 }
 
@@ -52,12 +120,11 @@ export function triangleAspect(a: Tuple3, b: Tuple3, c: Tuple3): number {
   return Math.max(dot(ab, ab), dot(ac, ac), dot(bc, bc)) / (2 * area);
 }
 
-export function normalize(a: Tuple3): Tuple3 {
+export function normalize(a: Readonly<Tuple3>): Tuple3 {
   const l = length(a);
   return l > 0 ? [a[0] / l, a[1] / l, a[2] / l] : [0, 0, 0];
 }
 
-/** Newell normal scaled by twice the polygon area; robust for non-planar loops. */
 /**
  * Least-squares displacement `x` with `dot(n, x) = distance` for every unit normal `n`
  * (minimum norm when the normals span fewer than three directions): exact for up to
@@ -127,28 +194,78 @@ export function planeOffset(normals: readonly Tuple3[], distance: number): Tuple
   return x;
 }
 
+function accumulateNewell(
+  n: Tuple3,
+  ax: number,
+  ay: number,
+  az: number,
+  bx: number,
+  by: number,
+  bz: number,
+): void {
+  n[0] += (ay - by) * (az + bz);
+  n[1] += (az - bz) * (ax + bx);
+  n[2] += (ax - bx) * (ay + by);
+}
+
+/** Newell normal scaled by twice the polygon area; robust for non-planar loops. */
 export function newell(points: readonly Tuple3[]): Tuple3 {
   const n: Tuple3 = [0, 0, 0];
   for (let i = 0; i < points.length; i++) {
     const a = points[i] as Tuple3;
     const b = points[(i + 1) % points.length] as Tuple3;
-    n[0] += (a[1] - b[1]) * (a[2] + b[2]);
-    n[1] += (a[2] - b[2]) * (a[0] + b[0]);
-    n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    accumulateNewell(n, a[0], a[1], a[2], b[0], b[1], b[2]);
   }
   return n;
 }
 
+export function firstFaceVertex(mesh: EditMesh, f: number): number {
+  return mesh.hVert[mesh.fHalf[f] as number] as number;
+}
+
 export function facePoints(mesh: EditMesh, f: number): Tuple3[] {
-  return mesh.faceVertices(f).map((v) => mesh.position(v));
+  const start = mesh.fHalf[f] as number;
+  let half = start;
+  const points = new Array<Tuple3>(Math.max(0, mesh.fLen[f] ?? 0));
+  let count = 0;
+  do {
+    points[count++] = mesh.position(mesh.hVert[half] as number);
+    half = mesh.hNext[half] as number;
+  } while (half !== start);
+  if (count !== points.length) points.length = count;
+  return points;
+}
+
+/** Accumulate the Newell vector in half-edge order without materializing the face. */
+export function faceNewell(mesh: EditMesh, f: number): Tuple3 {
+  const n: Tuple3 = [0, 0, 0];
+  const { fHalf, hNext, hVert, pos } = mesh;
+  const start = fHalf[f] as number;
+  let half = start;
+  let a = (hVert[half] as number) * 3;
+  do {
+    half = hNext[half] as number;
+    const b = (hVert[half] as number) * 3;
+    accumulateNewell(
+      n,
+      pos[a] as number,
+      pos[a + 1] as number,
+      pos[a + 2] as number,
+      pos[b] as number,
+      pos[b + 1] as number,
+      pos[b + 2] as number,
+    );
+    a = b;
+  } while (half !== start);
+  return n;
 }
 
 export function faceNormal(mesh: EditMesh, f: number): Tuple3 {
-  return normalize(newell(facePoints(mesh, f)));
+  return normalize(faceNewell(mesh, f));
 }
 
 export function faceArea(mesh: EditMesh, f: number): number {
-  return length(newell(facePoints(mesh, f))) / 2;
+  return length(faceNewell(mesh, f)) / 2;
 }
 
 /** Total area of the given faces: each face's Newell area, exact for planar polygons. */
@@ -159,14 +276,23 @@ export function facesArea(mesh: EditMesh, faces: Iterable<number>): number {
 }
 
 export function faceCentroid(mesh: EditMesh, f: number): Tuple3 {
-  const points = facePoints(mesh, f);
-  const c: Tuple3 = [0, 0, 0];
-  for (const p of points) {
-    c[0] += p[0];
-    c[1] += p[1];
-    c[2] += p[2];
-  }
-  return scale(c, 1 / points.length);
+  const { fHalf, hNext, hVert, pos } = mesh;
+  const start = fHalf[f] as number;
+  let half = start;
+  let x = 0;
+  let y = 0;
+  let z = 0;
+  let count = 0;
+  do {
+    const i = (hVert[half] as number) * 3;
+    x += pos[i] as number;
+    y += pos[i + 1] as number;
+    z += pos[i + 2] as number;
+    count++;
+    half = hNext[half] as number;
+  } while (half !== start);
+  const weight = 1 / count;
+  return [x * weight, y * weight, z * weight];
 }
 
 /** Signed volume of a closed, consistently oriented mesh (outward normals give a positive value). */
@@ -185,15 +311,32 @@ export function facesVolume(
   faces: readonly number[],
   reference: Tuple3 | undefined = faces.length === 0
     ? undefined
-    : (facePoints(mesh, faces[0] as number)[0] as Tuple3),
+    : mesh.position(firstFaceVertex(mesh, faces[0] as number)),
 ): number {
   if (reference === undefined) return 0;
   let volume = 0;
   for (const f of faces) {
-    const points = facePoints(mesh, f).map((p) => sub(p, reference));
-    const o = points[0] as Tuple3;
-    for (let i = 1; i + 1 < points.length; i++) {
-      volume += dot(o, cross(points[i] as Tuple3, points[i + 1] as Tuple3)) / 6;
+    const { fHalf, hNext, hVert, pos } = mesh;
+    const start = fHalf[f] as number;
+    const origin = (hVert[start] as number) * 3;
+    const ox = (pos[origin] as number) - reference[0];
+    const oy = (pos[origin + 1] as number) - reference[1];
+    const oz = (pos[origin + 2] as number) - reference[2];
+    let half = hNext[start] as number;
+    let i = (hVert[half] as number) * 3;
+    let ax = (pos[i] as number) - reference[0];
+    let ay = (pos[i + 1] as number) - reference[1];
+    let az = (pos[i + 2] as number) - reference[2];
+    for (half = hNext[half] as number; half !== start; half = hNext[half] as number) {
+      i = (hVert[half] as number) * 3;
+      const bx = (pos[i] as number) - reference[0];
+      const by = (pos[i + 1] as number) - reference[1];
+      const bz = (pos[i + 2] as number) - reference[2];
+      volume +=
+        (ox * (ay * bz - az * by) + oy * (az * bx - ax * bz) + oz * (ax * by - ay * bx)) / 6;
+      ax = bx;
+      ay = by;
+      az = bz;
     }
   }
   return volume;
@@ -212,306 +355,18 @@ export function axisIndex(axis: Axis): 0 | 1 | 2 {
   return axis === 'x' ? 0 : axis === 'y' ? 1 : 2;
 }
 
-/**
- * Triangulate one polygon loop into local corner index triples. Strictly convex
- * loops (every corner turns by more than SLIVER) use a fan from corner 0, or, when
- * that fan has a triangle thinner than F32_SAFE_STEPS f32 steps at the loop's
- * coordinates, from the corner whose fan's thinnest triangle is highest; other
- * loops, including loops with collinear or near-collinear corners left by edge
- * splits, use ear clipping in the plane of their Newell normal that always clips
- * the best-shaped ear, so it never emits a zero-area ear and keeps slivers that
- * would collapse in f32 for last resort.
- */
-/** Normalized area below which a corner counts as straight (relative sine about 4e-6). */
-const SLIVER = 1e-6;
-/**
- * A fan triangle lower than this many f32 steps (2^-23 of the largest coordinate) can
- * flip once the part is exported or moved into another frame (a joint's): wide enough
- * for the rounding of a rigid transform to a few times the loop's distance from the origin.
- */
-const F32_SAFE_STEPS = 64;
-const F32_STEP = 1.1920928955078125e-7;
-
-export function triangulateLoop(points: readonly Tuple3[]): number[] | undefined {
-  const n = points.length;
-  if (n === 3) return [0, 1, 2];
-  const normal = newell(points);
-  const ax = Math.abs(normal[0]);
-  const ay = Math.abs(normal[1]);
-  const az = Math.abs(normal[2]);
-  const drop = ax >= ay && ax >= az ? 0 : ay >= az ? 1 : 2;
-  // Cyclic successors (y,z), (z,x), (x,y) form a right-handed frame around +drop.
-  let u = (drop + 1) % 3;
-  let w = (drop + 2) % 3;
-  if ((normal[drop] as number) < 0) [u, w] = [w, u];
-  const reach = maxOf(points.flatMap((p) => p.map(Math.abs)));
-  const safe = F32_SAFE_STEPS * F32_STEP * reach;
-  const dropped = triangulateProjected(
-    points.map((p) => p[u] as number),
-    points.map((p) => p[w] as number),
-    safe,
-  );
-  if (dropped === undefined || agrees(points, dropped, normal)) return dropped;
-  // A twisted loop whose normal has no clear dominant axis (two components tie) projects
-  // at a steep angle onto the dropped-axis plane, where a zigzag can turn an ear against
-  // the face normal; the Newell plane itself keeps every counter-clockwise ear positive.
-  const e1 = normalize(
-    Math.abs(normal[0]) <= Math.abs(normal[1]) && Math.abs(normal[0]) <= Math.abs(normal[2])
-      ? cross(normal, [1, 0, 0])
-      : Math.abs(normal[1]) <= Math.abs(normal[2])
-        ? cross(normal, [0, 1, 0])
-        : cross(normal, [0, 0, 1]),
-  );
-  const e2 = normalize(cross(normal, e1));
-  const planar = triangulateProjected(
-    points.map((p) => dot(p, e1)),
-    points.map((p) => dot(p, e2)),
-    safe,
-  );
-  return planar ?? dropped;
-}
-
-/** Every triangle of a loop triangulation faces along the loop's normal. */
-function agrees(points: readonly Tuple3[], triangles: readonly number[], normal: Tuple3): boolean {
-  for (let i = 0; i < triangles.length; i += 3) {
-    const a = points[triangles[i] as number] as Tuple3;
-    const b = points[triangles[i + 1] as number] as Tuple3;
-    const c = points[triangles[i + 2] as number] as Tuple3;
-    if (dot(cross(sub(b, a), sub(c, a)), normal) <= 0) return false;
-  }
-  return true;
-}
-
-/**
- * Fan or best-ear clipping of a loop given its counter-clockwise 2D projection; a fan
- * triangle lower than `safe` (in projection, at most its true height) is too thin.
- */
-function triangulateProjected(
-  xs: readonly number[],
-  ys: readonly number[],
-  safe: number,
+/** Local corner triples from the same kernel used to rewrite editable faces. */
+export function triangulateLoop(
+  points: readonly Tuple3[],
+  _faceVector?: Tuple3,
 ): number[] | undefined {
-  const n = xs.length;
-  const turn = (a: number, b: number, c: number): number =>
-    orient2d(
-      xs[a] as number,
-      ys[a] as number,
-      xs[b] as number,
-      ys[b] as number,
-      xs[c] as number,
-      ys[c] as number,
-    );
-  // Normalized ear area: twice the area over the summed squared edges. Corners below
-  // SLIVER (inserted points an ulp off their edge) count as straight: an f64-positive
-  // sliver collapses or inverts once export converts positions to f32.
-  const d2 = (i: number, j: number) => {
-    const dx = (xs[i] as number) - (xs[j] as number);
-    const dy = (ys[i] as number) - (ys[j] as number);
-    return dx * dx + dy * dy;
-  };
-  const quality = (a: number, b: number, c: number): number => {
-    const span = d2(a, b) + d2(b, c) + d2(c, a);
-    return span === 0 ? 0 : turn(a, b, c) / span;
-  };
-  let convex = true;
-  for (let i = 0; i < n && convex; i++) {
-    if (quality(i, (i + 1) % n, (i + 2) % n) <= SLIVER) convex = false;
+  const result = triangulatePolygonLoop(points);
+  if (!result.ok) {
+    throw modelingError('model-capability-unavailable', result.error.reason, {
+      field: result.error.field,
+    });
   }
-  if (convex) {
-    // Height of triangle a, b, c over its longest edge.
-    const height = (a: number, b: number, c: number): number => {
-      const d = (i: number, j: number) => {
-        const dx = (xs[i] as number) - (xs[j] as number);
-        const dy = (ys[i] as number) - (ys[j] as number);
-        return Math.sqrt(dx * dx + dy * dy);
-      };
-      const longest = Math.max(d(a, b), d(b, c), d(c, a));
-      return longest === 0 ? 0 : turn(a, b, c) / longest;
-    };
-    const thinnest = (apex: number): number => {
-      let low = Number.POSITIVE_INFINITY;
-      for (let i = 1; i + 1 < n; i++) {
-        low = Math.min(low, height(apex, (apex + i) % n, (apex + i + 1) % n));
-      }
-      return low;
-    };
-    let apex = 0;
-    if (thinnest(0) < safe) {
-      let best = thinnest(0);
-      for (let k = 1; k < n; k++) {
-        const low = thinnest(k);
-        if (low > best) [apex, best] = [k, low];
-      }
-    }
-    const out: number[] = [];
-    for (let i = 1; i + 1 < n; i++) out.push(apex, (apex + i) % n, (apex + i + 1) % n);
-    return out;
-  }
-  // Ear clipping on a linked ring. Every clip takes the best-scored ear (lowest index
-  // on ties); a clip changes only the scores of the two corners on each side, only
-  // reflex or straight corners can lie in an ear, and an ear closed by a corner is
-  // rescored only when that corner stops blocking.
-  const prev = Int32Array.from({ length: n }, (_, i) => (i + n - 1) % n);
-  const next = Int32Array.from({ length: n }, (_, i) => (i + 1) % n);
-  const alive = new Uint8Array(n).fill(1);
-  const blocking = new Set<number>();
-  const classify = (i: number) => {
-    const a = prev[i] as number;
-    const c = next[i] as number;
-    if (turn(a, i, c) <= 0 || quality(a, i, c) <= SLIVER) blocking.add(i);
-    else blocking.delete(i);
-  };
-  for (let i = 0; i < n; i++) classify(i);
-  // Static uniform grid over all corners: an ear tests only the blocking corners in
-  // the cells its bounding box covers.
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (let i = 0; i < n; i++) {
-    minX = Math.min(minX, xs[i] as number);
-    maxX = Math.max(maxX, xs[i] as number);
-    minY = Math.min(minY, ys[i] as number);
-    maxY = Math.max(maxY, ys[i] as number);
-  }
-  const side = Math.max(1, Math.ceil(Math.sqrt(n)));
-  const cellX = (maxX - minX) / side || 1;
-  const cellY = (maxY - minY) / side || 1;
-  const column = (x: number) => Math.min(side - 1, Math.max(0, Math.floor((x - minX) / cellX)));
-  const row = (y: number) => Math.min(side - 1, Math.max(0, Math.floor((y - minY) / cellY)));
-  const cells: number[][] = Array.from({ length: side * side }, () => []);
-  for (let i = 0; i < n; i++) {
-    (cells[row(ys[i] as number) * side + column(xs[i] as number)] as number[]).push(i);
-  }
-  const score = new Float64Array(n);
-  /** Ears closed by a blocking corner inside them, keyed by that corner. */
-  const closedBy = new Map<number, number[]>();
-  const blocker = (a: number, b: number, c: number): number => {
-    const x0 = column(Math.min(xs[a] as number, xs[b] as number, xs[c] as number));
-    const x1 = column(Math.max(xs[a] as number, xs[b] as number, xs[c] as number));
-    const y0 = row(Math.min(ys[a] as number, ys[b] as number, ys[c] as number));
-    const y1 = row(Math.max(ys[a] as number, ys[b] as number, ys[c] as number));
-    let found = -1;
-    for (let y = y0; y <= y1; y++) {
-      for (let x = x0; x <= x1; x++) {
-        for (const p of cells[y * side + x] as number[]) {
-          if (p === a || p === b || p === c || alive[p] === 0 || !blocking.has(p)) continue;
-          if (turn(a, b, p) >= 0 && turn(b, c, p) >= 0 && turn(c, a, p) >= 0) {
-            // The lowest index keeps results independent of the grid shape.
-            if (found < 0 || p < found) found = p;
-          }
-        }
-      }
-    }
-    return found;
-  };
-  const rescore = (b: number) => {
-    const a = prev[b] as number;
-    const c = next[b] as number;
-    score[b] = Number.NEGATIVE_INFINITY;
-    if (turn(a, b, c) <= 0) return;
-    const p = blocker(a, b, c);
-    if (p >= 0) {
-      const list = closedBy.get(p) ?? [];
-      list.push(b);
-      closedBy.set(p, list);
-      return;
-    }
-    // Score the ear by its own shape and by the two corners clipping it creates: a
-    // clip that leaves a straight run without an apex would force a sliver later.
-    score[b] = Math.min(
-      quality(a, b, c),
-      Math.abs(quality(prev[a] as number, a, c)),
-      Math.abs(quality(a, c, next[c] as number)),
-    );
-  };
-  for (let i = 0; i < n; i++) rescore(i);
-  const reopen = (p: number) => {
-    const ears = closedBy.get(p);
-    if (ears === undefined) return;
-    closedBy.delete(p);
-    for (const i of ears) if (alive[i] === 1) rescore(i);
-  };
-  const out: number[] = [];
-  for (let left = n; left > 3; left--) {
-    let best = -1;
-    for (let i = 0; i < n; i++) {
-      if (alive[i] === 1 && score[i] !== Number.NEGATIVE_INFINITY) {
-        if (best < 0 || (score[i] as number) > (score[best] as number)) best = i;
-      }
-    }
-    if (best < 0) return undefined;
-    const a = prev[best] as number;
-    const c = next[best] as number;
-    out.push(a, best, c);
-    alive[best] = 0;
-    next[a] = c;
-    prev[c] = a;
-    for (const corner of [a, c]) {
-      const was = blocking.has(corner);
-      classify(corner);
-      if (was && !blocking.has(corner)) reopen(corner);
-    }
-    blocking.delete(best);
-    reopen(best);
-    for (const i of [prev[a] as number, a, c, next[c] as number]) rescore(i);
-  }
-  const first = alive.indexOf(1);
-  out.push(first, next[first] as number, next[next[first] as number] as number);
-  // A run of straight corners can leave triangles that no ear order avoids (every
-  // vertex of the run lies on one line, so each ear along it is flat). A flat triangle
-  // has its middle corner on its longest edge: splitting the neighbour across that edge
-  // at the middle corner replaces both with two triangles that have area.
-  const flat = (a: number, b: number, c: number) => quality(a, b, c) <= SLIVER;
-  const edges = new Map<number, number>();
-  const tri = (t: number) =>
-    [out[t * 3], out[t * 3 + 1], out[t * 3 + 2]] as [number, number, number];
-  const key = (u: number, v: number) => u * n + v;
-  const count = out.length / 3;
-  for (let t = 0; t < count; t++) {
-    const [a, b, c] = tri(t);
-    edges.set(key(a, b), t);
-    edges.set(key(b, c), t);
-    edges.set(key(c, a), t);
-  }
-  const queue: number[] = [];
-  for (let t = 0; t < count; t++) if (flat(...tri(t))) queue.push(t);
-  for (let step = 0; step < queue.length && step < 4 * count; step++) {
-    const t = queue[step] as number;
-    const [x, y, z] = tri(t);
-    if (!flat(x, y, z)) continue;
-    // Rotate so the edge u -> v is the longest and w is its middle corner.
-    const rotations: [number, number, number][] = [
-      [x, y, z],
-      [y, z, x],
-      [z, x, y],
-    ];
-    let [u, v, w] = rotations[0] as [number, number, number];
-    for (const r of rotations) if (d2(r[0], r[1]) > d2(u, v)) [u, v, w] = r;
-    const m = edges.get(key(v, u));
-    if (m === undefined) continue;
-    const [p, q, r] = tri(m);
-    const d = p !== v && p !== u ? p : q !== v && q !== u ? q : r;
-    if (flat(v, u, d) || flat(v, w, d) || flat(w, u, d)) {
-      queue.push(t);
-      continue;
-    }
-    for (const e of [t, m]) {
-      const [a, b, c] = tri(e);
-      edges.delete(key(a, b));
-      edges.delete(key(b, c));
-      edges.delete(key(c, a));
-    }
-    const put = (e: number, a: number, b: number, c: number) => {
-      out.splice(e * 3, 3, a, b, c);
-      edges.set(key(a, b), e);
-      edges.set(key(b, c), e);
-      edges.set(key(c, a), e);
-    };
-    put(t, v, w, d);
-    put(m, w, u, d);
-  }
-  return out;
+  return result.value;
 }
 
 /** Triple product below this share of the three edge lengths' product reads as "in the plane". */
@@ -577,16 +432,13 @@ export function segmentsFor(
   minimum = 3,
 ): Result<number, ModelingError> {
   if (!Number.isFinite(radius) || radius <= 0) {
-    return err(modelingError('model-invalid-argument', 'radius is greater than 0', { radius }));
+    return invalidArgument('radius is greater than 0', { radius });
   }
   if (!Number.isFinite(tolerance) || tolerance <= 0 || tolerance >= 2 * radius) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'tolerance is greater than 0 and less than the diameter',
-        { tolerance, radius },
-        'tolerance is the largest chord sagitta in meters; use a value well below the radius',
-      ),
+    return invalidArgument(
+      'tolerance is greater than 0 and less than the diameter',
+      { tolerance, radius },
+      'tolerance is the largest chord sagitta in meters; use a value well below the radius',
     );
   }
   const e = tolerance / radius;
@@ -607,13 +459,10 @@ export function resolveSegments(
   minimum: number,
 ): Result<number, ModelingError> {
   if ((explicit === undefined) === (tolerance === undefined)) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        `exactly one of ${name} and tolerance is given`,
-        { [name]: explicit, tolerance },
-        'tolerance couples the resolution to the size; the segment count stays explicit',
-      ),
+    return invalidArgument(
+      `exactly one of ${name} and tolerance is given`,
+      { [name]: explicit, tolerance },
+      'tolerance couples the resolution to the size; the segment count stays explicit',
     );
   }
   return tolerance === undefined ? ok(explicit as number) : segmentsFor(radius, tolerance, minimum);
@@ -627,10 +476,8 @@ export function rejectDerived(
   rule: string,
 ): Result<void, ModelingError> {
   if (tolerance === undefined || value === undefined) return ok(undefined);
-  return err(
-    modelingError('model-invalid-argument', `${name} follows from tolerance: ${rule}`, {
-      [name]: value,
-      tolerance,
-    }),
-  );
+  return invalidArgument(`${name} follows from tolerance: ${rule}`, {
+    [name]: value,
+    tolerance,
+  });
 }

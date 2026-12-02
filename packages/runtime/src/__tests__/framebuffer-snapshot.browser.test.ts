@@ -20,6 +20,7 @@ async function host(publicationSource?: { source: string; epoch: number }) {
     await constructRuntimeRendererHost(canvas, {
       rhi: recorder.backend.rhi,
       ssrIdentity: gbufferReplayIdentity,
+      surfaceAlphaMode: publicationSource === undefined ? 'opaque' : 'premultiplied',
       ...(publicationSource === undefined ? {} : { publicationSource }),
     }),
   );

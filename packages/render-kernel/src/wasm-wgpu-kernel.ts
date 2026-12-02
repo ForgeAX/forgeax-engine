@@ -2,22 +2,20 @@
 // Executes SceneDelta, Cull, and PHYS_* replay in a single WASM crossing without bouncing back through TS RHI.
 
 import type { RhiCaps, RhiDevice, Texture, TextureView } from '@forgeax/engine-rhi';
-import { bitsToF32, FrameRecorder } from './command-stream.js';
-import {
-  CULL_FLAG_COMPUTE_VISIBLE_BOUNDS,
-  CULL_FLAG_CULL_LIGHTS,
-  type FrameSubmitReceipt,
-  type KernelAssetApi,
-  type KernelBufferDesc,
-  type KernelCullParams,
-  type KernelCullSummary,
-  type KernelMaterialDesc,
-  type KernelMeshDesc,
-  type KernelSamplerDesc,
-  type KernelShaderProgramDesc,
-  type KernelTextureDesc,
-  type KernelVisibleLightSummary,
-  type RenderKernel,
+import type { FrameRecorder } from './command-stream.js';
+import type {
+  FrameSubmitReceipt,
+  KernelAssetApi,
+  KernelBufferDesc,
+  KernelCullParams,
+  KernelCullSummary,
+  KernelMaterialDesc,
+  KernelMeshDesc,
+  KernelSamplerDesc,
+  KernelShaderProgramDesc,
+  KernelTextureDesc,
+  KernelVisibleLightSummary,
+  RenderKernel,
 } from './contract.js';
 import {
   type DynamicTextureDesc,
@@ -27,9 +25,7 @@ import {
 import { type KernelError, kernelErr, ok, type Result } from './errors.js';
 import type {
   BufferId,
-  CullId,
   DynamicTextureId,
-  LightId,
   MaterialId,
   MeshId,
   PipelineId,
@@ -39,8 +35,8 @@ import type {
   SurfaceId,
   TextureId,
 } from './handles.js';
-import { SceneDeltaWriter } from './scene-delta.js';
-import { wrapWasmCall } from './wasm-kernel.js';
+import type { SceneDeltaWriter } from './scene-delta.js';
+import { WasmFrameStaging, wrapWasmCall } from './wasm-kernel.js';
 
 export interface RawWasmWgpuKernel {
   free(): void;
@@ -57,6 +53,8 @@ export interface RawWasmWgpuKernel {
     topology: number,
     label?: string | null,
   ): number;
+  set_mesh_submeshes?(id: number, packed: Uint32Array): void;
+  update_mesh_vertices?(id: number, vertexData: Uint8Array): void;
   destroy_mesh(id: number): void;
   create_texture(
     width: number,
@@ -130,6 +128,8 @@ export interface RawWasmWgpuKernel {
     samplerId: number,
     label?: string | null,
   ): number;
+  update_material_params?(id: number, paramBytes: Uint8Array): void;
+  set_skin_joints?(slotOffset: number, jointMatrices: Float32Array): void;
   destroy_material(id: number): void;
   ensure_delta_buffer(minBytes: number): number;
   delta_buffer_capacity(): number;
@@ -187,7 +187,10 @@ export function unwrapRhiWgpuHandle(handle: unknown): unknown {
   return undefined;
 }
 
-export class WasmWgpuRenderKernel implements RenderKernel {
+export class WasmWgpuRenderKernel
+  extends WasmFrameStaging<RawWasmWgpuKernel>
+  implements RenderKernel
+{
   readonly backendKind = 'rust-wgpu-wasm' as const;
   readonly mode = 'wasm' as const;
   readonly caps: Readonly<RhiCaps>;
@@ -195,17 +198,14 @@ export class WasmWgpuRenderKernel implements RenderKernel {
   readonly assets: KernelAssetApi;
 
   private readonly mod: WasmWgpuKernelModule;
-  private readonly raw: RawWasmWgpuKernel;
-  private readonly deltaWriter = new SceneDeltaWriter(64 * 1024);
-  private readonly recorder = new FrameRecorder(8192);
+  protected readonly raw: RawWasmWgpuKernel;
   private readonly lightsOut: KernelVisibleLightSummary[] = [];
-  private activeFrameId: number | undefined;
   private lastRevision = 0;
-  private disposed = false;
   private nextExternalId = 1;
   private activeTargetViewRaw: unknown = undefined;
 
   constructor(device: RhiDevice, mod: WasmWgpuKernelModule, options?: WasmWgpuKernelOptions) {
+    super();
     const rawDevice = unwrapRhiWgpuHandle(device);
     if (!rawDevice) {
       throw new Error(
@@ -226,7 +226,7 @@ export class WasmWgpuRenderKernel implements RenderKernel {
     this.assets = this.createAssetApi();
   }
 
-  private mem(): ArrayBuffer {
+  protected mem(): ArrayBuffer {
     return this.mod.kernelWasmMemory().buffer;
   }
 
@@ -260,8 +260,35 @@ export class WasmWgpuRenderKernel implements RenderKernel {
           ),
         );
         if (!idRes.ok) return idRes;
+        if (
+          desc.submeshes !== undefined &&
+          desc.submeshes.length > 0 &&
+          typeof this.raw.set_mesh_submeshes === 'function'
+        ) {
+          const packed = new Uint32Array(desc.submeshes.length * 5);
+          for (let i = 0; i < desc.submeshes.length; i++) {
+            const s = desc.submeshes[i];
+            if (s === undefined) continue;
+            packed[i * 5] = (s.firstIndex ?? 0) >>> 0;
+            packed[i * 5 + 1] = (s.indexCount ?? 0) >>> 0;
+            packed[i * 5 + 2] = (s.baseVertex ?? 0) | 0;
+            packed[i * 5 + 3] = (s.firstVertex ?? 0) >>> 0;
+            packed[i * 5 + 4] = (s.vertexCount ?? 0) >>> 0;
+          }
+          this.raw.set_mesh_submeshes(idRes.value, packed);
+        }
         return ok(idRes.value as MeshId);
       },
+      ...(typeof this.raw.update_mesh_vertices === 'function'
+        ? {
+            updateMeshVertices: (id: MeshId, vertexBytes: Uint8Array) =>
+              wrapWasmCall(
+                'WasmWgpuRenderKernel.updateMeshVertices',
+                () => this.raw.update_mesh_vertices?.(id, vertexBytes),
+                id,
+              ),
+          }
+        : {}),
       destroyMesh: (id: MeshId) =>
         wrapWasmCall('WasmWgpuRenderKernel.destroyMesh', () => this.raw.destroy_mesh(id), id),
       createTexture: (desc: KernelTextureDesc, initialBytes?: Uint8Array) => {
@@ -358,12 +385,14 @@ export class WasmWgpuRenderKernel implements RenderKernel {
         const hasExtra =
           desc.colorTargets !== undefined ||
           desc.depthStencil !== undefined ||
+          desc.blendState !== undefined ||
           desc.cullMode !== undefined ||
           desc.frontFace !== undefined;
         const extraJson = hasExtra
           ? JSON.stringify({
               ...(desc.colorTargets === undefined ? {} : { colorTargets: desc.colorTargets }),
               ...(desc.depthStencil === undefined ? {} : { depthStencil: desc.depthStencil }),
+              ...(desc.blendState === undefined ? {} : { blendState: desc.blendState }),
               ...(desc.cullMode === undefined ? {} : { cullMode: desc.cullMode }),
               ...(desc.frontFace === undefined ? {} : { frontFace: desc.frontFace }),
             })
@@ -415,12 +444,30 @@ export class WasmWgpuRenderKernel implements RenderKernel {
         if (!idRes.ok) return idRes;
         return ok(idRes.value as MaterialId);
       },
+      ...(typeof this.raw.update_material_params === 'function'
+        ? {
+            updateMaterialParams: (id: MaterialId, paramBytes: Uint8Array) =>
+              wrapWasmCall(
+                'WasmWgpuRenderKernel.updateMaterialParams',
+                () => this.raw.update_material_params?.(id, paramBytes),
+                id,
+              ),
+          }
+        : {}),
       destroyMaterial: (id: MaterialId) =>
         wrapWasmCall(
           'WasmWgpuRenderKernel.destroyMaterial',
           () => this.raw.destroy_material(id),
           id,
         ),
+      ...(typeof this.raw.set_skin_joints === 'function'
+        ? {
+            setSkinJoints: (slotOffset: number, jointMatrices: Float32Array) =>
+              wrapWasmCall('WasmWgpuRenderKernel.setSkinJoints', () =>
+                this.raw.set_skin_joints?.(slotOffset, jointMatrices),
+              ),
+          }
+        : {}),
       registerExternalSurface: (_texture: Texture, view: TextureView, _w: number, _h: number) => {
         const rawView = unwrapRhiWgpuHandle(view);
         if (rawView) {
@@ -430,17 +477,6 @@ export class WasmWgpuRenderKernel implements RenderKernel {
       },
       registerExternalPipeline: () => this.nextExternalId++ as PipelineId,
     };
-  }
-
-  beginSceneDelta(minBytes = 64 * 1024): SceneDeltaWriter {
-    const ptr = this.raw.ensure_delta_buffer(minBytes);
-    const cap = this.raw.delta_buffer_capacity();
-    this.deltaWriter.bindExternal(new Uint8Array(this.mem(), ptr, cap), (needed) => {
-      const nextPtr = this.raw.ensure_delta_buffer(needed);
-      const nextCap = this.raw.delta_buffer_capacity();
-      return new Uint8Array(this.mem(), nextPtr, nextCap);
-    });
-    return this.deltaWriter;
   }
 
   commitSceneDelta(writer: SceneDeltaWriter): Result<number, KernelError> {
@@ -464,79 +500,17 @@ export class WasmWgpuRenderKernel implements RenderKernel {
     surfaceWidth: number,
     surfaceHeight: number,
   ): Result<FrameRecorder, KernelError> {
-    if (this.disposed)
-      return kernelErr('kernel-disposed', 'WasmWgpuRenderKernel', 'live kernel', 'disposed');
-    const res = wrapWasmCall('WasmWgpuRenderKernel.beginFrame', () =>
-      this.raw.begin_frame(frameId, surfaceWidth, surfaceHeight),
+    return this.beginWasmFrame(
+      'WasmWgpuRenderKernel',
+      'WasmWgpuRenderKernel.beginFrame',
+      frameId,
+      surfaceWidth,
+      surfaceHeight,
     );
-    if (!res.ok) return res;
-    this.activeFrameId = frameId;
-    const ptr = this.raw.ensure_cmd_buffer(8192);
-    const cap = this.raw.cmd_buffer_capacity();
-    this.recorder.bindExternalCmds(new Uint32Array(this.mem(), ptr, cap), (needed) => {
-      const nextPtr = this.raw.ensure_cmd_buffer(needed);
-      const nextCap = this.raw.cmd_buffer_capacity();
-      return new Uint32Array(this.mem(), nextPtr, nextCap);
-    });
-    this.recorder.reset();
-    return ok(this.recorder);
   }
 
   cull(params: KernelCullParams): Result<KernelCullSummary, KernelError> {
-    const vpPtr = this.raw.cull_vp_ptr();
-    new Float32Array(this.mem(), vpPtr, 16).set(params.viewProj.subarray(0, 16));
-    const layerMask = (params.layerMask ?? 0xffff_ffff) >>> 0;
-    const flags = (params.flags ?? CULL_FLAG_CULL_LIGHTS | CULL_FLAG_COMPUTE_VISIBLE_BOUNDS) >>> 0;
-    const res = wrapWasmCall('WasmWgpuRenderKernel.cull', () =>
-      this.raw.cull(
-        params.cameraPos[0],
-        params.cameraPos[1],
-        params.cameraPos[2],
-        layerMask,
-        flags,
-        params.lodBias ?? 0,
-      ),
-    );
-    if (!res.ok) return res;
-
-    const sumPtr = this.raw.cull_summary_ptr();
-    const sum = new Uint32Array(this.mem(), sumPtr, 14);
-    const lightCount = sum[12] as number;
-    this.lightsOut.length = 0;
-    if (lightCount > 0) {
-      const lPtr = this.raw.cull_lights_ptr();
-      const l = new Uint32Array(this.mem(), lPtr, lightCount * 3);
-      for (let i = 0; i < lightCount; i++) {
-        const meta = l[i * 3 + 1] as number;
-        this.lightsOut.push({
-          lightId: l[i * 3] as number as LightId,
-          kind: (meta & 0xff) as 0 | 1 | 2,
-          castShadow: ((meta >>> 8) & 1) !== 0,
-          cascadeCount: (meta >>> 16) & 0xff,
-          screenCoverage: bitsToF32(l[i * 3 + 2] as number),
-        });
-      }
-    }
-
-    return ok({
-      cullId: sum[0] as number as CullId,
-      candidateCount: sum[1] as number,
-      visibleOpaqueCount: sum[2] as number,
-      visibleMaskedCount: sum[3] as number,
-      visibleTransparentCount: sum[4] as number,
-      visibleShadowCasterCount: sum[5] as number,
-      visibleBoundsMin: [
-        bitsToF32(sum[6] as number),
-        bitsToF32(sum[7] as number),
-        bitsToF32(sum[8] as number),
-      ],
-      visibleBoundsMax: [
-        bitsToF32(sum[9] as number),
-        bitsToF32(sum[10] as number),
-        bitsToF32(sum[11] as number),
-      ],
-      visibleLights: this.lightsOut,
-    });
+    return this.cullWasm(params, 'WasmWgpuRenderKernel.cull', this.lightsOut);
   }
 
   submitFrame(recorder: FrameRecorder): Result<FrameSubmitReceipt, KernelError> {

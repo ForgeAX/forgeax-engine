@@ -12,10 +12,9 @@ mod codec_native;
 mod ui_blitz;
 
 use forgeax_render_kernel_wgpu::{
-    DedicatedNativeRenderThread, NativeBufferDesc, NativeColorTargetDesc, NativeCullRequest,
-    NativeDepthStencilDesc, NativeKernelError, NativeMaterialDesc, NativeMeshDesc,
-    NativeSamplerDesc, NativeShaderProgramDesc, NativeSubmeshDesc, NativeTextureDesc,
-    NativeVertexAttribute, NativeVertexBufferLayout,
+    DedicatedNativeRenderThread, NativeBufferDesc, NativeCullRequest, NativeKernelError,
+    NativeMaterialDesc, NativeMeshDesc, NativeSamplerDesc, NativeShaderProgramDesc,
+    NativeTextureDesc,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -24,179 +23,6 @@ use window::{JsWindowEvent, JsWindowFacts, KernelNativeWindow, NativeWindowOptio
 
 fn map_err(err: NativeKernelError) -> Error {
     Error::from_reason(err.to_string())
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JsSubmeshDesc {
-    #[serde(default)]
-    first_index: u32,
-    #[serde(default)]
-    index_count: u32,
-    #[serde(default)]
-    base_vertex: i32,
-    #[serde(default)]
-    first_vertex: u32,
-    #[serde(default)]
-    vertex_count: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JsMeshDesc {
-    vertex_layout_id: u32,
-    vertex_count: u32,
-    index_count: u32,
-    #[serde(default)]
-    is_uint32_index: bool,
-    #[serde(default)]
-    topology: u8,
-    #[serde(default)]
-    submeshes: Vec<JsSubmeshDesc>,
-    label: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JsTextureDesc {
-    width: u32,
-    height: u32,
-    format: u8,
-    #[serde(default)]
-    usage: u32,
-    #[serde(default = "default_one")]
-    mip_level_count: u32,
-    #[serde(default = "default_one")]
-    array_layer_count: u32,
-    #[serde(default = "default_one")]
-    sample_count: u32,
-    label: Option<String>,
-}
-
-fn default_one() -> u32 {
-    1
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JsBufferDesc {
-    size: u32,
-    usage: u32,
-    label: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct JsSamplerDesc {
-    mag_filter: Option<String>,
-    min_filter: Option<String>,
-    mipmap_filter: Option<String>,
-    address_mode_u: Option<String>,
-    address_mode_v: Option<String>,
-    address_mode_w: Option<String>,
-    compare: Option<String>,
-    label: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JsVertexAttribute {
-    format: String,
-    offset: u64,
-    shader_location: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JsVertexBufferLayout {
-    array_stride: u64,
-    step_mode: Option<String>,
-    attributes: Vec<JsVertexAttribute>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JsColorTargetDesc {
-    format: String,
-    #[serde(default)]
-    blend_mode: Option<String>,
-    #[serde(default)]
-    write_mask: Option<u32>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JsDepthStencilDesc {
-    format: String,
-    #[serde(default)]
-    depth_write_enabled: Option<bool>,
-    #[serde(default)]
-    depth_compare: Option<String>,
-    #[serde(default)]
-    depth_bias: Option<i32>,
-    #[serde(default)]
-    depth_bias_slope_scale: Option<f32>,
-    #[serde(default)]
-    depth_bias_clamp: Option<f32>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JsShaderProgramDesc {
-    code: String,
-    vertex_entry_point: Option<String>,
-    fragment_entry_point: Option<String>,
-    compute_entry_point: Option<String>,
-    layout_family_id: u32,
-    #[serde(default)]
-    vertex_buffer_layouts: Vec<JsVertexBufferLayout>,
-    #[serde(default)]
-    color_formats: Vec<String>,
-    #[serde(default)]
-    color_targets: Vec<JsColorTargetDesc>,
-    depth_format: Option<String>,
-    #[serde(default)]
-    depth_stencil: Option<JsDepthStencilDesc>,
-    #[serde(default = "default_one")]
-    sample_count: u32,
-    #[serde(default)]
-    blend_mode: Option<String>,
-    #[serde(default)]
-    cull_mode: Option<String>,
-    #[serde(default)]
-    front_face: Option<String>,
-    #[serde(default)]
-    primitive_topology: Option<String>,
-    label: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JsMaterialDesc {
-    shader_program_id: u32,
-    layout_family_id: u32,
-    render_state_bits: u32,
-    #[serde(default)]
-    variant_flags: u32,
-    #[serde(default = "default_queue")]
-    queue: u16,
-    #[serde(default)]
-    base_color_texture_id: Option<u32>,
-    #[serde(default)]
-    normal_texture_id: Option<u32>,
-    #[serde(default)]
-    metallic_roughness_texture_id: Option<u32>,
-    #[serde(default)]
-    emissive_texture_id: Option<u32>,
-    #[serde(default)]
-    occlusion_texture_id: Option<u32>,
-    #[serde(default)]
-    sampler_id: Option<u32>,
-    label: Option<String>,
-}
-
-fn default_queue() -> u16 {
-    2000
 }
 
 #[derive(Deserialize)]
@@ -514,32 +340,21 @@ impl NativeRenderKernelHandle {
         vertex_bytes: Uint8Array,
         index_bytes: Option<Uint8Array>,
     ) -> Result<u32> {
-        let d: JsMeshDesc = serde_json::from_str(&desc_json)
+        let descriptor: NativeMeshDesc = serde_json::from_str(&desc_json)
             .map_err(|e| Error::from_reason(format!("invalid mesh descriptor: {e}")))?;
         self.rt()?
             .create_mesh(
-                NativeMeshDesc {
-                    vertex_layout_id: d.vertex_layout_id,
-                    vertex_count: d.vertex_count,
-                    index_count: d.index_count,
-                    is_uint32_index: d.is_uint32_index,
-                    topology: d.topology,
-                    submeshes: d
-                        .submeshes
-                        .into_iter()
-                        .map(|s| NativeSubmeshDesc {
-                            first_index: s.first_index,
-                            index_count: s.index_count,
-                            base_vertex: s.base_vertex,
-                            first_vertex: s.first_vertex,
-                            vertex_count: s.vertex_count,
-                        })
-                        .collect(),
-                    label: d.label,
-                },
+                descriptor,
                 vertex_bytes.as_ref().to_vec(),
                 index_bytes.map(|b| b.as_ref().to_vec()),
             )
+            .map_err(map_err)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn update_mesh_vertices(&self, id: u32, bytes: Uint8Array) -> Result<()> {
+        self.rt()?
+            .update_mesh_vertices(id, bytes.as_ref().to_vec())
             .map_err(map_err)
     }
 
@@ -554,20 +369,11 @@ impl NativeRenderKernelHandle {
         desc_json: String,
         initial_bytes: Option<Uint8Array>,
     ) -> Result<u32> {
-        let d: JsTextureDesc = serde_json::from_str(&desc_json)
+        let descriptor: NativeTextureDesc = serde_json::from_str(&desc_json)
             .map_err(|e| Error::from_reason(format!("invalid texture descriptor: {e}")))?;
         self.rt()?
             .create_texture(
-                NativeTextureDesc {
-                    width: d.width,
-                    height: d.height,
-                    format_code: d.format,
-                    usage: d.usage,
-                    mip_level_count: d.mip_level_count,
-                    array_layer_count: d.array_layer_count,
-                    sample_count: d.sample_count,
-                    label: d.label,
-                },
+                descriptor,
                 initial_bytes.map(|b| b.as_ref().to_vec()),
             )
             .map_err(map_err)
@@ -610,15 +416,11 @@ impl NativeRenderKernelHandle {
         desc_json: String,
         initial_bytes: Option<Uint8Array>,
     ) -> Result<u32> {
-        let d: JsBufferDesc = serde_json::from_str(&desc_json)
+        let descriptor: NativeBufferDesc = serde_json::from_str(&desc_json)
             .map_err(|e| Error::from_reason(format!("invalid buffer descriptor: {e}")))?;
         self.rt()?
             .create_buffer(
-                NativeBufferDesc {
-                    size: d.size,
-                    usage: d.usage,
-                    label: d.label,
-                },
+                descriptor,
                 initial_bytes.map(|b| b.as_ref().to_vec()),
             )
             .map_err(map_err)
@@ -638,20 +440,9 @@ impl NativeRenderKernelHandle {
 
     #[napi(catch_unwind)]
     pub fn create_sampler(&self, desc_json: String) -> Result<u32> {
-        let d: JsSamplerDesc = serde_json::from_str(&desc_json)
+        let descriptor: NativeSamplerDesc = serde_json::from_str(&desc_json)
             .map_err(|e| Error::from_reason(format!("invalid sampler descriptor: {e}")))?;
-        self.rt()?
-            .create_sampler(NativeSamplerDesc {
-                mag_filter: d.mag_filter,
-                min_filter: d.min_filter,
-                mipmap_filter: d.mipmap_filter,
-                address_mode_u: d.address_mode_u,
-                address_mode_v: d.address_mode_v,
-                address_mode_w: d.address_mode_w,
-                compare: d.compare,
-                label: d.label,
-            })
-            .map_err(map_err)
+        self.rt()?.create_sampler(descriptor).map_err(map_err)
     }
 
     #[napi(catch_unwind)]
@@ -661,58 +452,10 @@ impl NativeRenderKernelHandle {
 
     #[napi(catch_unwind)]
     pub fn register_shader_program(&self, desc_json: String) -> Result<u32> {
-        let d: JsShaderProgramDesc = serde_json::from_str(&desc_json)
+        let descriptor: NativeShaderProgramDesc = serde_json::from_str(&desc_json)
             .map_err(|e| Error::from_reason(format!("invalid shader descriptor: {e}")))?;
         self.rt()?
-            .register_shader_program(NativeShaderProgramDesc {
-                code: d.code,
-                vertex_entry_point: d.vertex_entry_point,
-                fragment_entry_point: d.fragment_entry_point,
-                compute_entry_point: d.compute_entry_point,
-                layout_family_id: d.layout_family_id,
-                vertex_buffer_layouts: d
-                    .vertex_buffer_layouts
-                    .into_iter()
-                    .map(|vb| NativeVertexBufferLayout {
-                        array_stride: vb.array_stride,
-                        step_mode: vb.step_mode,
-                        attributes: vb
-                            .attributes
-                            .into_iter()
-                            .map(|a| NativeVertexAttribute {
-                                format: a.format,
-                                offset: a.offset,
-                                shader_location: a.shader_location,
-                            })
-                            .collect(),
-                    })
-                    .collect(),
-                color_formats: d.color_formats,
-                color_targets: d
-                    .color_targets
-                    .into_iter()
-                    .map(|ct| NativeColorTargetDesc {
-                        format: ct.format,
-                        blend_mode: ct.blend_mode,
-                        write_mask: ct.write_mask,
-                    })
-                    .collect(),
-                depth_format: d.depth_format,
-                depth_stencil: d.depth_stencil.map(|ds| NativeDepthStencilDesc {
-                    format: ds.format,
-                    depth_write_enabled: ds.depth_write_enabled,
-                    depth_compare: ds.depth_compare,
-                    depth_bias: ds.depth_bias,
-                    depth_bias_slope_scale: ds.depth_bias_slope_scale,
-                    depth_bias_clamp: ds.depth_bias_clamp,
-                }),
-                sample_count: d.sample_count,
-                blend_mode: d.blend_mode,
-                cull_mode: d.cull_mode,
-                front_face: d.front_face,
-                primitive_topology: d.primitive_topology,
-                label: d.label,
-            })
+            .register_shader_program(descriptor)
             .map_err(map_err)
     }
 
@@ -727,32 +470,38 @@ impl NativeRenderKernelHandle {
         desc_json: String,
         initial_param_bytes: Uint8Array,
     ) -> Result<u32> {
-        let d: JsMaterialDesc = serde_json::from_str(&desc_json)
+        let descriptor: NativeMaterialDesc = serde_json::from_str(&desc_json)
             .map_err(|e| Error::from_reason(format!("invalid material descriptor: {e}")))?;
         self.rt()?
             .create_material(
-                NativeMaterialDesc {
-                    shader_program_id: d.shader_program_id,
-                    layout_family_id: d.layout_family_id,
-                    render_state_bits: d.render_state_bits,
-                    variant_flags: d.variant_flags,
-                    queue: d.queue,
-                    base_color_texture_id: d.base_color_texture_id,
-                    normal_texture_id: d.normal_texture_id,
-                    metallic_roughness_texture_id: d.metallic_roughness_texture_id,
-                    emissive_texture_id: d.emissive_texture_id,
-                    occlusion_texture_id: d.occlusion_texture_id,
-                    sampler_id: d.sampler_id,
-                    label: d.label,
-                },
+                descriptor,
                 initial_param_bytes.as_ref().to_vec(),
             )
             .map_err(map_err)
     }
 
     #[napi(catch_unwind)]
+    pub fn update_material_params(&self, id: u32, param_bytes: Uint8Array) -> Result<()> {
+        self.rt()?
+            .update_material_params(id, param_bytes.as_ref().to_vec())
+            .map_err(map_err)
+    }
+
+    #[napi(catch_unwind)]
     pub fn destroy_material(&self, id: u32) -> Result<()> {
         self.rt()?.destroy_material(id).map_err(map_err)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn set_skin_joints(&self, slot_offset: u32, joint_matrices: Float32Array) -> Result<()> {
+        self.rt()?
+            .set_skin_joints(slot_offset, joint_matrices.as_ref().to_vec())
+            .map_err(map_err)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn supports_scene_4bgl(&self) -> Result<bool> {
+        self.rt()?.supports_scene_4bgl().map_err(map_err)
     }
 
     #[napi(catch_unwind)]

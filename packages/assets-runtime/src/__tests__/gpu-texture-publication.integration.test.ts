@@ -3,8 +3,7 @@ import { expect, it } from 'vitest';
 import { prepareRuntimePackContent, RuntimePackProducer } from '../../../import/src/runtime-pack';
 import { prepareTextureGeneratorPrograms } from '../../../render/src/__tests__/texture-generators.commands';
 import { AssetRegistry } from '../asset-registry';
-import { gpuTextureContribution } from '../loaders/gpu-texture';
-import { textureGeneratorContribution } from '../loaders/texture-generator';
+import { gpuTextureContribution, textureGeneratorContribution } from '../loaders/contributions';
 import { validateAssetPublication } from '../validate-publication';
 
 const packageId = definePackageId('01900000-0000-7000-8000-000000000010');

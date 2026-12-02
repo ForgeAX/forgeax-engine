@@ -490,11 +490,10 @@ export function captureShadowBatchFacts(
     shadowArtifact === undefined
   ) {
     return err(
-      new RhiError({
-        code: 'rhi-not-available',
-        expected: `${skin ? 'skinned ' : ''}selected shadow MaterialProgramAbi artifact`,
-        hint: 'publish a matching shadow-pass program before entering the capable shadow lane',
-      }),
+      RhiError.unavailable(
+        `${skin ? 'skinned ' : ''}selected shadow MaterialProgramAbi artifact`,
+        'publish a matching shadow-pass program before entering the capable shadow lane',
+      ),
     );
   }
   return ok({

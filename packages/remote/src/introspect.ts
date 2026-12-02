@@ -1,5 +1,8 @@
-import { REMOTE_ERROR_MESSAGES } from './error-messages';
-import { REMOTE_ERROR_CODE_TO_JSONRPC, type RemoteErrorCode } from './errors';
+import {
+  REMOTE_ERROR_CODE_TO_JSONRPC,
+  REMOTE_ERROR_MESSAGES,
+  type RemoteErrorCode,
+} from './errors';
 import type { ExecuteContext } from './execute';
 
 export interface ComponentIntrospectionDescriptor {
@@ -49,40 +52,39 @@ export function isExecutionRoot(value: unknown): value is { report(): unknown } 
   );
 }
 
-function profilerPhaseCatalog(value: unknown): unknown {
-  if (value === null || typeof value !== 'object') return undefined;
-  const catalog = (value as { phaseCatalog?: unknown }).phaseCatalog;
-  return catalog === undefined ? undefined : catalog;
-}
+const ROOT_DESCRIPTIONS: Readonly<Record<string, { type: string; description: string }>> = {
+  world: { type: 'World', description: 'The host World instance.' },
+  renderer: { type: 'Renderer', description: 'The host Renderer instance.' },
+  assets: { type: 'AssetRegistry', description: 'The host AssetRegistry instance.' },
+  rhiCapture: { type: 'RhiCapture', description: 'The opt-in RHI frame capture capability.' },
+  profiler: {
+    type: 'Profiler',
+    description: 'The opt-in CPU profiler for bounded App and Render capture.',
+  },
+  execution: {
+    type: 'ExecutionReportProvider',
+    description: 'The host execution report provider for tier, health, performance, and fault.',
+  },
+  simulation: {
+    type: 'SimulationInspection',
+    description:
+      'The Host simulation projection, including its current World and native pluginContext when provided.',
+  },
+  plugins: {
+    type: 'PluginProjection',
+    description: 'The desired and live plugin Entry/Fiber projection owned by DevKit.',
+  },
+};
 
 function projectRoot(name: string, value: unknown): RootProjection {
-  const descriptions: Record<string, { type: string; description: string }> = {
-    world: { type: 'World', description: 'The host World instance.' },
-    renderer: { type: 'Renderer', description: 'The host Renderer instance.' },
-    assets: { type: 'AssetRegistry', description: 'The host AssetRegistry instance.' },
-    rhiCapture: {
-      type: 'RhiCapture',
-      description: 'The opt-in RHI frame capture capability.',
-    },
-    profiler: {
-      type: 'Profiler',
-      description: 'The opt-in CPU profiler for bounded App and Render capture.',
-    },
-    execution: {
-      type: 'ExecutionReportProvider',
-      description: 'The host execution report provider for tier, health, performance, and fault.',
-    },
-    simulation: {
-      type: 'SimulationInspection',
-      description:
-        'The Host simulation projection, including its current World and native pluginContext when provided.',
-    },
-    plugins: {
-      type: 'PluginProjection',
-      description: 'The desired and live plugin Entry/Fiber projection owned by DevKit.',
-    },
+  const descriptor = ROOT_DESCRIPTIONS[name] ?? {
+    type: 'unknown',
+    description: 'A live eval root.',
   };
-  const descriptor = descriptions[name] ?? { type: 'unknown', description: 'A live eval root.' };
+  const phaseCatalog =
+    value !== null && typeof value === 'object'
+      ? (value as { phaseCatalog?: unknown }).phaseCatalog
+      : undefined;
   return {
     available: true,
     ...descriptor,
@@ -93,18 +95,12 @@ function projectRoot(name: string, value: unknown): RootProjection {
             startCapture: 'profiler.startCapture({ frameLimit, eventLimit })',
             latestCapture: 'profiler.latestCapture() after the host reaches the frame boundary',
           },
-          ...(profilerPhaseCatalog(value) === undefined
-            ? {}
-            : { phaseCatalog: profilerPhaseCatalog(value) }),
+          ...(phaseCatalog === undefined ? {} : { phaseCatalog }),
         }
       : name === 'execution'
-        ? {
-            capability: 'execution-report-v1',
-          }
+        ? { capability: 'execution-report-v1' }
         : name === 'rhiCapture'
-          ? {
-              capability: 'rhi-capture-v1',
-            }
+          ? { capability: 'rhi-capture-v1' }
           : {}),
   };
 }
@@ -124,37 +120,25 @@ function projectRoots(roots: RemoteRootValues): Record<string, RootProjection> {
 }
 
 function profilerCapability(roots: Record<string, RootProjection>): Record<string, unknown> {
-  if (roots.profiler !== undefined) {
-    return {
-      enabled: true,
-      capability: 'cpu-profile-v1',
-      limits: {
-        frameLimit: 'positive-safe-integer',
-        eventLimit: 'positive-safe-integer',
-      },
-    };
-  }
-  return {
-    enabled: false,
-    code: 'profiler-not-enabled',
-    expected: 'an explicitly opted-in profiler root',
-    hint: 'Pass profiler: createProfiler() to createApp or startServer in development, then retry.',
-    detail: { enabled: false },
-    limits: {
-      frameLimit: 'positive-safe-integer',
-      eventLimit: 'positive-safe-integer',
-    },
-  };
+  const limits = { frameLimit: 'positive-safe-integer', eventLimit: 'positive-safe-integer' };
+  return roots.profiler !== undefined
+    ? { enabled: true, capability: 'cpu-profile-v1', limits }
+    : {
+        enabled: false,
+        code: 'profiler-not-enabled',
+        expected: 'an explicitly opted-in profiler root',
+        hint: 'Pass profiler: createProfiler() to createApp or startServer in development, then retry.',
+        detail: { enabled: false },
+        limits,
+      };
 }
 
 function buildErrorProjection(): Record<string, { code: number; message: string }> {
-  const errors: Record<string, { code: number; message: string }> = {};
-  for (const [code, numericCode] of Object.entries(REMOTE_ERROR_CODE_TO_JSONRPC) as Array<
-    [RemoteErrorCode, number]
-  >) {
-    errors[code] = { code: numericCode, message: REMOTE_ERROR_MESSAGES[code] };
-  }
-  return errors;
+  return Object.fromEntries(
+    (Object.entries(REMOTE_ERROR_CODE_TO_JSONRPC) as Array<[RemoteErrorCode, number]>).map(
+      ([code, numericCode]) => [code, { code: numericCode, message: REMOTE_ERROR_MESSAGES[code] }],
+    ),
+  );
 }
 
 export function buildIntrospectDoc(host: string, port: number, roots: RemoteRootValues): unknown {
@@ -166,16 +150,13 @@ export function buildIntrospectDoc(host: string, port: number, roots: RemoteRoot
   };
   for (const [name, root] of Object.entries(projectedRoots)) {
     schemas[root.type] = { type: 'object', description: root.description };
-    if (name === 'profiler') {
+    if (name === 'profiler')
       schemas.ProfilerCapture = {
         type: 'object',
         description: 'A bounded ProfileCapture v1 artifact returned through eval.',
       };
-    }
   }
-  for (const descriptor of roots.introspection ?? []) {
-    schemas[descriptor.name] = descriptor;
-  }
+  for (const descriptor of roots.introspection ?? []) schemas[descriptor.name] = descriptor;
   return {
     openrpc: '1.3.2',
     info: {
@@ -189,13 +170,7 @@ export function buildIntrospectDoc(host: string, port: number, roots: RemoteRoot
       {
         name: 'eval',
         summary: 'Evaluate a JavaScript script against live eval roots.',
-        params: [
-          {
-            name: 'script',
-            required: true,
-            schema: { type: 'string' },
-          },
-        ],
+        params: [{ name: 'script', required: true, schema: { type: 'string' } }],
         result: { name: 'value', schema: { type: 'object' } },
       },
       {
@@ -207,9 +182,6 @@ export function buildIntrospectDoc(host: string, port: number, roots: RemoteRoot
     ],
     roots: projectedRoots,
     capabilities: { profiler: profilerCapability(projectedRoots) },
-    components: {
-      schemas,
-      errors: buildErrorProjection(),
-    },
+    components: { schemas, errors: buildErrorProjection() },
   };
 }

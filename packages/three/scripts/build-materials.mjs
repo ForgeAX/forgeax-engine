@@ -31,23 +31,6 @@ async function loadRecipe(source) {
   return import(`data:text/javascript;base64,${Buffer.from(recipe.outputFiles[0].text).toString('base64')}`);
 }
 
-async function cookUnlit(packMaterialPrograms) {
-  const { validateCookedMaterialRecord } = await import('@forgeax/engine-pack');
-  const { createMaterialPackCooker } = await import('@forgeax/engine-shader-compiler');
-  const { Materials } = await import('@forgeax/engine-render');
-  const { withClipping } = await import('@forgeax/engine-types');
-  const cooker = createMaterialPackCooker([], { profile: 'webgpu-storage' });
-  const family = 'skinned-unlit';
-  console.log(`Cooking Three ${family} material`);
-  const cooked = await cooker.cook({
-    guid: `forgeax-three-${family}`,
-    source: withClipping(Materials.unlit([1, 1, 1, 1]), { planes: [] }),
-  });
-  const record = validateCookedMaterialRecord(cooked.payload.cooked).unwrap();
-  console.log(`Three material publication: ${record.programs.length} programs`);
-  return packMaterialPrograms([record]);
-}
-
 const prepared = process.env.FORGEAX_THREE_PROGRAM_INPUT;
 if (prepared) {
   // Import only the two public data modules from the already verified Core
@@ -60,9 +43,8 @@ if (prepared) {
     console.log(`[sdk-build-inputs] reused Three ${file}`);
   }
 } else {
-  const { publishPhysicalTemplates } = await loadRecipe('../src/build/physical-cook.ts');
-  const { packMaterialPrograms } = await loadRecipe('../src/build/program-publication.ts');
-  await writePublication('materials.mjs', 'materialPrograms', await cookUnlit(packMaterialPrograms));
+  const { cookUnlitPublication, publishPhysicalTemplates } = await loadRecipe('../src/build/physical-cook.ts');
+  await writePublication('materials.mjs', 'materialPrograms', await cookUnlitPublication());
   const { compressZstd } = await import('@forgeax/engine-codec/encode');
   const publication = await publishPhysicalTemplates();
   const compressed = await compressZstd(Buffer.from(JSON.stringify(publication)));

@@ -189,9 +189,9 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
       });
     });
 
-    it('Camera has 39 fields including target, targetLayer, exposure, and color grading columns', () => {
+    it('Camera has 40 fields including target, targetLayer, exposure, and color grading columns', () => {
       expect(Camera.name).toBe('Camera');
-      expect(Object.keys(componentSchema(Camera)).length).toBe(39);
+      expect(Object.keys(componentSchema(Camera)).length).toBe(40);
       expect(componentSchema(Camera).targetLayer).toBe('u32');
       expect(componentSchema(Camera).fov).toBe('f32');
       expect(componentSchema(Camera).aspect).toBe('f32');
@@ -1308,7 +1308,7 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
   //        refactoring — every field value must stay byte-identical)
   // ────────────────────────────────────────────────────────────────────────────
 
-  describe('camera factory 38-field schema snapshot (w14 AC-07 invariant)', () => {
+  describe('camera factory 39-field schema snapshot (w14 AC-07 invariant)', () => {
     it('perspective({ fov: Math.PI/3, aspect: 16/9 }) — all 20 fields match reference', () => {
       const pod = perspective({ fov: Math.PI / 3, aspect: 16 / 9 });
       // Caller-supplied projection with shared clip defaults
@@ -1411,16 +1411,16 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
       expect(pod.tonemap).toBe(TONEMAP_NONE);
     });
 
-    it('perspective and orthographic return 38 Camera values with the generated LUT unset', () => {
+    it('perspective and orthographic return 39 Camera values with the generated LUT unset', () => {
       const p = perspective({ fov: Math.PI / 3, aspect: 4 / 3 });
       const o = orthographic({ left: -1, right: 1, bottom: -1, top: 1 });
-      // Both return exactly 38 values (including targetLayer 0): Camera.fields also
+      // Both return exactly 39 values (including targetLayer 0): Camera.fields also
       // includes the optional target reference, which factories intentionally leave unset.
       // The returned values include exposure and color grading columns +
       // autoAspect bool column; feat-20260709 M3 collapsed the 4-scalar
       // clear-color quartet into one inline array<f32,4>).
-      expect(Object.keys(p).length).toBe(38);
-      expect(Object.keys(o).length).toBe(38);
+      expect(Object.keys(p).length).toBe(39);
+      expect(Object.keys(o).length).toBe(39);
       expect(p.bloomQuality).toBe(5);
       expect(o.bloomQuality).toBe(5);
       expect(p.generatedColorLut).toBe(0);
@@ -1435,7 +1435,7 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
   // ────────────────────────────────────────────────────────────────────────────
 
   describe('Camera.fields reflection (w14 AC-07 SSOT)', () => {
-    it('Camera.fields has exactly 39 keys matching the Camera column set', () => {
+    it('Camera.fields has exactly 40 keys matching the Camera column set', () => {
       const keys = Object.keys(Camera.fields).sort();
       expect(keys).toEqual([
         'antialias',
@@ -1462,6 +1462,7 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
         'left',
         'near',
         'orderOpaqueByLayer',
+        'postEffects',
         'postProcessing',
         'projection',
         'projectionOffset',
@@ -1483,23 +1484,25 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
     it('every Camera.fields entry has the declared storage kind', () => {
       for (const key of Object.keys(Camera.fields) as Array<keyof typeof Camera.fields>) {
         const expected =
-          key === 'autoAspect' || key === 'postProcessing' || key === 'orderOpaqueByLayer'
-            ? 'bool'
-            : key === 'clearColor'
-              ? 'array<f32, 4>'
-              : key === 'rangeEv' || key === 'rates' || key === 'projectionOffset'
-                ? 'array<f32, 2>'
-                : key === 'colorLut'
-                  ? 'asset<texture>'
-                  : key === 'generatedColorLut'
-                    ? 'asset<gpu-texture>'
-                    : key === 'historyVersion' || key === 'targetLayer'
-                      ? 'u32'
-                      : key === 'target'
-                        ? 'shared<RenderTarget>'
-                        : key === 'cullMask'
-                          ? 'f64'
-                          : 'f32';
+          key === 'postEffects'
+            ? 'array<asset<material>>'
+            : key === 'autoAspect' || key === 'postProcessing' || key === 'orderOpaqueByLayer'
+              ? 'bool'
+              : key === 'clearColor'
+                ? 'array<f32, 4>'
+                : key === 'rangeEv' || key === 'rates' || key === 'projectionOffset'
+                  ? 'array<f32, 2>'
+                  : key === 'colorLut'
+                    ? 'asset<texture>'
+                    : key === 'generatedColorLut'
+                      ? 'asset<gpu-texture>'
+                      : key === 'historyVersion' || key === 'targetLayer'
+                        ? 'u32'
+                        : key === 'target'
+                          ? 'shared<RenderTarget>'
+                          : key === 'cullMask'
+                            ? 'f64'
+                            : 'f32';
         expect(Camera.fields[key].type).toBe(expected);
       }
     });
@@ -1584,6 +1587,7 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
         clearColor: new Float32Array([0, 0, 0, 0]),
         autoAspect: true,
         postProcessing: true,
+        postEffects: [],
         orderOpaqueByLayer: false,
         exposureMode: 0,
         compensationEv: 0,
@@ -1805,7 +1809,7 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
       expect(pod.exposure).toBeCloseTo(1.0, 6);
     });
 
-    it('perspective return value has all 38 factory Camera fields', () => {
+    it('perspective return value has all 39 factory Camera fields', () => {
       const pod = perspective({ fov: Math.PI / 3, aspect: 4 / 3 });
       const keys = Object.keys(pod).sort();
       expect(keys).toEqual([
@@ -1833,6 +1837,7 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
         'left',
         'near',
         'orderOpaqueByLayer',
+        'postEffects',
         'postProcessing',
         'projection',
         'projectionOffset',

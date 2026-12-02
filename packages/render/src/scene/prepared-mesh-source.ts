@@ -116,72 +116,48 @@ function validateMember(
   return undefined;
 }
 
-function sameRosterInput(
-  world: World,
-  roster: SceneRosterObservation | undefined,
-  input: MeshSourcePreparation,
-): boolean {
-  return (
-    roster === undefined ||
-    (roster.world === world && !roster.active && roster.members.length === input.members.length)
-  );
-}
-function sameRosterMember(
-  roster: SceneRosterObservation | undefined,
-  input: MeshSourcePreparation,
-  entity: EntityHandle,
-  index: number,
-): boolean {
-  return (
-    roster === undefined ||
-    (roster.members[index] === entity &&
-      roster.isAuthorDisabled(entity) === input.authorDisabled.has(entity))
-  );
-}
-function appendMeshMember(
-  world: World,
-  context: PreparedExtractContext,
-  entity: EntityHandle,
-  renderables: RenderableSnapshot[],
-  dispatch: DispatchEntry[],
-  hidden: Set<EntityHandle>,
-): void {
-  const member = extractInactiveMeshMember(world, context, entity);
-  if (member.renderables.length !== 1)
-    throw new MeshSourcePreparationError({ reason: 'source-rejected', entity });
-  const offset = renderables.length;
-  renderables.push(member.renderables[0] as RenderableSnapshot);
-  for (const entry of member.dispatch)
-    dispatch.push({ ...entry, renderableIndex: entry.renderableIndex + offset });
-  if (member.hidden) hidden.add(entity);
-}
-
-interface CapturedMeshMembers {
-  readonly renderables: RenderableSnapshot[];
-  readonly dispatch: DispatchEntry[];
-  readonly hiddenEntities: Set<EntityHandle>;
-}
 function* captureMeshMembers(
   world: World,
   candidateContext: PreparedExtractContext,
   input: MeshSourcePreparation,
   roster: SceneRosterObservation | undefined,
   isCurrent: () => boolean,
-): Generator<void, Result<CapturedMeshMembers, Error>> {
+): Generator<
+  void,
+  Result<
+    {
+      readonly renderables: RenderableSnapshot[];
+      readonly dispatch: DispatchEntry[];
+      readonly hiddenEntities: Set<EntityHandle>;
+    },
+    Error
+  >
+> {
   const renderables: RenderableSnapshot[] = [],
-    dispatch: DispatchEntry[] = [];
-  const seen = new Set<EntityHandle>(),
+    dispatch: DispatchEntry[] = [],
+    seen = new Set<EntityHandle>(),
     hiddenEntities = new Set<EntityHandle>();
   for (const entity of input.members) {
     if (!isCurrent()) return reject('stale-input', entity);
-    if (!sameRosterMember(roster, input, entity, seen.size))
+    if (
+      roster !== undefined &&
+      (roster.members[seen.size] !== entity ||
+        roster.isAuthorDisabled(entity) !== input.authorDisabled.has(entity))
+    )
       return reject('roster-mismatch', entity);
     if (seen.has(entity)) return reject('duplicate-member', entity);
     seen.add(entity);
     const invalid = validateMember(world, entity);
     if (invalid !== undefined) return reject(invalid, entity);
     if (!input.authorDisabled.has(entity) && world.hasComponent(entity, MeshRenderer)) {
-      appendMeshMember(world, candidateContext, entity, renderables, dispatch, hiddenEntities);
+      const member = extractInactiveMeshMember(world, candidateContext, entity);
+      if (member.renderables.length !== 1)
+        throw new MeshSourcePreparationError({ reason: 'source-rejected', entity });
+      const offset = renderables.length;
+      renderables.push(member.renderables[0] as RenderableSnapshot);
+      for (const entry of member.dispatch)
+        dispatch.push({ ...entry, renderableIndex: entry.renderableIndex + offset });
+      if (member.hidden) hiddenEntities.add(entity);
     }
     if (!isCurrent()) return reject('stale-input', entity);
     yield;
@@ -235,7 +211,10 @@ export function* prepareMeshSourceSteps(
       poses = captureSceneSourceGuard(world, roster.members, [GlobalTransform]).unwrap();
     }
     if (!isCurrent()) return reject('stale-input', input.members[0] ?? (0 as EntityHandle));
-    if (!sameRosterInput(world, roster, input))
+    if (
+      roster !== undefined &&
+      (roster.world !== world || roster.active || roster.members.length !== input.members.length)
+    )
       return reject('roster-mismatch', input.members[0] ?? (0 as EntityHandle));
     const candidateContext: PreparedExtractContext = {
       ...context,

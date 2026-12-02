@@ -1,5 +1,5 @@
 import { GPU_SCENE_LAYOUTS } from '../gpu-scene-schema';
-import { writeGpuLodRow } from '../scene/visibility/gpu-lod';
+import { GPU_LOD_ROOT_SCREEN_SIZE, writeGpuLodRow } from '../scene/visibility/gpu-lod';
 import {
   batchLevelStride,
   batchLodLevelCount,
@@ -7,6 +7,7 @@ import {
   GPU_DRIVEN_LOD_LEVEL_CAPACITY,
 } from './batch-layout';
 import type { GpuDrivenBatch } from './batch-topology';
+import { DEFAULT_LOD_HYSTERESIS } from './production-raster-lod';
 
 export const GPU_TASK_HEADER_PREFIX_BYTES = 52;
 export const GPU_TASK_HEADER_BYTES =
@@ -24,12 +25,12 @@ export function encodeTaskHeader(
   const data = new DataView(words.buffer);
   const key = batch.key;
   const lod = batch.lod;
-  const coverages = lod?.coverages;
+  const screenSizes = lod?.screenSizes;
   const ranges = lod?.ranges;
   const shape =
-    coverages === undefined
+    screenSizes === undefined
       ? undefined
-      : { coverages, ...(ranges === undefined ? {} : { ranges }) };
+      : { screenSizes, ...(ranges === undefined ? {} : { ranges }) };
   const levels = batchLodLevelCount(shape === undefined ? {} : { lod: shape });
   const count = key.count;
   const first = key.first;
@@ -37,7 +38,7 @@ export function encodeTaskHeader(
   const capacity = batch.visibleCapacity;
   const allocation = batch.visibleAllocationCapacity;
   const crossfade = lod?.crossfade === true;
-  const hysteresis = lod?.hysteresis ?? 0.08;
+  const hysteresis = lod?.hysteresis ?? DEFAULT_LOD_HYSTERESIS;
   const generation = batch.generation;
   data.setUint32(0, batch.visibleBase, true);
   data.setUint32(4, capacity, true);
@@ -70,7 +71,7 @@ export function encodeTaskHeader(
       firstIndex: range?.first ?? first,
       indexCount: range?.count ?? count,
       baseVertex: range?.baseVertex ?? baseVertex,
-      screenCoverage: coverages?.[level] ?? (level === 0 ? 1 : 0),
+      screenSize: screenSizes?.[level] ?? (level === 0 ? GPU_LOD_ROOT_SCREEN_SIZE : 0),
       hysteresis: hysteresis,
       ready: !crossfade || level === 0 || range !== undefined,
     });

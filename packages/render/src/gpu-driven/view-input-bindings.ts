@@ -9,6 +9,7 @@ import {
   RhiError,
 } from '@forgeax/engine-rhi';
 import type { GpuScene, GpuSceneTableBindingTarget } from '../gpu-scene';
+import { type GpuSceneTableBindings, sameSceneGeometry } from '../gpu-scene-tables.js';
 
 export interface ViewInputBuffers {
   readonly batches: Buffer;
@@ -26,6 +27,67 @@ export interface GpuViewInputPreparation {
   release(): void;
 }
 
+export interface BindingReplacements<Handle> extends GpuViewInputPreparation {
+  replacement(handle: Handle): Handle | undefined;
+}
+
+/**
+ * An issued handle outlives its staging data. Drop the whole role on release;
+ * nested qualification or publication cannot enter another observer.
+ */
+export function bindingPublication<Handle>(
+  task: BindingReplacements<Handle>,
+  stale: () => RhiError,
+): BindingReplacements<Handle>;
+export function bindingPublication(
+  task: GpuViewInputPreparation,
+  stale: () => RhiError,
+): GpuViewInputPreparation;
+export function bindingPublication<Handle>(
+  task: GpuViewInputPreparation & Partial<Pick<BindingReplacements<Handle>, 'replacement'>>,
+  stale: () => RhiError,
+): GpuViewInputPreparation {
+  let role: typeof task | undefined = task;
+  let observing = false;
+  const release = () => {
+    const held = role;
+    if (held === undefined) return;
+    role = undefined;
+    try {
+      held.release();
+    } catch (cause) {
+      role = held;
+      throw cause;
+    }
+  };
+  const publication: typeof task = {
+    isCurrent: () => {
+      if (observing || role === undefined) return false;
+      observing = true;
+      try {
+        return role.isCurrent() && role !== undefined;
+      } finally {
+        observing = false;
+      }
+    },
+    publish: () => {
+      if (observing || role === undefined) return err(stale());
+      observing = true;
+      try {
+        const published = role.publish();
+        if (published.ok) release();
+        return published;
+      } finally {
+        observing = false;
+      }
+    },
+    release,
+  };
+  if (task.replacement !== undefined)
+    publication.replacement = (handle) => role?.replacement?.(handle);
+  return Object.freeze(publication);
+}
+
 export interface InputBindingFacts {
   readonly scene: GpuScene;
   readonly viewScene: GpuScene | undefined;
@@ -35,16 +97,9 @@ export interface InputBindingFacts {
   readonly finalize: BindGroup | undefined;
   readonly skinLayout: BindGroupLayout | undefined;
   readonly buffers: ViewInputBuffers;
-  readonly storage: readonly [Buffer, Buffer, Buffer, Buffer, Buffer, Buffer | undefined];
-  readonly tables: readonly [Buffer, Buffer, Buffer, Buffer];
-  readonly tableIdentity: object;
+  readonly tables: GpuSceneTableBindings;
   readonly target?: GpuSceneTableBindingTarget;
-  readonly viewTables: readonly [
-    Buffer | undefined,
-    Buffer | undefined,
-    Buffer | undefined,
-    Buffer | undefined,
-  ];
+  readonly viewTables: GpuSceneTableBindings | undefined;
 }
 export interface InputBindingGroups {
   readonly cull: BindGroup;
@@ -74,20 +129,17 @@ export function createInputBindingGroups(
   current: () => boolean,
 ): Result<InputBindingGroups, RhiError> {
   if (!current()) return err(staleBindings());
-  const tables: readonly [Buffer, Buffer, Buffer] =
-    facts.target === undefined
-      ? [facts.tables[0], facts.tables[1], facts.tables[2]]
-      : [facts.target.primitiveBuffer, facts.target.instanceBuffer, facts.target.transformBuffer];
+  const tables = facts.target ?? facts.tables;
   const entries = [
-    { binding: 0, resource: bufferBinding(tables[0]) },
-    { binding: 1, resource: bufferBinding(tables[1]) },
-    { binding: 2, resource: bufferBinding(tables[2]) },
+    { binding: 0, resource: bufferBinding(tables.geometry.primitiveBuffer) },
+    { binding: 1, resource: bufferBinding(tables.geometry.instanceBuffer) },
+    { binding: 2, resource: bufferBinding(tables.geometry.transformBuffer) },
     { binding: 3, resource: bufferBinding(inputBuffer) },
-    { binding: 4, resource: bufferBinding(facts.storage[0]) },
-    { binding: 5, resource: bufferBinding(facts.storage[1]) },
-    { binding: 6, resource: bufferBinding(facts.storage[2]) },
-    { binding: 7, resource: bufferBinding(facts.storage[3]) },
-    { binding: 8, resource: bufferBinding(facts.storage[4]) },
+    { binding: 4, resource: bufferBinding(facts.buffers.batches) },
+    { binding: 5, resource: bufferBinding(facts.buffers.view) },
+    { binding: 6, resource: bufferBinding(facts.buffers.counters) },
+    { binding: 7, resource: bufferBinding(facts.buffers.visible) },
+    { binding: 8, resource: bufferBinding(facts.buffers.indirect) },
   ];
   const binding = device.createBindGroup({
     label: `${labelPrefix}-bg`,
@@ -107,14 +159,13 @@ export function createInputBindingGroups(
     if (!taskBinding.ok) return taskBinding;
     if (!current()) return err(staleBindings());
     skin = taskBinding.value;
-    const args = facts.storage[5];
+    const args = facts.buffers.skinIndirect;
     if (args === undefined)
       return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'dedicated Skin dispatch arguments for the prepared view',
-          hint: 'prepare the matching Skin buffer generation',
-        }),
+        RhiError.invalidDescriptor(
+          'dedicated Skin dispatch arguments for the prepared view',
+          'prepare the matching Skin buffer generation',
+        ),
       );
     const finalizeBinding = device.createBindGroup({
       label: `${labelPrefix}-skin-finalize-bg`,
@@ -131,74 +182,30 @@ export function createInputBindingGroups(
 }
 
 function staleBindings(): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
-    expected: 'unchanged binding facts and target after native creation',
-    hint: 'release this private pair and prepare against the current Inputs and View',
-  });
-}
-
-export function inputBindingStorageMatches(facts: InputBindingFacts): boolean {
-  const buffers = facts.buffers;
-  return (
-    buffers.batches === facts.storage[0] &&
-    buffers.view === facts.storage[1] &&
-    buffers.counters === facts.storage[2] &&
-    buffers.visible === facts.storage[3] &&
-    buffers.indirect === facts.storage[4] &&
-    buffers.skinIndirect === facts.storage[5]
+  return RhiError.invalidDescriptor(
+    'unchanged binding facts and target after native creation',
+    'release this private pair and prepare against the current Inputs and View',
   );
 }
 
 /** Accept only the captured table root or the exact prepared successor, with unchanged View pointers. */
 export function inputBindingTablesMatch(
   facts: InputBindingFacts,
-  primitive: Buffer | undefined,
-  instance: Buffer | undefined,
-  transform: Buffer | undefined,
-  material: Buffer | undefined,
+  actual: GpuSceneTableBindings | undefined,
 ): boolean {
-  const original = facts.scene.tableBindingIdentity === facts.tableIdentity;
+  const expected = facts.viewTables;
+  if (
+    actual !== expected &&
+    (actual === undefined ||
+      expected === undefined ||
+      actual.materialBuffer !== expected.materialBuffer ||
+      !sameSceneGeometry(actual.geometry, expected.geometry))
+  )
+    return false;
+  const original = facts.scene.tableBindingIdentity === facts.tables.identity;
   const accepted =
     facts.target !== undefined &&
     facts.scene.capacityTargetMatches(facts.target) &&
     facts.scene.tableBindingIdentity === facts.target.identity;
-  return (
-    (original || accepted) &&
-    primitive === facts.viewTables[0] &&
-    instance === facts.viewTables[1] &&
-    transform === facts.viewTables[2] &&
-    material === facts.viewTables[3]
-  );
-}
-
-/** Source-owned table/storage facts paired with the View's own binding pointers. */
-export function inputBindingSceneFacts(
-  scene: GpuScene,
-  buffers: ViewInputBuffers,
-  target: GpuSceneTableBindingTarget | undefined,
-): Pick<
-  InputBindingFacts,
-  'scene' | 'buffers' | 'storage' | 'tables' | 'tableIdentity' | 'target'
-> {
-  return {
-    scene,
-    buffers,
-    storage: [
-      buffers.batches,
-      buffers.view,
-      buffers.counters,
-      buffers.visible,
-      buffers.indirect,
-      buffers.skinIndirect,
-    ],
-    tables: [
-      scene.primitiveBuffer,
-      scene.instanceBuffer,
-      scene.transformBuffer,
-      scene.materialBuffer,
-    ],
-    tableIdentity: scene.tableBindingIdentity,
-    ...(target === undefined ? {} : { target }),
-  };
+  return original || accepted;
 }

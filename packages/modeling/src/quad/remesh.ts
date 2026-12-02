@@ -1,8 +1,8 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { pushAll } from '../arrays';
 import { cos } from '../dmath';
-import { type ModelingError, modelingError } from '../errors';
-import { dot, faceNormal, sub, type Tuple3 } from '../geom';
+import { invalidArgument, type ModelingError, modelingFailure } from '../errors';
+import { cross as cross3, dot, faceNormal, sub, type Tuple3 } from '../geom';
 import { type EditMesh, NONE } from '../mesh';
 import { quadPlanarity } from '../planar';
 import { type CornerSource, type FaceRewrite, rewriteFaces } from '../rewrite';
@@ -81,35 +81,28 @@ export function quadRemesh(
   const maxAngle = options.maxAngle ?? DEFAULT_ANGLE;
   const maxPlanarity = options.maxPlanarity ?? DEFAULT_PLANARITY;
   if (!(sharpDegrees >= 0 && sharpDegrees < 180)) {
-    return err(
-      modelingError('model-invalid-argument', 'sharpDegrees is in [0, 180)', {
-        sharpDegrees,
-      }),
-    );
+    return invalidArgument('sharpDegrees is in [0, 180)', {
+      sharpDegrees,
+    });
   }
   if (!(maxAngle >= 0 && maxAngle < 90)) {
-    return err(
-      modelingError('model-invalid-argument', 'maxAngle is in [0, 90)', {
-        maxAngle,
-      }),
-    );
+    return invalidArgument('maxAngle is in [0, 90)', {
+      maxAngle,
+    });
   }
   if (!(maxPlanarity >= 0 && Number.isFinite(maxPlanarity))) {
-    return err(
-      modelingError('model-invalid-argument', 'maxPlanarity is finite and >= 0', { maxPlanarity }),
-    );
+    return invalidArgument('maxPlanarity is finite and >= 0', {
+      maxPlanarity,
+    });
   }
   for (const vertex of input.vertices()) {
     const point = input.position(vertex);
     for (let axis = 0; axis < point.length; axis++) {
       if (Number.isFinite(point[axis])) continue;
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'every input mesh vertex coordinate is finite',
-          { vertex, axis, coordinate: point[axis] },
-          'repair the first input vertex with a non-finite coordinate',
-        ),
+      return invalidArgument(
+        'every input mesh vertex coordinate is finite',
+        { vertex, axis, coordinate: point[axis] },
+        'repair the first input vertex with a non-finite coordinate',
       );
     }
   }
@@ -117,11 +110,9 @@ export function quadRemesh(
   const seen = new Set<string>();
   for (const c of constraints) {
     if (seen.has(c.id)) {
-      return err(
-        modelingError('model-invalid-argument', 'constraint ids are unique', {
-          id: c.id,
-        }),
-      );
+      return invalidArgument('constraint ids are unique', {
+        id: c.id,
+      });
     }
     seen.add(c.id);
     if (
@@ -129,15 +120,9 @@ export function quadRemesh(
       c.polyline.length < 2 ||
       c.polyline.some((point) => point.some((coordinate) => !Number.isFinite(coordinate)))
     ) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'a constraint has two or more points and tolerance > 0',
-          {
-            id: c.id,
-          },
-        ),
-      );
+      return invalidArgument('a constraint has two or more points and tolerance > 0', {
+        id: c.id,
+      });
     }
   }
 
@@ -204,13 +189,11 @@ export function quadRemesh(
   };
   if (unresolved.length > 0) {
     const reason = unresolvedReason(input, constraints, unresolved);
-    return err(
-      modelingError(
-        'model-partial',
-        'every constraint polyline is preserved in the quad output within its tolerance',
-        { constraint: unresolved[0] as string, unresolvedFeatures: unresolved, reason },
-        'loosen the tolerance or annotate a polyline that lies on the input surface',
-      ),
+    return modelingFailure(
+      'model-partial',
+      'every constraint polyline is preserved in the quad output within its tolerance',
+      { constraint: unresolved[0] as string, unresolvedFeatures: unresolved, reason },
+      'loosen the tolerance or annotate a polyline that lies on the input surface',
     );
   }
   return ok({ mesh, provenance, report });
@@ -351,8 +334,4 @@ function squareCorners(p: readonly Tuple3[]): number {
 function cornerCos(u: Tuple3, w: Tuple3): number {
   const l = Math.sqrt(dot(u, u)) * Math.sqrt(dot(w, w));
   return l > 0 ? dot(u, w) / l : -1;
-}
-
-function cross3(a: Tuple3, b: Tuple3): Tuple3 {
-  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 }

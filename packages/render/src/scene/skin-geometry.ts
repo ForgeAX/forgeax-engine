@@ -27,7 +27,7 @@ function skinGeometryWindows(mesh: MeshAsset) {
  */
 export function skinGeometryEnvelopes(mesh: MeshAsset): Float32Array | undefined {
   // A base-position envelope cannot prove visibility after authored morphing.
-  if (mesh.morphTargets !== undefined && mesh.morphTargets.length > 0) return undefined;
+  if ((mesh.morphTargets?.length ?? 0) > 0) return undefined;
   const geometry = skinGeometryWindows(mesh);
   if (geometry === undefined) return undefined;
   const { position, index, weight } = geometry;

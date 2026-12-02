@@ -99,11 +99,10 @@ export class FilteredTaskHeaders {
       !guard() ||
       this.scene.syncRevision !== revision
     )
-      throw new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'the same live Scene and Inputs after all temporary header reads retire',
-        hint: 'discard this Filtered header preparation and retry with current source facts',
-      });
+      throw RhiError.invalidDescriptor(
+        'the same live Scene and Inputs after all temporary header reads retire',
+        'discard this Filtered header preparation and retry with current source facts',
+      );
   }
 
   dispose(): void {

@@ -1,11 +1,13 @@
 //! Direct in-memory Catmull-Clark and Simple subdivision over `mesh::EditMesh`
 //! with DeRose semi-sharp creases and zero FXEM serialization round-trips.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use crate::error::KernelError;
-use crate::mesh::geom::{face_centroid, Vec3};
+use crate::mesh::geom::{cross, dot, face_centroid, length, newell, Vec3};
+use crate::mesh::rewrite::{flag_sharpness_with_fallback, with_crease};
 use crate::mesh::{CornerChannelKind, EditMesh, CHANNEL_COUNT, EDGE_SHARP, NONE};
+use crate::ops::soft::face_folded;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -54,8 +56,8 @@ fn average_vec3(points: &[Vec3]) -> Vec3 {
         sum[1] += p[1];
         sum[2] += p[2];
     }
-    let inv = 1.0 / (points.len() as f64);
-    [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+    let n = points.len() as f64;
+    [sum[0] / n, sum[1] / n, sum[2] / n]
 }
 
 fn vertex_point(
@@ -63,18 +65,24 @@ fn vertex_point(
     v: i32,
     corners: &[i32],
     selected: &[u8],
-    face_points: &HashMap<i32, Vec3>,
+    face_points: &BTreeMap<i32, Vec3>,
     boundary: SubdivisionBoundary,
     sharp: &[f64],
 ) -> Vec3 {
     let p = mesh.position(v);
-    let mut edges_set = HashSet::new();
+    let mut edges_set: Vec<i32> = Vec::with_capacity(corners.len() * 2);
     for &h in corners {
         if selected[mesh.h_face[h as usize] as usize] == 0 {
             return p;
         }
-        edges_set.insert(h >> 1);
-        edges_set.insert(mesh.h_prev[h as usize] >> 1);
+        let e0 = h >> 1;
+        if !edges_set.contains(&e0) {
+            edges_set.push(e0);
+        }
+        let e1 = mesh.h_prev[h as usize] >> 1;
+        if !edges_set.contains(&e1) {
+            edges_set.push(e1);
+        }
     }
     let mut creases: Vec<i32> = edges_set
         .iter()
@@ -181,7 +189,7 @@ fn refine_once(
     scheme: SubdivisionScheme,
     boundary: SubdivisionBoundary,
     sharp: &[f64],
-) -> Result<(EditMesh, Vec<u8>, Vec<f64>), KernelError> {
+) -> Result<(EditMesh, Vec<u8>, Vec<f64>, Vec<i32>), KernelError> {
     let mut out = EditMesh::new();
     out.tag_names = mesh.tag_names.clone();
     out.label_names = mesh.label_names.clone();
@@ -190,7 +198,7 @@ fn refine_once(
     out.reserve_tag_words(mesh.tag_words);
 
     let faces = mesh.faces();
-    let mut face_points: HashMap<i32, Vec3> = HashMap::new();
+    let mut face_points: BTreeMap<i32, Vec3> = BTreeMap::new();
     for &f in &faces {
         if selected[f as usize] != 0 {
             face_points.insert(f, face_centroid(mesh, f));
@@ -264,6 +272,7 @@ fn refine_once(
         .collect();
 
     let mut next_selected: Vec<u8> = Vec::new();
+    let mut parent: Vec<i32> = Vec::new();
     for &f in &faces {
         let halves = mesh.face_halves(f);
         if selected[f as usize] != 0 {
@@ -287,8 +296,10 @@ fn refine_once(
                 mesh.copy_face_attributes_to(f, &mut out, g);
                 if next_selected.len() <= g as usize {
                     next_selected.resize(g as usize + 1, 0);
+                    parent.resize(g as usize + 1, NONE);
                 }
                 next_selected[g as usize] = 1;
+                parent[g as usize] = f;
                 let to = out.face_halves(g);
                 for (kind, center_val) in &full_channels {
                     let v0 = mesh.corner(*kind, h).unwrap().to_vec();
@@ -328,8 +339,10 @@ fn refine_once(
             mesh.copy_face_attributes_to(f, &mut out, g);
             if next_selected.len() <= g as usize {
                 next_selected.resize(g as usize + 1, 0);
+                parent.resize(g as usize + 1, NONE);
             }
             next_selected[g as usize] = 0;
+            parent[g as usize] = f;
             let to = out.face_halves(g);
             for (kind, slot, val) in corner_writes {
                 out.set_corner(kind, to[slot], &val);
@@ -358,10 +371,8 @@ fn refine_once(
             || (flags & EDGE_SHARP) == 0
         {
             flags
-        } else if next_s > 0.0 {
-            flags | EDGE_SHARP
         } else {
-            flags & !EDGE_SHARP
+            with_crease(flags, next_s)
         };
         let pieces: [(i32, i32); 2] = match split {
             None => [(a, b), (NONE, NONE)],
@@ -383,7 +394,197 @@ fn refine_once(
     }
 
     let _ = CHANNEL_COUNT;
-    Ok((out, next_selected, child_sharp))
+    Ok((out, next_selected, child_sharp, parent))
+}
+
+pub struct SubdivideReport {
+    pub refined_faces: usize,
+    pub out_faces: usize,
+    pub out_vertices: usize,
+    pub closed: bool,
+    pub volume_before: f64,
+    pub volume_after: f64,
+    pub outside_axes_mask: u8,
+    pub volume_warn_kind: u8, // 0 = none, 1 = cc_no_change, 2 = simple_moved
+    pub folded_count: usize,
+    pub folded_sites: Vec<Vec3>,
+    pub origin: Vec<i32>,
+}
+
+fn mesh_bounds(mesh: &EditMesh) -> ([f64; 3], [f64; 3]) {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for v in mesh.vertices() {
+        let p = mesh.position(v);
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    (lo, hi)
+}
+
+fn mesh_volume_and_area(mesh: &EditMesh) -> (bool, f64, f64) {
+    let edges = mesh.edges();
+    let closed = !edges.is_empty() && edges.into_iter().all(|e| !mesh.is_boundary_edge(e));
+    let mut vol = 0.0;
+    let mut area = 0.0;
+    for f in mesh.faces() {
+        let p: Vec<Vec3> = mesh
+            .face_vertices(f)
+            .into_iter()
+            .map(|v| mesh.position(v))
+            .collect();
+        area += length(newell(&p)) * 0.5;
+        if closed {
+            for i in 1..p.len().saturating_sub(1) {
+                vol += dot(p[0], cross(p[i], p[i + 1])) / 6.0;
+            }
+        }
+    }
+    (closed, vol, area)
+}
+
+/// Subdivide `faces` in-place on `mesh` for `levels >= 1` and return full diagnostics + provenance.
+pub fn subdivide_report(
+    mesh: &mut EditMesh,
+    faces: &[i32],
+    levels: u32,
+    scheme: SubdivisionScheme,
+    boundary: SubdivisionBoundary,
+    crease_sharpness: f64,
+    face_budget: usize,
+    tolerance: f64,
+) -> Result<SubdivideReport, KernelError> {
+    if levels < 1 {
+        return Err(KernelError::invalid_value("levels", "levels must be >= 1"));
+    }
+    if crease_sharpness.is_nan() || crease_sharpness <= 0.0 {
+        return Err(KernelError::invalid_value("creaseSharpness", "must be > 0"));
+    }
+
+    let mut corners = 0usize;
+    let mut selected_count = 0usize;
+    let mut selected = vec![0u8; mesh.face_high_water as usize];
+    for &f in faces {
+        if mesh.is_face_alive(f) && selected[f as usize] == 0 {
+            selected[f as usize] = 1;
+            selected_count += 1;
+            corners += mesh.f_len[f as usize].max(0) as usize;
+        }
+    }
+    let untouched = mesh.face_count().saturating_sub(selected_count);
+    let mut predicted = corners;
+    for _ in 1..levels {
+        predicted = predicted.saturating_mul(4);
+        if predicted.saturating_add(untouched) > face_budget {
+            return Err(KernelError::work_budget(
+                "subdivide",
+                format!("predicted:{}", predicted.saturating_add(untouched)),
+            ));
+        }
+    }
+    if predicted.saturating_add(untouched) > face_budget {
+        return Err(KernelError::work_budget(
+            "subdivide",
+            format!("predicted:{}", predicted.saturating_add(untouched)),
+        ));
+    }
+
+    let (before_min, before_max) = mesh_bounds(mesh);
+    let (closed, volume_before, area) = mesh_volume_and_area(mesh);
+
+    let input_faces = mesh.faces();
+    let mut origin = vec![NONE; mesh.face_high_water as usize];
+    for (idx, &f) in input_faces.iter().enumerate() {
+        origin[f as usize] = idx as i32;
+    }
+
+    let edge_cap = (mesh.half_high_water / 2) as usize;
+    let mut sharp = vec![0.0f64; edge_cap];
+    for e in mesh.edges() {
+        sharp[e as usize] = if mesh.is_boundary_edge(e) {
+            f64::INFINITY
+        } else {
+            flag_sharpness_with_fallback(mesh.e_flags[e as usize], crease_sharpness)
+        };
+    }
+
+    let mut current = mesh.clone();
+    for _ in 0..levels {
+        let (next_mesh, next_sel, next_sharp, parent) =
+            refine_once(&current, &selected, scheme, boundary, &sharp)?;
+        let mut composed = vec![NONE; parent.len()];
+        for (g, &p) in parent.iter().enumerate() {
+            if p != NONE {
+                composed[g] = origin[p as usize];
+            }
+        }
+        origin = composed;
+        current = next_mesh;
+        selected = next_sel;
+        sharp = next_sharp;
+    }
+
+    let out_faces_list = current.faces();
+    let out_faces = out_faces_list.len();
+    let out_vertices = current.vertex_count();
+    let refined_faces = out_faces.saturating_sub(untouched);
+
+    let slack = tolerance * 10.0;
+    let (after_min, after_max) = mesh_bounds(&current);
+    let mut outside_axes_mask = 0u8;
+    for k in 0..3 {
+        if after_min[k] < before_min[k] - slack || after_max[k] > before_max[k] + slack {
+            outside_axes_mask |= 1u8 << k;
+        }
+    }
+
+    let (_, volume_after, _) = if closed {
+        mesh_volume_and_area(&current)
+    } else {
+        (false, 0.0, 0.0)
+    };
+    let volume_change = volume_after - volume_before;
+    let volume_slack = tolerance * area;
+    let volume_warn_kind = if closed && scheme == SubdivisionScheme::CatmullClark && volume_change.abs() <= volume_slack {
+        1
+    } else if closed && scheme == SubdivisionScheme::Simple && volume_change.abs() > volume_slack {
+        2
+    } else {
+        0
+    };
+
+    let mut folded_count = 0usize;
+    let mut folded_sites = Vec::new();
+    for &f in &out_faces_list {
+        if face_folded(&current, f) {
+            folded_count += 1;
+            if folded_sites.len() < 32 {
+                folded_sites.push(face_centroid(&current, f));
+            }
+        }
+    }
+
+    let compact_origin: Vec<i32> = out_faces_list
+        .iter()
+        .map(|&f| origin.get(f as usize).copied().unwrap_or(NONE))
+        .collect();
+
+    *mesh = current;
+    Ok(SubdivideReport {
+        refined_faces,
+        out_faces,
+        out_vertices,
+        closed,
+        volume_before,
+        volume_after,
+        outside_axes_mask,
+        volume_warn_kind,
+        folded_count,
+        folded_sites,
+        origin: compact_origin,
+    })
 }
 
 /// Subdivide `faces` in-place on `mesh` for `levels >= 1`.
@@ -396,63 +597,15 @@ pub fn subdivide(
     crease_sharpness: f64,
     face_budget: usize,
 ) -> Result<usize, KernelError> {
-    if levels < 1 {
-        return Err(KernelError::invalid_value("levels", "levels must be >= 1"));
-    }
-    if crease_sharpness.is_nan() || crease_sharpness <= 0.0 {
-        return Err(KernelError::invalid_value("creaseSharpness", "must be > 0"));
-    }
-
-    let mut corners = 0usize;
-    let mut selected = vec![0u8; mesh.face_high_water as usize];
-    for &f in faces {
-        if mesh.is_face_alive(f) && selected[f as usize] == 0 {
-            selected[f as usize] = 1;
-            corners += mesh.f_len[f as usize].max(0) as usize;
-        }
-    }
-    let untouched = mesh.face_count().saturating_sub(faces.len());
-    let mut predicted = corners;
-    for _ in 1..levels {
-        predicted = predicted.saturating_mul(4);
-        if predicted.saturating_add(untouched) > face_budget {
-            return Err(KernelError::work_budget(
-                "subdivide",
-                format!("subdivided face count exceeds budget {face_budget}"),
-            ));
-        }
-    }
-    if predicted.saturating_add(untouched) > face_budget {
-        return Err(KernelError::work_budget(
-            "subdivide",
-            format!("subdivided face count exceeds budget {face_budget}"),
-        ));
-    }
-
-    let edge_cap = (mesh.half_high_water / 2) as usize;
-    let mut sharp = vec![0.0f64; edge_cap];
-    for e in mesh.edges() {
-        let is_sharp = (mesh.e_flags[e as usize] & EDGE_SHARP) != 0;
-        let is_boundary = mesh.is_boundary_edge(e);
-        sharp[e as usize] = if is_boundary {
-            f64::INFINITY
-        } else if is_sharp {
-            crease_sharpness
-        } else {
-            0.0
-        };
-    }
-
-    let mut current = mesh.clone();
-    for _ in 0..levels {
-        let (next_mesh, next_sel, next_sharp) =
-            refine_once(&current, &selected, scheme, boundary, &sharp)?;
-        current = next_mesh;
-        selected = next_sel;
-        sharp = next_sharp;
-    }
-
-    let out_faces = current.face_count();
-    *mesh = current;
-    Ok(out_faces)
+    let report = subdivide_report(
+        mesh,
+        faces,
+        levels,
+        scheme,
+        boundary,
+        crease_sharpness,
+        face_budget,
+        1e-6,
+    )?;
+    Ok(report.out_faces)
 }

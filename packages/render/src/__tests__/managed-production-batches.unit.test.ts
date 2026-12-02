@@ -1627,13 +1627,13 @@ it('rejects target physical LOD relocation even when its source membership root 
       source,
       meshes.with(3, {
         ...mesh,
-        lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenCoverage: 0.5 }],
+        lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenSize: 0.5 }],
       }),
     ).resident;
     expect(changed.sourceGroups).toBe(initial.sourceGroups);
     expect(f.topology.inspect().windowRelocations).toBeGreaterThan(before);
     expect(
-      changed.batches.find((batch) => batch.key.residencyGroup === group.id)?.lod?.coverages,
+      changed.batches.find((batch) => batch.key.residencyGroup === group.id)?.lod?.screenSizes,
     ).toHaveLength(2);
     expect(captured.matches(changed)).toBe(false);
   } finally {

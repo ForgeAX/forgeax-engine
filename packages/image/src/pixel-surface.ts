@@ -4,8 +4,8 @@ import type {
   ImageErrorDetailFor,
   TextureAsset,
 } from '@forgeax/engine-types';
+import { err, ok, type Result } from '@forgeax/engine-types';
 import { imageError } from './errors.js';
-import { err, ok, type Result } from './result.js';
 
 /** Four finite RGBA8 channels in source order. */
 export type PixelColor =
@@ -68,26 +68,7 @@ function invalid(
   value: string | number,
   expected: string,
 ): Result<never, ImageError> {
-  return err(
-    imageError({
-      code: 'image-surface-invalid',
-      operation,
-      field,
-      value,
-      expected,
-    }),
-  );
-}
-
-function finiteNumber(
-  operation: SurfaceOperation,
-  field: string,
-  value: number,
-): Result<number, ImageError> {
-  if (!Number.isFinite(value)) {
-    return invalid(operation, field, String(value), 'a finite number');
-  }
-  return ok(value);
+  return err(imageError({ code: 'image-surface-invalid', operation, field, value, expected }));
 }
 
 function positiveDimension(
@@ -95,16 +76,41 @@ function positiveDimension(
   field: string,
   value: number,
 ): Result<number, ImageError> {
-  if (!Number.isInteger(value) || value <= 0) {
-    return invalid(operation, field, value, 'a positive integer');
+  return Number.isInteger(value) && value > 0
+    ? ok(value)
+    : invalid(operation, field, value, 'a positive integer');
+}
+
+function roundedParams(
+  operation: SurfaceOperation,
+  pairs: readonly (readonly [string, number])[],
+): Result<number[], ImageError> {
+  const out: number[] = [];
+  for (const [field, value] of pairs) {
+    if (!Number.isFinite(value)) return invalid(operation, field, String(value), 'a finite number');
+    out.push(Math.round(value));
   }
-  return ok(value);
+  return ok(out);
+}
+
+function checkByteRange(
+  operation: SurfaceOperation,
+  pairs: readonly (readonly [string, number | undefined])[],
+): Result<number[], ImageError> {
+  const out: number[] = [];
+  for (const [field, value] of pairs) {
+    if (value === undefined || !Number.isFinite(value) || value < 0 || value > 255) {
+      return invalid(operation, field, value ?? 'missing', 'a finite number in [0, 255]');
+    }
+    out.push(Math.round(value));
+  }
+  return ok(out);
 }
 
 function colorChannels(
   operation: SurfaceOperation,
   color: PixelColor,
-): Result<readonly [number, number, number, number], ImageError> {
+): Result<readonly number[], ImageError> {
   const channels = Array.isArray(color)
     ? color
     : color !== null && typeof color === 'object'
@@ -118,29 +124,12 @@ function colorChannels(
   if (channels === undefined || channels.length !== 4) {
     return invalid(operation, 'color', 'malformed', 'four finite RGBA8 channels');
   }
-  const normalized: [number, number, number, number] = [0, 0, 0, 0];
-  for (let index = 0; index < channels.length; index += 1) {
-    const channel = channels[index];
-    if (channel === undefined || !Number.isFinite(channel) || channel < 0 || channel > 255) {
-      return invalid(
-        operation,
-        `color[${index}]`,
-        channel ?? 'missing',
-        'a finite number in [0, 255]',
-      );
-    }
-    normalized[index] = Math.round(channel);
-  }
-  return ok(normalized);
-}
-
-function rounded(
-  operation: SurfaceOperation,
-  field: string,
-  value: number,
-): Result<number, ImageError> {
-  const result = finiteNumber(operation, field, value);
-  return result.ok ? ok(Math.round(result.value)) : result;
+  return checkByteRange(operation, [
+    ['color[0]', channels[0]],
+    ['color[1]', channels[1]],
+    ['color[2]', channels[2]],
+    ['color[3]', channels[3]],
+  ]);
 }
 
 function rectangle(
@@ -150,18 +139,13 @@ function rectangle(
   width: number,
   height: number,
 ): Result<readonly [number, number, number, number], ImageError> {
-  const values: [number, number, number, number] = [x, y, width, height];
-  for (let index = 0; index < values.length; index += 1) {
-    const value = values[index];
-    if (value === undefined || !Number.isFinite(value)) {
-      return invalid(
-        operation,
-        ['x', 'y', 'width', 'height'][index] ?? 'rectangle',
-        String(value),
-        'a finite number',
-      );
-    }
-  }
+  const rounded = roundedParams(operation, [
+    ['x', x],
+    ['y', y],
+    ['width', width],
+    ['height', height],
+  ]);
+  if (!rounded.ok) return rounded;
   if (width <= 0 || height <= 0) {
     return invalid(
       operation,
@@ -170,7 +154,19 @@ function rectangle(
       'a positive number',
     );
   }
-  return ok([Math.round(x), Math.round(y), Math.round(width), Math.round(height)]);
+  const [rx = 0, ry = 0, rw = 0, rh = 0] = rounded.value;
+  return ok([rx, ry, rw, rh]);
+}
+
+function isValidSurface(source: PixelSurface): boolean {
+  return (
+    source !== null &&
+    typeof source === 'object' &&
+    Number.isInteger(source.width) &&
+    Number.isInteger(source.height) &&
+    source.data instanceof Uint8Array &&
+    source.data.length === source.width * source.height * 4
+  );
 }
 
 function writePixel(
@@ -188,27 +184,6 @@ function writePixel(
   data[offset + 3] = color[3] ?? 0;
 }
 
-function fillClippedRect(
-  data: Uint8Array,
-  width: number,
-  height: number,
-  x: number,
-  y: number,
-  rectWidth: number,
-  rectHeight: number,
-  color: readonly number[],
-): void {
-  const left = Math.max(0, x);
-  const top = Math.max(0, y);
-  const right = Math.min(width, x + rectWidth);
-  const bottom = Math.min(height, y + rectHeight);
-  for (let row = top; row < bottom; row += 1) {
-    for (let column = left; column < right; column += 1) {
-      writePixel(data, width, column, row, color);
-    }
-  }
-}
-
 function nextRandom(state: number): number {
   // xorshift32 is small, deterministic across runtimes, and has no ambient
   // state. The seed is normalized once by noise, so zero remains valid.
@@ -219,7 +194,8 @@ function nextRandom(state: number): number {
   return value >>> 0;
 }
 
-function makeSurface(options: PixelSurfaceOptions): Result<PixelSurface, ImageError> {
+/** Create a deterministic, image-owned RGBA8 authoring surface. */
+export function createPixelSurface(options: PixelSurfaceOptions): Result<PixelSurface, ImageError> {
   const width = positiveDimension('create', 'width', options.width);
   if (!width.ok) return width;
   const height = positiveDimension('create', 'height', options.height);
@@ -234,24 +210,27 @@ function makeSurface(options: PixelSurfaceOptions): Result<PixelSurface, ImageEr
   if (options.mipmap !== undefined && typeof options.mipmap !== 'boolean') {
     return invalid('create', 'mipmap', String(options.mipmap), 'a boolean');
   }
-  const data = new Uint8Array(width.value * height.value * 4);
+  const w = width.value;
+  const h = height.value;
+  const data = new Uint8Array(w * h * 4);
   const colorSpace = options.colorSpace ?? 'srgb';
   const mipmap = options.mipmap ?? false;
 
-  const surface: PixelSurface = {
-    width: width.value,
-    height: height.value,
+  return ok({
+    width: w,
+    height: h,
     colorSpace,
     mipmap,
     data,
     setPixel(x, y, color) {
-      const px = rounded('set-pixel', 'x', x);
-      if (!px.ok) return px;
-      const py = rounded('set-pixel', 'y', y);
-      if (!py.ok) return py;
+      const coords = roundedParams('set-pixel', [
+        ['x', x],
+        ['y', y],
+      ]);
+      if (!coords.ok) return coords;
       const normalized = colorChannels('set-pixel', color);
       if (!normalized.ok) return normalized;
-      writePixel(data, width.value, px.value, py.value, normalized.value);
+      writePixel(data, w, coords.value[0] ?? 0, coords.value[1] ?? 0, normalized.value);
       return ok(undefined);
     },
     fillRect(x, y, rectWidth, rectHeight, color) {
@@ -259,60 +238,51 @@ function makeSurface(options: PixelSurfaceOptions): Result<PixelSurface, ImageEr
       if (!rect.ok) return rect;
       const normalized = colorChannels('fill-rect', color);
       if (!normalized.ok) return normalized;
-      fillClippedRect(
-        data,
-        width.value,
-        height.value,
-        rect.value[0] ?? 0,
-        rect.value[1] ?? 0,
-        rect.value[2] ?? 0,
-        rect.value[3] ?? 0,
-        normalized.value,
-      );
+      const [rx, ry, rw, rh] = rect.value;
+      const left = Math.max(0, rx);
+      const top = Math.max(0, ry);
+      const right = Math.min(w, rx + rw);
+      const bottom = Math.min(h, ry + rh);
+      for (let row = top; row < bottom; row += 1) {
+        for (let column = left; column < right; column += 1) {
+          writePixel(data, w, column, row, normalized.value);
+        }
+      }
       return ok(undefined);
     },
     fillCircle(cx, cy, radius, color) {
-      const centerX = rounded('fill-circle', 'cx', cx);
-      if (!centerX.ok) return centerX;
-      const centerY = rounded('fill-circle', 'cy', cy);
-      if (!centerY.ok) return centerY;
-      const circleRadius = rounded('fill-circle', 'radius', radius);
-      if (!circleRadius.ok) return circleRadius;
-      if (circleRadius.value <= 0) {
-        return invalid('fill-circle', 'radius', circleRadius.value, 'a positive number');
-      }
+      const params = roundedParams('fill-circle', [
+        ['cx', cx],
+        ['cy', cy],
+        ['radius', radius],
+      ]);
+      if (!params.ok) return params;
+      const [centerX = 0, centerY = 0, r = 0] = params.value;
+      if (r <= 0) return invalid('fill-circle', 'radius', r, 'a positive number');
       const normalized = colorChannels('fill-circle', color);
       if (!normalized.ok) return normalized;
-      const radiusSquared = circleRadius.value * circleRadius.value;
-      const left = Math.max(0, centerX.value - circleRadius.value);
-      const right = Math.min(width.value - 1, centerX.value + circleRadius.value);
-      const top = Math.max(0, centerY.value - circleRadius.value);
-      const bottom = Math.min(height.value - 1, centerY.value + circleRadius.value);
+      const rSq = r * r;
+      const left = Math.max(0, centerX - r);
+      const right = Math.min(w - 1, centerX + r);
+      const top = Math.max(0, centerY - r);
+      const bottom = Math.min(h - 1, centerY + r);
       for (let row = top; row <= bottom; row += 1) {
+        const dy = row - centerY;
         for (let column = left; column <= right; column += 1) {
-          const dx = column - centerX.value;
-          const dy = row - centerY.value;
-          if (dx * dx + dy * dy <= radiusSquared)
-            writePixel(data, width.value, column, row, normalized.value);
+          const dx = column - centerX;
+          if (dx * dx + dy * dy <= rSq) writePixel(data, w, column, row, normalized.value);
         }
       }
       return ok(undefined);
     },
     blit(source, destinationX, destinationY, sourceRect) {
-      const destination = rounded('blit', 'destinationX', destinationX);
-      if (!destination.ok) return destination;
-      const destinationYResult = rounded('blit', 'destinationY', destinationY);
-      if (!destinationYResult.ok) return destinationYResult;
-      if (
-        source === null ||
-        typeof source !== 'object' ||
-        !Number.isInteger(source.width) ||
-        !Number.isInteger(source.height) ||
-        !(source.data instanceof Uint8Array) ||
-        source.data.length !== source.width * source.height * 4
-      ) {
+      const dest = roundedParams('blit', [
+        ['destinationX', destinationX],
+        ['destinationY', destinationY],
+      ]);
+      if (!dest.ok) return dest;
+      if (!isValidSurface(source))
         return invalid('blit', 'source', 'malformed', 'a valid PixelSurface');
-      }
       const rect = rectangle(
         'blit',
         sourceRect?.x ?? 0,
@@ -321,30 +291,25 @@ function makeSurface(options: PixelSurfaceOptions): Result<PixelSurface, ImageEr
         sourceRect?.height ?? source.height,
       );
       if (!rect.ok) return rect;
-      const sourceX = rect.value[0] ?? 0;
-      const sourceY = rect.value[1] ?? 0;
-      const sourceWidth = rect.value[2] ?? 0;
-      const sourceHeight = rect.value[3] ?? 0;
-      const left = Math.max(0, sourceX);
-      const top = Math.max(0, sourceY);
-      const right = Math.min(source.width, sourceX + sourceWidth);
-      const bottom = Math.min(source.height, sourceY + sourceHeight);
+      const [sourceX, sourceY, sourceWidth, sourceHeight] = rect.value;
+      const dx = (dest.value[0] ?? 0) - sourceX;
+      const dy = (dest.value[1] ?? 0) - sourceY;
+      const left = Math.max(0, sourceX, -dx);
+      const top = Math.max(0, sourceY, -dy);
+      const right = Math.min(source.width, sourceX + sourceWidth, w - dx);
+      const bottom = Math.min(source.height, sourceY + sourceHeight, h - dy);
       if (right <= left || bottom <= top) return ok(undefined);
       const snapshot = source.data.slice();
       for (let row = top; row < bottom; row += 1) {
+        const dstRow = (row + dy) * w;
+        const srcRow = row * source.width;
         for (let column = left; column < right; column += 1) {
-          const targetX = destination.value + column - sourceX;
-          const targetY = destinationYResult.value + row - sourceY;
-          if (targetX < 0 || targetY < 0 || targetX >= width.value || targetY >= height.value)
-            continue;
-          const sourceOffset = (row * source.width + column) * 4;
-          writePixel(
-            data,
-            width.value,
-            targetX,
-            targetY,
-            snapshot.subarray(sourceOffset, sourceOffset + 4),
-          );
+          const s = (srcRow + column) * 4;
+          const d = (dstRow + column + dx) * 4;
+          data[d] = snapshot[s] ?? 0;
+          data[d + 1] = snapshot[s + 1] ?? 0;
+          data[d + 2] = snapshot[s + 2] ?? 0;
+          data[d + 3] = snapshot[s + 3] ?? 0;
         }
       }
       return ok(undefined);
@@ -354,57 +319,41 @@ function makeSurface(options: PixelSurfaceOptions): Result<PixelSurface, ImageEr
       const min = noiseOptions?.min ?? 0;
       const max = noiseOptions?.max ?? 255;
       const alpha = noiseOptions?.alpha ?? 255;
-      for (const [field, value] of [
+      const checked = checkByteRange('noise', [
         ['min', min],
         ['max', max],
         ['alpha', alpha],
-      ] as const) {
-        if (!Number.isFinite(value) || value < 0 || value > 255) {
-          return invalid('noise', field, value, 'a finite number in [0, 255]');
-        }
-      }
+      ]);
+      if (!checked.ok) return checked;
       if (min > max) return invalid('noise', 'min', min, 'a value no greater than max');
       let state = Math.trunc(seed) >>> 0 || 0x6d2b79f5;
       const span = max - min;
+      const roundedAlpha = Math.round(alpha);
       for (let index = 0; index < data.length; index += 4) {
         state = nextRandom(state);
-        const value = min + (state / 0x100000000) * span;
-        const channel = Math.round(value);
+        const channel = Math.round(min + (state / 0x100000000) * span);
         data[index] = channel;
         data[index + 1] = channel;
         data[index + 2] = channel;
-        data[index + 3] = Math.round(alpha);
+        data[index + 3] = roundedAlpha;
       }
       return ok(undefined);
     },
-    toDecodedImage() {
-      return {
-        bytes: data.slice(),
-        width: width.value,
-        height: height.value,
-        mime: 'image/png',
-        colorSpace,
-        mipmap,
-      };
-    },
-    toTextureAsset() {
-      return {
-        kind: 'texture',
-        shape: {
-          viewDimension: '2d',
-          extent: { width: width.value, height: height.value },
-        },
-        format: colorSpace === 'srgb' ? 'rgba8unorm-srgb' : 'rgba8unorm',
-        data: data.slice(),
-        colorSpace,
-        mips: mipmap ? { kind: 'generate' } : { kind: 'none' },
-      };
-    },
-  };
-  return ok(surface);
-}
-
-/** Create a deterministic, image-owned RGBA8 authoring surface. */
-export function createPixelSurface(options: PixelSurfaceOptions): Result<PixelSurface, ImageError> {
-  return makeSurface(options);
+    toDecodedImage: () => ({
+      bytes: data.slice(),
+      width: w,
+      height: h,
+      mime: 'image/png',
+      colorSpace,
+      mipmap,
+    }),
+    toTextureAsset: () => ({
+      kind: 'texture',
+      shape: { viewDimension: '2d', extent: { width: w, height: h } },
+      format: colorSpace === 'srgb' ? 'rgba8unorm-srgb' : 'rgba8unorm',
+      data: data.slice(),
+      colorSpace,
+      mips: mipmap ? { kind: 'generate' } : { kind: 'none' },
+    }),
+  });
 }

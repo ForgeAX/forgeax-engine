@@ -79,7 +79,7 @@ function snapshot(entityKey: number, withLod: boolean): RenderableSnapshot {
   if (draw === undefined) throw new Error('LOD fixture draw is missing');
   return {
     ...prepared,
-    lods: [{ mesh: LOD_MESH_GUID, screenCoverage: 0.5 }],
+    lods: [{ mesh: LOD_MESH_GUID, screenSize: 0.5 }],
     gpuDrivenDraws: [{ ...draw, lodRanges: [{ first: 3, count: 1, baseVertex: 0 }] }],
   };
 }
@@ -298,11 +298,11 @@ describe('GPU-driven filtered-plan cache', () => {
     const source = f.topology.query(f.topology.sourcePlan(), undefined).active;
     const batch = source.batches.at(0);
     if (batch?.binding === undefined) throw Error('expected shared batch');
-    const coverages = [1, 0.5];
+    const screenSizes = [1, 0.5];
     const range = { first: 3, count: 1, baseVertex: 0 };
     const ranges: (typeof range | undefined)[] = [range];
     if (resident) Object.assign(f.gpuMesh, { lodRanges: [[batch.key], [range]] });
-    const rawBatch = { ...batch, lod: { coverages, ranges, hysteresis: 0.08, crossfade: true } };
+    const rawBatch = { ...batch, lod: { screenSizes, ranges, hysteresis: 0.08, crossfade: true } };
     const plan = { ...source, batches: [rawBatch] };
     const slots = f.projection.slotsSnapshot();
     const admitted = admitGpuFixture({
@@ -337,12 +337,12 @@ describe('GPU-driven filtered-plan cache', () => {
     try {
       prepare()._commitResourceReplacement();
       expect(row()).toEqual([3, 1, 0, 0.5]);
-      coverages[1] = 0.25;
+      screenSizes[1] = 0.25;
       range.first = 7;
       range.count = 2;
       range.baseVertex = -1;
       expect(captured.lod).toEqual({
-        coverages: [1, 0.5],
+        screenSizes: [1, 0.5],
         ranges: [{ first: 3, count: 1, baseVertex: 0 }],
         hysteresis: 0.08,
         crossfade: true,

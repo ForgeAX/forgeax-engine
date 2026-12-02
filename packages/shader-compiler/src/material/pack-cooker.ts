@@ -14,22 +14,26 @@ import {
 import type { NativeCooker } from '@forgeax/engine-pack/native-cooker';
 import { admitRayMaterial } from '@forgeax/engine-shader';
 import {
+  assertMaterialAsset,
   type MaterialAsset,
   type MaterialTable,
   materialPassLightMode,
   resolveMaterialAsset,
   selectMaterialStaticContract,
 } from '@forgeax/engine-types';
+import { shaderModuleId } from '../module-path.js';
+import { stockShaderVariants } from '../stock-shader-families.js';
 import type {
   MaterialCookedPass,
   MaterialCookRequest,
   MaterialSurfacePreparation,
 } from './cook.js';
-import { ENGINE_MODULE_ALIASES } from './engine-module-aliases.js';
+import { ENGINE_MODULE_ALIASES } from './engine-material-contract.js';
 import { withNodeMaterialWorkers } from './node-material-cooker.js';
 import { createNodeMaterialProgramCompiler, mapMaterialVariants } from './node-program-compiler.js';
 import {
   normalizeMaterialAsset,
+  supportsMaterialInlineReflection,
   supportsMaterialLodCoverage,
   supportsMaterialViewClipping,
   UNLIT_ROOT_MODULES,
@@ -130,21 +134,12 @@ export async function captureMaterialSourceSnapshot(
 }
 
 const require = createRequire(import.meta.url);
-// Engine and package-owned shader identifiers may use dotted segments (the
-// VFX family is intentionally namespaced as `vfx-render.particles.*`). Keep
-// the Pack collector's header grammar aligned with `shaderModuleId()` and the
-// Vite manifest loader so a cold cooker cannot silently drop those modules.
-const MODULE_ID_RE = /^\s*#define_import_path\s+([A-Za-z0-9_.-]+(?:::[A-Za-z0-9_.-]+)*)\s*$/m;
 const SPRITE_ROOT_MODULES = new Set([
   'forgeax_material::sprite',
   'forgeax::sprite',
   'forgeax_material::sprite-lit',
   'forgeax::sprite-lit',
 ]);
-
-function moduleIdOf(source: string): string | undefined {
-  return MODULE_ID_RE.exec(source)?.[1];
-}
 
 function isEngineModule(moduleId: string): boolean {
   return moduleId.startsWith('forgeax_') || moduleId.startsWith('forgeax::');
@@ -201,6 +196,9 @@ export async function collectMaterialSources(
   readonly project: readonly MaterialSourceFile[];
 }> {
   const files = await (reader.paths?.(roots) ?? listMaterialSourcePaths(roots));
+  const stockRoots = new Set(
+    [...engineRoots, ...materialShaderSourceRoots()].map((root) => resolve(root)),
+  );
   const shadowCasterPaths = new Set(engineRoots.map((root) => resolve(root, 'shadow_caster.wgsl')));
   const records = (
     await Promise.all(
@@ -209,15 +207,30 @@ export async function collectMaterialSources(
           reader.readText === undefined
             ? await readFile(path, 'utf8')
             : await reader.readText(path);
+        const variants = stockRoots.has(dirname(path))
+          ? stockShaderVariants(basename(path), source)
+          : undefined;
+        if (variants !== undefined) {
+          const records: MaterialSourceFile[] = [];
+          for (const variant of variants) {
+            const logicalPath = resolve(dirname(path), variant.fileName);
+            // A historical or explicitly supplied standalone file remains authoritative.
+            if (logicalPath !== path && files.includes(logicalPath)) continue;
+            const moduleId = shaderModuleId(variant.source);
+            if (moduleId !== undefined)
+              records.push({ path: logicalPath, source: variant.source, moduleId });
+          }
+          return records;
+        }
         // shadow_caster is a reserved Engine entry. Older source snapshots omit
         // the import-path directive, while current snapshots already carry it;
         // keep the producer-owned identity without ever emitting two directives.
         const shadowCaster = shadowCasterPaths.has(path);
-        const moduleId =
-          moduleIdOf(source) ?? (shadowCaster ? 'forgeax::default-shadow-caster' : undefined);
+        const declared = shaderModuleId(source);
+        const moduleId = declared ?? (shadowCaster ? 'forgeax::default-shadow-caster' : undefined);
         if (moduleId !== undefined) {
           const sourceWithModuleId =
-            shadowCaster && moduleIdOf(source) === undefined
+            shadowCaster && declared === undefined
               ? `#define_import_path ${moduleId}\n${source}`
               : source;
           return [
@@ -264,6 +277,31 @@ function materialInput(value: unknown): MaterialPackCookInput {
     throw new Error('material cooker expected a MaterialAsset source');
   }
   return input as MaterialPackCookInput;
+}
+
+/** Projection uses the shared projector shader. Its Pack payload contains only admitted values and dependencies. */
+function cookProjectedDecal(input: MaterialPackCookInput) {
+  if (input.source.parent === undefined && input.source.domain !== 'decal') return undefined;
+  const table = { ...input.table, [input.guid]: input.source };
+  const resolved = resolveMaterialAsset(input.guid, table);
+  if (!resolved.ok) throw resolved.error;
+  const payload = resolved.value.asset;
+  if (payload.domain !== 'decal') return undefined;
+  assertMaterialAsset(payload, input.guid);
+  const refs = collectMaterialCookRefs(payload);
+  return {
+    guid: input.guid,
+    payload,
+    refs: unique([
+      ...(input.refs ?? []),
+      ...resolved.value.chain.filter((id) => id !== input.guid),
+      ...refs.textures,
+      ...refs.samplers,
+    ]),
+    artifacts: {},
+    inputFingerprint: `sha256:${createHash('sha256').update(JSON.stringify(payload)).digest('hex')}`,
+    sourceDependencies: input.sourcePath === undefined ? [] : [input.sourcePath],
+  };
 }
 
 function materialInputRoots(
@@ -331,6 +369,12 @@ async function materialModuleAliases(
     const canonical = await realpath(sourcePath).catch(() => undefined);
     if (canonical !== undefined && canonical !== sourcePath) {
       source = available.find((candidate) => resolve(candidate.path) === canonical);
+    }
+  }
+  if (source === undefined) {
+    const fileName = basename(sourcePath);
+    if (fileName === 'default-standard-pbr-skin.wgsl' || fileName === 'sprite-lit.wgsl') {
+      source = sources.engine.find((candidate) => basename(candidate.path) === fileName);
     }
   }
   if (source === undefined) return [];
@@ -594,7 +638,7 @@ export function createMaterialPackCooker(
           )
           .sort(),
       ];
-      const hash = createHash('sha256').update('material-pack-cooker/10');
+      const hash = createHash('sha256').update('material-pack-cooker/11');
       if (options.profile !== undefined) hash.update(`\0profile:${options.profile}`);
       if (rasterLibraryIdentity !== undefined)
         hash.update(`\0material-raster-sources/1:${rasterLibraryIdentity}`);
@@ -637,6 +681,8 @@ export function createMaterialPackCooker(
         ...input,
         source: normalizeMaterialAsset(input.source),
       };
+      const decal = cookProjectedDecal(normalizedInput);
+      if (decal !== undefined) return decal;
       const packagedRoots = materialShaderSourceRoots();
       const sourceRoots = materialInputRoots(cookRoots, packagedRoots, input);
       const sources = await collectSources(sourceRoots, packagedRoots);
@@ -672,6 +718,7 @@ export function createMaterialPackCooker(
         return templateAliases;
       };
       const templateAliases = normalizeMaterialCookTemplateAliases();
+      const table = { ...(input.table ?? {}), [normalizedInput.guid]: normalizedInput.source };
       const { catalog, sourceIdentity } = prepareSources({
         sourceRoots,
         sources,
@@ -679,9 +726,10 @@ export function createMaterialPackCooker(
         templateAliases,
         input,
       });
-      const table = { ...(input.table ?? {}), [normalizedInput.guid]: normalizedInput.source };
       if (selectsMaterialTemplate(input, options.profile))
         return createMaterialTemplateDraft({ ...normalizedInput, table }, catalog.value);
+      const resolved = resolveMaterialAsset(normalizedInput.guid, table);
+      if (!resolved.ok) throw resolved.error;
       // The source catalog and material inputs are fixed for this publication.
       // Variant selection and native validation still run for each actual program.
       const preparedSurfaces: MaterialSurfacePreparation = {
@@ -698,8 +746,6 @@ export function createMaterialPackCooker(
         if (!cooked.ok) throw cooked.error;
         return cooked.value;
       };
-      const resolved = resolveMaterialAsset(normalizedInput.guid, table);
-      if (!resolved.ok) throw resolved.error;
       // The root selects skinning for every raster pass, including its shadow
       // wrapper. A Ready publication must match the geometry the Renderer asks for.
       const selectMaterialCookRasterContext = () => {
@@ -824,6 +870,64 @@ export function createMaterialPackCooker(
                 pass.context.visibleSurface === true),
           ),
         );
+      // Publish the reflecting sibling of every forward colour program, including its
+      // clipping and LOD coverage forms, so a frame that admits screen-space reflections
+      // finds a program for whichever coverage the draw already selected.
+      const reflectionContexts = new Map(
+        passes.filter(supportsMaterialInlineReflection).map((pass) => [
+          JSON.stringify([
+            pass.context.backend,
+            pass.context.geometry,
+            pass.context.capability,
+            pass.context.viewClipping === true,
+            pass.context.lodCoverage === true,
+          ]),
+          {
+            ...pass.context,
+            pipeline: context.pipeline,
+            pass: context.pass,
+            inlineReflection: true as const,
+          },
+        ]),
+      );
+      const reflectionRows = [...reflectionContexts.values()];
+      const reflectingVariants = await mapMaterialVariants(
+        reflectionRows,
+        compiler.concurrency,
+        (reflectionContext) =>
+          cookVariant(
+            {
+              material: normalizedInput.guid,
+              table,
+              sources: catalog.value,
+              context: reflectionContext,
+            },
+            [
+              ...new Set(
+                passes
+                  .filter(
+                    (pass) =>
+                      supportsMaterialInlineReflection(pass) &&
+                      pass.context.backend === reflectionContext.backend &&
+                      pass.context.capability === reflectionContext.capability &&
+                      pass.context.geometry === reflectionContext.geometry &&
+                      (pass.context.viewClipping === true) ===
+                        (reflectionContext.viewClipping === true) &&
+                      (pass.context.lodCoverage === true) ===
+                        (reflectionContext.lodCoverage === true),
+                  )
+                  .map((pass) => pass.pass),
+              ),
+            ],
+          ),
+      );
+      for (const reflecting of reflectingVariants)
+        passes.push(
+          ...reflecting.passes.filter(
+            (pass) =>
+              pass.context.inlineReflection === true && supportsMaterialInlineReflection(pass),
+          ),
+        );
       // A raster context publishes the vertex-colour ABI beside the colorless
       // one only when its Surface reads SurfaceInput.vertexColor. Mesh COLOR_0
       // alone never selects that program: a Surface that does not read it
@@ -848,6 +952,8 @@ export function createMaterialPackCooker(
                 pass.context.visibleSurface === true,
                 pass.context.viewClipping === true,
                 pass.context.lodCoverage === true,
+                // Without this a reflecting sibling replaces its plain context here.
+                pass.context.inlineReflection === true,
               ]),
               pass.context,
             ]),

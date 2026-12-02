@@ -8,6 +8,8 @@ import type {
   RhiError,
 } from '@forgeax/engine-rhi';
 import type { GpuSceneInputPreparation, GpuSceneInputs } from '../gpu-scene-inputs';
+import { GPU_SCENE_LAYOUTS } from '../gpu-scene-schema.js';
+import type { GpuSceneGeometryBindings } from '../gpu-scene-tables.js';
 import { type RasterWindowLayout, retainRasterWindow } from './raster-window-layout';
 import type { ViewStorageTarget } from './view-gpu';
 
@@ -34,23 +36,24 @@ export function rasterInputCurrent(
 }
 
 export interface RasterSceneTables {
-  readonly transformBuffer: Buffer;
-  readonly transformBytes: number;
-  readonly instanceBuffer: Buffer;
-  readonly instanceBytes: number;
-  readonly primitiveBuffer: Buffer;
-  readonly primitiveBytes: number;
+  readonly geometry: GpuSceneGeometryBindings;
   readonly visibleSurfaceRows: Buffer | undefined;
   readonly sceneInputs: Buffer | undefined;
   readonly inputOwner?: GpuSceneInputs;
 }
 
-export interface RasterWindowStorage {
-  readonly tables: RasterSceneTables;
+export interface RasterFrameStorage {
+  readonly inputBytes: number;
+  readonly frameBytes: number;
   readonly probe: Buffer | undefined;
   readonly dynamicInput: Buffer;
   readonly dynamicFrame: Buffer;
   readonly sharedFrame: Buffer;
+}
+
+export interface RasterWindowStorage {
+  readonly tables: RasterSceneTables;
+  readonly frame: RasterFrameStorage;
 }
 
 export interface GpuRasterInputPreparation {
@@ -141,25 +144,33 @@ function rasterWindowResource(
   const tables = storage.tables;
   switch (slot) {
     case 0:
-      return binding(tables.instanceBuffer, 0, tables.instanceBytes);
+      return binding(
+        tables.geometry.instanceBuffer,
+        0,
+        tables.geometry.rowCapacity * GPU_SCENE_LAYOUTS.instance.stride,
+      );
     case 1:
-      return shadow || storage.probe === undefined ? window() : binding(storage.probe);
+      return shadow || storage.frame.probe === undefined ? window() : binding(storage.frame.probe);
     case 2:
       return window();
     case 3:
-      return binding(storage.dynamicInput);
+      return binding(storage.frame.dynamicInput);
     case 4:
-      return binding(storage.dynamicFrame);
+      return binding(storage.frame.dynamicFrame);
     case 5:
-      return binding(storage.sharedFrame);
+      return binding(storage.frame.sharedFrame);
     case 6:
-      return binding(tables.primitiveBuffer, 0, tables.primitiveBytes);
+      return binding(
+        tables.geometry.primitiveBuffer,
+        0,
+        tables.geometry.rowCapacity * GPU_SCENE_LAYOUTS.primitive.stride,
+      );
     case 7:
       return binding(tables.visibleSurfaceRows ?? visible);
     case 8:
       return binding(tables.sceneInputs ?? visible);
     case 9:
-      return binding(tables.transformBuffer, 0, tables.transformBytes);
+      return binding(tables.geometry.transformBuffer, 0, tables.geometry.transformBytes);
     default:
       throw new Error('Unknown GPU Scene raster window slot');
   }

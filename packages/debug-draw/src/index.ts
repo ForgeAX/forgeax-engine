@@ -4,14 +4,19 @@
 // closed union. Shape API (line / sphere / aabb / frustum) + flush are available
 // on the returned DebugDraw instance.
 
-export { INITIAL_VERTEX_CAPACITY, MAX_VERTEX_CAPACITY, VERTEX_STRIDE_BYTES } from './constants';
 export { createDebugDraw, DebugDraw } from './debug-draw';
-export type {
-  DebugDrawError,
-  DebugDrawErrorCode,
-  DebugDrawErrorDetail,
-} from './errors';
-export { DEBUG_OVERLAY_SHADER } from './shader';
-export type { DebugDrawSourceOptions, DebugOverlayBatch } from './source';
-export { createDebugDrawSource, DebugDrawSource } from './source';
-export type { CreateShaderModule, DebugDrawOptions, DebugDrawShapes, DepthMode } from './types';
+export type { DebugDrawError, DebugDrawErrorCode, DebugDrawErrorDetail } from './errors';
+export {
+  type CreateShaderModule,
+  createDebugDrawSource,
+  DEBUG_OVERLAY_SHADER,
+  type DebugDrawOptions,
+  type DebugDrawShapes,
+  DebugDrawSource,
+  type DebugDrawSourceOptions,
+  type DebugOverlayBatch,
+  type DepthMode,
+  INITIAL_VERTEX_CAPACITY,
+  MAX_VERTEX_CAPACITY,
+  VERTEX_STRIDE_BYTES,
+} from './source';

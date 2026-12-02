@@ -293,7 +293,7 @@ async function compileFixturePrograms() {
     '../../../vite-plugin-shader/src/engine-inputs/load-engine-shader-entries'
   );
   const { waterInfoRasterEngineEntries } = await import(
-    '../../../vite-plugin-shader/src/engine-inputs/water-info-raster-roster'
+    '../../../vite-plugin-shader/src/engine-inputs/engine-shader-roster'
   );
   const inputs = await loadEngineShaderEntries();
   const water = await compileUtilityPrograms(waterInfoRasterEngineEntries(inputs), inputs.imports);

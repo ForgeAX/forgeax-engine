@@ -11,7 +11,7 @@ import { type DerivedRangeWriter, getDerivedWriter } from '@forgeax/engine-ecs/i
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { type Mat4, mat4 } from '@forgeax/engine-math';
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { ChildOf } from '../components/child-of';
+import { ChildOf } from '../components/children';
 import { GlobalTransform, Transform } from '../components/transform';
 
 export type ScenePreparationReason =

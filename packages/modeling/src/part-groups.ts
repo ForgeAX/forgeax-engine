@@ -1,5 +1,5 @@
 import { err, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
-import { type ModelingError, modelingError } from './errors';
+import { failedPrecondition, invalidArgument, type ModelingError } from './errors';
 import type { CornerChannelName, EditMesh, PartRole } from './mesh';
 import { partRole } from './mesh';
 import type { OpDiagnostic, RoleCounts } from './ops';
@@ -62,13 +62,10 @@ export function assignBakeGroups(
   const prefix = options.prefix ?? DEFAULT_PREFIX;
   const roles = options.roles ?? DEFAULT_ROLES;
   if (options.parts.length === 0 || prefix === '') {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'parts lists at least one part and prefix is not empty',
-        { parts: options.parts.length, prefix },
-      ),
-    );
+    return invalidArgument('parts lists at least one part and prefix is not empty', {
+      parts: options.parts.length,
+      prefix,
+    });
   }
   const parts: { tag: number; name: string; group: string; where: Set<number> | undefined }[] = [];
   for (const entry of options.parts) {
@@ -157,13 +154,10 @@ export function idMap(mesh: EditMesh, options: IdMapOptions = {}): Result<IdMap,
   }
   tags.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   if (tags.length === 0) {
-    return err(
-      modelingError(
-        'model-precondition',
-        `no face carries a ${prefix}<id> tag`,
-        { prefix },
-        'tag the parts with bakeGroups first',
-      ),
+    return failedPrecondition(
+      `no face carries a ${prefix}<id> tag`,
+      { prefix },
+      'tag the parts with bakeGroups first',
     );
   }
   const faceGroup = new Map<number, number>();

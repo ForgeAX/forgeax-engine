@@ -1,4 +1,12 @@
 import { RenderPublicationError } from './contract';
+
+function pubError(
+  reason: ConstructorParameters<typeof RenderPublicationError>[0]['reason'],
+  subject: string,
+): never {
+  throw new RenderPublicationError({ reason, subject });
+}
+
 /** Source-side reference counts only; shared presentation matrices have their own owner. */
 export class SkinJointReferences {
   private readonly bindings = new Map<number, readonly number[]>();
@@ -7,10 +15,7 @@ export class SkinJointReferences {
   private failed = false;
   private healthy(): void {
     if (this.failed)
-      throw new RenderPublicationError({
-        reason: 'disposed',
-        subject: 'Skin reference adoption failed; restart the source session',
-      });
+      pubError('disposed', 'Skin reference adoption failed; restart the source session');
   }
   hasBinding(entity: number): boolean {
     this.healthy();
@@ -41,11 +46,7 @@ export class SkinJointReferences {
     const deltas = new Map<number, number>();
     const touched = new Set<number>();
     for (const [entity, next] of edits) {
-      if (touched.has(entity))
-        throw new RenderPublicationError({
-          reason: 'shape',
-          subject: 'one source Binding edit per entity',
-        });
+      if (touched.has(entity)) pubError('shape', 'one source Binding edit per entity');
       touched.add(entity);
       const previous = this.bindings.get(entity);
       if (
@@ -66,10 +67,7 @@ export class SkinJointReferences {
       const before = this.counts.get(joint) ?? 0,
         next = before + delta;
       if (!Number.isSafeInteger(next) || next < 0)
-        throw new RenderPublicationError({
-          reason: 'base',
-          subject: 'balanced source joint references',
-        });
+        pubError('base', 'balanced source joint references');
       if (before === 0 && next > 0) first.add(joint);
       if (before > 0 && next === 0) retired.add(joint);
     }
@@ -83,11 +81,7 @@ export class SkinJointReferences {
       },
       commit: () => {
         this.healthy();
-        if (closed)
-          throw new RenderPublicationError({
-            reason: 'in-flight',
-            subject: 'closed source joint reference candidate',
-          });
+        if (closed) pubError('in-flight', 'closed source joint reference candidate');
         closed = true;
         try {
           for (const [entity, joints] of bindings) {

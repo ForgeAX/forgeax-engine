@@ -1,4 +1,4 @@
-import { isRecord } from '../request-schema.js';
+import { isRecord } from '../host.js';
 
 export interface CanonicalKitReceipt {
   readonly schemaVersion: '1.0.0';
@@ -54,6 +54,7 @@ export type CanonicalKitReceiptValidation =
     };
 
 const digestPattern = /^sha256:[0-9a-f]{64}$/;
+const isDigest = (value: unknown): boolean => digestPattern.test(String(value));
 
 function invalid(field: string): CanonicalKitReceiptValidation {
   return {
@@ -67,64 +68,72 @@ function invalid(field: string): CanonicalKitReceiptValidation {
   };
 }
 
+function firstMismatchField(
+  record: Record<string, unknown>,
+  expected: Record<string, string>,
+): string | undefined {
+  for (const [field, value] of Object.entries(expected)) if (record[field] !== value) return field;
+  return undefined;
+}
+
+const RECIPE_FIELDS: Record<string, string> = {
+  schemaVersion: '1.0.0',
+  rig: 'handle-sphere',
+  environment: 'engine-canonical',
+  skybox: 'engine-canonical',
+  skylight: 'engine-canonical',
+  directionalLight: 'engine-canonical',
+  stage: 'neutral-material-checker-unlit',
+  camera: 'bounds-derived',
+};
+
+const PACKAGE_FIELDS: Record<string, string> = {
+  name: '@forgeax/engine-preview',
+  root: 'assets/canonical-kit',
+};
+
+const TRANSPORT_FIELDS: Record<string, string> = {
+  dev: 'pluginPack',
+  build: 'pluginPack',
+  sdk: 'files/assets/canonical-kit',
+  source: 'sky.hdr',
+  meta: 'sky.hdr.meta.json',
+};
+
 export function validateCanonicalKitReceipt(value: unknown): CanonicalKitReceiptValidation {
   if (!isRecord(value)) return invalid('root');
   if (value.schemaVersion !== '1.0.0') return invalid('schemaVersion');
   if (value.producer !== 'packages/preview/scripts/build-canonical-kit.mjs')
     return invalid('producer');
-  const source = value.source;
-  if (!isRecord(source)) return invalid('source');
+  const { source, recipe, cooked } = value;
   if (
+    !isRecord(source) ||
     typeof source.sourceKey !== 'string' ||
     !source.sourceKey.endsWith('sky.hdr') ||
     typeof source.guid !== 'string' ||
-    !digestPattern.test(String(source.digest)) ||
-    !digestPattern.test(String(source.metaDigest))
+    !isDigest(source.digest) ||
+    !isDigest(source.metaDigest)
   )
     return invalid('source');
-  const recipe = value.recipe;
-  if (!isRecord(recipe) || !digestPattern.test(String(recipe.digest)) || !isRecord(recipe.value))
+  if (!isRecord(recipe) || !isDigest(recipe.digest) || !isRecord(recipe.value))
     return invalid('recipe');
-  const recipeValue = recipe.value;
-  const recipeFields: Record<string, string> = {
-    schemaVersion: '1.0.0',
-    rig: 'handle-sphere',
-    environment: 'engine-canonical',
-    skybox: 'engine-canonical',
-    skylight: 'engine-canonical',
-    directionalLight: 'engine-canonical',
-    stage: 'neutral-material-checker-unlit',
-    camera: 'bounds-derived',
-  };
-  for (const [field, expected] of Object.entries(recipeFields)) {
-    if (recipeValue[field] !== expected) return invalid(`recipe.value.${field}`);
-  }
-  const cooked = value.cooked;
+  const recipeMismatch = firstMismatchField(recipe.value, RECIPE_FIELDS);
+  if (recipeMismatch !== undefined) return invalid(`recipe.value.${recipeMismatch}`);
   if (
     !isRecord(cooked) ||
     cooked.importer !== 'image' ||
     cooked.kind !== 'equirect' ||
-    !digestPattern.test(String(cooked.sourceDigest)) ||
-    !digestPattern.test(String(cooked.metaDigest)) ||
+    !isDigest(cooked.sourceDigest) ||
+    !isDigest(cooked.metaDigest) ||
     cooked.sourceDigest !== source.digest ||
     cooked.metaDigest !== source.metaDigest
   )
     return invalid('cooked');
-  const packageValue = value.package;
-  if (
-    !isRecord(packageValue) ||
-    packageValue.name !== '@forgeax/engine-preview' ||
-    packageValue.root !== 'assets/canonical-kit'
-  )
+  if (!isRecord(value.package) || firstMismatchField(value.package, PACKAGE_FIELDS) !== undefined)
     return invalid('package');
-  const transport = value.transport;
   if (
-    !isRecord(transport) ||
-    transport.dev !== 'pluginPack' ||
-    transport.build !== 'pluginPack' ||
-    transport.sdk !== 'files/assets/canonical-kit' ||
-    transport.source !== 'sky.hdr' ||
-    transport.meta !== 'sky.hdr.meta.json'
+    !isRecord(value.transport) ||
+    firstMismatchField(value.transport, TRANSPORT_FIELDS) !== undefined
   )
     return invalid('transport');
   return { ok: true, value: value as unknown as CanonicalKitReceipt };

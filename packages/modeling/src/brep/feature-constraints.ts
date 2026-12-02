@@ -1,6 +1,7 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import type { ModelingError } from '../errors';
-import { edgeUses } from './adjacency';
+import { SparseGroups } from '../mesh-topology';
+import { edgeUses, groupEdgeAtVertices, groupMembers } from './adjacency';
 import { measureContinuity } from './continuity';
 import { faceLoops, gridOf } from './faces';
 import type { Coedge, Shape } from './types';
@@ -128,27 +129,21 @@ export function deriveFeatureConstraints(
 
 /** Tangent edges joined through vertices where exactly two of them meet; a junction of three or more ends a chain. */
 function chains(shape: Shape, edges: readonly number[]): number[][] {
-  const parent = new Map<number, number>(edges.map((e) => [e, e]));
-  const find = (e: number): number => {
-    let r = e;
-    while (parent.get(r) !== r) r = parent.get(r) as number;
-    return r;
-  };
+  const components = new SparseGroups();
   const at = new Map<number, number[]>();
   for (const e of edges) {
     const edge = shape.edges[e];
     if (edge === undefined) continue;
-    for (const v of new Set([edge.v0, edge.v1])) at.set(v, [...(at.get(v) ?? []), e]);
+    groupEdgeAtVertices(at, e, edge.v0, edge.v1);
   }
   for (const list of at.values()) {
-    if (list.length === 2) parent.set(find(list[0] as number), find(list[1] as number));
+    if (list.length === 2) components.union(list[0] as number, list[1] as number);
   }
   const groups = new Map<number, number[]>();
   for (const e of [...edges].sort((a, b) => a - b)) {
-    const r = find(e);
-    groups.set(r, [...(groups.get(r) ?? []), e]);
+    groupMembers(groups, components.find(e)).push(e);
   }
-  return [...groups.values()].sort((a, b) => (a[0] as number) - (b[0] as number));
+  return [...groups.values()];
 }
 
 export interface ConstraintInspection {

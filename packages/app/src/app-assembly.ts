@@ -11,7 +11,8 @@ import type { FrameReceipt, RenderError, Renderer, RenderFrameInput } from '@for
 import { RhiError } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { type AssetRuntimeAssembly, createAssetRuntimeAssembly } from './assets-runtime-assembly';
-import { APP_ERROR_HINTS, APP_EXPECTED, type AppError, makeAppError } from './errors';
+import type { BrowserFrameCompleted, BrowserFrameSubmitted } from './browser-frame-signal';
+import { AppError, makeAppError } from './errors';
 import {
   createExecutionFrameInspection,
   createExecutionReport,
@@ -22,8 +23,9 @@ import {
 } from './execution';
 import { createLocalExecutionControl } from './execution/control';
 import { createLocalHdrFrameObserver } from './execution/hdr-frame-observation';
-import { assembledEngineProfile } from './internal/assembled-engine-profile';
+import { withFrameReceiptEvidence } from './execution/protocol';
 import { projectComponentIntrospection } from './internal/component-introspection';
+import { assetProfilePlugins, type EngineProfileBase } from './internal/engine-profile-common';
 import { ErrorFanoutRegistry } from './internal/error-fanout';
 import { createFrameLoop } from './internal/frame-loop';
 import { remoteServerPlugin } from './internal/remote-server-plugin';
@@ -32,8 +34,17 @@ import { bindAppLevelOwner } from './levels/app-level-owner';
 import { levelServicePlugin } from './levels/level-service';
 import { stageLocalAppLevels } from './levels/local-app-levels';
 import { createAppObservation } from './observation';
+import { rendererPlugin } from './renderer-plugin';
 import type { RuntimePackOptions } from './runtime-packs';
 import type { App, AppAssembleArgs, AppDispatchError, AssembleAppError } from './types';
+
+export function assembledEngineProfile(options: EngineProfileBase): Plugin[] {
+  return [
+    rendererPlugin(options.renderer),
+    ...assetProfilePlugins(options),
+    ...(options.extensions ?? []),
+  ];
+}
 
 export interface FrameInspectionRef {
   current: () => ExecutionFrameInspection;
@@ -88,6 +99,26 @@ export async function startRemoteServer(
   return undefined;
 }
 
+function makeLocalExecutionControl(
+  world: World,
+  audioBackend: AudioBackend | undefined,
+  frameInspection: FrameInspectionRef,
+) {
+  const caps = unavailableExecutionCapabilities('local assembly');
+  return createLocalExecutionControl(
+    createExecutionReport(
+      caps,
+      selectExecutionWorkers({ workers: { engine: false }, capabilities: caps }).unwrap(),
+      world.execution,
+    ),
+    {
+      ...(audioBackend === undefined ? {} : { audio: () => audioBackend.getState() }),
+      world: () => world.execution,
+      frame: () => frameInspection.current(),
+    },
+  );
+}
+
 export async function createAppFromAssemble(
   args: AppAssembleArgs,
 ): Promise<Result<App, AssembleAppError>> {
@@ -129,35 +160,16 @@ export async function createAppFromAssemble(
   } catch (cause) {
     localLevels.owner.stopRequests();
     assetAssembly?.dispose();
-    return err(
-      makeAppError(
-        'app-plugin-activation-failed',
-        APP_EXPECTED['app-plugin-activation-failed'],
-        APP_ERROR_HINTS['app-plugin-activation-failed'],
-        { cause },
-      ),
-    );
+    return err(makeAppError('app-plugin-activation-failed', { cause }));
   }
 
   const shouldStartRemote = args.remoteServe === true;
   const assembledAudioBackend = pluginContext.audio;
   const frameInspection = createFrameInspectionRef();
-  const executionControl = createLocalExecutionControl(
-    createExecutionReport(
-      unavailableExecutionCapabilities('local assembly'),
-      selectExecutionWorkers({
-        workers: { engine: false },
-        capabilities: unavailableExecutionCapabilities('local assembly'),
-      }).unwrap(),
-      args.world.execution,
-    ),
-    {
-      ...(assembledAudioBackend === undefined
-        ? {}
-        : { audio: () => assembledAudioBackend.getState() }),
-      world: () => args.world.execution,
-      frame: () => frameInspection.current(),
-    },
+  const executionControl = makeLocalExecutionControl(
+    args.world,
+    assembledAudioBackend,
+    frameInspection,
   );
   const remoteHandle = shouldStartRemote
     ? await startRemoteServer(
@@ -178,38 +190,23 @@ export async function createAppFromAssemble(
     platform: args.platform,
     installAppPlugin: async (plugin) => pluginContext.plugin(plugin),
     renderer: args.renderer,
-    ...(assets === undefined ? {} : { assets }),
     world: args.world,
     pluginContext,
     executionControl,
     frameInspection,
+    ...(assets === undefined ? {} : { assets }),
     ...(args.onFrameSubmitted === undefined ? {} : { onFrameSubmitted: args.onFrameSubmitted }),
     ...(args.onFrameCompleted === undefined ? {} : { onFrameCompleted: args.onFrameCompleted }),
     ...(args.rhiCapture === undefined ? {} : { rhiCapture: args.rhiCapture }),
-    ...(remoteHandle !== undefined ? { remoteHandle } : {}),
+    ...(remoteHandle === undefined ? {} : { remoteHandle }),
+    ...(pluginContext.input === undefined ? {} : { inputBackend: pluginContext.input }),
+    ...(assembledAudioBackend === undefined ? {} : { audioBackend: assembledAudioBackend }),
+    ...(args.silenceUnhandledErrors === undefined
+      ? {}
+      : { silenceUnhandledErrors: args.silenceUnhandledErrors }),
+    ...(args.sceneAdmission === undefined ? {} : { sceneAdmission: args.sceneAdmission }),
+    ...(args.profiler === undefined ? {} : { profiler: args.profiler }),
   };
-
-  const assembledInputBackend = pluginContext.input;
-  if (assembledInputBackend !== undefined) {
-    Object.assign(buildArgs, {
-      inputBackend: assembledInputBackend,
-    });
-  }
-  if (assembledAudioBackend !== undefined) {
-    Object.assign(buildArgs, {
-      audioBackend: assembledAudioBackend,
-    });
-  }
-  if (args.silenceUnhandledErrors !== undefined) {
-    Object.assign(buildArgs, { silenceUnhandledErrors: args.silenceUnhandledErrors });
-  }
-  // M2 / D-3: assemble form forwards the host-supplied draw-source pull.
-  if (args.sceneAdmission !== undefined) {
-    Object.assign(buildArgs, { sceneAdmission: args.sceneAdmission });
-  }
-  if (args.profiler !== undefined) {
-    Object.assign(buildArgs, { profiler: args.profiler });
-  }
   const built = await buildApp(buildArgs);
   if (!built.ok) await pluginContext.fiber.dispose();
   return built;
@@ -255,29 +252,12 @@ export interface BuildAppArgs {
   readonly executionControl?: import('./execution/control').LocalExecutionControl;
   /** Mutable indirection lets the pre-loop execution control observe its owner. */
   readonly frameInspection?: FrameInspectionRef;
-  /** Canvas-form projection of the Renderer frame-submitted event. */
-  readonly onFrameSubmitted?: (event: {
-    readonly configurationRevision?: number;
-    readonly presentation?: import('@forgeax/engine-render').FramePresentation;
-    readonly editorAssistance?: import('@forgeax/engine-render').SubmittedEditorAssistanceFrame;
-    readonly frameId: number;
-    readonly deviceGeneration: number;
-    readonly graphGeneration?: number;
-    readonly renderDrawCpuMs?: number;
-    readonly receipt: FrameReceipt;
-    readonly barrelDistortion?: import('@forgeax/engine-render').BarrelDistortionMapping;
-    readonly worldIdentity?: string;
-  }) => void;
-  /** Canvas-form projection after the receipt's completion Result succeeds. */
-  readonly onFrameCompleted?: (event: {
-    readonly frameId: number;
-    readonly deviceGeneration: number;
-    readonly profileFrame?: FrameReceipt['profileFrame'];
-    readonly presentation: import('@forgeax/engine-render').FramePresentation;
-    readonly presentationPendingReason?: import('@forgeax/engine-render').FramePresentationPendingReason;
-    readonly worldIdentity?: string;
-    readonly barrelDistortion?: import('@forgeax/engine-render').BarrelDistortionMapping;
-  }) => void;
+  readonly onFrameSubmitted?: (
+    event: BrowserFrameSubmitted & { readonly receipt: FrameReceipt },
+  ) => void;
+  readonly onFrameCompleted?: (
+    event: BrowserFrameCompleted & { readonly profileFrame?: FrameReceipt['profileFrame'] },
+  ) => void;
 }
 
 /**
@@ -318,22 +298,7 @@ export async function buildApp(args: BuildAppArgs): Promise<Result<App, AppError
   );
   let lastError: AppDispatchError | undefined;
   const execution =
-    args.executionControl ??
-    createLocalExecutionControl(
-      createExecutionReport(
-        unavailableExecutionCapabilities('local assembly'),
-        selectExecutionWorkers({
-          workers: { engine: false },
-          capabilities: unavailableExecutionCapabilities('local assembly'),
-        }).unwrap(),
-        world.execution,
-      ),
-      {
-        ...(audioBackend === undefined ? {} : { audio: () => audioBackend.getState() }),
-        world: () => world.execution,
-        frame: () => frameInspection.current(),
-      },
-    );
+    args.executionControl ?? makeLocalExecutionControl(world, audioBackend, frameInspection);
 
   function dispatch(e: AppDispatchError): void {
     lastError = e;
@@ -344,9 +309,7 @@ export async function buildApp(args: BuildAppArgs): Promise<Result<App, AppError
   // The dispatch function is created here; the input handle was created earlier
   // in createAppFromCanvas and passed to buildApp with a wireOnLockErrorDispatch
   // callback that calls setOnErrorDispatch on the handle.
-  if (args.wireOnLockErrorDispatch) {
-    args.wireOnLockErrorDispatch(dispatch);
-  }
+  if (args.wireOnLockErrorDispatch) args.wireOnLockErrorDispatch(dispatch);
 
   // Live HDR observation is one-shot: frames pay one undefined check until a
   // luminance or pick request arms the next draw's linear-hdr copy.
@@ -382,34 +345,29 @@ export async function buildApp(args: BuildAppArgs): Promise<Result<App, AppError
     retainSourceOnStop: () => levels.inspect().live > 0,
     pacer: execution.framePacer,
     ...(args.geometryLane === undefined ? {} : { geometryLane: args.geometryLane }),
-  };
-  Object.assign(loopOpts, {
+    ...(args.sceneAdmission === undefined ? {} : { sceneAdmission: args.sceneAdmission }),
+    ...(profiler === undefined ? {} : { profiler }),
     onSubmitted: (receipt: FrameReceipt, renderDrawCpuMs: number | undefined) => {
       localHdr.submitted(renderer, receipt);
       for (const listener of captureSubmittedListeners) listener(receipt);
-      args.onFrameSubmitted?.({
-        frameId: receipt.frameId,
-        ...(receipt.editorAssistance === undefined
-          ? {}
-          : { editorAssistance: receipt.editorAssistance }),
-        deviceGeneration: receipt.deviceGeneration,
-        ...(receipt.shadowWorkload === undefined ? {} : { shadowWorkload: receipt.shadowWorkload }),
-        ...(receipt.configurationRevision === undefined
-          ? {}
-          : { configurationRevision: receipt.configurationRevision }),
-        ...(receipt.graphGeneration === undefined
-          ? {}
-          : { graphGeneration: receipt.graphGeneration }),
-        receipt,
-        presentation: receipt.presentation,
-        ...(renderDrawCpuMs === undefined ? {} : { renderDrawCpuMs }),
-        ...(receipt.barrelDistortion === undefined
-          ? {}
-          : { barrelDistortion: receipt.barrelDistortion }),
-        worldIdentity: world.identity,
-      });
+      args.onFrameSubmitted?.(
+        withFrameReceiptEvidence(
+          {
+            frameId: receipt.frameId,
+            ...(receipt.editorAssistance === undefined
+              ? {}
+              : { editorAssistance: receipt.editorAssistance }),
+            deviceGeneration: receipt.deviceGeneration,
+            receipt,
+            presentation: receipt.presentation,
+            ...(renderDrawCpuMs === undefined ? {} : { renderDrawCpuMs }),
+            worldIdentity: world.identity,
+          },
+          receipt,
+        ),
+      );
     },
-  });
+  };
   if (args.onFrameCompleted !== undefined) {
     Object.assign(loopOpts, {
       onCompleted: (receipt: FrameReceipt) =>
@@ -437,18 +395,10 @@ export async function buildApp(args: BuildAppArgs): Promise<Result<App, AppError
         }),
     });
   }
-  // M2 / D-3: forward the optional draw-source pull into the frame-loop. Absent
-  // => the loop keeps the allocation-free primary-World draw path.
-  if (args.sceneAdmission !== undefined) {
-    Object.assign(loopOpts, { sceneAdmission: args.sceneAdmission });
-  }
-  if (profiler !== undefined) {
-    Object.assign(loopOpts, { profiler });
-  }
   const loop = createFrameLoop(loopOpts);
   let resumeAfterHostShow = false;
   frameInspection.current = loop.inspect;
-  if (rhiCapture !== undefined) {
+  if (rhiCapture !== undefined)
     bindRhiCaptureFrameDriver(rhiCapture, {
       subscribeSubmitted(listener) {
         captureSubmittedListeners.add(listener);
@@ -458,7 +408,6 @@ export async function buildApp(args: BuildAppArgs): Promise<Result<App, AppError
       suspendScheduling: () => loop.suspendScheduling(),
       stepFrame: (deltaSeconds) => loop.stepFrame(deltaSeconds),
     });
-  }
   // M4 (w13) device-lost internal subscription. R-1 timing contract:
   // app.start() arms the rAF handle BEFORE this listener subscribes, so
   // a synchronous late-attach replay of a persisted device-lost event
@@ -487,9 +436,7 @@ export async function buildApp(args: BuildAppArgs): Promise<Result<App, AppError
   }
 
   function subscribeRendererErrors(): void {
-    if (rendererUnsubscribe !== undefined) {
-      return;
-    }
+    if (rendererUnsubscribe !== undefined) return;
     rendererUnsubscribe = renderer.subscribe((event) => {
       if (event.kind === 'frame-submitted') return;
       if (event.kind !== 'error') return;
@@ -515,7 +462,7 @@ export async function buildApp(args: BuildAppArgs): Promise<Result<App, AppError
     async releaseSurfacePreserveWorld(): Promise<Result<void, RhiError | RenderError>> {
       if (loop.getState() === 'running') {
         const paused = loop.pause();
-        if (!paused.ok) {
+        if (!paused.ok)
           return err(
             new RhiError({
               code: 'rhi-not-available',
@@ -523,7 +470,6 @@ export async function buildApp(args: BuildAppArgs): Promise<Result<App, AppError
               hint: paused.error.hint,
             }),
           );
-        }
         resumeAfterSurfaceRestore = true;
         execution.setEngineHealth('idle');
       }
@@ -557,7 +503,7 @@ export async function buildApp(args: BuildAppArgs): Promise<Result<App, AppError
       if (resumeAfterSurfaceRestore) {
         resumeAfterSurfaceRestore = false;
         const resumed = resumeWhenAvailable();
-        if (!resumed.ok) {
+        if (!resumed.ok)
           return err(
             new RhiError({
               code: 'rhi-not-available',
@@ -565,7 +511,6 @@ export async function buildApp(args: BuildAppArgs): Promise<Result<App, AppError
               hint: resumed.error.hint,
             }),
           );
-        }
       }
       return ok(undefined);
     },
@@ -623,12 +568,12 @@ export async function buildApp(args: BuildAppArgs): Promise<Result<App, AppError
         await (args.disposePluginContext?.() ?? pluginContext.fiber.dispose());
       } catch (cause) {
         return err(
-          makeAppError(
-            'app-system-update-failed',
-            'confirmed App Level and plugin retirement',
-            'retain the stopped App and resolve the owning cleanup failure',
-            { cause },
-          ),
+          new AppError({
+            code: 'app-system-update-failed',
+            expected: 'confirmed App Level and plugin retirement',
+            hint: 'retain the stopped App and resolve the owning cleanup failure',
+            detail: { cause },
+          }),
         );
       } finally {
         args.onTerminal?.();
@@ -695,12 +640,12 @@ export async function buildApp(args: BuildAppArgs): Promise<Result<App, AppError
         if (loop.getState() === 'running') loop.pause();
         execution.setEngineHealth('idle');
         dispatch(
-          makeAppError(
-            'app-system-update-failed',
-            'the host display remains available for frame submission',
-            'inspect the native surface failure and recover its owning Renderer before resuming',
-            { cause: event.cause },
-          ),
+          new AppError({
+            code: 'app-system-update-failed',
+            expected: 'the host display remains available for frame submission',
+            hint: 'inspect the native surface failure and recover its owning Renderer before resuming',
+            detail: { cause: event.cause },
+          }),
         );
       }
     });
@@ -708,12 +653,12 @@ export async function buildApp(args: BuildAppArgs): Promise<Result<App, AppError
       loop.setStopped();
       observation.release();
       return err(
-        makeAppError(
-          'app-system-update-failed',
-          'the host lifecycle subscription is acquired before App start',
-          'inspect detail.cause and recreate the native host lease',
-          { cause: subscribed.error },
-        ),
+        new AppError({
+          code: 'app-system-update-failed',
+          expected: 'the host lifecycle subscription is acquired before App start',
+          hint: 'inspect detail.cause and recreate the native host lease',
+          detail: { cause: subscribed.error },
+        }),
       );
     }
     await args.installAppPlugin({

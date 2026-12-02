@@ -17,7 +17,7 @@
 #import forgeax_pbr::brdf::{DirectLobes, directLobesRadiance, scaleDirectLobes, prepareDirectSpecularView, DirectSpecularView, directLightingAlpha}
 
 #import forgeax_pbr::lighting_attenuation::{decodeSpotDecay}
-#import forgeax_pbr::lighting_punctual::{evalDirectionalSlotLobes, evalPointLobes, evalPointFlat, evalSpotLobes, evalSpotFlat, evalSpotShadowedLobes, punctualRangeReaches, spotConeReaches, spotDefaultShadowParams}
+#import forgeax_pbr::lighting_punctual::{DirectSurface, evalDirectionalSlotLobes, evalPointLobes, evalPointFlat, evalSpotLobes, evalSpotFlat, evalSpotShadowedLobes, punctualRangeReaches, spotConeReaches, spotDefaultShadowParams}
 #import forgeax_pbr::lighting_spot_modifiers::{spotModifierFactors}
 #import forgeax_pbr::lighting_ies_profile::{iesProfileFactor}
 #import forgeax_pbr::lighting_rect_area::{evalRectAreaLtcLobes}
@@ -62,6 +62,7 @@ fn load_cluster_light(index: u32) -> DirectLightSlot {
     bitcast<vec4<f32>>(load_cluster_texel(first + 3u)),
     load_cluster_texel(first + 4u),
     load_cluster_texel(first + 5u),
+    bitcast<vec4<f32>>(load_cluster_texel(first + 6u)),
   );
 }
 #endif
@@ -148,20 +149,12 @@ fn ndc_position_to_cluster(
 // Decode one kind first, then delegate the complete evaluation to the shared
 // punctual owner. Unknown kinds are explicitly zero contribution.
 fn evaluate_cluster_light(
-  light      : DirectLightSlot,
-  world_pos  : vec3<f32>,
-  normal     : vec3<f32>,
-  view_dir   : vec3<f32>,
-  base_color : vec3<f32>,
-  metallic   : f32,
-  alpha_sq   : f32,
-  f0         : vec3<f32>,
-  transmission : vec3<f32>,
-  flat_2d    : bool,
+  light           : DirectLightSlot,
+  world_pos       : vec3<f32>,
+  surface         : DirectSurface,
+  flat_2d         : bool,
   receive_shadows : bool,
-  pixel: vec2<f32>,
-  ms: DirectSpecularView,
-  useDirectDfgLut: bool,
+  pixel           : vec2<f32>,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
   directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
 #endif
@@ -184,7 +177,7 @@ fn evaluate_cluster_light(
     if (flat_2d) {
       let flat = evalPointFlat(
         light.position.xyz, radiance, light.position.w, light.colorTimesIntensity.w,
-        world_pos, base_color,
+        world_pos, surface.baseColor,
       );
       return DirectLobes(flat, flat, vec3<f32>(0.0));
     }
@@ -195,27 +188,21 @@ fn evaluate_cluster_light(
     if (receive_shadows && layer >= 0) {
       let shadow = shadowParams[layer];
       return evalPointShadowedLobes(
-        light.position.xyz, radiance, light.position.w, light.colorTimesIntensity.w,
-        world_pos, normal, view_dir, base_color, metallic, alpha_sq, f0, transmission,
-        layer,
-        shadow.x,
-        shadow.y,
-        shadow.z, shadow.w,
+        light.position.xyz, radiance, light.position.w, light.colorTimesIntensity.w, light.source,
+        world_pos, surface, layer, shadow.x, shadow.y, shadow.z, shadow.w,
         shadowParams[4 + layer], shadowParams[12 + layer].xyz, pixel,
-    ms, useDirectDfgLut,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
-    directDfgLut, directDfgSampler,
+        directDfgLut, directDfgSampler,
 #endif
       );
     }
 #endif
 #endif
     return evalPointLobes(
-      light.position.xyz, radiance, light.position.w, light.colorTimesIntensity.w,
-      world_pos, normal, view_dir, base_color, metallic, alpha_sq, f0, transmission,
-    ms, useDirectDfgLut,
+      light.position.xyz, radiance, light.position.w, light.colorTimesIntensity.w, light.source,
+      world_pos, surface,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
-    directDfgLut, directDfgSampler,
+      directDfgLut, directDfgSampler,
 #endif
     );
   }
@@ -225,7 +212,7 @@ fn evaluate_cluster_light(
       let flat = evalSpotFlat(
         light.position.xyz, light.direction.xyz, light.colorTimesIntensity.xyz,
         light.colorTimesIntensity.w, light.direction.w, light.position.w, decodeSpotDecay(light.channels.y),
-        world_pos, base_color,
+        world_pos, surface.baseColor,
       );
       return DirectLobes(flat, flat, vec3<f32>(0.0));
     }
@@ -244,29 +231,26 @@ fn evaluate_cluster_light(
     if (receive_shadows && tile >= 0 && tile < 4) {
       return evalSpotShadowedLobes(
         light.position.xyz, light.direction.xyz, light.colorTimesIntensity.xyz,
-        light.colorTimesIntensity.w, light.direction.w, light.position.w, decodeSpotDecay(light.channels.y),
-        world_pos, normal, view_dir, base_color, metallic, alpha_sq, f0, transmission,
-        view.spotLightViewProj[tile], tile, light.auxiliary.x, light.auxiliary.y,
+        light.colorTimesIntensity.w, light.direction.w, light.position.w, decodeSpotDecay(light.channels.y), light.source,
+        world_pos, surface, view.spotLightViewProj[tile], tile, light.auxiliary.x, light.auxiliary.y,
 #ifdef POINT_SHADOW_AVAILABLE
         shadowParams[8 + tile],
 #else
         spotDefaultShadowParams(light.metadata.x),
 #endif
         light.auxiliary.z, pixel,
-    ms, useDirectDfgLut,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
-    directDfgLut, directDfgSampler,
+        directDfgLut, directDfgSampler,
 #endif
       );
     }
 #endif
     return evalSpotLobes(
       light.position.xyz, light.direction.xyz, light.colorTimesIntensity.xyz,
-      light.colorTimesIntensity.w, light.direction.w, light.position.w, decodeSpotDecay(light.channels.y),
-      world_pos, normal, view_dir, base_color, metallic, alpha_sq, f0, transmission,
-    ms, useDirectDfgLut,
+      light.colorTimesIntensity.w, light.direction.w, light.position.w, decodeSpotDecay(light.channels.y), light.source,
+      world_pos, surface,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
-    directDfgLut, directDfgSampler,
+      directDfgLut, directDfgSampler,
 #endif
     );
 #else
@@ -297,18 +281,16 @@ fn evaluate_cluster_light(
         light.position.xyz, light.direction.xyz, light.colorTimesIntensity.xyz,
         // DirectLightSlot packs cosInner in color.w and cosOuter in direction.w;
         // keep the evaluator's named cone order intact at the decode boundary.
-        light.colorTimesIntensity.w, light.direction.w, light.position.w, decodeSpotDecay(light.channels.y),
-          world_pos, normal, view_dir, base_color, metallic, alpha_sq, f0, transmission,
-        view.spotLightViewProj[tile], tile, light.auxiliary.x, light.auxiliary.y,
+        light.colorTimesIntensity.w, light.direction.w, light.position.w, decodeSpotDecay(light.channels.y), light.source,
+        world_pos, surface, view.spotLightViewProj[tile], tile, light.auxiliary.x, light.auxiliary.y,
 #ifdef POINT_SHADOW_AVAILABLE
         shadowParams[8 + tile],
 #else
         spotDefaultShadowParams(light.metadata.x),
 #endif
         light.auxiliary.z, pixel,
-    ms, useDirectDfgLut,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
-    directDfgLut, directDfgSampler,
+        directDfgLut, directDfgSampler,
 #endif
       ), modifier);
     } else
@@ -316,11 +298,10 @@ fn evaluate_cluster_light(
     {
       lit = scaleDirectLobes(evalSpotLobes(
         light.position.xyz, light.direction.xyz, light.colorTimesIntensity.xyz,
-        light.colorTimesIntensity.w, light.direction.w, light.position.w, decodeSpotDecay(light.channels.y),
-        world_pos, normal, view_dir, base_color, metallic, alpha_sq, f0, transmission,
-    ms, useDirectDfgLut,
+        light.colorTimesIntensity.w, light.direction.w, light.position.w, decodeSpotDecay(light.channels.y), light.source,
+        world_pos, surface,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
-    directDfgLut, directDfgSampler,
+        directDfgLut, directDfgSampler,
 #endif
       ), modifier);
     }
@@ -351,27 +332,25 @@ fn evaluate_cluster_light(
       light.direction.w,
       light.position.w,
       world_pos,
-      normal,
-      view_dir,
-      base_color,
-      metallic,
-      alpha_sq,
-      f0,
-      transmission,
+      surface.normal,
+      surface.viewDir,
+      surface.baseColor,
+      surface.metallic,
+      surface.alphaSq,
+      surface.fresnelBase,
+      surface.transmission,
       light.metadata.w,
     );
   }
   if (kind == KIND_DIRECTIONAL) {
     if (flat_2d) {
-      let flat = base_color * light.colorTimesIntensity.xyz;
+      let flat = surface.baseColor * light.colorTimesIntensity.xyz;
       return DirectLobes(flat, flat, vec3<f32>(0.0));
     }
     return evalDirectionalSlotLobes(
-      light.direction.xyz, light.colorTimesIntensity.xyz,
-      normal, view_dir, base_color, metallic, alpha_sq, f0, transmission,
-    ms, useDirectDfgLut,
+      light.direction.xyz, light.colorTimesIntensity.xyz, surface,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
-    directDfgLut, directDfgSampler,
+      directDfgLut, directDfgSampler,
 #endif
     );
   }
@@ -474,6 +453,9 @@ fn evaluateStandardClusterLobes(
 #ifdef SHEEN_AVAILABLE
   ms.sheen = sheen;
 #endif
+  let surface = DirectSurface(
+    normal, view_dir, base_color, metallic, alpha_sq, f0, transmission, ms, useDirectDfgLut,
+  );
   for (var i = 0u; i < list_count; i = i + 1u) {
 #ifdef STORAGE_BUFFER_AVAILABLE
     let light = light_data[light_index_list[list_offset + i]];
@@ -482,12 +464,9 @@ fn evaluateStandardClusterLobes(
 #endif
     if (!lightingChannelsMatch(select(light.channels.x, light.channels.z, projected_channels), receiver_channels)) { continue; }
     var contribution = evaluate_cluster_light(
-      light, world_pos, normal, view_dir, base_color, metallic, alpha_sq, f0,
-      transmission, flat_2d, receive_shadows,
-      pixel, ms,
-    useDirectDfgLut,
+      light, world_pos, surface, flat_2d, receive_shadows, pixel,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
-    directDfgLut, directDfgSampler,
+      directDfgLut, directDfgSampler,
 #endif
     );
 #ifdef FORWARD_SCREEN_SHADOW_RECEIVER
@@ -509,12 +488,9 @@ fn evaluateStandardClusterLobes(
 #endif
     if (!lightingChannelsMatch(select(light.channels.x, light.channels.z, projected_channels), receiver_channels)) { continue; }
     let contribution = evaluate_cluster_light(
-      light, world_pos, normal, view_dir, base_color, metallic, alpha_sq, f0,
-      transmission, flat_2d, receive_shadows,
-      pixel, ms,
-    useDirectDfgLut,
+      light, world_pos, surface, flat_2d, receive_shadows, pixel,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
-    directDfgLut, directDfgSampler,
+      directDfgLut, directDfgSampler,
 #endif
     );
     total_radiance.radiance += contribution.radiance;

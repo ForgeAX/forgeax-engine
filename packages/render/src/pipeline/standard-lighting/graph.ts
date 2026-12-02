@@ -96,6 +96,18 @@ export function importForwardShadowLightData(
   );
 }
 
+/** Import this lane's light tables and schedule their producer before any receiver. */
+export function addStandardClusters(
+  graph: RenderGraphBuilder<RenderPipelineFrame>,
+  lighting: StandardTopologyInputValue,
+  extent?: StandardClusterTextureExtent,
+): Result<StandardClusterGraphBuffers | null, RenderGraphError> {
+  const buffers = importStandardClusterBuffers(graph, lighting, extent);
+  if (!buffers.ok || buffers.value === null) return buffers;
+  const membership = addStandardClusterMembershipPass(graph, lighting, buffers.value);
+  return membership.ok ? buffers : membership;
+}
+
 /** Import the shared Standard Cluster buffers with sizes derived from layout. */
 export function importStandardClusterBuffers(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
@@ -105,12 +117,26 @@ export function importStandardClusterBuffers(
   if (input.kind !== 'clustered') return ok(null);
   const layout = input.prepared.layout;
   const descriptor = projectDescriptor(input, extent);
+  const clusterUniform = graph.importBuffer(
+    'hdrp-cluster-uniform',
+    {
+      size: input.transport.clusterUniformBytes,
+      usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
+    },
+    (frame) => resolveBuffers(frame, descriptor).clusterUniformBuffer,
+  );
+  if (!clusterUniform.ok) return clusterUniform;
   if (input.transport.kind === 'cpu-texture') {
     const textureLayout = standardClusterTextureLayout(
       layout,
       input.transport.lightDataSlotBytes,
       extent,
     );
+    const resolveTexture = (frame: RenderPipelineFrame) => {
+      const buffers = resolveBuffers(frame, descriptor);
+      if (buffers.kind !== 'texture') throw new Error('Standard texture transport changed');
+      return buffers;
+    };
     const texture = graph.importTexture(
       'standard-cluster-tables',
       {
@@ -122,38 +148,21 @@ export function importStandardClusterBuffers(
         format: 'rgba32uint',
         usage: 0x02 | 0x04 | GPU_TEXTURE_USAGE_COPY_SRC | (extent?.atmosphere ? 0x10 : 0),
       },
-      (frame) => {
-        const buffers = resolveBuffers(frame, descriptor);
-        if (buffers.kind !== 'texture') throw new Error('Standard texture transport changed');
-        return buffers.texture;
-      },
+      (frame) => resolveTexture(frame).texture,
     );
     if (!texture.ok) return texture;
-    const view = graph.importView(texture.value, { dimension: '2d' }, (frame) => {
-      const buffers = resolveBuffers(frame, descriptor);
-      if (buffers.kind !== 'texture') throw new Error('Standard texture transport changed');
-      return buffers.view;
-    });
-    if (!view.ok) return view;
-    const uniform = graph.importBuffer(
-      'hdrp-cluster-uniform',
-      {
-        size: input.transport.clusterUniformBytes,
-        usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-      },
-      (frame) => resolveBuffers(frame, descriptor).clusterUniformBuffer,
+    const view = graph.importView(
+      texture.value,
+      { dimension: '2d' },
+      (frame) => resolveTexture(frame).view,
     );
-    if (!uniform.ok) return uniform;
+    if (!view.ok) return view;
     return ok({
       kind: 'texture',
       texture: view.value,
-      clusterUniform: uniform.value,
+      clusterUniform: clusterUniform.value,
       textureLayout,
-      resolve: (frame) => {
-        const buffers = resolveBuffers(frame, descriptor);
-        if (buffers.kind !== 'texture') throw new Error('Standard texture transport changed');
-        return buffers;
-      },
+      resolve: resolveTexture,
     });
   }
   const storage = (frame: RenderPipelineFrame) => {
@@ -162,37 +171,33 @@ export function importStandardClusterBuffers(
     return buffers;
   };
   const usage = GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST;
-  const lightData = graph.importBuffer(
+  const importStorage = (
+    label: string,
+    size: number,
+    pick: (b: Extract<HdrpBuffers, { kind: 'storage' }>) => import('@forgeax/engine-rhi').Buffer,
+  ) => graph.importBuffer(label, { size, usage }, (frame) => pick(storage(frame)));
+  const lightData = importStorage(
     'hdrp-light-data',
-    { size: layout.lightDataSlotCount * input.transport.lightDataSlotBytes, usage },
-    (frame) => storage(frame).lightDataBuffer,
+    layout.lightDataSlotCount * input.transport.lightDataSlotBytes,
+    (b) => b.lightDataBuffer,
   );
   if (!lightData.ok) return lightData;
-  const clusterGrid = graph.importBuffer(
+  const clusterGrid = importStorage(
     'hdrp-cluster-grid',
-    { size: layout.clusterGridU32Length * 4, usage },
-    (frame) => storage(frame).clusterGridBuffer,
+    layout.clusterGridU32Length * 4,
+    (b) => b.clusterGridBuffer,
   );
   if (!clusterGrid.ok) return clusterGrid;
-  const lightIndexList = graph.importBuffer(
+  const lightIndexList = importStorage(
     'hdrp-light-index-list',
-    { size: layout.lightIndexListCapacity * 4, usage },
-    (frame) => storage(frame).lightIndexListBuffer,
+    layout.lightIndexListCapacity * 4,
+    (b) => b.lightIndexListBuffer,
   );
   if (!lightIndexList.ok) return lightIndexList;
-  const clusterUniform = graph.importBuffer(
-    'hdrp-cluster-uniform',
-    {
-      size: input.transport.clusterUniformBytes,
-      usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-    },
-    (frame) => resolveBuffers(frame, descriptor).clusterUniformBuffer,
-  );
-  if (!clusterUniform.ok) return clusterUniform;
-  const lightBounds = graph.importBuffer(
+  const lightBounds = importStorage(
     'hdrp-light-bounds',
-    { size: layout.lightBoundsInt32Length * 4, usage },
-    (frame) => storage(frame).lightBoundsBuffer,
+    layout.lightBoundsInt32Length * 4,
+    (b) => b.lightBoundsBuffer,
   );
   if (!lightBounds.ok) return lightBounds;
   return ok({

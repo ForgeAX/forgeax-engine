@@ -133,24 +133,19 @@ export interface PostProcessParamsUpdateSizeMismatchDetail {
  * constructor signature so `new PostProcessError({ code: 'X', detail })` narrows the
  * `detail` parameter to the variant payload at compile time.
  */
+interface PostProcessErrorDetailMap {
+  readonly 'ssao-parameter-invalid': { readonly paramName: string; readonly value: unknown };
+  readonly 'post-process-already-registered': PostProcessPreviouslyRegisteredDetail;
+  readonly 'post-process-not-found': PostProcessNotFoundDetail;
+  readonly 'fullscreen-input-not-found': FullscreenInputNotFoundDetail;
+  readonly 'ssao-radius-non-positive': SsaoRadiusNonPositiveDetail;
+  readonly 'ssao-bias-negative': SsaoBiasNegativeDetail;
+  readonly 'params-size-mismatch': PostProcessParamsSizeMismatchDetail;
+  readonly 'params-update-size-mismatch': PostProcessParamsUpdateSizeMismatchDetail;
+}
+
 export type PostProcessErrorDetailFor<C extends PostProcessErrorCode> =
-  C extends 'ssao-parameter-invalid'
-    ? { readonly paramName: string; readonly value: unknown }
-    : C extends 'post-process-already-registered'
-      ? PostProcessPreviouslyRegisteredDetail
-      : C extends 'post-process-not-found'
-        ? PostProcessNotFoundDetail
-        : C extends 'fullscreen-input-not-found'
-          ? FullscreenInputNotFoundDetail
-          : C extends 'ssao-radius-non-positive'
-            ? SsaoRadiusNonPositiveDetail
-            : C extends 'ssao-bias-negative'
-              ? SsaoBiasNegativeDetail
-              : C extends 'params-size-mismatch'
-                ? PostProcessParamsSizeMismatchDetail
-                : C extends 'params-update-size-mismatch'
-                  ? PostProcessParamsUpdateSizeMismatchDetail
-                  : never;
+  PostProcessErrorDetailMap[C];
 
 /**
  * Tagged union of `.detail` payloads. The variants are unique by structural fields

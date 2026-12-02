@@ -39,9 +39,8 @@ export function failureSummary(failure: unknown): string {
     failure === null ||
     typeof failure !== 'object' ||
     typeof (failure as { code?: unknown }).code !== 'string'
-  ) {
+  )
     return failure instanceof Error ? failure.message : String(failure);
-  }
   const error = failure as CodedFailure;
   const codes = [error.code];
   let owner = error;
@@ -50,9 +49,8 @@ export function failureSummary(failure: unknown): string {
     codes.push(owner.code);
   }
   const message = tailMessage(owner);
-  if (owner === error && typeof error.hint === 'string' && message === undefined) {
+  if (owner === error && typeof error.hint === 'string' && message === undefined)
     return `${error.code}: ${error.hint}`;
-  }
   const parts = [
     typeof owner.expected === 'string' ? `expected ${owner.expected}` : undefined,
     typeof owner.hint === 'string' ? `hint: ${owner.hint}` : undefined,
@@ -62,4 +60,20 @@ export function failureSummary(failure: unknown): string {
   if (message !== undefined) parts.push(`message: ${message.slice(0, 2048)}`);
   const body = parts.filter((part) => part !== undefined).join('; ');
   return body === '' ? codes.join(' <- ') : `${codes.join(' <- ')}: ${body}`;
+}
+
+export type ExecutionHealth = 'healthy' | 'faulted' | 'no-completed-frame';
+
+export function executionHealth(
+  execution: import('@forgeax/engine-app').ExecutionReport,
+): ExecutionHealth {
+  if (
+    execution.fault !== null ||
+    execution.engine.health !== 'running' ||
+    execution.world.health !== 'healthy' ||
+    execution.world.partialWrite ||
+    (execution.render !== undefined && execution.render.state !== 'alive')
+  )
+    return 'faulted';
+  return execution.frame.completed < 1 ? 'no-completed-frame' : 'healthy';
 }

@@ -1,19 +1,16 @@
+import { polygonArea } from '../polygon2d';
+
+export { polygonArea } from '../polygon2d';
+
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { pushAll } from '../arrays';
 import { cos, hypot2, sin } from '../dmath';
-import { type ModelingError, modelingError } from '../errors';
+import { invalidArgument, type ModelingError, modelingError } from '../errors';
 import type { Tuple3 } from '../geom';
 import type { DesignedContact } from '../interference';
 import { type Model, model, type OpReport } from '../model';
 import type { Point2 } from '../primitives';
-import {
-  checkAll,
-  finishPart,
-  inRange,
-  type Range,
-  type RecipeNaming,
-  type RecipePart,
-} from './common';
+import { checkRanges, finishPart, type Range, type RecipeNaming, type RecipePart } from './common';
 import type { JuzhePurlin } from './juzhe-roof';
 
 export interface TileRowsOptions extends RecipeNaming {
@@ -157,17 +154,6 @@ export function clipHalfPlane(poly: readonly Point2[], origin: Point2, dir: Poin
   return out;
 }
 
-/** @internal Unsigned area of a simple polygon (shoelace). */
-export function polygonArea(poly: readonly Point2[]): number {
-  let twice = 0;
-  for (let i = 0; i < poly.length; i++) {
-    const p = poly[i] as Point2;
-    const q = poly[(i + 1) % poly.length] as Point2;
-    twice += p[0] * q[1] - q[0] * p[1];
-  }
-  return Math.abs(twice) / 2;
-}
-
 /** Labels of one row on one facet: `pans[c]` for each column, `covers[j]` between pans j and j+1. */
 interface RowLabels {
   readonly pans: readonly string[];
@@ -205,25 +191,22 @@ export function tileRows(options: TileRowsOptions): Result<RecipePart, ModelingE
   const ridgeHalf = options.ridgeHalf ?? 0.08;
   const ridgeHeight = options.ridgeHeight ?? 0.06;
   const coverWidth = options.coverWidth ?? 0.3 * tileWidth;
-  const checked = checkAll([
-    () => inRange('length', length, TILE_ROWS_RANGES.length),
-    () => inRange('tileWidth', tileWidth, TILE_ROWS_RANGES.tileWidth),
-    () => inRange('exposure', exposure, TILE_ROWS_RANGES.exposure),
-    () => inRange('lap', lap, TILE_ROWS_RANGES.lap),
-    () => inRange('thickness', thickness, TILE_ROWS_RANGES.thickness),
-    () => inRange('ridgeHalf', ridgeHalf, TILE_ROWS_RANGES.ridgeHalf),
-    () => inRange('ridgeHeight', ridgeHeight, TILE_ROWS_RANGES.ridgeHeight),
-    () => inRange('coverWidth', coverWidth, TILE_ROWS_RANGES.coverWidth),
+  const checked = checkRanges([
+    ['length', length, TILE_ROWS_RANGES.length],
+    ['tileWidth', tileWidth, TILE_ROWS_RANGES.tileWidth],
+    ['exposure', exposure, TILE_ROWS_RANGES.exposure],
+    ['lap', lap, TILE_ROWS_RANGES.lap],
+    ['thickness', thickness, TILE_ROWS_RANGES.thickness],
+    ['ridgeHalf', ridgeHalf, TILE_ROWS_RANGES.ridgeHalf],
+    ['ridgeHeight', ridgeHeight, TILE_ROWS_RANGES.ridgeHeight],
+    ['coverWidth', coverWidth, TILE_ROWS_RANGES.coverWidth],
   ]);
   if (!checked.ok) return checked;
   if (coverWidth >= tileWidth) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'coverWidth is below tileWidth',
-        { coverWidth, tileWidth },
-        'a cover strip must be narrower than the tile joint it covers',
-      ),
+    return invalidArgument(
+      'coverWidth is below tileWidth',
+      { coverWidth, tileWidth },
+      'a cover strip must be narrower than the tile joint it covers',
     );
   }
 
@@ -235,25 +218,19 @@ export function tileRows(options: TileRowsOptions): Result<RecipePart, ModelingE
 
   const first = facets[0] as Facet;
   if (first.length - ridgeHalf <= EPS) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'ridgeHalf is shorter than the first facet',
-        { ridgeHalf, facet: first.length },
-        'the ridge cap must stop before the first purlin',
-      ),
+    return invalidArgument(
+      'ridgeHalf is shorter than the first facet',
+      { ridgeHalf, facet: first.length },
+      'the ridge cap must stop before the first purlin',
     );
   }
   const columns = Math.ceil(length / tileWidth - 1e-9);
   const spans = panSpans(length, tileWidth, coverWidth, columns);
   if (spans.some((s) => s.z1 - s.z0 <= EPS)) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'coverWidth leaves room for every pan column',
-        { coverWidth, tileWidth, length },
-        'narrow the cover strip or change the length so every pan keeps a positive width',
-      ),
+    return invalidArgument(
+      'coverWidth leaves room for every pan column',
+      { coverWidth, tileWidth, length },
+      'narrow the cover strip or change the length so every pan keeps a positive width',
     );
   }
 
@@ -304,13 +281,10 @@ export function tileRows(options: TileRowsOptions): Result<RecipePart, ModelingE
           poly = clipHalfPlane(poly, atUpper.origin, [-atUpper.dir[0], -atUpper.dir[1]]);
         }
         if (poly.length < 3 || polygonArea(poly) <= EPS) {
-          return err(
-            modelingError(
-              'model-invalid-argument',
-              'thickness too large for the fold',
-              { thickness, facet: i, row: r, vertices: poly.length },
-              'lower the tile thickness or make the roof fold gentler',
-            ),
+          return invalidArgument(
+            'thickness too large for the fold',
+            { thickness, facet: i, row: r, vertices: poly.length },
+            'lower the tile thickness or make the roof fold gentler',
           );
         }
         const worldPoly = poly.map(([x, y]): Point2 => [sign * x, y]);

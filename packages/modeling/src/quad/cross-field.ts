@@ -7,11 +7,12 @@
 // (inverse power iteration). With feature constraints the feature triangles hold u = (edge direction)^4
 // and the free triangles minimize E with those values fixed (one linear solve).
 
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
+import { DEFAULT_WORK_BUDGET, WorkMeter } from '../compute/job';
+import { type CsrMatrix, multiply, solveSparse, TripletList } from '../compute/sparse';
 import { atan2 } from '../dmath';
-import { type ModelingError, modelingError } from '../errors';
+import { invalidArgument, type ModelingError, modelingFailure } from '../errors';
 import type { CrossField, Singularity } from './field';
-import { conjugateGradient, dotN, multiply, Triplets } from './sparse';
 import {
   angleDefects,
   cross3,
@@ -274,7 +275,7 @@ function solveComponent(
   const n = local.size;
   const constrained = members.length !== n;
   if (n === 0) return ok({ kind: 'dirichlet', triangles: 0, iterations: 0, residual: 0 });
-  const a = new Triplets(2 * n);
+  const a = new TripletList(2 * n, 2 * n);
   const b = new Float64Array(2 * n);
   const addComplex = (i: number, j: number, p: number, q: number) => {
     a.add(2 * i, 2 * j, p);
@@ -313,7 +314,8 @@ function solveComponent(
     }
   }
   if (constrained || aligned) {
-    const solved = conjugateGradient(a.build(), b, { tolerance: 1e-13 });
+    const csr = a.toCsr();
+    const solved = solvePcg(csr, b, 1e-13);
     if (!solved.ok) return solved;
     for (const [t, i] of local) {
       u[2 * t] = solved.value.x[2 * i] as number;
@@ -327,6 +329,16 @@ function solveComponent(
     });
   }
   return inversePower(a, areas, local, u, maxEigen);
+}
+
+function solvePcg(csr: CsrMatrix, b: Float64Array, tolerance: number, initial?: Float64Array) {
+  return solveSparse(
+    csr,
+    b,
+    { method: 'pcg-jacobi', tolerance, maxIterations: 20 * csr.rows + 100 },
+    new WorkMeter(DEFAULT_WORK_BUDGET),
+    initial,
+  );
 }
 
 function hasGuidance(psi: Float64Array, local: Map<number, number>): boolean {
@@ -391,7 +403,7 @@ function curvatureGuidance(
 
 /** Inverse power iteration (A + eps M) x_{k+1} = M x_k for the smallest eigenvector of A u = lambda M u. */
 function inversePower(
-  a: Triplets,
+  a: TripletList,
   areas: Float64Array,
   local: Map<number, number>,
   u: Float64Array,
@@ -406,14 +418,14 @@ function inversePower(
     massSum += areas[t] as number;
   }
   // Shift so A + eps M is positive definite even when the smallest eigenvalue is 0 (flat holonomy).
-  const plain = a.build();
+  const plain = a.toCsr();
   let trace = 0;
-  for (let r = 0; r < plain.n; r++)
-    for (let k = plain.rowStart[r] as number; k < (plain.rowStart[r + 1] as number); k++)
-      if (plain.col[k] === r) trace += plain.value[k] as number;
+  for (let r = 0; r < plain.rows; r++)
+    for (let k = plain.rowPtr[r] as number; k < (plain.rowPtr[r + 1] as number); k++)
+      if (plain.colIdx[k] === r) trace += plain.values[k] as number;
   const eps = (1e-8 * trace) / (2 * massSum);
   for (let i = 0; i < 2 * n; i++) a.add(i, i, eps * (mass[i] as number));
-  const shifted = a.build();
+  const shifted = a.toCsr();
   // A start vector that shares the mesh's symmetry stays in that invariant subspace and converges to
   // the wrong eigenvector (a UV sphere then gives two index-4 poles), so start from hashed noise.
   let x: Float64Array = new Float64Array(2 * n);
@@ -437,12 +449,13 @@ function inversePower(
   for (; iterations < maxEigen; iterations++) {
     const rhs = new Float64Array(2 * n);
     for (let i = 0; i < 2 * n; i++) rhs[i] = (mass[i] as number) * (x[i] as number);
-    const solved = conjugateGradient(shifted, rhs, { tolerance: 1e-12, x0: x });
+    const solved = solvePcg(shifted, rhs, 1e-12, x);
     if (!solved.ok) return solved;
     x = solved.value.x;
     normalize(x);
     multiply(plain, x, ax);
-    const lambda = dotN(x, ax);
+    let lambda = 0;
+    for (let i = 0; i < 2 * n; i++) lambda += (x[i] as number) * (ax[i] as number);
     let r2 = 0;
     let a2 = 0;
     for (let i = 0; i < 2 * n; i++) {
@@ -513,12 +526,10 @@ export function crossField(
       const d = inFrame(frames, t, direction);
       const m = Math.sqrt(d[0] * d[0] + d[1] * d[1]);
       if (!(m > 1e-9))
-        return err(
-          modelingError('model-partial', 'a pinned direction with an in-plane part', {
-            reason: 'pin-degenerate',
-            triangle: t,
-          }),
-        );
+        return modelingFailure('model-partial', 'a pinned direction with an in-plane part', {
+          reason: 'pin-degenerate',
+          triangle: t,
+        });
       const c = pow4([d[0] / m, d[1] / m]);
       u[2 * t] = c[0];
       u[2 * t + 1] = c[1];
@@ -534,12 +545,10 @@ export function crossField(
   }
   const weight = options.curvatureAlignment;
   if (weight !== undefined && !(weight > 0 && Number.isFinite(weight)))
-    return err(
-      modelingError('model-invalid-argument', 'curvatureAlignment is a finite number > 0', {
-        reason: 'bad-curvature-alignment',
-        curvatureAlignment: weight,
-      }),
-    );
+    return invalidArgument('curvatureAlignment is a finite number > 0', {
+      reason: 'bad-curvature-alignment',
+      curvatureAlignment: weight,
+    });
   let align: Alignment | null = null;
   if (weight !== undefined) {
     const psi = curvatureGuidance(mesh, topo, frames, areas);
@@ -567,12 +576,10 @@ export function crossField(
         (u[2 * t + 1] as number) * (u[2 * t + 1] as number),
     );
     if (!(m > 1e-300))
-      return err(
-        modelingError('model-partial', 'a nonzero field on every triangle', {
-          reason: 'zero-field',
-          face: t,
-        }),
-      );
+      return modelingFailure('model-partial', 'a nonzero field on every triangle', {
+        reason: 'zero-field',
+        face: t,
+      });
     u[2 * t] = (u[2 * t] as number) / m;
     u[2 * t + 1] = (u[2 * t + 1] as number) / m;
   }
@@ -606,13 +613,11 @@ export function crossField(
   };
   const featureAngleError = featureAngleErrorOf(field, featureMarks);
   if (topo.closed && singular.value.indexSum !== 4 * topo.chi)
-    return err(
-      modelingError('model-partial', 'singularity indices summing to 4 chi', {
-        reason: 'index-sum',
-        indexSum: singular.value.indexSum,
-        chi: topo.chi,
-      }),
-    );
+    return modelingFailure('model-partial', 'singularity indices summing to 4 chi', {
+      reason: 'index-sum',
+      indexSum: singular.value.indexSum,
+      chi: topo.chi,
+    });
   return ok({
     field,
     report: {
@@ -664,13 +669,11 @@ function singularitiesOf(
     const k = Math.round(index);
     rounding = Math.max(rounding, Math.abs(index - k));
     if (Math.abs(index - k) > INDEX_TOLERANCE)
-      return err(
-        modelingError('model-partial', 'integral singularity indices', {
-          reason: 'index-not-integral',
-          vertex: v,
-          index,
-        }),
-      );
+      return modelingFailure('model-partial', 'integral singularity indices', {
+        reason: 'index-not-integral',
+        vertex: v,
+        index,
+      });
     if (k !== 0) singularities.push({ at: v, index: k });
     indexSum += k;
   }

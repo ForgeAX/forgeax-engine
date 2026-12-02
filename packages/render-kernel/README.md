@@ -1,6 +1,6 @@
 # `@forgeax/engine-render-kernel`
 
-Switchable TypeScript and Rust (WASM / native) rendering kernel implementing the
+Unified Rust (WASM / native) rendering kernel implementing the
 ForgeAX RenderKernel V1 binary ABI:
 
 - 32-bit generational handles (`generation:12 | slot:20`, `0` invalid sentinel).

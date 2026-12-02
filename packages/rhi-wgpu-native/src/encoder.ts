@@ -38,14 +38,56 @@ function dynamicOffsets(
   return start === undefined ? all : all.slice(start, start + (length ?? all.length - start));
 }
 
+/** Packed little-endian TLAS instance record: u32 blasId + 12*f32 transform + u32 customIndex + u32 mask. */
+export const TLAS_BINARY_INSTANCE_BYTES = 60;
+
 class Recorder {
   readonly commands: Command[] = [];
   readonly refs: unknown[] = [];
+  tlasBinaryChunks: Uint8Array[] = [];
+  tlasBinaryBytes = 0;
   finished = false;
 
   declare readonly device: NativeGPUDevice;
   constructor(device: NativeGPUDevice) {
     hideReference(this, 'device', device);
+  }
+
+  appendTlasBinary(instances: TlasBuild['instances']): {
+    readonly binaryOffset: number;
+    readonly binaryCount: number;
+  } {
+    const count = instances.length;
+    const offset = this.tlasBinaryBytes;
+    if (count === 0) return { binaryOffset: offset, binaryCount: 0 };
+    const bytes = new Uint8Array(count * TLAS_BINARY_INSTANCE_BYTES);
+    const view = new DataView(bytes.buffer);
+    for (let i = 0; i < count; i++) {
+      const inst = instances[i] as TlasBuild['instances'][number];
+      const base = i * TLAS_BINARY_INSTANCE_BYTES;
+      view.setUint32(base, inst.blas.nativeId, true);
+      const t = inst.transform;
+      for (let m = 0; m < 12; m++) {
+        view.setFloat32(base + 4 + m * 4, t[m] ?? 0, true);
+      }
+      view.setUint32(base + 52, inst.customIndex >>> 0, true);
+      view.setUint32(base + 56, inst.mask & 0xff, true);
+    }
+    this.tlasBinaryChunks.push(bytes);
+    this.tlasBinaryBytes += bytes.byteLength;
+    return { binaryOffset: offset, binaryCount: count };
+  }
+
+  takeTlasBinary(): Uint8Array | undefined {
+    if (this.tlasBinaryBytes === 0) return undefined;
+    if (this.tlasBinaryChunks.length === 1) return this.tlasBinaryChunks[0];
+    const combined = new Uint8Array(this.tlasBinaryBytes);
+    let offset = 0;
+    for (const chunk of this.tlasBinaryChunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return combined;
   }
 
   push(command: Command, ...refs: unknown[]): void {
@@ -446,6 +488,7 @@ export class NativeCommandEncoder extends EncoderCommands {
 
   /** Ray Query extension: BLAS builds precede TLAS builds within one call. */
   buildAccelerationStructures(blas: readonly BlasBuild[], tlas: readonly TlasBuild[]): void {
+    const useBinary = typeof this.recorder.device.native.finishEncoderWithTlas === 'function';
     this.recorder.push(
       {
         op: 'buildAccelerationStructures',
@@ -459,15 +502,22 @@ export class NativeCommandEncoder extends EncoderCommands {
             firstIndex: geometry.index?.firstIndex,
           })),
         })),
-        tlas: tlas.map((entry) => ({
-          tlas: entry.tlas.nativeId,
-          instances: entry.instances.map((instance) => ({
-            blas: instance.blas.nativeId,
-            transform: Array.from(instance.transform),
-            customIndex: instance.customIndex,
-            mask: instance.mask,
-          })),
-        })),
+        tlas: tlas.map((entry) =>
+          useBinary && entry.instances.length > 0
+            ? {
+                tlas: entry.tlas.nativeId,
+                ...this.recorder.appendTlasBinary(entry.instances),
+              }
+            : {
+                tlas: entry.tlas.nativeId,
+                instances: entry.instances.map((instance) => ({
+                  blas: instance.blas.nativeId,
+                  transform: Array.from(instance.transform),
+                  customIndex: instance.customIndex,
+                  mask: instance.mask,
+                })),
+              },
+        ),
       },
       blas,
       tlas,
@@ -482,9 +532,15 @@ export class NativeCommandEncoder extends EncoderCommands {
       return new NativeGPUObject(device, 0, descriptor.label);
     }
     this.recorder.finished = true;
-    const id = device.native.finishEncoder(
-      JSON.stringify({ label: descriptor.label ?? this.label, commands: this.recorder.commands }),
-    );
+    const recording = JSON.stringify({
+      label: descriptor.label ?? this.label,
+      commands: this.recorder.commands,
+    });
+    const tlasBinary = this.recorder.takeTlasBinary();
+    const id =
+      tlasBinary !== undefined && typeof device.native.finishEncoderWithTlas === 'function'
+        ? device.native.finishEncoderWithTlas(recording, tlasBinary)
+        : device.native.finishEncoder(recording);
     device.touch();
     return new NativeGPUObject(device, id, descriptor.label, this.recorder.refs);
   }

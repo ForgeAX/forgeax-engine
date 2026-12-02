@@ -67,10 +67,10 @@ export function createCurrentFrameObservationLease(
       'provide the current frame color texture before requesting an observation',
     );
   }
-  if (descriptor.format !== 'rgba16float') {
+  if (descriptor.format !== 'rgba16float' && descriptor.format !== 'rg11b10ufloat') {
     return observationError(
       'observation-invalid-format',
-      "current-frame observation format 'rgba16float'",
+      'a linear HDR scene color attachment',
       'use the producer target format without reinterpretation',
     );
   }

@@ -1,4 +1,4 @@
-import { AssetRegistry, type MaterialRenderProjection } from '@forgeax/engine-assets-runtime';
+import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import { createWorldContext, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import type {
@@ -32,6 +32,7 @@ import type { ParticleRenderCameraSource } from '../feature/camera.js';
 import { gpuParticleRenderFeature } from '../feature/gpu-particle-feature.js';
 import {
   createHostMaterialSource,
+  hasModernMaterialPass,
   selectParticleMaterialContext,
 } from '../feature/material-source.js';
 import {
@@ -234,19 +235,10 @@ export function createVfxRuntimeHost(options: VfxRuntimeHostOptions): VfxRuntime
       .borrow<Kind extends 'material' ? MaterialAsset : MeshAsset>(reference)
       .unwrap();
   };
+  const { maxQueuedTicks: _mq, providers: _p, providersForWorld: _pw, ...featureOptions } = options;
   const createFeature = (registry = dataInterfaces) =>
     gpuParticleRenderFeature({
-      camera: options.camera,
-      ...(options.dependencies === undefined ? {} : { dependencies: options.dependencies }),
-      ...(options.instanceArenas === undefined ? {} : { instanceArenas: options.instanceArenas }),
-      ...(options.nativePlanning === undefined ? {} : { nativePlanning: options.nativePlanning }),
-      ...(options.retainedResources === undefined
-        ? {}
-        : { retainedResources: options.retainedResources }),
-      ...(options.isolateViewGraph === undefined
-        ? {}
-        : { isolateViewGraph: options.isolateViewGraph }),
-      ...(options.sceneSdf === undefined ? {} : { sceneSdf: options.sceneSdf }),
+      ...featureOptions,
       dataInterfaces: registry,
       dataInterfacesForWorld: interfacesForWorld,
       material: createHostMaterialSource(
@@ -283,19 +275,7 @@ export function createVfxRuntimeHost(options: VfxRuntimeHostOptions): VfxRuntime
           if (passes.length === 0) return undefined;
           if (passes.length === projection.passes.length)
             return selectParticleMaterialContext(projection, context);
-          // Selection's legacy/modern address policy is derived across all passes.
-          // Preserve mixed legacy inputs when removing raster rows could change it.
-          const modern = (rows: MaterialRenderProjection['passes']) =>
-            rows.some((pass) =>
-              pass.programs.some(
-                (program) =>
-                  program.context.pipeline !== 'ray' &&
-                  (program.address !== undefined ||
-                    program.entry !== undefined ||
-                    program.abi !== undefined),
-              ),
-            );
-          return modern(passes) === modern(projection.passes)
+          return hasModernMaterialPass(passes) === hasModernMaterialPass(projection.passes)
             ? selectParticleMaterialContext({ ...projection, passes }, context)
             : projection;
         },
@@ -374,38 +354,27 @@ export function createVfxRuntimeHost(options: VfxRuntimeHostOptions): VfxRuntime
         }
         return ok(action(world.getResource(VFX_GPU_RUNTIME_RESOURCE_KEY)));
       };
-      type InstanceAction<T> =
-        | { readonly kind: 'value'; readonly value: T }
-        | { readonly kind: 'error'; readonly causeCode: string };
       const withInstance = <T>(
         player: EntityHandle,
         action: (instance: ParticleEffectInstance) => Result<T, { readonly code: string }>,
       ): Result<T, VfxRuntimeHostControlError> => {
-        const result = withRuntime(player, (runtime): InstanceAction<T> => {
-          const instance = runtime.getOrCreateAcceptedInstance(player);
-          if (instance === undefined) {
-            return { kind: 'error', causeCode: 'vfx-instance-unavailable' };
-          }
-          const outcome = action(instance);
-          return outcome.ok
-            ? { kind: 'value', value: outcome.value }
-            : { kind: 'error', causeCode: outcome.error.code };
-        });
-        if (!result.ok) return result;
-        if (result.value.kind === 'error') {
-          return controlFailure(
-            'vfx-host-control-instance-rejected',
-            'the live typed VFX instance to accept this control input',
-            'allow player admission and repair the current reflected contract before retrying',
-            {
-              requestedGeneration,
-              currentGeneration: requestedGeneration,
-              player,
-              causeCode: result.value.causeCode,
-            },
-          );
-        }
-        return ok(result.value.value);
+        const runtime = withRuntime(player, (value) => value);
+        if (!runtime.ok) return runtime;
+        const instance = runtime.value.getOrCreateAcceptedInstance(player);
+        const outcome =
+          instance === undefined ? err({ code: 'vfx-instance-unavailable' }) : action(instance);
+        if (outcome.ok) return outcome;
+        return controlFailure(
+          'vfx-host-control-instance-rejected',
+          'the live typed VFX instance to accept this control input',
+          'allow player admission and repair the current reflected contract before retrying',
+          {
+            requestedGeneration,
+            currentGeneration: requestedGeneration,
+            player,
+            causeCode: outcome.error.code,
+          },
+        );
       };
       const control: VfxRuntimeHostControl = {
         generation: requestedGeneration,

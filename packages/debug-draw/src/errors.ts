@@ -71,13 +71,13 @@ export type DebugDrawError = {
   [C in DebugDrawErrorCode]: DebugDrawErrorVariant<C>;
 }[DebugDrawErrorCode];
 
-function makeError<C extends DebugDrawErrorCode>(
+function fail<C extends DebugDrawErrorCode>(
   code: C,
   expected: string,
   hint: string,
   detail: DebugDrawErrorDetailByCode[C],
-): DebugDrawErrorVariant<C> {
-  const error = {
+): Result<never, DebugDrawError> {
+  return err({
     code,
     expected,
     hint,
@@ -85,52 +85,37 @@ function makeError<C extends DebugDrawErrorCode>(
     get message(): string {
       return `[${code}] ${hint}`;
     },
-  };
-  return error;
+  } as DebugDrawError);
 }
 
-/** Result-returning helpers consuming engine-types `Result<T, E>` + `err()`. */
-
-export function pipelineCreateFailed(rhiError: string): Result<never, DebugDrawError> {
-  return err(
-    makeError(
-      'pipeline-create-failed',
-      'PSO creation should succeed with valid WGSL + layout',
-      `Pipeline creation failed: ${rhiError}. Check WGSL syntax, vertex layout, and depth-stencil state.`,
-      { rhiError },
-    ),
+export const pipelineCreateFailed = (rhiError: string): Result<never, DebugDrawError> =>
+  fail(
+    'pipeline-create-failed',
+    'PSO creation should succeed with valid WGSL + layout',
+    `Pipeline creation failed: ${rhiError}. Check WGSL syntax, vertex layout, and depth-stencil state.`,
+    { rhiError },
   );
-}
 
-export function bufferAllocationFailed(rhiError: string): Result<never, DebugDrawError> {
-  return err(
-    makeError(
-      'buffer-allocation-failed',
-      'GPU vertex buffer allocation should succeed for the requested byte size',
-      `Buffer allocation failed: ${rhiError}. Check available device memory and buffer usage flags.`,
-      { rhiError },
-    ),
+export const bufferAllocationFailed = (rhiError: string): Result<never, DebugDrawError> =>
+  fail(
+    'buffer-allocation-failed',
+    'GPU vertex buffer allocation should succeed for the requested byte size',
+    `Buffer allocation failed: ${rhiError}. Check available device memory and buffer usage flags.`,
+    { rhiError },
   );
-}
 
-export function flushedAfterDestroy(): Result<never, DebugDrawError> {
-  return err(
-    makeError(
-      'flushed-after-destroy',
-      'DebugDraw instance is alive and not yet destroyed',
-      'DebugDraw was destroyed; create a new instance via createDebugDraw().',
-      {},
-    ),
+export const flushedAfterDestroy = (): Result<never, DebugDrawError> =>
+  fail(
+    'flushed-after-destroy',
+    'DebugDraw instance is alive and not yet destroyed',
+    'DebugDraw was destroyed; create a new instance via createDebugDraw().',
+    {},
   );
-}
 
-export function viewProjRequired(): Result<never, DebugDrawError> {
-  return err(
-    makeError(
-      'viewProj-required',
-      'viewProj must be provided as a Mat4 for flush to transform vertices',
-      'Pass a viewProj Mat4 to flush(encoder, view, viewProj).',
-      {},
-    ),
+export const viewProjRequired = (): Result<never, DebugDrawError> =>
+  fail(
+    'viewProj-required',
+    'viewProj must be provided as a Mat4 for flush to transform vertices',
+    'Pass a viewProj Mat4 to flush(encoder, view, viewProj).',
+    {},
   );
-}

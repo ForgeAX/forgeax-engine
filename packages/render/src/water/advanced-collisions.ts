@@ -500,18 +500,20 @@ function captureSelectedBody(
     );
   }
   const body = accepted.value;
-  let captured: CapturedCollisionMesh | undefined;
-  if (body.rawAggregateCount === 0) {
-    const held = captureCollisionMesh(
+  const captureMesh = (requireField: boolean) =>
+    captureCollisionMesh(
       context,
       worldIndex,
       frame,
       entity,
       body,
       originM,
-      settings.kind === 'distance-field',
+      requireField,
       meshOwner,
     );
+  let captured: CapturedCollisionMesh | undefined;
+  if (body.rawAggregateCount === 0) {
+    const held = captureMesh(settings.kind === 'distance-field');
     if (!held.ok) return held;
     captured = held.value;
   }
@@ -552,16 +554,7 @@ function captureSelectedBody(
         }));
     if (elements.length === 0) return ok(undefined);
     if (captured === undefined && settings.kind === 'distance-field') {
-      const held = captureCollisionMesh(
-        context,
-        worldIndex,
-        frame,
-        entity,
-        body,
-        originM,
-        true,
-        meshOwner,
-      );
+      const held = captureMesh(true);
       if (!held.ok) return held;
       captured = held.value;
     }

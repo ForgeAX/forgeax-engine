@@ -1,22 +1,21 @@
-import {
-  EndpointError,
-  type EndpointEvent,
-  type NetEndpoint,
-  type PeerId,
-} from '@forgeax/engine-net';
-import { err, ok, type Result } from '@forgeax/engine-types';
+import type { EndpointError, EndpointEvent, NetEndpoint, PeerId } from '@forgeax/engine-net';
+import { ok, type Result } from '@forgeax/engine-types';
 import WebSocket, { WebSocketServer } from 'ws';
-import { alreadyClosed, connectionClosed, connectionFailed, normalizeCause } from './errors';
 import {
   BoundedEventQueue,
   DEFAULT_MAX_QUEUED_BYTES,
   DEFAULT_MAX_QUEUED_EVENTS,
 } from './event-queue';
-import type { WebSocketConstructor } from './websocket-client-core';
 import {
+  alreadyClosed,
   type ConnectWebSocketClientEndpointOptions,
+  connectionClosed,
+  connectionFailed,
   createWebSocketConnectorAdapter,
-} from './websocket-connector';
+  peerNotFound,
+  sendFailed,
+  type WebSocketConstructor,
+} from './websocket-client-core';
 
 export interface ListenWebSocketEndpointOptions {
   readonly port: number;
@@ -27,7 +26,7 @@ export interface ListenWebSocketEndpointOptions {
   readonly maxQueuedEvents?: number | undefined;
 }
 
-export type { ConnectWebSocketClientEndpointOptions } from './websocket-connector';
+export type { ConnectWebSocketClientEndpointOptions } from './websocket-client-core';
 
 /**
  * Creates the Node WebSocket adapter for the public NetEndpointConnector.
@@ -136,13 +135,7 @@ export function listenWebSocketEndpoint(
           (!socket && Number.isInteger(peerId) && peerId > 0 && peerId < nextPeerId)
         )
           return connectionClosed(peerId);
-        if (!socket)
-          return err(
-            new EndpointError({
-              code: 'peer-not-found',
-              detail: { peerId },
-            }),
-          );
+        if (!socket) return peerNotFound(peerId);
         if (socket.readyState !== socket.OPEN) return connectionClosed(peerId);
         try {
           if (socket.bufferedAmount + data.byteLength > maxBufferedBytes)
@@ -150,24 +143,13 @@ export function listenWebSocketEndpoint(
           socket.send(data, { binary: true });
           return ok(undefined);
         } catch (cause) {
-          return err(
-            new EndpointError({
-              code: 'send-failed',
-              detail: { peerId, cause: normalizeCause(cause) },
-            }),
-          );
+          return sendFailed(peerId, cause);
         }
       },
       disconnect: (peerId) => {
         if (state === 'closed') return alreadyClosed('The WebSocket listener endpoint is closed.');
         const peer = peers.get(peerId);
-        if (!peer)
-          return err(
-            new EndpointError({
-              code: 'peer-not-found',
-              detail: { peerId },
-            }),
-          );
+        if (!peer) return peerNotFound(peerId);
         if (peer.queue.closed) return connectionClosed(peerId);
         closePeer(peer, 'Peer disconnect requested.');
         return ok(undefined);
@@ -176,9 +158,7 @@ export function listenWebSocketEndpoint(
         if (state === 'closed')
           return alreadyClosed('The WebSocket listener endpoint is already closed.');
         state = 'closed';
-        for (const peer of peers.values()) {
-          closePeer(peer, 'Listener closed.');
-        }
+        for (const peer of peers.values()) closePeer(peer, 'Listener closed.');
         server.close();
         return ok(undefined);
       },
@@ -196,16 +176,9 @@ export function listenWebSocketEndpoint(
       queue.enqueue({ kind: 'peer-connected', peerId });
       socket.on('message', (data, isBinary) => {
         if (queue.closed) return;
-        if (!isBinary) {
-          closePeer(peer, 'Invalid binary message.');
-          return;
-        }
-        const bytes = toBytes(data);
-        if (!bytes) {
-          closePeer(peer, 'Invalid binary message.');
-          return;
-        }
-        if (!queue.enqueue({ kind: 'message', peerId, data: bytes }))
+        const bytes = isBinary ? toBytes(data) : undefined;
+        if (!bytes) closePeer(peer, 'Invalid binary message.');
+        else if (!queue.enqueue({ kind: 'message', peerId, data: bytes }))
           closePeer(peer, 'Message queue overflow.');
       });
       socket.on('close', () => queue.close('Socket closed.'));

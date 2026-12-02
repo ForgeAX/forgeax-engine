@@ -291,32 +291,14 @@ export function observeMaterialResidency(
     for (let index = 0; index < samplerHandles.length; index += 1) {
       const handle = samplerHandles[index] as AssetHandle<'sampler'>;
       const pod = world.resolveAsset<SamplerAsset>(handle);
-      if (!pod.ok) {
-        const error = pod.error;
-        failure ??= preparationFailureFrom(error);
-        const samplerId = Number(handle);
-        if (includeDetails) {
-          samplers ??= [];
-          samplers.push({ handle: samplerId, resident: false });
-        }
-        continue;
-      }
-      const prepared = internals.gpuStore.ensureSamplerResident(handle, pod.value, world);
-      if (!prepared.ok) {
-        const error = prepared.error;
-        failure ??= preparationFailureFrom(error);
-        const samplerId = Number(handle);
-        if (includeDetails) {
-          samplers ??= [];
-          samplers.push({ handle: samplerId, resident: false });
-        }
-      } else {
-        resident = true;
-        const samplerId = Number(handle);
-        if (includeDetails) {
-          samplers ??= [];
-          samplers.push({ handle: samplerId, resident: true });
-        }
+      const prepared = pod.ok
+        ? internals.gpuStore.ensureSamplerResident(handle, pod.value, world)
+        : pod;
+      if (!prepared.ok) failure ??= preparationFailureFrom(prepared.error);
+      else resident = true;
+      if (includeDetails) {
+        samplers ??= [];
+        samplers.push({ handle: Number(handle), resident: prepared.ok });
       }
     }
     // Video views are supplied by the renderer-owned dynamic store at record

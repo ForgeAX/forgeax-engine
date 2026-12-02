@@ -3,6 +3,7 @@ import {
   createRenderFeatureTarget,
   logicalRenderFeatureTargets,
   resolveStandardRenderFeatureTargets,
+  withStandardPresentationTarget,
 } from '../features/targets';
 
 function targets(
@@ -88,6 +89,36 @@ describe('urp render feature targets', () => {
       sampleCount: 4,
     });
     expect(water).not.toBe(opaque);
+  });
+
+  it('observes borrowed attachments on each presentation projection', () => {
+    const row = {
+      ...createRenderFeatureTarget({
+        name: 'color',
+        kind: 'scene-color',
+        format: 'rgba16float',
+        sampleCount: 1,
+      }),
+    };
+    const borrowed = [row];
+    const first = withStandardPresentationTarget(borrowed, 'bgra8unorm');
+    expect(logicalRenderFeatureTargets(first)[0]?.format).toBe('rgba16float');
+    row.format = 'rgba8unorm';
+    borrowed.push({ ...row, name: 'overlay' });
+    const second = withStandardPresentationTarget(borrowed, 'bgra8unorm');
+    expect(logicalRenderFeatureTargets(first)[0]?.format).toBe('rgba8unorm');
+    expect(second.map((target) => target.name)).toEqual([
+      'color',
+      'overlay',
+      'swapchain',
+      'output-depth',
+    ]);
+    expect(second[0]).toBe(row);
+    expect(Object.isFrozen(second)).toBe(true);
+    const owned = targets('none', 'none', true);
+    expect(withStandardPresentationTarget(owned, 'bgra8unorm')).toBe(
+      withStandardPresentationTarget(owned, 'bgra8unorm'),
+    );
   });
 
   it('reuses immutable Standard definitions across equivalent configuration objects', () => {

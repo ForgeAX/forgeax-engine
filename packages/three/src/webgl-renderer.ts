@@ -9,17 +9,12 @@ import {
   type Texture,
   WebGLCoordinateSystem,
 } from 'three/src/Three.Core.js';
+import { filteredEnvironmentTexture } from './environment-source';
 import { ThreeCompatibilityError, unsupported } from './errors';
 import { renderThreePostProcessing, type ThreePostProcessing } from './post-processing';
-import { filteredEnvironmentTexture } from './render-targets';
 import { WebGPURenderer, type WebGPURendererParameters } from './renderer';
 import { captureThreeCubeCamera, filterThreeEnvironment } from './webgl-environment';
 
-/**
- * r187 `WebGLRenderer` construction options. Device hints carry no meaning for
- * the native renderer and are accepted; options that select WebGL-only
- * behavior are rejected instead of being dropped.
- */
 export interface WebGLRendererParameters
   extends Pick<
     WebGPURendererParameters,
@@ -32,37 +27,32 @@ export interface WebGLRendererParameters
     | 'outputBufferType'
     | 'forgeax'
   > {
-  /** Default false, as in WebGL: the page does not show through the canvas. */
   readonly alpha?: boolean;
-  /** Only the WebGL default `true` is presentable. */
   readonly premultipliedAlpha?: boolean;
-  /** Only the WebGL default `false` is presentable; read frames with `captureFrame`. */
   readonly preserveDrawingBuffer?: boolean;
-  /** Device hint; the native backend selects its own adapter. */
   readonly powerPreference?: string;
-  /** Device hint; the native backend reports adapter failure through `init()`. */
   readonly failIfMajorPerformanceCaveat?: boolean;
-  /** Shader precision hint; native programs fix their own precision. */
   readonly precision?: string;
-  /** A caller-owned WebGL context cannot back the native renderer. */
   readonly context?: unknown;
 }
 
-/** Frames a deferred operation may wait for a target it samples to be written. */
 const DEFERRED_ATTEMPTS = 240;
 
-/**
- * The r187 `WebGLRenderer` name over the native renderer. WebGL draws from its
- * first synchronous call; the native renderer starts, compiles and captures
- * asynchronously. This class reconciles the two the way a WebGL application
- * already tolerates a slow first frame: work requested before the renderer
- * can do it is skipped or deferred, never thrown, and a real failure is thrown
- * from the next frame. Every WebGL-only entry stays a structured rejection.
- */
+const SUPPORTED_WEBGL_EXTENSIONS = new Set<string>([
+  'EXT_color_buffer_float',
+  'EXT_color_buffer_half_float',
+  'EXT_shader_texture_lod',
+  'EXT_texture_filter_anisotropic',
+  'OES_standard_derivatives',
+  'OES_texture_float',
+  'OES_texture_float_linear',
+  'OES_texture_half_float',
+  'OES_texture_half_float_linear',
+  'WEBGL_depth_texture',
+]);
+
 export class WebGLRenderer extends WebGPURenderer {
-  /** Cameras keep the projection matrices WebGL code computes with. */
   override readonly coordinateSystem = WebGLCoordinateSystem;
-  /** WebGPU guarantees 8192+ 2D texture dimensions and 16× sampler anisotropy. */
   readonly capabilities = Object.freeze({
     isWebGL2: true,
     maxTextureSize: 8192,
@@ -70,7 +60,21 @@ export class WebGLRenderer extends WebGPURenderer {
     floatFragmentTextures: true,
     getMaxAnisotropy: () => 16,
   });
-  /** r187 `renderer.debug` surface; shader validation errors throw directly on the native path. */
+  readonly extensions = Object.freeze({
+    has: (name: string): boolean => SUPPORTED_WEBGL_EXTENSIONS.has(name),
+    get: (name: string): object | null => (SUPPORTED_WEBGL_EXTENSIONS.has(name) ? {} : null),
+    init: (): void => {},
+  });
+  compile(_scene: Object3D, _camera: Camera, _targetScene?: Scene | null): Set<unknown> {
+    return new Set();
+  }
+  async compileAsync(
+    _scene: Object3D,
+    _camera: Camera,
+    _targetScene?: Scene | null,
+  ): Promise<void> {
+    await this.operations;
+  }
   readonly debug: {
     checkShaderErrors: boolean;
     onShaderError: ((...args: unknown[]) => void) | null;
@@ -78,16 +82,9 @@ export class WebGLRenderer extends WebGPURenderer {
     checkShaderErrors: true,
     onShaderError: null,
   };
-  /**
-   * `WebGLRenderer` inherits `renderer.info` from `WebGPURenderer` and owns exact
-   * per-call `RHI_COMMAND_COUNTS` / `directRenderCounts()` accounting inside `renderCall`.
-   */
-  protected override recordRenderCallInfo(): void {
-    // Accounted by `renderCall` so `autoReset` and `render.calls` are never double-counted.
-  }
+  protected override recordRenderCallInfo(): void {}
   private failure: unknown;
   private started = false;
-  /** Deferred environment work; frames wait for it, as it owns the target queue. */
   private operations: Promise<void>;
   private pending = 0;
   private readonly captured = new WeakSet<Texture>();
@@ -241,9 +238,11 @@ export class WebGLRenderer extends WebGPURenderer {
    * native capture, in call order, with the scene as it is when the capture
    * runs. A second update of the same camera sees the first one's result.
    */
-  [captureThreeCubeCamera](camera: CubeCamera, scene: Scene): void {
+  [captureThreeCubeCamera](camera: CubeCamera, scene: Scene, sigma?: number): void {
     this.captured.add(camera.renderTarget.texture);
-    this.defer(() => this.captureCubeAsync(camera, scene));
+    this.defer(() =>
+      this.captureCubeAsync(camera, scene, sigma !== undefined ? { sigma } : undefined),
+    );
   }
 
   /**

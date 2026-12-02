@@ -13,8 +13,7 @@ export function waterBrushDefaultCurveR16fBytes(): Uint8Array {
   const bytes = Uint8Array.from({ length: DEFAULT_CURVE_R16F_HEX.length / 2 }, (_, index) =>
     Number.parseInt(DEFAULT_CURVE_R16F_HEX.slice(index * 2, index * 2 + 2), 16),
   );
-  if (bytes.byteLength !== 512 || sha256Bytes(bytes) !== WATER_DEFAULT_BRUSH_CURVE_SHA256) {
+  if (bytes.byteLength !== 512 || sha256Bytes(bytes) !== WATER_DEFAULT_BRUSH_CURVE_SHA256)
     throw new Error('Water default elevation curve digest mismatch');
-  }
   return bytes;
 }

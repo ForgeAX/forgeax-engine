@@ -137,6 +137,81 @@ pub fn solve_pcg(a: &CsrMatrix, b: &[f64], tol: f64, max_iter: usize) -> Vec<f64
     x
 }
 
+/// Warm-started Jacobi-preconditioned Conjugate Gradient for SPD `A x = b`.
+/// Returns `Ok((x, iterations, relative_residual))` on convergence, or `Err((max_iter, relative_residual))`.
+pub fn solve_pcg_warm(
+    a: &CsrMatrix,
+    b: &[f64],
+    initial: &[f64],
+    tol: f64,
+    max_iter: usize,
+) -> Result<(Vec<f64>, usize, f64), (usize, f64)> {
+    let n = a.n;
+    if n == 0 {
+        return Ok((Vec::new(), 0, 0.0));
+    }
+    let mut x = if initial.len() == n {
+        initial.to_vec()
+    } else {
+        vec![0.0f64; n]
+    };
+    let mut ap = vec![0.0f64; n];
+    a.mul_vec(&x, &mut ap);
+    let mut r: Vec<f64> = (0..n).map(|i| b[i] - ap[i]).collect();
+    let mut inv_m = vec![1.0f64; n];
+    for i in 0..n {
+        if a.diag[i].abs() > 1e-18 {
+            inv_m[i] = 1.0 / a.diag[i];
+        }
+    }
+    let mut z: Vec<f64> = (0..n).map(|i| r[i] * inv_m[i]).collect();
+    let mut p = z.clone();
+    let mut rz: f64 = r.iter().zip(&z).map(|(ri, zi)| ri * zi).sum();
+    let b_norm: f64 = b.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let denom = b_norm.max(1.0);
+    let r0_norm: f64 = r.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if r0_norm / denom <= tol {
+        return Ok((x, 0, r0_norm / denom));
+    }
+
+    let mut last_res = r0_norm / denom;
+    for iter in 1..=max_iter {
+        a.mul_vec(&p, &mut ap);
+        let p_ap: f64 = p.iter().zip(&ap).map(|(pi, api)| pi * api).sum();
+        if !p_ap.is_finite() || p_ap <= 1e-30 {
+            return if last_res <= tol {
+                Ok((x, iter, last_res))
+            } else {
+                Err((iter, last_res))
+            };
+        }
+        let alpha = rz / p_ap;
+        for i in 0..n {
+            x[i] += alpha * p[i];
+            r[i] -= alpha * ap[i];
+            z[i] = r[i] * inv_m[i];
+        }
+        let r_norm: f64 = r.iter().map(|v| v * v).sum::<f64>().sqrt();
+        last_res = r_norm / denom;
+        if !last_res.is_finite() {
+            return Err((iter, last_res));
+        }
+        if last_res <= tol {
+            return Ok((x, iter, last_res));
+        }
+        let rz_next: f64 = r.iter().zip(&z).map(|(ri, zi)| ri * zi).sum();
+        if rz.abs() < 1e-30 {
+            return Err((iter, last_res));
+        }
+        let beta = rz_next / rz;
+        for i in 0..n {
+            p[i] = z[i] + beta * p[i];
+        }
+        rz = rz_next;
+    }
+    Err((max_iter, last_res))
+}
+
 /// Cotangent Laplacian edge weights `(va, vb) -> w` and Voronoi vertex areas over `mesh`.
 pub fn build_cotangent_laplacian(
     mesh: &EditMesh,

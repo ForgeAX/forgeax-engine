@@ -3,7 +3,7 @@ import {
   beginSourcePreparation,
   SOURCE_PREPARATION_PROTOCOL,
   type SourcePreparationControl,
-} from '../observation';
+} from '../publisher';
 
 const root = globalThis as typeof globalThis & {
   __forgeaxFramePhaseDiagnostics?: { sourcePreparation?: SourcePreparationControl };

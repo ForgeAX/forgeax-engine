@@ -212,12 +212,11 @@ function residentVolumeDensity(
       internals.errorRegistry.fire(
         resident.error instanceof RhiError
           ? resident.error
-          : new RhiError({
-              code: 'webgpu-runtime-error',
-              expected: 'volumetric density residency to resolve a GPU texture',
-              hint: 'repair the authored TextureAsset payload and retry the next frame',
-              detail: { error: resident.error },
-            }),
+          : RhiError.runtimeFailure(
+              'volumetric density residency to resolve a GPU texture',
+              'repair the authored TextureAsset payload and retry the next frame',
+              { error: resident.error },
+            ),
       );
     }
     return undefined;

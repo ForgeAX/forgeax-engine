@@ -1,12 +1,12 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { cos, sin } from '../dmath';
-import { type ModelingError, modelingError } from '../errors';
+import { degenerateGeometry, invalidArgument, type ModelingError } from '../errors';
 import { type DesignedContact, partDistance, partGeometry } from '../interference';
 import { type Model, model } from '../model';
 import type { Point2 } from '../primitives';
 import { sel } from '../selectors';
 import {
-  checkAll,
+  checkRanges,
   finishPart,
   inRange,
   type Range,
@@ -83,20 +83,17 @@ export interface TimberJointShape {
 export function timberShape(options: TimberJointOptions): Result<TimberJointShape, ModelingError> {
   const kind = options.kind ?? 'through';
   if (kind !== 'through' && kind !== 'blind') {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'a timber joint kind of through or blind',
-        { kind },
-        'choose through or blind; a dovetail is not modeled by this recipe',
-      ),
+    return invalidArgument(
+      'a timber joint kind of through or blind',
+      { kind },
+      'choose through or blind; a dovetail is not modeled by this recipe',
     );
   }
   const clearance = options.clearance ?? 0.0005;
   const postWidth = options.postWidth;
-  const checked = checkAll([
-    () => inRange('postWidth', postWidth, TIMBER_JOINT_RANGES.postWidth),
-    () => inRange('clearance', clearance, TIMBER_JOINT_RANGES.clearance),
+  const checked = checkRanges([
+    ['postWidth', postWidth, TIMBER_JOINT_RANGES.postWidth],
+    ['clearance', clearance, TIMBER_JOINT_RANGES.clearance],
   ]);
   if (!checked.ok) return checked;
   const beamHeight = options.beamHeight ?? 1.5 * postWidth;
@@ -104,13 +101,10 @@ export function timberShape(options: TimberJointOptions): Result<TimberJointShap
   // seats for the chosen depth. An explicit tenonLength on a through joint would be ignored, so it
   // is refused instead.
   if (kind === 'through' && options.tenonLength !== undefined) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'a through joint with no tenonLength: its tenon spans the full post width',
-        { tenonLength: options.tenonLength },
-        'omit tenonLength for a through joint; use kind blind to choose a seating depth',
-      ),
+    return invalidArgument(
+      'a through joint with no tenonLength: its tenon spans the full post width',
+      { tenonLength: options.tenonLength },
+      'omit tenonLength for a through joint; use kind blind to choose a seating depth',
     );
   }
   const tenonLength = kind === 'through' ? postWidth : (options.tenonLength ?? 0.6 * postWidth);
@@ -130,13 +124,10 @@ export function timberShape(options: TimberJointOptions): Result<TimberJointShap
   const protrusion =
     options.protrusion ?? (kind === 'through' ? PROTRUSION_RATIO * tenonHeight : 0);
   if (protrusion < 0) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'a protrusion of zero or more: the tenon end stands past the post face or stops flush',
-        { protrusion },
-        'pass protrusion 0 to flush the tenon with the far face, or a positive reach beyond it',
-      ),
+    return invalidArgument(
+      'a protrusion of zero or more: the tenon end stands past the post face or stops flush',
+      { protrusion },
+      'pass protrusion 0 to flush the tenon with the far face, or a positive reach beyond it',
     );
   }
   const reach = inRange('protrusion', protrusion, [
@@ -147,25 +138,19 @@ export function timberShape(options: TimberJointOptions): Result<TimberJointShap
   // A blind pocket keeps its back closed: the tenon stops flush at the pocket floor, so it cannot
   // stand past the far face the way a through tenon does.
   if (kind === 'blind' && protrusion !== 0) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'a blind joint with no protrusion: its tenon stops at the closed pocket floor',
-        { protrusion },
-        'pass protrusion 0 for a blind joint, or use through to stand the tenon past the far face',
-      ),
+    return invalidArgument(
+      'a blind joint with no protrusion: its tenon stops at the closed pocket floor',
+      { protrusion },
+      'pass protrusion 0 for a blind joint, or use through to stand the tenon past the far face',
     );
   }
   // A blind pocket keeps wood behind its floor: the tenon end and its clearance leave a floor
   // that must stand at least one clearance inside the post's back face.
   if (kind === 'blind' && tenonLength + 2 * clearance >= postWidth) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'a blind tenon that leaves wood behind its pocket floor',
-        { tenonLength, postWidth, clearance },
-        'a blind tenon this long would break through the back of the post; shorten tenonLength or use through',
-      ),
+    return invalidArgument(
+      'a blind tenon that leaves wood behind its pocket floor',
+      { tenonLength, postWidth, clearance },
+      'a blind tenon this long would break through the back of the post; shorten tenonLength or use through',
     );
   }
   const tenonThickness = TENON_THICKNESS_RATIO * postWidth;
@@ -177,13 +162,10 @@ export function timberShape(options: TimberJointOptions): Result<TimberJointShap
     pegDiameter !== 0 &&
     !(pegDiameter > 0 && holeDiameter < Math.min(tenonLength, tenonHeight))
   ) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'a peg hole that fits inside the tenon length and height',
-        { pegDiameter, holeDiameter, tenonLength, tenonHeight },
-        'shorten the peg, lengthen the tenon or raise beamHeight; pass 0 for no peg',
-      ),
+    return invalidArgument(
+      'a peg hole that fits inside the tenon length and height',
+      { pegDiameter, holeDiameter, tenonLength, tenonHeight },
+      'shorten the peg, lengthen the tenon or raise beamHeight; pass 0 for no peg',
     );
   }
   return ok({
@@ -373,13 +355,10 @@ function measureClearance(
     4 * clearance + postWidth,
   );
   if (!(measured > 0) || !Number.isFinite(measured)) {
-    return err(
-      modelingError(
-        'model-degenerate',
-        'a tenon with a measurable clearance from its mortise',
-        { measured, clearance },
-        'the tenon meets its mortise; a joint with no clearance is not a fit',
-      ),
+    return degenerateGeometry(
+      'a tenon with a measurable clearance from its mortise',
+      { measured, clearance },
+      'the tenon meets its mortise; a joint with no clearance is not a fit',
     );
   }
   return ok(measured);

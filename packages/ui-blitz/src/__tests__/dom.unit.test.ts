@@ -520,3 +520,74 @@ it('cancels a touch click when dragging an overflow panel and dispatches scroll 
   expect(ui.input.wheel({ x: 20, y: 60, deltaX: 0, deltaY: 30 })).toBe(true);
   expect(section.scrollTop).toBe(50);
 });
+
+it('routes multi-touch pointer capture and auto-releases on pointerup', async () => {
+  const ui = await create(
+    '<style>html,body{margin:0;padding:0;width:100px;height:100px}.z{position:fixed;top:0;bottom:0;width:50px;touch-action:none}#left{left:0}#right{right:0}</style>' +
+      '<div id="left" class="z"><div id="knob" style="width:20px;height:20px"></div></div>' +
+      '<div id="right" class="z"></div>',
+  );
+  const left = ui.document.getElementById('left') as unknown as {
+    addEventListener: Element['addEventListener'];
+    setPointerCapture(id: number): void;
+    releasePointerCapture(id: number): void;
+    hasPointerCapture(id: number): boolean;
+  };
+  const right = ui.document.getElementById('right') as unknown as {
+    addEventListener: Element['addEventListener'];
+    setPointerCapture(id: number): void;
+    hasPointerCapture(id: number): boolean;
+  };
+  const log: string[] = [];
+
+  left.addEventListener('pointerdown', (e) => {
+    const pe = e as PointerEvent;
+    left.setPointerCapture(pe.pointerId);
+    log.push(`L:down:${pe.pointerId}:cap=${left.hasPointerCapture(pe.pointerId)}`);
+  });
+  left.addEventListener('gotpointercapture', (e) => {
+    log.push(`L:got:${(e as PointerEvent).pointerId}`);
+  });
+  left.addEventListener('pointermove', (e) => {
+    const pe = e as PointerEvent;
+    log.push(`L:move:${pe.pointerId}:${pe.clientX},${pe.clientY}`);
+  });
+  left.addEventListener('pointerup', (e) => {
+    log.push(`L:up:${(e as PointerEvent).pointerId}`);
+  });
+  left.addEventListener('lostpointercapture', (e) => {
+    log.push(`L:lost:${(e as PointerEvent).pointerId}`);
+  });
+  right.addEventListener('pointerdown', (e) => {
+    const pe = e as PointerEvent;
+    right.setPointerCapture(pe.pointerId);
+    log.push(`R:down:${pe.pointerId}`);
+  });
+  right.addEventListener('pointermove', (e) => {
+    const pe = e as PointerEvent;
+    log.push(`R:move:${pe.pointerId}:${pe.clientX},${pe.clientY}`);
+  });
+
+  // Finger 1 hits child #knob inside #left; #left captures pointer 1 and receives moves even over #right.
+  ui.input.pointer({ phase: 'down', pointerId: 1, x: 10, y: 10, pointerType: 'touch' });
+  // Finger 2 touches #right simultaneously (independent multi-touch).
+  ui.input.pointer({ phase: 'down', pointerId: 2, x: 75, y: 40, pointerType: 'touch' });
+  ui.input.pointer({ phase: 'move', pointerId: 1, x: 80, y: 70, pointerType: 'touch' });
+  ui.input.pointer({ phase: 'move', pointerId: 2, x: 60, y: 30, pointerType: 'touch' });
+  ui.input.pointer({ phase: 'up', pointerId: 1, x: 80, y: 70, pointerType: 'touch' });
+  expect(left.hasPointerCapture(1)).toBe(false);
+  expect(right.hasPointerCapture(2)).toBe(true);
+  ui.input.pointer({ phase: 'up', pointerId: 2, x: 60, y: 30, pointerType: 'touch' });
+  expect(right.hasPointerCapture(2)).toBe(false);
+
+  expect(log).toEqual([
+    'L:got:1',
+    'L:down:1:cap=true',
+    'R:down:2',
+    'L:move:1:80,70',
+    'R:move:2:60,30',
+    'L:up:1',
+    'L:lost:1',
+  ]);
+  expect(() => left.setPointerCapture(999)).toThrow(UiDomError);
+});

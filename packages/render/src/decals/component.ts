@@ -14,7 +14,7 @@ export const ProjectedDecal = defineComponent('ProjectedDecal', {
 export class ProjectedDecalInvalidError extends Error {
   readonly code = 'projected-decal-invalid' as const;
   readonly hint =
-    'repair the named ProjectedDecal input; use Standard Deferred with single-sample depth';
+    'repair the named ProjectedDecal input; use a decal material and supported Standard view';
   readonly detail: { readonly field: string };
   constructor(
     field: string,

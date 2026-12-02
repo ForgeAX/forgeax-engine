@@ -1,6 +1,7 @@
-// Both lanes evaluate the same unjittered analysis and flicker history.
-// Input-domain analysis, UE TSR DecimateHistory/ShadingAnalysis inputs: the unjittered input in
-// GCS, the reprojected history guide in GCS (alpha: history accepted) and the reprojected moire
+// Both lanes evaluate the same jittered input-domain analysis and flicker history.
+// Input-domain analysis, UE 5.8.1 TSR DecimateHistory / RejectShading inputs: the raw 1x1 jittered
+// input in GCS (TSRRejectShading.usf:178 OriginalOpaqueInput = InputTexture[ClampedFetchPixelPos]),
+// the reprojected history guide in GCS (alpha: history accepted), and the reprojected moire
 // history. Rejection itself is measured by the following stages.
 struct TsrAnalysisResult {
   @location(0) input: vec4<f32>,
@@ -66,7 +67,7 @@ fn tsrCatmullGuide(uv: vec2<f32>) -> vec4<f32> {
     textureSampleLevel(previousGuide, linearSampler, clamp(centerUv + vec2<f32>(tap.x, -inverse.y), low, high), 0.0) * w0.y +
     textureSampleLevel(previousGuide, linearSampler, clamp(centerUv + vec2<f32>(tap.x, 2.0 * inverse.y), low, high), 0.0) * w3.y;
 }
-fn tsrAnalyze(pixel: vec2<i32>, tileOrigin: vec2<i32>, dilatedOrigin: vec2<i32>) -> TsrAnalysisResult {
+fn tsrAnalyze(pixel: vec2<i32>, dilatedOrigin: vec2<i32>) -> TsrAnalysisResult {
   let uv = (vec2<f32>(pixel) + 0.5) / params.inputSize;
   let currentUv = uv + params.jitter;
   // The dilate stage already borrowed the closest tuple of the plus neighbourhood.
@@ -94,40 +95,18 @@ fn tsrAnalyze(pixel: vec2<i32>, tileOrigin: vec2<i32>, dilatedOrigin: vec2<i32>)
     vec2<f32>(textureDimensions(previousGuide));
   let valid = params.historyValid != 0u && params.analysisValid != 0u && reprojection.matches;
   let maxIn = vec2<i32>(params.inputSize) - vec2<i32>(1);
-  // Separable, unrolled 4x4 phase-correct 3-texel box integration onto the unjittered input lattice.
-  let position = currentUv * params.inputSize;
-  let base = vec2<i32>(floor(position - 1.5));
-  let baseF = vec2<f32>(base) + 0.5 - position;
-  let wx0 = clamp(2.0 - abs(baseF.x), 0.0, 1.0);
-  let wx1 = clamp(2.0 - abs(baseF.x + 1.0), 0.0, 1.0);
-  let wx2 = clamp(2.0 - abs(baseF.x + 2.0), 0.0, 1.0);
-  let wx3 = clamp(2.0 - abs(baseF.x + 3.0), 0.0, 1.0);
-  let wy0 = clamp(2.0 - abs(baseF.y), 0.0, 1.0);
-  let wy1 = clamp(2.0 - abs(baseF.y + 1.0), 0.0, 1.0);
-  let wy2 = clamp(2.0 - abs(baseF.y + 2.0), 0.0, 1.0);
-  let wy3 = clamp(2.0 - abs(baseF.y + 3.0), 0.0, 1.0);
-  let x0 = clamp(base.x, 0, maxIn.x);
-  let x1 = clamp(base.x + 1, 0, maxIn.x);
-  let x2 = clamp(base.x + 2, 0, maxIn.x);
-  let x3 = clamp(base.x + 3, 0, maxIn.x);
-  let y0 = clamp(base.y, 0, maxIn.y);
-  let y1 = clamp(base.y + 1, 0, maxIn.y);
-  let y2 = clamp(base.y + 2, 0, maxIn.y);
-  let y3 = clamp(base.y + 3, 0, maxIn.y);
-  let row0 = tsrAnalyzeGcs(vec2<i32>(x0, y0), tileOrigin) * wx0 + tsrAnalyzeGcs(vec2<i32>(x1, y0), tileOrigin) * wx1 +
-    tsrAnalyzeGcs(vec2<i32>(x2, y0), tileOrigin) * wx2 + tsrAnalyzeGcs(vec2<i32>(x3, y0), tileOrigin) * wx3;
-  let row1 = tsrAnalyzeGcs(vec2<i32>(x0, y1), tileOrigin) * wx0 + tsrAnalyzeGcs(vec2<i32>(x1, y1), tileOrigin) * wx1 +
-    tsrAnalyzeGcs(vec2<i32>(x2, y1), tileOrigin) * wx2 + tsrAnalyzeGcs(vec2<i32>(x3, y1), tileOrigin) * wx3;
-  let row2 = tsrAnalyzeGcs(vec2<i32>(x0, y2), tileOrigin) * wx0 + tsrAnalyzeGcs(vec2<i32>(x1, y2), tileOrigin) * wx1 +
-    tsrAnalyzeGcs(vec2<i32>(x2, y2), tileOrigin) * wx2 + tsrAnalyzeGcs(vec2<i32>(x3, y2), tileOrigin) * wx3;
-  let row3 = tsrAnalyzeGcs(vec2<i32>(x0, y3), tileOrigin) * wx0 + tsrAnalyzeGcs(vec2<i32>(x1, y3), tileOrigin) * wx1 +
-    tsrAnalyzeGcs(vec2<i32>(x2, y3), tileOrigin) * wx2 + tsrAnalyzeGcs(vec2<i32>(x3, y3), tileOrigin) * wx3;
-  let meanGcs = (row0 * wy0 + row1 * wy1 + row2 * wy2 + row3 * wy3) * (1.0 / 9.0);
+  // UE 5.8.1 TSRRejectShading.usf:178: 1x1 raw jittered input converted directly to exposed GCS
+  // so MeasureRejection preserves full local contrast/variation on the same jittered lattice as
+  // dilated velocity, opaque flicker luma, and spatial AA.
+  let inputGcs = tsrLinearToGcs(
+    textureLoad(scene, clamp(pixel, vec2<i32>(0), maxIn), 0).rgb * tsrExposure(params.flicker.z),
+  );
+  let historyExposureRatio = tsrExposureRatio(params.flicker.z, params.flicker.w);
   var reprojectedGuide = vec4<f32>(0.0);
   if (params.analysisValid != 0u) {
     reprojectedGuide = tsrCatmullGuide(previousGuideUv);
   }
-  let oldGuide = reprojectedGuide.rgb;
+  let oldGuide = tsrCorrectGcsExposure(reprojectedGuide.rgb, historyExposureRatio);
   // ReprojectPrevHistoryMoire (TSRDecimateHistory.usf:102-108): one point read of the previous moire
   // history at the motion-reprojected texel, jittered by a per-pixel PCG16 offset that varies with
   // the 8-frame state index so the nearest-neighbour fetch does not alias.
@@ -136,7 +115,10 @@ fn tsrAnalyze(pixel: vec2<i32>, tileOrigin: vec2<i32>, dilatedOrigin: vec2<i32>)
     let moireSize = vec2<f32>(textureDimensions(previousMoire));
     let random = vec2<f32>(tsrRand3dPcg16(vec3<i32>(pixel, i32(params.frameIndex % 8u))).xy) * (1.0 / 65536.0);
     let moireUv = previousUv * params.previousInputSize / moireSize + (random - 0.5) / moireSize;
-    reprojectedMoire = textureLoad(previousMoire, tsrPixel(moireUv, textureDimensions(previousMoire)), 0);
+    reprojectedMoire = tsrCorrectMoireExposure(
+      textureLoad(previousMoire, tsrPixel(moireUv, textureDimensions(previousMoire)), 0),
+      historyExposureRatio,
+    );
   }
   // Skip neighbourhood velocity-edge walk for ~95% of pixels (no borrowed neighbor or strong preliminary edge).
   let preliminary = dilatedEdge.r;
@@ -145,7 +127,7 @@ fn tsrAnalyze(pixel: vec2<i32>, tileOrigin: vec2<i32>, dilatedOrigin: vec2<i32>)
     velocityEdge = select(tsrNeighbourhoodEdge(pixel, dilatedOrigin), preliminary, preliminary > 0.9);
   }
   let historyUncertainty = select(0.0, reprojectedGuide.a, params.historyValid != 0u && params.analysisValid != 0u);
-  return TsrAnalysisResult(vec4<f32>(meanGcs, 1.0),
+  return TsrAnalysisResult(vec4<f32>(inputGcs, 1.0),
     vec4<f32>(oldGuide, select(0.0, 1.0, valid)),
     reprojectedMoire,
     vec4<f32>(velocityEdge, historyUncertainty, 0.0, 0.0));

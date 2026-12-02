@@ -13,7 +13,7 @@ import { expect, it, vi } from 'vitest';
 import { defined } from '../../../assets-runtime/src/__tests__/assert-defined';
 import { createAssetRuntimeAssembly } from '../assets-runtime-assembly.js';
 import { activateExecutionRoot } from '../execution/bootstrap-entry.js';
-import { assetRegistryPlugin } from '../internal/assets-world-plugin.js';
+import { assetRegistryPlugin } from '../internal/engine-profile-common.js';
 import { assembleRuntimePacks } from '../runtime-packs.js';
 import {
   provideRuntimePackTestResources,

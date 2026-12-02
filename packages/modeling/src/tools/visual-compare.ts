@@ -1,8 +1,8 @@
 import { encodePng } from '@forgeax/engine-image/png';
 import { maskIoU } from '../drawing-check';
 import type { Issue } from '../report';
-import { environmentOf, type ToolEnvironment } from './environment';
 import { type ColorImage, heatmapPng, imageDeltaE, type PixelMask, readPng } from './image-metrics';
+import { environmentOf, type ToolEnvironment } from './report';
 import { type Aligned, alignToGrid, type Foreground, foregroundMask } from './visual-mask';
 import {
   blowout,

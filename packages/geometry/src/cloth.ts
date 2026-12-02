@@ -9,8 +9,7 @@ import {
   type Result,
 } from '@forgeax/engine-types';
 import { cross, dot, point, sub, type Vec } from './deformation-math';
-import { deformationMeshSignature } from './deformation-mesh-signature';
-import { copyMeshAttribute } from './mesh-storage';
+import { deformationMeshSignature, extractFiniteDisplayTangentFrame } from './mesh-storage';
 
 const invalid = (expected: string) =>
   new AssetError({
@@ -70,18 +69,9 @@ export function bakeClothSurface(
   rest: readonly number[],
   triangles: readonly number[],
 ): Result<ClothAsset, AssetError> {
-  const pos = copyMeshAttribute(mesh, 'position'),
-    normals = copyMeshAttribute(mesh, 'normal'),
-    tangents = copyMeshAttribute(mesh, 'tangent');
-  if (
-    !pos ||
-    !normals ||
-    !tangents ||
-    !pos.every(Number.isFinite) ||
-    !normals.every(Number.isFinite) ||
-    !tangents.every(Number.isFinite)
-  )
-    return err(invalid('finite display positions and tangent frames'));
+  const display = extractFiniteDisplayTangentFrame(mesh);
+  if (!display) return err(invalid('finite display positions and tangent frames'));
+  const { position: pos, normal: normals, tangent: tangents } = display;
   const control = clothFrames(rest, triangles);
   if (!control.ok) return control;
   const frames = control.value;

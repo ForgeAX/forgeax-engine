@@ -142,7 +142,7 @@ export async function loadBootstrapEntry(
     return err(bootstrapError('import', moduleUrl, cause));
   }
   const entry = (loaded as { default?: unknown }).default;
-  if (typeof entry !== 'function') {
+  if (typeof entry !== 'function')
     return err(
       bootstrapError(
         'export',
@@ -150,7 +150,6 @@ export async function loadBootstrapEntry(
         new TypeError('default export is not an ExecutionBootstrapEntry function'),
       ),
     );
-  }
   return ok(entry as ExecutionBootstrapEntry);
 }
 
@@ -182,7 +181,7 @@ export async function prepareBootstrapEntry(
       (prepared.configureRenderer !== undefined &&
         typeof prepared.configureRenderer !== 'function') ||
       (prepared.ssrIdentity !== undefined && !isSsrAdmissionIdentity(prepared.ssrIdentity))
-    ) {
+    )
       return err(
         bootstrapError(
           'prepare',
@@ -192,7 +191,6 @@ export async function prepareBootstrapEntry(
           ),
         ),
       );
-    }
     if (startup !== undefined && prepared.configureRenderer !== undefined)
       return err(
         bootstrapError(

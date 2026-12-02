@@ -27,6 +27,8 @@ export interface TsrResurrectionSlot {
   storedAt: number | undefined;
   inputWidth: number;
   inputHeight: number;
+  /** Manual exposure scalar active when this snapshot was stored (auto-exposure lives on GPU). */
+  exposure: number;
 }
 
 /** A store staged by an encoded frame and applied only when its submit is accepted. */
@@ -35,6 +37,7 @@ export interface TsrResurrectionStore {
   readonly viewProjection: Float32Array;
   readonly inputWidth: number;
   readonly inputHeight: number;
+  readonly exposure: number;
   /** A camera cut: the stored snapshots belong to another scene and are discarded. */
   readonly reset: boolean;
 }
@@ -111,6 +114,7 @@ export function commitResurrection(resurrection: TsrResurrection): void {
   slot.viewProjection.set(store.viewProjection);
   slot.inputWidth = store.inputWidth;
   slot.inputHeight = store.inputHeight;
+  slot.exposure = store.exposure;
   slot.storedAt = frame;
 }
 

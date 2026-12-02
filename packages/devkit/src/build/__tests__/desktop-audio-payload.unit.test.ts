@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { emitDesktopAudioPayload } from '../desktop-audio-payload.js';
+import { emitDesktopAudioPayload } from '../desktop.js';
 
 test('prepares a single Windows binary and a flat runtime closure for MSI harvesting', async () => {
   const files = new Set<string>();

@@ -52,38 +52,16 @@ export type RayLike = ArrayLike<number>;
  * When `origin` / `direction` are provided, direction is normalized
  * (zero-length direction falls back to (0,0,0) per gl-matrix style).
  */
+const DEFAULT_ORIGIN = [0, 0, 0] as const;
+
 export function create(out: Float32Array, origin?: Vec3Like, direction?: Vec3Like): Ray {
-  const r = out;
-  if (origin) {
-    r[0] = origin[0] as number;
-    r[1] = origin[1] as number;
-    r[2] = origin[2] as number;
-  } else {
-    r[0] = 0;
-    r[1] = 0;
-    r[2] = 0;
-  }
-  if (direction) {
-    const dx = direction[0] as number;
-    const dy = direction[1] as number;
-    const dz = direction[2] as number;
-    const lenSq = dx * dx + dy * dy + dz * dz;
-    if (lenSq < 1e-12) {
-      r[3] = 0;
-      r[4] = 0;
-      r[5] = 0;
-    } else {
-      const inv = 1 / Math.sqrt(lenSq);
-      r[3] = dx * inv;
-      r[4] = dy * inv;
-      r[5] = dz * inv;
-    }
-  } else {
-    r[3] = 0;
-    r[4] = 0;
-    r[5] = -1;
-  }
-  return r as Ray;
+  const r = out as Ray;
+  setOrigin(r, origin ?? DEFAULT_ORIGIN);
+  if (direction) return setDirection(r, direction);
+  r[3] = 0;
+  r[4] = 0;
+  r[5] = -1;
+  return r;
 }
 
 /**
@@ -169,69 +147,23 @@ export interface RayAabbResult {
  * Output: `{ hit: boolean, tmin: number }`.
  */
 export function rayAabbIntersects(r: RayLike, aabb: Box3Like): RayAabbResult {
-  const ox = r[0] as number;
-  const oy = r[1] as number;
-  const oz = r[2] as number;
-  const dx = r[3] as number;
-  const dy = r[4] as number;
-  const dz = r[5] as number;
-
-  const minX = aabb[0] as number;
-  const minY = aabb[1] as number;
-  const minZ = aabb[2] as number;
-  const maxX = aabb[3] as number;
-  const maxY = aabb[4] as number;
-  const maxZ = aabb[5] as number;
-
-  // precomputed inverse (Research Finding 2 #2: IEEE 754 ±Inf for D_i = 0)
-  const invX = 1 / dx;
-  const invY = 1 / dy;
-  const invZ = 1 / dz;
-
-  // X axis
-  let t1x = (minX - ox) * invX;
-  let t2x = (maxX - ox) * invX;
-  // sign test on inv, not direction — avoids -0 pitfall (Finding 2 #3)
-  if (invX < 0) {
-    const tmp = t1x;
-    t1x = t2x;
-    t2x = tmp;
+  let tnear = -Infinity;
+  let tfar = Infinity;
+  for (let i = 0; i < 3; i++) {
+    const o = r[i] as number;
+    const inv = 1 / (r[i + 3] as number);
+    let t1 = ((aabb[i] as number) - o) * inv;
+    let t2 = ((aabb[i + 3] as number) - o) * inv;
+    if (inv < 0) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (!Number.isNaN(t1) && t1 > tnear) tnear = t1;
+    if (!Number.isNaN(t2) && t2 < tfar) tfar = t2;
+    if (tnear > tfar) return { hit: false, tmin: 0 };
   }
-  // NaN-safe: when t1x or t2x is NaN (0*∞ from origin on face), skip this axis
-  // for tnear accumulation (interval unbounded on this axis)
-  let tnear = Number.isNaN(t1x) ? -Infinity : t1x;
-  let tfar = Number.isNaN(t2x) ? Infinity : t2x;
-
-  // Y axis
-  let t1y = (minY - oy) * invY;
-  let t2y = (maxY - oy) * invY;
-  if (invY < 0) {
-    const tmp = t1y;
-    t1y = t2y;
-    t2y = tmp;
-  }
-  if (!Number.isNaN(t1y) && t1y > tnear) tnear = t1y;
-  if (!Number.isNaN(t2y) && t2y < tfar) tfar = t2y;
-
-  // early out: interval already invalid
-  if (tnear > tfar) return { hit: false, tmin: 0 };
-
-  // Z axis
-  let t1z = (minZ - oz) * invZ;
-  let t2z = (maxZ - oz) * invZ;
-  if (invZ < 0) {
-    const tmp = t1z;
-    t1z = t2z;
-    t2z = tmp;
-  }
-  if (!Number.isNaN(t1z) && t1z > tnear) tnear = t1z;
-  if (!Number.isNaN(t2z) && t2z < tfar) tfar = t2z;
-
-  // Kay-Kajiya hit criterion: tfar >= max(tnear, 0) and tfar >= 0
-  if (tfar >= 0 && tfar >= tnear) {
-    return { hit: true, tmin: tnear > 0 ? tnear : 0 };
-  }
-  return { hit: false, tmin: 0 };
+  return tfar >= 0 ? { hit: true, tmin: tnear > 0 ? tnear : 0 } : { hit: false, tmin: 0 };
 }
 
 // ============================================================
@@ -295,14 +227,7 @@ export function screenToRay(
     vpWidth <= 0 ||
     vpHeight <= 0
   ) {
-    // Degenerate viewport or non-finite input: return a safe centre ray
-    out[0] = 0;
-    out[1] = 0;
-    out[2] = 0;
-    out[3] = 0;
-    out[4] = 0;
-    out[5] = -1;
-    return out;
+    return create(out);
   }
 
   // Clamp to viewport bounds
@@ -487,30 +412,20 @@ const RAY_TRI_EPSILON = 1e-8;
  * @param c Triangle vertex C (Vec3Like, 3 floats).
  * @returns RayTriResult with hit flag, t (ray parameter), and u/v (barycentric coordinates).
  */
+function hasNaN(arr: ArrayLike<number>, count: number): boolean {
+  for (let i = 0; i < count; i++) {
+    if (Number.isNaN(arr[i] as number)) return true;
+  }
+  return false;
+}
+
 export function rayTriangleIntersects(
   r: RayLike,
   a: Vec3Like,
   b: Vec3Like,
   c: Vec3Like,
 ): RayTriResult {
-  // NaN guard: any NaN input → miss (prevents NaN propagation through the algorithm)
-  if (
-    Number.isNaN(r[0] as number) ||
-    Number.isNaN(r[1] as number) ||
-    Number.isNaN(r[2] as number) ||
-    Number.isNaN(r[3] as number) ||
-    Number.isNaN(r[4] as number) ||
-    Number.isNaN(r[5] as number) ||
-    Number.isNaN(a[0] as number) ||
-    Number.isNaN(a[1] as number) ||
-    Number.isNaN(a[2] as number) ||
-    Number.isNaN(b[0] as number) ||
-    Number.isNaN(b[1] as number) ||
-    Number.isNaN(b[2] as number) ||
-    Number.isNaN(c[0] as number) ||
-    Number.isNaN(c[1] as number) ||
-    Number.isNaN(c[2] as number)
-  ) {
+  if (hasNaN(r, 6) || hasNaN(a, 3) || hasNaN(b, 3) || hasNaN(c, 3)) {
     return { hit: false, t: 0, u: 0, v: 0 };
   }
 

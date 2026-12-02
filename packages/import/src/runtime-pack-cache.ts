@@ -1,6 +1,7 @@
 import { decodePackDataRecord, encodePackDataRecord } from '@forgeax/engine-pack/runtime';
 import type { DirectPackJson } from '@forgeax/engine-pack/source';
 import { sha256 } from '@noble/hashes/sha2.js';
+import { defined, isRecord } from './pack-value.js';
 import type { RuntimePackContent, RuntimeScriptablePackSource } from './runtime-pack.js';
 import { parseRuntimePackContent } from './runtime-pack-content.js';
 
@@ -48,24 +49,20 @@ export class RuntimePackPersistentCache {
       if (!('key' in record) || record.key !== key || !('content' in record)) return;
       const data = record.content;
       if (
-        !data ||
-        typeof data !== 'object' ||
+        !isRecord(data) ||
         !('source' in data) ||
         Object.keys(data).some((field) => field !== 'source' && field !== 'blobs')
       )
         return;
       const content = parseRuntimePackContent({
         ...data,
-        ...(owner.programs === undefined ? {} : { programs: owner.programs }),
-        ...(owner.dependencies === undefined ? {} : { dependencies: owner.dependencies }),
+        ...defined({ programs: owner.programs, dependencies: owner.dependencies }),
       });
-      if (
-        content.source.packageId !== packageId ||
-        !('assets' in content.source) ||
-        !matchesDeclaredOutputs(content.source, outputs)
-      )
-        return;
-      return content;
+      return content.source.packageId === packageId &&
+        'assets' in content.source &&
+        matchesDeclaredOutputs(content.source, outputs)
+        ? content
+        : undefined;
     } catch {
       return undefined;
     }

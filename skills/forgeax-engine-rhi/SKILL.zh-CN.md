@@ -345,7 +345,7 @@ RenderFeature.capture 按 Feature 决定录入哪些视面，目前 planar mirro
 
 ## WebGPU 兼容性改动
 
-native calls、RHI input forms、descriptor/enum、可选行为、WGSL、record/replay conversion 改动先读 [CI compatibility contract](../../scripts/ci/README.md#pinned-webgpu-compatibility)。先跑 surface diff，再附 review decision 显式更新 baseline；它是 review tripwire，不是执行证明。使用 owner red/green regression、真实 byte/pixel 结果。保留 TypedArray 元素单位、DataView/ArrayBuffer 字节单位、source subview、显式零；复用 bufferWriteRange，不重复算区间。四个 Ubuntu lane 覆盖 native Chrome/Linux WebKit fallback，Android/iOS 认证独立，不能从 UA、launch、typecheck、Null、CPU-provider 推断。
+native calls、RHI input forms、descriptor/enum、可选行为、WGSL、record/replay conversion 改动先读 [CI compatibility contract](../../scripts/ci/README.md#pinned-webgpu-compatibility)。跑 `node scripts/ci/check-webgpu-compatibility.mjs` 检查当前 PR 改动面，命中时在 PR 描述或提交信息记录 `WebGPU-Compatibility-Review: <decision>`（无集中快照文件，不产生合并冲突）；它是 review tripwire，不是执行证明。使用 owner red/green regression、真实 byte/pixel 结果。保留 TypedArray 元素单位、DataView/ArrayBuffer 字节单位、source subview、显式零；复用 bufferWriteRange，不重复算区间。四个 Ubuntu lane 覆盖 native Chrome/Linux WebKit fallback，Android/iOS 认证独立，不能从 UA、launch、typecheck、Null、CPU-provider 推断。
 
 在固定 Ubuntu carrier 跑 node scripts/ci/run-webgpu-compatibility.mjs。software Vulkan carrier 同时选 software ANGLE 保证 swapchain 互操作。SharedImage backing failure 先诊断 carrier，不能先改 shader；保留 sandbox、完整 scene assertions。stable 还跑 native minimum、真实 Compatibility Mode、带 fresh-device pipeline-archive import 的变化 Renderer scene；WebKit 跑支持的 WebGL2 scene。四 job、浏览器执行十分钟预算不变，preparation/GPU queue time 分报。不能恢复 diagnostic limit/driver overrides 让 policy phase 通过。featureLevel 仅标准 adapter request hint，实际执行 mode 由真实 device feature set 证明。
 

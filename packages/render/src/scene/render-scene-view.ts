@@ -11,7 +11,11 @@ import { MeshDrawSlots } from '../record/mesh-draw-slots';
 import { type NativeDrawRoster, NativeDrawRosterOwner } from '../record/native-draw-roster';
 import type { CameraSnapshot } from '../render-contract';
 import { cameraAdmitsLayers } from '../render-layers';
-import type { RenderableSnapshot, RenderableTemporalSnapshot } from '../render-system-extract';
+import type {
+  ExtractedFrame,
+  RenderableSnapshot,
+  RenderableTemporalSnapshot,
+} from '../render-system-extract';
 import type { RecordingScenePose } from './captured-transform';
 import {
   type FrameList,
@@ -21,11 +25,13 @@ import {
 } from './frame-list';
 import type { FrameSet } from './frame-set';
 import { GenerationalWeakMap } from './generational-weak-map';
+import type { IdentityMap } from './identity-map';
 import { MaterialFrame } from './material-dispatch';
 import { type SceneDrawSlot, slotContent, slotDrawMaterials, slotDrawSnapshot } from './mesh-draw';
 import type { MeshFrame } from './mesh-frame';
 import type { SlotCameraVisibility } from './persistent-cull';
-import { attachProbeRecord, type ProbeAttachMemo } from './probe-attach';
+import type { ProbeBlendBufferProjection, ProbeBlendSceneProjection } from './probe-blend';
+import type { ProbeBlendRecord } from './probe-blend-record';
 import {
   createTemporalSnapshot,
   type FrameCacheTally,
@@ -48,6 +54,7 @@ import type {
 } from './render-scene-types';
 import type { RowContent } from './row-contents';
 import {
+  EMPTY_APPLY,
   type SceneRowPreparation,
   SceneRows,
   type SceneRowWriteAccess,
@@ -94,6 +101,13 @@ class SceneSurfaceRows {
     return this.source.drawContent(content, this.meshes);
   }
 
+  private selected(content: RowContent): boolean {
+    return (
+      this.residencySelection === undefined ||
+      residencySelected(this.residencySelection, content.residencyGroup)
+    );
+  }
+
   /** The Mesh owns these levels unless this exact projection uses the authored row. */
   visitLodCandidates(visit?: (row: RenderableSnapshot) => void, members?: FrameSet): number {
     if (this.permitsSlotCull(undefined)) {
@@ -103,14 +117,13 @@ class SceneSurfaceRows {
         return members?.size ?? this.source.length;
     }
     let count = 0;
-    const read = (content: RowContent, _entity: number, slot: number): undefined => {
+    this.source.findContent((content, _entity, slot) => {
       let levels = content.lods;
       if (
         content.terrain === undefined &&
         content.materialOverrides !== undefined &&
         !this.unavailable?.has(slot) &&
-        (this.residencySelection === undefined ||
-          residencySelected(this.residencySelection, content.residencyGroup))
+        this.selected(content)
       ) {
         const mesh = this.meshes.get(content.assetHandle);
         if (mesh !== undefined) levels = mesh.lods;
@@ -123,8 +136,7 @@ class SceneSurfaceRows {
         }
       }
       return undefined;
-    };
-    this.source.findContent(read, members);
+    }, members);
     return count;
   }
 
@@ -137,12 +149,15 @@ class SceneSurfaceRows {
   /** All ranks and physical slots in a synchronous surface walk share one material reader. */
   surfaceWalk(visit: SurfaceColumnReader<void>, members?: FrameSet) {
     const consume = (content: RowContent, entity: number, slot: number): true => {
-      if (
-        this.residencySelection !== undefined &&
-        !residencySelected(this.residencySelection, content.residencyGroup)
-      )
-        visit(-1, undefined, undefined);
-      else this.consume(content, entity, slot, visit);
+      if (!this.selected(content)) visit(-1, undefined, undefined);
+      else {
+        const pending = this.unavailable?.has(slot) === true;
+        const materials = pending ? content : this.source.drawMaterials(content, this.meshes);
+        // Keep accepted-material validation identical for rank and physical-slot reads.
+        if (!pending && this.materials !== undefined && content.authorVisible !== false)
+          hasDisplacementSource(materials, this.materials);
+        visit(entity, content, materials);
+      }
       return true;
     };
     const readSlot = (slot: number | undefined): void => {
@@ -168,35 +183,19 @@ class SceneSurfaceRows {
     members?: FrameSet,
   ): T | undefined {
     let rank = 0;
-    const consume = (content: RowContent, entity: number, slot: number) => {
+    return this.source.findContent((content, entity, slot) => {
       if (admit?.(content, rank++) === false) return undefined;
       if (
-        (this.residencySelection !== undefined &&
-          !residencySelected(this.residencySelection, content.residencyGroup)) ||
-        this.unavailable?.has(slot) === true
+        !this.selected(content) ||
+        this.unavailable?.has(slot) === true ||
+        (!requireMaterials && this.materials === undefined)
       )
         return read(entity, content);
-      if (!requireMaterials && this.materials === undefined) return read(entity, content);
       const draw = this.source.drawContent(content, this.meshes);
       if (this.materials !== undefined && draw.authorVisible !== false)
         hasDisplacementSource(draw, this.materials);
       return read(entity, draw);
-    };
-    return this.source.findContent(consume, members);
-  }
-
-  private consume<T>(
-    content: RowContent,
-    entityKey: number,
-    slot: number,
-    read: SurfaceColumnReader<T>,
-  ): T {
-    const pending = this.unavailable?.has(slot) === true;
-    const materials = pending ? content : this.source.drawMaterials(content, this.meshes);
-    // Keep accepted-material validation identical for rank and physical-slot reads.
-    if (!pending && this.materials !== undefined && content.authorVisible !== false)
-      hasDisplacementSource(materials, this.materials);
-    return read(entityKey, content, materials);
+    }, members);
   }
 }
 
@@ -373,15 +372,9 @@ export class RenderScene {
 
   /** Private rows over `source` scopes, or a view over rows another owner writes. */
   constructor(source?: RenderResourceScope | SceneRows, stageRows?: SceneRowWriteAccess) {
-    if (source instanceof SceneRows) {
-      this.rows = source;
-      this.ownsRows = false;
-      this.rowWrites = stageRows;
-    } else {
-      this.rows = new SceneRows(source);
-      this.ownsRows = true;
-      this.rowWrites = this.rows;
-    }
+    this.ownsRows = !(source instanceof SceneRows);
+    this.rows = source instanceof SceneRows ? source : new SceneRows(source);
+    this.rowWrites = this.ownsRows ? this.rows : stageRows;
     this.frame = this.rows.capture();
     this.meshes = this.rows.meshFrame();
     this.preparation = this.rows.pipelinePreparationSlots;
@@ -397,8 +390,7 @@ export class RenderScene {
     if (this.ownsRows) this.rows.dispose();
     this.meshDrawSlots.clear();
     this.nativeDrawRoster.clear();
-    this.meshDrawFrame = undefined;
-    this.addressedMeshDraws = undefined;
+    this.meshDrawFrame = this.addressedMeshDraws = undefined;
     this.pin();
   }
   setSource(source: RenderResourceScope | undefined): void {
@@ -467,7 +459,7 @@ export class RenderScene {
   }
 
   private captureMeshDrawRoster(sources: Iterable<RenderableSnapshot>): NativeDrawRoster {
-    const scene = this;
+    const frame = this.frame;
     return this.nativeDrawRoster.capture(
       (function* () {
         // beginFrame consumes each pair before advancing this private iterator.
@@ -479,7 +471,7 @@ export class RenderScene {
               ? undefined
               : `section:${source.terrainSection.index}`);
           if (key === undefined) continue;
-          const record = scene.lookup(source.entityKey);
+          const record = frame.lookup(source.entityKey);
           if (record === undefined) throw new Error('A draw must belong to the retained Scene');
           if (draw === undefined) draw = { record, key };
           else {
@@ -548,7 +540,7 @@ export class RenderScene {
 
   /** Source, terrain and folded draws share addresses across this view and its captures. */
   meshDrawSlot(source: RenderableSnapshot, folded = false, row?: RenderSceneSlot): number {
-    const record = sceneRow(row, source) ?? this.lookup(source.entityKey);
+    const record = sceneRow(row, source) ?? this.frame.lookup(source.entityKey);
     if (record === undefined) throw new Error('A draw must belong to the retained Scene');
     return this.meshDrawSlots.index(
       record,
@@ -751,6 +743,36 @@ export class RenderScene {
     return this.rows.hasSource(kind);
   }
 
+  private surfaceProjection(
+    project: (record: RenderSceneSlot) => RenderableSnapshot,
+    materials?: MaterialFrame,
+    unavailable?: FrameSet,
+    residencySelection?: RenderResidencySelection,
+    fixedMaterialReads?: boolean,
+  ): FrameProjection<RenderSceneSlot, RenderableSnapshot> {
+    const reader = new SceneSurfaceRows(
+      this.frame,
+      project,
+      this.meshes,
+      this.rows.lodCandidateCount,
+      materials,
+      unavailable,
+      residencySelection,
+      fixedMaterialReads,
+    );
+    const value =
+      unavailable === undefined
+        ? new RetainedFrameProjection(
+            this.frame,
+            project,
+            this.rows.rowFacts(this.frame, this.meshes, project),
+            reader,
+          )
+        : new FrameProjection(this.frame, project, reader);
+    surfaceProjectionOwners.set(value, reader);
+    return value;
+  }
+
   materialize(
     residencySelection?: RenderResidencySelection,
     bindings?: MaterialFrame,
@@ -769,28 +791,18 @@ export class RenderScene {
         !residencySelected(residencySelection, slotContent(record).residencyGroup)
           ? record.snapshot
           : slotDrawSnapshot(record, meshes);
-      const reader = new SceneSurfaceRows(
-        current,
-        project,
-        meshes,
-        this.rows.lodCandidateCount,
-        undefined,
-        undefined,
-        residencySelection,
-        fixedMaterialReads,
-      );
       this.materialized = {
         fixedMaterialReads,
         residencySelection,
         meshes,
-        value: new RetainedFrameProjection(
-          current,
+        value: this.surfaceProjection(
           project,
-          this.rows.rowFacts(current, meshes, project),
-          reader,
+          undefined,
+          undefined,
+          residencySelection,
+          fixedMaterialReads,
         ),
       };
-      surfaceProjectionOwners.set(this.materialized.value, reader);
     }
     return this.materialized.value;
   }
@@ -804,7 +816,14 @@ export class RenderScene {
     resetHistory = false,
   ): RenderableTemporalSnapshot | undefined {
     const current = this.frame.slotAt(slot);
-    return current === undefined ? undefined : this.temporalSnapshot(current, resetHistory);
+    if (current === undefined) return undefined;
+    const submitted = resetHistory ? undefined : this.history.before(current);
+    return createTemporalSnapshot(
+      current,
+      submitted,
+      submitted !== undefined && this.history.admitted(submitted),
+      hasDisplacementSource(slotDrawMaterials(current, this.meshes)),
+    );
   }
 
   /** The upload consumes each result before reading the next row. Capture one frame and scratch. */
@@ -956,27 +975,7 @@ export class RenderScene {
       if (unavailable?.has(record.slot)) return { ...record.snapshot, authorVisible: false };
       return temporalDrawSnapshot(record, meshes, counters, history, materials, memo);
     };
-    // The temporal row keeps its draw projection's LOD levels, so the Scene's
-    // maintained facts hold; sparse rows yield the same temporal projection.
-    const reader = new SceneSurfaceRows(
-      current,
-      project,
-      meshes,
-      this.rows.lodCandidateCount,
-      materials,
-      unavailable,
-      residencySelection,
-    );
-    const value =
-      unavailable === undefined
-        ? new RetainedFrameProjection(
-            current,
-            project,
-            this.rows.rowFacts(current, meshes, project),
-            reader,
-          )
-        : new FrameProjection(current, project, reader);
-    surfaceProjectionOwners.set(value, reader);
+    const value = this.surfaceProjection(project, materials, unavailable, residencySelection);
     this.temporalMaterialized = {
       residencySelection,
       current,
@@ -1010,7 +1009,7 @@ export class RenderScene {
     }
     const slots = new Map<number, number>();
     for (const snapshot of visible) {
-      const slot = this.lookup(snapshot.entityKey);
+      const slot = this.frame.lookup(snapshot.entityKey);
       if (slot !== undefined) slots.set(slot.slot, slot.generation);
     }
     return {
@@ -1022,9 +1021,8 @@ export class RenderScene {
 
   /** Receipt of a submitted frame: the rows it drew become the history's origin. */
   commitSubmission(capture: RenderSceneSubmissionCapture): void {
-    if (capture.frame !== this.frame || capture.revision !== this.revision) {
+    if (capture.frame !== this.frame || capture.revision !== this.revision)
       throw new RangeError('render scene changed while its temporal submission was active');
-    }
     this.history = SubmittedHistory.submitted(capture.frame, capture.visible, this.history);
   }
 
@@ -1040,19 +1038,17 @@ export class RenderScene {
     return this.revision;
   }
 
-  readonly slot = (entityKey: number): RenderSceneSlot | undefined => {
-    return this.lookup(entityKey);
-  };
+  readonly slot = (entityKey: number): RenderSceneSlot | undefined => this.frame.lookup(entityKey);
 
   /** Current slot of a projected snapshot: one identity-root descent. */
   slotOf(snapshot: RenderableSnapshot): RenderSceneSlot | undefined {
-    return this.lookup(snapshot.entityKey);
+    return this.frame.lookup(snapshot.entityKey);
   }
   has(entityKey: number): boolean {
-    return this.lookup(entityKey) !== undefined;
+    return this.frame.lookup(entityKey) !== undefined;
   }
   snapshot(entityKey: number): RenderableSnapshot | undefined {
-    return this.lookup(entityKey)?.snapshot;
+    return this.frame.lookup(entityKey)?.snapshot;
   }
 
   pointsLinesSnapshots(): readonly PointsLinesRetainedSnapshot[] {
@@ -1061,16 +1057,11 @@ export class RenderScene {
 
   /** Explicit inspection query; asset adoption never enumerates material users. */
   slotsForMaterial(materialHandle: number): FrameList<RenderSceneSlot> {
-    const records: RenderSceneSlot[] = [];
-    for (const record of this.frame) {
-      if (
-        slotContent(record).materials.some(
-          (material) => material.snapshot.materialHandle === materialHandle,
-        )
-      )
-        records.push(record);
-    }
-    return records;
+    return this.frame.filter((record) =>
+      slotContent(record).materials.some(
+        (material) => material.snapshot.materialHandle === materialHandle,
+      ),
+    );
   }
 
   querySpatial(bounds: RenderSceneBounds): FrameList<RenderSceneSlot> {
@@ -1120,27 +1111,8 @@ export class RenderScene {
     };
   }
 
-  private lookup(entityKey: number): RenderSceneSlot | undefined {
-    return this.frame.lookup(entityKey);
-  }
-
-  private temporalSnapshot(
-    slot: RenderSceneSlot,
-    resetHistory = false,
-    displacementSource = hasDisplacementSource(slotDrawMaterials(slot, this.meshes)),
-  ): RenderableTemporalSnapshot {
-    const submitted = resetHistory ? undefined : this.history.before(slot);
-    return createTemporalSnapshot(
-      slot,
-      submitted,
-      submitted !== undefined && this.history.admitted(submitted),
-      displacementSource,
-    );
-  }
-
   private invalidateSnapshots(): void {
-    this.materialized = undefined;
-    this.temporalMaterialized = undefined;
+    this.materialized = this.temporalMaterialized = undefined;
   }
 
   cullingWorldBoundsAt(
@@ -1186,7 +1158,7 @@ export class RenderScene {
   }
 
   cullingWorldBounds(snapshot: RenderableSnapshot): RenderSceneBounds | undefined {
-    const slot = this.lookup(snapshot.entityKey);
+    const slot = this.frame.lookup(snapshot.entityKey);
     return slot === undefined ? worldBounds(snapshot) : this.cullingWorldBoundsAt(slot);
   }
 }
@@ -1203,19 +1175,72 @@ export function sceneRow(
 export function sceneSnapshotDelta(slots: FrameList<RenderSceneSlot>): RenderSceneApplyResult {
   const journal = slots instanceof SceneSlotFrame ? slots.journal : undefined;
   return {
+    ...EMPTY_APPLY,
     ...(journal === undefined ? {} : { journal }),
     created: slots.length,
-    updated: 0,
-    removed: 0,
-    recreated: 0,
-    ignoredLateUpdates: 0,
     createdSlots: [...slots],
-    updatedSlots: [],
-    contentUpdatedSlots: [],
-    instanceUpdatedSlots: [],
-    removedSlots: [],
-    recreatedSlots: [],
-    previous: new Map(),
     resynced: 1,
   };
+}
+
+/** Probe attachment memo: keeps attached snapshots and output array identity while unchanged. */
+export interface ProbeAttachMemo {
+  readonly bySnapshot: WeakMap<
+    RenderableSnapshot,
+    { readonly record: ProbeBlendRecord; readonly value: RenderableSnapshot }
+  >;
+  previous:
+    | {
+        readonly candidates: FrameList<RenderableSnapshot>;
+        readonly identities: IdentityMap;
+        readonly records: ProbeBlendBufferProjection;
+        readonly value: FrameList<RenderableSnapshot>;
+      }
+    | undefined;
+}
+
+function attachProbeRecord(
+  candidate: RenderableSnapshot,
+  record: RenderableSnapshot['probeBlendRecord'],
+  memo: ProbeAttachMemo['bySnapshot'],
+): RenderableSnapshot {
+  if (record === undefined) return candidate;
+  const cached = memo.get(candidate);
+  if (cached?.record === record) return cached.value;
+  const value = { ...candidate, probeBlendRecord: record };
+  memo.set(candidate, { record, value });
+  return value;
+}
+
+export function attachProbeRecords(
+  frame: ExtractedFrame,
+  candidates: FrameList<RenderableSnapshot>,
+  identities: IdentityMap,
+  projection: ProbeBlendSceneProjection,
+  memo: ProbeAttachMemo,
+): ExtractedFrame {
+  if (!projection.hasRecords()) {
+    memo.previous = undefined;
+    return frame.renderables === candidates ? frame : { ...frame, renderables: candidates };
+  }
+  const records = projection.recordBufferProjection();
+  const previous = memo.previous;
+  if (
+    previous?.candidates === candidates &&
+    previous.identities === identities &&
+    previous.records === records
+  )
+    return { ...frame, renderables: previous.value };
+  const probeAt = projection.captureRecordLookup();
+  const attachments = memo.bySnapshot;
+  const value = new FrameProjection(candidates, (candidate) => {
+    const slot = identities.get(candidate.entityKey);
+    return attachProbeRecord(
+      candidate,
+      slot === undefined ? undefined : probeAt(slot),
+      attachments,
+    );
+  });
+  memo.previous = { candidates, identities, records, value };
+  return { ...frame, renderables: value };
 }

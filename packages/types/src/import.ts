@@ -488,7 +488,7 @@ export interface ImportTransport {
   fetchPack(
     guid: string,
     scope?: Pick<
-      import('./runtime-scope.js').RuntimeAssetBinding,
+      import('./core-contracts.js').RuntimeAssetBinding,
       'scopeId' | 'generation' | 'status'
     >,
   ): Promise<

@@ -1,7 +1,7 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { pushAll } from './arrays';
 import { diffMeshes } from './diff';
-import { type ModelingError, modelingError } from './errors';
+import { failedPrecondition, invalidArgument, type ModelingError } from './errors';
 import type { JournalEntry, Model } from './model';
 import type { SelectorUse } from './selectors';
 
@@ -245,11 +245,9 @@ export function regen<P>(
   options: RegenOptions = {},
 ): Result<RegenReport, ModelingError> {
   if (paramSets.length < 2) {
-    return err(
-      modelingError('model-invalid-argument', 'at least two parameter sets to compare', {
-        paramSets: paramSets.length,
-      }),
-    );
+    return invalidArgument('at least two parameter sets to compare', {
+      paramSets: paramSets.length,
+    });
   }
   const scales = scalingOf(options.scaling ?? []);
   const models: Model[] = [];
@@ -257,12 +255,10 @@ export function regen<P>(
     try {
       models.push(job(paramSets[i] as P));
     } catch (cause) {
-      return err(
-        modelingError('model-precondition', 'the job returns a Model for every parameter set', {
-          paramSet: i,
-          message: cause instanceof Error ? cause.message : String(cause),
-        }),
-      );
+      return failedPrecondition('the job returns a Model for every parameter set', {
+        paramSet: i,
+        message: cause instanceof Error ? cause.message : String(cause),
+      });
     }
   }
   const base = models[0] as Model;

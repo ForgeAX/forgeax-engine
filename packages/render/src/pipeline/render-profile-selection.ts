@@ -1,7 +1,7 @@
 import type { RhiDevice } from '@forgeax/engine-rhi';
 import { validateRenderProfile } from '../assembly/renderer-facade';
 import type { RenderProfile } from '../render-contract';
-import { supportsStandardDeferred } from './standard-deferred-capability';
+import { supportsStandardDeferred } from '../standard-attachments';
 import type { StandardProfile } from './standard-profile';
 
 /** Resolve author intent against the admitted device, independently of cameras

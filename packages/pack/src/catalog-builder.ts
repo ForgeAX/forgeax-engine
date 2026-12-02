@@ -14,21 +14,12 @@ import {
   scanInventory,
 } from './scanner.js';
 
-type CatalogImportMeta = Pick<
-  MetaInventoryDocument,
-  | 'importer'
-  | 'packageId'
-  | 'provenance'
-  | 'revision'
-  | 'diagnostics'
-  | 'importSettings'
-  | 'sourceOverrides'
-  | 'subAssets'
-> & {
-  readonly source: string;
-  readonly sourceRevision?: string;
-  readonly buildPack?: boolean;
-};
+type CatalogImportMeta = Readonly<
+  Omit<ReturnType<typeof projectImportSource>, 'sourceRevision'> & {
+    sourceRevision?: string;
+    buildPack?: boolean;
+  }
+>;
 
 export type CatalogBuildErrorCode =
   | 'catalog-meta-schema-invalid'
@@ -133,6 +124,27 @@ function unsupportedPolicyError(
   };
 }
 
+/** Resolve one captured Meta declaration into the input consumed by an importer. */
+export function projectImportSource(
+  sourceDeclaration: Extract<ScanSourceDeclaration, { readonly format: 'meta.json' }>,
+  sourcePath = sourceDeclaration.sourcePath,
+  subAssets = sourceDeclaration.value.subAssets,
+) {
+  const meta = sourceDeclaration.value;
+  return {
+    importer: meta.importer,
+    source: resolveAssetSource(sourcePath, meta.source),
+    sourceRevision: sourceDeclaration.sourceRevision,
+    ...(meta.packageId === undefined ? {} : { packageId: meta.packageId }),
+    ...(meta.provenance === undefined ? {} : { provenance: meta.provenance }),
+    ...(meta.revision === undefined ? {} : { revision: meta.revision }),
+    ...(meta.diagnostics === undefined ? {} : { diagnostics: meta.diagnostics }),
+    importSettings: meta.importSettings,
+    ...(meta.sourceOverrides === undefined ? {} : { sourceOverrides: meta.sourceOverrides }),
+    subAssets,
+  };
+}
+
 function projectMeta(
   rawPath: string,
   cwd: string,
@@ -147,24 +159,12 @@ function projectMeta(
 } {
   const meta = sourceDeclaration.value;
   const policy = importerPolicy(meta.importer);
-  if (policy.disposition !== 'publish') {
+  if (policy.disposition !== 'publish')
     return { entries: [], error: unsupportedPolicyError(rawPath, meta.importer, policy) };
-  }
-  const resolved = resolveAssetSource(rawPath, meta.source);
+  const declaration = projectImportSource(sourceDeclaration, rawPath);
+  const resolved = declaration.source;
   const sourcePath = catalogSourcePathFor(cwd, resolved, sourceIdentityFor);
   const packageUrl = `${base}/__forgeax-ddc/${meta.subAssets[0]?.guid?.toLowerCase() ?? 'pack'}${RUNTIME_PACK_SUFFIX}`;
-  const declaration: CatalogImportMeta = {
-    importer: meta.importer,
-    source: resolved,
-    sourceRevision: sourceDeclaration.sourceRevision,
-    ...(meta.packageId === undefined ? {} : { packageId: meta.packageId }),
-    ...(meta.provenance === undefined ? {} : { provenance: meta.provenance }),
-    ...(meta.revision === undefined ? {} : { revision: meta.revision }),
-    ...(meta.diagnostics === undefined ? {} : { diagnostics: meta.diagnostics }),
-    importSettings: meta.importSettings,
-    ...(meta.sourceOverrides === undefined ? {} : { sourceOverrides: meta.sourceOverrides }),
-    subAssets: meta.subAssets,
-  };
   return {
     declaration,
     entries: projectExternalCatalogEntries(meta, sourcePath, packageUrl, meta.subAssets, (output) =>
@@ -198,9 +198,8 @@ async function projectSource(
         importSettings: sourceDeclaration.value.importSettings,
         subAssets: sourceDeclaration.value.subAssets,
       })) === false
-    ) {
+    )
       return { entries: [] };
-    }
     const projected = projectMeta(
       path,
       cwd,
@@ -237,9 +236,8 @@ async function projectSource(
 }
 
 function warnErrors(errors: readonly CatalogBuildError[]): void {
-  for (const error of errors) {
+  for (const error of errors)
     console.warn(`[forgeax-pack] catalog error ${error.code} @ ${error.path}: ${error.message}`);
-  }
 }
 
 export function emptyCatalogProjection(

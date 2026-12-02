@@ -1,4 +1,4 @@
-import { filletPrism } from '../../src/brep/fillet-prism.ts';
+import { filletPrism } from '../../src/brep/fillet.ts';
 import type { Shape } from '../../src/brep/types.ts';
 
 /** L-bracket with a 0.3 thick web (x 2.0-2.3): the thin-wall case for QF-M6. Profile and radii are the fixture SSOT. */

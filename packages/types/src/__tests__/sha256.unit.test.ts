@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { runInNewContext } from 'node:vm';
 import { afterEach, expect, it, vi } from 'vitest';
-import { sha256, sha256Bytes } from '../index';
+import { sha256, sha256Async, sha256Bytes } from '../index';
 
 const vectors = [
   '',
@@ -68,4 +68,16 @@ it.each([
 it('keeps the existing cross-realm byte input identity while accepting streamed text', () => {
   const foreign: Uint8Array = runInNewContext('Uint8Array.from([0, 1, 127, 255])');
   expect(sha256(foreign)).toBe(createHash('sha256').update(foreign).digest('hex'));
+});
+
+it('snapshots the submitted byte window of ordinary and shared buffers', async () => {
+  for (const buffer of [new ArrayBuffer(6), new SharedArrayBuffer(6)]) {
+    const bytes = new Uint8Array(buffer);
+    bytes.set([1, 2, 3, 4, 5, 6]);
+    const window = bytes.subarray(1, 5);
+    const expected = sha256Bytes(window);
+    const pending = sha256Async(window);
+    bytes.fill(0);
+    expect(await pending).toBe(expected);
+  }
 });

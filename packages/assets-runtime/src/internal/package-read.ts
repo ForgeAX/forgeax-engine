@@ -125,9 +125,8 @@ async function readAdmittedPackage<T>(
   }
   trace('package.slot.admitted');
   try {
-    if (init?.signal?.aborted) {
+    if (init?.signal?.aborted)
       return err({ observed: 'AbortError: aborted', attempts: 0, malformed: false });
-    }
     return await readPackageTransfer(fetcher, url, body, init, size, requested);
   } finally {
     release();
@@ -171,9 +170,8 @@ async function readPackageTransfer<T>(
       malformed = response?.ok === true && !retryable;
     }
     const delay = RETRY_DELAYS_MS[attempt - 1];
-    if (!retryable || delay === undefined || init?.signal?.aborted) {
+    if (!retryable || delay === undefined || init?.signal?.aborted)
       return err({ observed, attempts: attempt, malformed });
-    }
     if (response !== undefined && !response.bodyUsed) {
       try {
         await response.body?.cancel();

@@ -12,11 +12,13 @@ import {
   type VideoAsset,
 } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
-import { installDomVideoSourceProvider } from '../video-dom-provider';
 import { videoImporter } from '../video-importer';
-import { videoContribution } from '../video-loader';
-import { VideoPlayer } from '../video-player';
-import { VIDEO_SOURCE_PROVIDER_KEY } from '../video-source-provider';
+import {
+  installDomVideoSourceProvider,
+  VIDEO_SOURCE_PROVIDER_KEY,
+  VideoPlayer,
+  videoContribution,
+} from '../video-source-provider';
 
 const GUID = '019f5d11-0e1f-7c21-a4d2-7e4f6e8f2001';
 

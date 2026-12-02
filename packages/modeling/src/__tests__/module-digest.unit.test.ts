@@ -37,6 +37,19 @@ describe('moduleDigest', () => {
     expect(moduleDigest(pathToFileURL(entry).href)).not.toBe(before);
   });
 
+  it('reads a specifier with a query or hash as the file it names (bundled Pack pools)', () => {
+    // The scriptable Pack loader rewrites a module's imports to `./<chunk>.mjs?load=...`.
+    const entry = tree({
+      'job.mjs':
+        "import { A } from './chunk.mjs?load=0-full';\nimport './other.mjs#x';\nexport const job = A;\n",
+      'chunk.mjs': 'export const A = 1;\n',
+      'other.mjs': 'export const B = 1;\n',
+    }).replace(/job\.ts$/, 'job.mjs');
+    const before = moduleDigest(entry);
+    writeFileSync(join(entry, '..', 'chunk.mjs'), 'export const A = 2;\n');
+    expect(moduleDigest(entry)).not.toBe(before);
+  });
+
   it('fails loudly on an import it cannot find', () => {
     const entry = project('1');
     writeFileSync(join(root, 'job.ts'), "import './missing';\n");

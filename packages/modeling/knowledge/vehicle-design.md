@@ -235,9 +235,25 @@ Doors, hoods and trunks add three constraints the static body does not have.
 A mechanism that fails these checks is a design problem. Move the pivot, change the link
 lengths or the opening, then rebuild; do not hide it by thinning the geometry.
 
+## 9. Hand-off to the game asset
+
+The steps above end at a high-density surface body. A game asset still needs a low mesh, UVs, bakes,
+materials and LODs. [game-asset-pipeline](game-asset-pipeline.md) is written for closed solid parts, and
+no example takes an `m.surface` body through it, so this hand-off is unproven (see its Scope section).
+What exists today:
+
+- Parts that are solids (wheel rims, suspension arms, brackets) follow the chain as written;
+  `examples/wheel-rim` and `examples/hero-asset` show the shapes it accepts.
+- Materials: [materials](../reference/materials.md#car-paint-and-glass) (`carPaint`, `glass`, `tire`, `metal`).
+- UV and bake decisions: [uv-cuts-lowpoly](uv-cuts-lowpoly.md), [baking-uv](baking-uv.md).
+- LODs and delivery: [export](../reference/export.md).
+
 ## Order of gates
 
-Run the cheap measurements at each stage and treat any unmeasured result as not passed:
+Run the cheap measurements at each stage and treat any unmeasured result as not passed. Gates 1 and 5
+(`drawing`, `shutLines`) and the `layout` check are options of `m.validate({ ... })` in code; the
+`forgeax model validate` command takes `surfaceQuality`, `edgeFlow`, `minThickness`, `uniqueUv`, `bake`
+and `contacts` only.
 
 1. Blockout: `dimension` and `silhouette` findings clean (`validate({ drawing })`).
 2. Lines: `curve-inflection`, `curve-spike`, `curve-curvature-rate` clean.
@@ -246,7 +262,8 @@ Run the cheap measurements at each stage and treat any unmeasured result as not 
 4. Flow: `feature-loop`, `aspect`, `size-ratio` clean (or accepted by name).
 5. Panels: every `shutLines` row `pass`; exceptions listed, not hidden.
 6. Motion: `scan` has no `confirmed` pair, mobility as intended, stops landed.
-7. Delivery: `validate` has no errors; `finish` exports the mesh.
+7. Delivery: `validate` has no errors; `finish` exports the mesh. Low mesh, UV, bake and LOD gates are in
+   [game-asset-pipeline](game-asset-pipeline.md#checklist-before-a-bake) and apply once step 9 is solved.
 
 ## What the tools do not decide
 

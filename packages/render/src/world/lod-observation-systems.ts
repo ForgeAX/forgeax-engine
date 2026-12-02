@@ -1,5 +1,4 @@
-import type { World } from '@forgeax/engine-ecs';
-import { defineResource, defineSystem } from '@forgeax/engine-ecs';
+import { defineResource, type World } from '@forgeax/engine-ecs';
 import {
   type LodObservationCapture,
   type LodObservationViewCapture,
@@ -18,6 +17,7 @@ import {
   viewAccepted,
 } from './render-views';
 import { RenderCommit, renderSubmission } from './render-world';
+import { addSimpleSystem } from './view-field';
 import { ViewFrame, viewFrameOf } from './view-frame-systems';
 import { type ViewRecorderState, viewComposition } from './view-output-systems';
 import { recordContext } from './view-record-context';
@@ -182,36 +182,30 @@ export function registerLodObservationSystem(
 ): void {
   const state: LodObservationState = { capture: undefined, failure: undefined };
   world.insertResource<LodObservationState>(LodObservationKey, state);
-  world
-    .addSystem(
-      RenderCommit,
-      defineSystem({
-        commands: 'none',
-        name: RENDER_LOD_OBSERVATION_SYSTEM,
-        queries: [{ read: [RenderView, ViewRecorder, ViewSubmission], optional: [ViewFrame] }],
-        fn: (world) => {
-          const { accepted, frame } = renderSubmission(world);
-          if (!accepted || !world.hasResource(RenderViewInput)) return;
-          const source = world.getResource(RenderViewInput);
-          let observed: ReturnType<typeof observedViews>;
-          try {
-            observed = observedViews(world, views, host, source);
-          } catch {
-            observed = 'view-state-unavailable';
-          }
-          if (typeof observed === 'string') {
-            state.failure = { code: observed, frame };
-            return;
-          }
-          state.failure = undefined;
-          state.capture = Object.freeze({
-            frameId: host.internals.observationFrameId ?? 0,
-            deviceGeneration: recordContext(host.internals).deviceScope.generation,
-            views: Object.freeze(observed),
-            source: captureSource(source),
-          });
-        },
-      }),
-    )
-    .unwrap();
+  addSimpleSystem(world, RenderCommit, {
+    name: RENDER_LOD_OBSERVATION_SYSTEM,
+    queries: [{ read: [RenderView, ViewRecorder, ViewSubmission], optional: [ViewFrame] }],
+    fn: (world) => {
+      const { accepted, frame } = renderSubmission(world);
+      if (!accepted || !world.hasResource(RenderViewInput)) return;
+      const source = world.getResource(RenderViewInput);
+      let observed: ReturnType<typeof observedViews>;
+      try {
+        observed = observedViews(world, views, host, source);
+      } catch {
+        observed = 'view-state-unavailable';
+      }
+      if (typeof observed === 'string') {
+        state.failure = { code: observed, frame };
+        return;
+      }
+      state.failure = undefined;
+      state.capture = Object.freeze({
+        frameId: host.internals.observationFrameId ?? 0,
+        deviceGeneration: recordContext(host.internals).deviceScope.generation,
+        views: Object.freeze(observed),
+        source: captureSource(source),
+      });
+    },
+  });
 }

@@ -123,13 +123,19 @@ function contextData(projection: MaterialRenderProjection): boolean {
   return true;
 }
 
-const particlePasses = new Set([
-  'particle-billboard',
-  'particle-mesh',
-  'particle-ribbon',
-  'particle-trail',
-  'particle-beam',
-]);
+const particlePasses = new Set(
+  'particle-billboard particle-mesh particle-ribbon particle-trail particle-beam'.split(' '),
+);
+
+export function hasModernMaterialPass(rows: MaterialRenderProjection['passes']): boolean {
+  return rows.some((pass) =>
+    pass.programs.some(
+      (program) =>
+        program.context.pipeline !== 'ray' &&
+        (program.address !== undefined || program.entry !== undefined || program.abi !== undefined),
+    ),
+  );
+}
 
 /** Current stock projection only: no retained result or immutable ABI assumption. */
 export function selectParticleMaterialContext(
@@ -138,29 +144,18 @@ export function selectParticleMaterialContext(
 ): MaterialRenderProjection {
   if (context === undefined) return projection;
   try {
-    // Inspection is optional. An exotic nested value may reject descriptor
-    // discovery; preserve its original clone/receiving failure boundary.
     if (!contextData(projection) || !dataOnly(projection, new Set())) return projection;
     const passes = projection.passes.map((pass) => {
       if (!particlePasses.has(pass.name)) return pass;
       const programs = pass.programs.filter((program) =>
         sameMaterialContext(program.context, context),
       );
-      // Keep a missing domain intact for the original receiving admission error.
       if (programs.length === 0) throw new Error('Unavailable particle material context');
       return programs.length === pass.programs.length ? pass : { ...pass, programs };
     });
-    const modern = (rows: MaterialRenderProjection['passes']) =>
-      rows.some((pass) =>
-        pass.programs.some(
-          (program) =>
-            program.context.pipeline !== 'ray' &&
-            (program.address !== undefined ||
-              program.entry !== undefined ||
-              program.abi !== undefined),
-        ),
-      );
-    return modern(passes) === modern(projection.passes) ? { ...projection, passes } : projection;
+    return hasModernMaterialPass(passes) === hasModernMaterialPass(projection.passes)
+      ? { ...projection, passes }
+      : projection;
   } catch {
     return projection;
   }

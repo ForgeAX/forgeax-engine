@@ -1,25 +1,24 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { maxOf, minOf } from './arrays';
 import { mergeFlags, setFlag } from './crease';
-import { atan2, hypot2 } from './dmath';
 import { type ModelingError, modelingError } from './errors';
-import {
-  type Axis,
-  add,
-  axisIndex,
-  cross,
-  dot,
-  faceCentroid,
-  faceNormal,
-  length,
-  newell,
-  normalize,
-  planeOffset,
-  scale,
-  sub,
-  type Tuple3,
-} from './geom';
-import { type CornerChannelName, type EditMesh, edgeKey, FACE_MIRRORED, NONE } from './mesh';
+import type { Axis, Tuple3 } from './geom';
+import { type CornerChannelName, type EditMesh, edgeKey, NONE } from './mesh';
+
+export const NO_ATTRIBUTION: Attribution = { label: 0, material: 0, tag: -1 };
+
+export function removeOrphanVertices(mesh: EditMesh, candidates: Set<number>): void {
+  if (mesh.faceCount !== 0 && candidates.size * 16 >= mesh.vertexHighWater) {
+    const used = new Uint8Array(mesh.vertexHighWater);
+    for (let h = 0; h < mesh.halfHighWater; h++) used[mesh.hVert[h] as number] = 1;
+    for (const v of candidates) if (used[v] !== 1) mesh.removeVertex(v);
+    return;
+  }
+  if (mesh.faceCount !== 0) {
+    for (let h = 0; h < mesh.halfHighWater && candidates.size !== 0; h++)
+      candidates.delete(mesh.hVert[h] as number);
+  }
+  for (const v of candidates) mesh.removeVertex(v);
+}
 
 /** Non-fatal fact an operation reports alongside its result. */
 export interface OpDiagnostic {
@@ -111,6 +110,13 @@ export function requireSegments(
   if (!Number.isInteger(value) || value < minimum) {
     return err(
       modelingError('model-invalid-argument', `${name} is an integer >= ${minimum}`, {
+        [name]: value,
+      }),
+    );
+  }
+  if (value > 0xffff_ffff) {
+    return err(
+      modelingError('model-invalid-argument', `${name} fits in an unsigned 32-bit count`, {
         [name]: value,
       }),
     );
@@ -572,108 +578,9 @@ export function extrudeRegion(
   return ok({ moved, walls });
 }
 
-function regionNormal(mesh: EditMesh, faces: readonly number[]): Tuple3 {
-  return normalize(
-    faces.reduce<Tuple3>(
-      (sum, f) => add(sum, newell(mesh.faceVertices(f).map((v) => mesh.position(v)))),
-      [0, 0, 0],
-    ),
-  );
-}
-
 export interface ExtrudeOptions {
   readonly distance: number;
   readonly region: RegionMode;
-}
-
-/**
- * Extrude faces along their region normal. Moved faces get role `top`; new walls
- * get role `side`. Walls inherit the sharp flag of the boundary edge they grow from.
- * Effect assertion (soft, design 7.4): each group's faces move by `distance` along
- * the region normal, and on a closed mesh the volume changes with the sign of
- * `distance` (beyond `tolerance` times the moved area); a violation is a warning.
- */
-export function extrude(
-  mesh: EditMesh,
-  faces: readonly number[],
-  options: ExtrudeOptions,
-  label: number,
-  tolerance: number,
-  diagnostics: OpDiagnostic[],
-): Result<RoleCounts, ModelingError> {
-  const distance = requireFinite('distance', options.distance);
-  if (!distance.ok) return distance;
-  if (options.distance === 0) {
-    return err(modelingError('model-invalid-argument', 'distance is non-zero', { distance: 0 }));
-  }
-  const region = requireRegionMode(options.region);
-  if (!region.ok) return region;
-  const closed = isClosed(mesh);
-  // Volumes about a local point: far from the origin, world-origin tetrahedra cancel
-  // catastrophically (a box at 1e5 m reported the wrong sign for a 1 cm extrusion).
-  const pivot = faces.length > 0 ? faceCentroid(mesh, faces[0] as number) : ([0, 0, 0] as Tuple3);
-  const volumeBefore = closed ? volumeAbout(mesh, pivot) : 0;
-  const area = faces.reduce(
-    (sum, f) => sum + length(newell(mesh.faceVertices(f).map((v) => mesh.position(v)))) / 2,
-    0,
-  );
-  const counts: RoleCounts = {};
-  const displaced: { faces: number; moved: number }[] = [];
-  for (const group of regionGroups(mesh, faces, options.region)) {
-    const normal = regionNormal(mesh, group);
-    if (length(normal) === 0) {
-      return err(
-        modelingError('model-degenerate', 'the extruded region has a defined normal', {
-          faces: group,
-        }),
-      );
-    }
-    const before = meanCentroid(mesh, group);
-    const offset = scale(normal, options.distance);
-    const done = extrudeRegion(mesh, group, (v) => add(mesh.position(v), offset));
-    if (!done.ok) return done;
-    const moved = dot(sub(meanCentroid(mesh, done.value.moved), before), normal);
-    if (Math.abs(moved - options.distance) > tolerance) {
-      displaced.push({ faces: group.length, moved });
-    }
-    markRole(mesh, done.value.moved, label, 'top', counts);
-    markRole(mesh, done.value.walls, label, 'side', counts);
-  }
-  if (displaced.length > 0) {
-    diagnostics.push({
-      severity: 'warn',
-      message: `${displaced.length} extruded group(s) moved by other than distance ${options.distance} along their normal`,
-      detail: { distance: options.distance, groups: displaced },
-    });
-  }
-  if (closed) {
-    const change = volumeAbout(mesh, pivot) - volumeBefore;
-    if (change * Math.sign(options.distance) < -tolerance * area) {
-      diagnostics.push({
-        severity: 'warn',
-        message: `the closed mesh volume changed by ${change}, against the sign of distance ${options.distance}; check for inverted faces or self-intersection`,
-        detail: { distance: options.distance, volumeChange: change },
-      });
-    }
-  }
-  return ok(counts);
-}
-
-function meanCentroid(mesh: EditMesh, faces: readonly number[]): Tuple3 {
-  const sum = faces.reduce<Tuple3>((acc, f) => add(acc, faceCentroid(mesh, f)), [0, 0, 0]);
-  return scale(sum, 1 / faces.length);
-}
-
-/** Signed volume of a closed mesh, summed from tetrahedra at `pivot`. */
-function volumeAbout(mesh: EditMesh, pivot: Tuple3): number {
-  let volume = 0;
-  for (const f of mesh.faces()) {
-    const p = mesh.faceVertices(f).map((v) => sub(mesh.position(v), pivot));
-    for (let i = 1; i + 1 < p.length; i++) {
-      volume += dot(p[0] as Tuple3, cross(p[i] as Tuple3, p[i + 1] as Tuple3)) / 6;
-    }
-  }
-  return volume;
 }
 
 /** Every edge has a face on both sides (and the mesh has faces). */
@@ -687,327 +594,12 @@ export interface OffsetOptions {
   readonly region: RegionMode;
 }
 
-/** Offset displacement limit, in multiples of `distance`; longer corner moves are clamped and reported. */
-const OFFSET_MITER_LIMIT = 4;
-
-/**
- * Offset faces so each face plane moves by `distance` along its own normal: every
- * vertex solves for the displacement that moves all its incident region face planes
- * by `distance` (exact for up to three independent planes, least squares on curved
- * neighbourhoods), clamped to the miter limit. Roles `top` and `side` as for extrude.
- * Effect assertion (soft): faces whose plane moved by other than `distance` within
- * `tolerance` are reported as a warning, separating miter-clamped faces.
- */
-export function offset(
-  mesh: EditMesh,
-  faces: readonly number[],
-  options: OffsetOptions,
-  label: number,
-  tolerance: number,
-  diagnostics: OpDiagnostic[],
-): Result<RoleCounts, ModelingError> {
-  const distance = requireFinite('distance', options.distance);
-  if (!distance.ok) return distance;
-  if (options.distance === 0) {
-    return err(modelingError('model-invalid-argument', 'distance is non-zero', { distance: 0 }));
-  }
-  const region = requireRegionMode(options.region);
-  if (!region.ok) return region;
-  const counts: RoleCounts = {};
-  const off: { face: number; moved: number; clamped: boolean }[] = [];
-  for (const group of regionGroups(mesh, faces, options.region)) {
-    const planes = group.map((f) => ({
-      normal: faceNormal(mesh, f),
-      point: faceCentroid(mesh, f),
-    }));
-    const incident = new Map<number, Tuple3[]>();
-    for (const [i, f] of group.entries()) {
-      const n = (planes[i] as { normal: Tuple3 }).normal;
-      for (const h of mesh.faceHalves(f)) {
-        const v = mesh.hVert[h] as number;
-        const list = incident.get(v) ?? [];
-        list.push(n);
-        incident.set(v, list);
-      }
-    }
-    const targets = new Map<number, Tuple3>();
-    const clamped = new Set<number>();
-    const limit = Math.abs(options.distance) * OFFSET_MITER_LIMIT;
-    for (const [v, normals] of incident) {
-      let move = planeOffset(normals, options.distance);
-      const reach = length(move);
-      if (reach > limit) {
-        move = scale(move, limit / reach);
-        clamped.add(v);
-      }
-      targets.set(v, add(mesh.position(v), move));
-    }
-    const corners = group.map((f) => [...mesh.faceHalves(f)].map((h) => mesh.hVert[h] as number));
-    const done = extrudeRegion(mesh, group, (v) => targets.get(v));
-    if (!done.ok) return done;
-    for (const [i, f] of done.value.moved.entries()) {
-      const plane = planes[i] as { normal: Tuple3; point: Tuple3 };
-      const moved = dot(sub(faceCentroid(mesh, f), plane.point), plane.normal);
-      if (Math.abs(moved - options.distance) > tolerance) {
-        const hit = (corners[i] as number[]).some((v) => clamped.has(v));
-        off.push({ face: f, moved, clamped: hit });
-      }
-    }
-    markRole(mesh, done.value.moved, label, 'top', counts);
-    markRole(mesh, done.value.walls, label, 'side', counts);
-  }
-  if (off.length > 0) {
-    const moved = off.map((x) => x.moved);
-    const clampedFaces = off.filter((x) => x.clamped).length;
-    diagnostics.push({
-      severity: 'warn',
-      message:
-        clampedFaces > 0
-          ? `${off.length} face plane(s) moved by other than distance; ${clampedFaces} touch corners clamped at the miter limit of ${OFFSET_MITER_LIMIT} x distance`
-          : `${off.length} face plane(s) moved by other than distance: their corners join more than three face directions (curved region)`,
-      detail: {
-        faces: off.length,
-        clampedFaces,
-        distance: options.distance,
-        minMoved: minOf(moved),
-        maxMoved: maxOf(moved),
-      },
-    });
-  }
-  return ok(counts);
-}
-
 export interface InsetOptions {
   readonly thickness: number;
   readonly region: RegionMode;
 }
 
-/**
- * Inset faces inside their own plane. The inner faces get role `inner`; the ring
- * of new faces gets role `rim`. Fails without changes when an inner face would
- * collapse or invert.
- */
-export function inset(
-  mesh: EditMesh,
-  faces: readonly number[],
-  options: InsetOptions,
-  label: number,
-): Result<RoleCounts, ModelingError> {
-  const thickness = requirePositive('thickness', options.thickness);
-  if (!thickness.ok) return thickness;
-  const region = requireRegionMode(options.region);
-  if (!region.ok) return region;
-  const counts: RoleCounts = {};
-  for (const group of regionGroups(mesh, faces, options.region)) {
-    const targets = insetTargets(mesh, group, options.thickness);
-    if (!targets.ok) return targets;
-    const done = extrudeRegion(mesh, group, (v) => targets.value.get(v));
-    if (!done.ok) return done;
-    markRole(mesh, done.value.moved, label, 'inner', counts);
-    markRole(mesh, done.value.walls, label, 'rim', counts);
-  }
-  return ok(counts);
-}
-
-/** Inner positions of the region boundary vertices (offset-line intersection). */
-function insetTargets(
-  mesh: EditMesh,
-  faces: readonly number[],
-  thickness: number,
-): Result<Map<number, Tuple3>, ModelingError> {
-  const { boundary } = region(mesh, faces);
-  const outgoing = new Map<number, number>();
-  for (const h of boundary) {
-    const a = mesh.hVert[h] as number;
-    if (outgoing.has(a)) {
-      return err(
-        modelingError('model-precondition', 'the inset region boundary visits each vertex once', {
-          vertex: a,
-        }),
-      );
-    }
-    outgoing.set(a, h);
-  }
-  const incoming = new Map<number, number>();
-  for (const h of boundary) incoming.set(mesh.hVert[mesh.hNext[h] as number] as number, h);
-  const targets = new Map<number, Tuple3>();
-  for (const [v, hOut] of outgoing) {
-    const hIn = incoming.get(v);
-    if (hIn === undefined) {
-      return err(
-        modelingError('model-precondition', 'the inset region boundary is closed', { vertex: v }),
-      );
-    }
-    const p = mesh.position(v);
-    const next = mesh.position(mesh.hVert[mesh.hNext[hOut] as number] as number);
-    const prev = mesh.position(mesh.hVert[hIn] as number);
-    const nOut = faceNormal(mesh, mesh.hFace[hOut] as number);
-    const nIn = faceNormal(mesh, mesh.hFace[hIn] as number);
-    const inwardOut = normalize(cross(nOut, normalize(sub(next, p))));
-    const inwardIn = normalize(cross(nIn, normalize(sub(p, prev))));
-    const denominator = 1 + dot(inwardOut, inwardIn);
-    if (denominator < 1e-6) {
-      return err(
-        modelingError('model-degenerate', 'boundary corners are not folded back onto themselves', {
-          vertex: v,
-        }),
-      );
-    }
-    targets.set(v, add(p, scale(add(inwardOut, inwardIn), thickness / denominator)));
-  }
-  for (const f of faces) {
-    const before = mesh.faceVertices(f).map((v) => mesh.position(v));
-    const after = mesh.faceVertices(f).map((v) => targets.get(v) ?? mesh.position(v));
-    const inverted = before.some((p, i) => {
-      const q = before[(i + 1) % before.length] as Tuple3;
-      const a = after[i] as Tuple3;
-      const b = after[(i + 1) % after.length] as Tuple3;
-      return dot(sub(q, p), sub(b, a)) <= 0;
-    });
-    if (inverted || dot(newell(before), newell(after)) <= 0) {
-      return err(
-        modelingError(
-          'model-degenerate',
-          'the inset thickness leaves every inner face with positive area',
-          { face: f, thickness },
-        ),
-      );
-    }
-  }
-  return ok(targets);
-}
-
 // ---- whole-mesh and attribute operations ------------------------------------------------
-
-export interface MirrorOptions {
-  readonly axis: Axis;
-  /** Vertices within this distance of the plane are snapped and shared. */
-  readonly weldDistance: number;
-}
-
-/** Mirror the whole mesh across the plane through the origin; the copy gets role `mirrored`. */
-export function mirror(mesh: EditMesh, options: MirrorOptions): Result<RoleCounts, ModelingError> {
-  const distance = requireFinite('weldDistance', options.weldDistance);
-  if (!distance.ok) return distance;
-  const k = axisIndex(options.axis);
-  const faces = mesh.faces();
-  const vertices = mesh.vertices();
-  const coordinates = vertices.map((v) => mesh.pos[v * 3 + k] as number);
-  const positive = coordinates.some((c) => c > options.weldDistance);
-  const negative = coordinates.some((c) => c < -options.weldDistance);
-  if (positive && negative) {
-    return err(
-      modelingError(
-        'model-precondition',
-        'the mesh lies on one side of the mirror plane (model one half, then mirror)',
-        { axis: options.axis },
-        'delete or bisect the geometry on the other side of the plane before mirroring',
-      ),
-    );
-  }
-  for (const f of faces) {
-    if (
-      mesh
-        .faceVertices(f)
-        .every((v) => Math.abs(mesh.pos[v * 3 + k] as number) <= options.weldDistance)
-    ) {
-      return err(
-        modelingError('model-precondition', 'no face lies on the mirror plane', {
-          face: f,
-          axis: options.axis,
-        }),
-      );
-    }
-  }
-  const image = new Map<number, number>();
-  for (const v of vertices) {
-    const p = mesh.position(v);
-    if (Math.abs(p[k]) <= options.weldDistance) {
-      p[k] = 0;
-      mesh.setPosition(v, ...p);
-      image.set(v, v);
-    } else {
-      p[k] = -p[k];
-      image.set(v, mesh.addVertex(...p));
-    }
-  }
-  const scratch = mesh.clone();
-  const copies: number[] = [];
-  for (const f of faces) {
-    const loop = mesh.faceVertices(f);
-    const halves = mesh.faceHalves(f);
-    const reversed = [...loop].reverse().map((v) => image.get(v) as number);
-    const added = mesh.addFace(reversed);
-    if (!added.ok) {
-      return err(
-        modelingError(
-          'model-precondition',
-          'the mesh is open along the mirror plane (model one half, then mirror)',
-          { face: f, axis: options.axis, cause: added.error.detail },
-        ),
-      );
-    }
-    const g = added.value;
-    scratch.copyFaceAttributesTo(f, mesh, g);
-    mesh.fFlags[g] = (mesh.fFlags[g] as number) | FACE_MIRRORED;
-    const newHalves = mesh.faceHalves(g);
-    for (let i = 0; i < halves.length; i++) {
-      const source = halves[halves.length - 1 - i] as number;
-      for (const name of mesh.channels.keys()) {
-        const value = scratch.corner(name, source);
-        if (value !== undefined) mesh.setCorner(name, newHalves[i] as number, value);
-      }
-    }
-    for (let i = 0; i < loop.length; i++) {
-      const a = loop[i] as number;
-      const b = loop[(i + 1) % loop.length] as number;
-      const flags = edgeFlagsBetween(scratch, a, b);
-      if (flags !== 0) setEdgeFlags(mesh, image.get(a) as number, image.get(b) as number, flags);
-    }
-    copies.push(g);
-  }
-  return ok({ mirrored: copies.length });
-}
-
-/** Move vertices of the given faces by an affine function. */
-export function transformVertices(
-  mesh: EditMesh,
-  vertices: readonly number[],
-  map: (p: Tuple3) => Tuple3,
-): Result<RoleCounts, ModelingError> {
-  for (const v of vertices) {
-    const q = map(mesh.position(v));
-    if (!q.every(Number.isFinite)) {
-      return err(
-        modelingError('model-invalid-argument', 'the transform yields finite positions', {
-          vertex: v,
-        }),
-      );
-    }
-    mesh.setPosition(v, ...q);
-  }
-  return ok({});
-}
-
-/** Reverse the orientation of the given faces. */
-export function flipFaces(
-  mesh: EditMesh,
-  faces: readonly number[],
-): Result<RoleCounts, ModelingError> {
-  const scratch = mesh.clone();
-  const saved = detachFaces(mesh, faces);
-  for (const f of faces) mesh.removeFace(f);
-  for (const s of saved) {
-    const reversed: SavedFace = {
-      face: s.face,
-      loop: [...s.loop].reverse(),
-      corners: [...s.corners].reverse(),
-    };
-    const restored = restoreFace(mesh, scratch, reversed, (v) => v);
-    if (!restored.ok) return restored;
-  }
-  return ok({ flipped: faces.length });
-}
 
 export function deleteFaces(
   mesh: EditMesh,
@@ -1022,112 +614,6 @@ export function deleteFaces(
   return ok({ deleted: faces.length });
 }
 
-/**
- * Merge vertices closer than `distance` (spatial hash, deterministic order) and
- * rebuild faces. Faces that collapse below 3 vertices are removed.
- */
-export function weld(
-  mesh: EditMesh,
-  distance: number,
-  repair: RepairSink,
-): Result<RoleCounts, ModelingError> {
-  const checked = requirePositive('distance', distance);
-  if (!checked.ok) return checked;
-  const cell = (x: number) => Math.floor(x / distance);
-  const buckets = new Map<string, number[]>();
-  const target = new Map<number, number>();
-  const events: RepairSite[] = [];
-  for (const v of mesh.vertices()) {
-    const p = mesh.position(v);
-    const [ix, iy, iz] = [cell(p[0]), cell(p[1]), cell(p[2])];
-    let found = NONE;
-    for (let dx = -1; dx <= 1 && found === NONE; dx++) {
-      for (let dy = -1; dy <= 1 && found === NONE; dy++) {
-        for (let dz = -1; dz <= 1 && found === NONE; dz++) {
-          for (const u of buckets.get(`${ix + dx},${iy + dy},${iz + dz}`) ?? []) {
-            if (length(sub(mesh.position(u), p)) <= distance) {
-              found = u;
-              break;
-            }
-          }
-        }
-      }
-    }
-    if (found === NONE) {
-      const key = `${ix},${iy},${iz}`;
-      const bucket = buckets.get(key) ?? [];
-      bucket.push(v);
-      buckets.set(key, bucket);
-      target.set(v, v);
-    } else {
-      target.set(v, found);
-      const at = mesh.position(found);
-      events.push({ at, deviation: length(sub(at, p)) });
-    }
-  }
-  if (events.length === 0) {
-    return err(
-      modelingError(
-        'model-op-no-effect',
-        `weld merges at least one vertex pair within ${distance} m`,
-        { distance, nearest: nearestPair(mesh) },
-        'raise distance above detail.nearest, or drop the weld',
-      ),
-    );
-  }
-  const scratch = mesh.clone();
-  const faces = mesh.faces();
-  const saved = detachFaces(mesh, faces);
-  const flags = mesh
-    .edges()
-    .map((e) => ({ ends: mesh.edgeVertices(e), flags: mesh.eFlags[e] as number }));
-  for (const f of faces) mesh.removeFace(f);
-  let collapsed = 0;
-  for (const s of saved) {
-    const loop: number[] = [];
-    const corners: number[] = [];
-    for (let i = 0; i < s.loop.length; i++) {
-      const v = target.get(s.loop[i] as number) as number;
-      if (loop.length > 0 && loop[loop.length - 1] === v) continue;
-      loop.push(v);
-      corners.push(s.corners[i] as number);
-    }
-    if (loop.length > 1 && loop[0] === loop[loop.length - 1]) {
-      loop.pop();
-      corners.pop();
-    }
-    if (loop.length < 3) {
-      collapsed++;
-      continue;
-    }
-    const restored = restoreFace(mesh, scratch, { face: s.face, loop, corners }, (v) => v);
-    if (!restored.ok) return restored;
-  }
-  for (const { ends, flags: f } of flags) {
-    if (f !== 0)
-      setEdgeFlags(mesh, target.get(ends[0]) as number, target.get(ends[1]) as number, f);
-  }
-  for (const [v, t] of target) if (v !== t) mesh.removeVertex(v);
-  repair({ op: 'weld', ...repairBase(events), collapsedFaces: collapsed });
-  return ok({});
-}
-
-/** Distance of the closest vertex pair (brute force, bounded to keep diagnostics cheap). */
-function nearestPair(mesh: EditMesh): number | undefined {
-  const vertices = mesh.vertices();
-  if (vertices.length < 2 || vertices.length > NEAREST_PAIR_LIMIT) return undefined;
-  let best = Infinity;
-  for (let i = 0; i < vertices.length; i++) {
-    const p = mesh.position(vertices[i] as number);
-    for (let j = i + 1; j < vertices.length; j++) {
-      best = Math.min(best, length(sub(mesh.position(vertices[j] as number), p)));
-    }
-  }
-  return best;
-}
-
-const NEAREST_PAIR_LIMIT = 4096;
-
 export type ProjectionMode = 'box' | 'planar' | 'cylinder';
 
 export interface ProjectOptions {
@@ -1139,70 +625,11 @@ export interface ProjectOptions {
   readonly channel?: 'uv0' | 'uv1';
 }
 
-/**
- * Write UVs by projecting positions. Box projection picks the dominant normal axis
- * per face. Cylinder projection unrolls the angle around `axis` at each face's mean
- * radius (u) against the height along it (v), keeping a face's corners on one side
- * of the angular seam; faces within 45 degrees of the axis (caps) use planar
- * projection along it. Effect assertion (soft): faces whose UV triangles have zero
- * area are reported.
- */
-export function projectUv(
-  mesh: EditMesh,
-  faces: readonly number[],
-  options: ProjectOptions,
-  tolerance: number,
+export function uvProjectionReport(
+  count: number,
+  flat: number,
   diagnostics: OpDiagnostic[],
 ): Result<RoleCounts, ModelingError> {
-  const s = requirePositive('scale', options.scale);
-  if (!s.ok) return s;
-  const channel = options.channel ?? 'uv0';
-  const k0 = axisIndex(options.axis ?? 'y');
-  const [ku, kw] = [(k0 + 2) % 3, (k0 + 1) % 3];
-  let flat = 0;
-  for (const f of faces) {
-    const n = faceNormal(mesh, f);
-    const halves = mesh.faceHalves(f);
-    const points = halves.map((h) => mesh.position(mesh.hVert[h] as number));
-    let uvs: [number, number][];
-    if (options.mode === 'cylinder' && Math.abs(n[k0] as number) < Math.SQRT1_2) {
-      const centroid = faceCentroid(mesh, f);
-      const center = atan2(centroid[ku] as number, centroid[kw] as number);
-      const radius =
-        points.reduce((sum, p) => sum + hypot2(p[ku] as number, p[kw] as number), 0) /
-        points.length;
-      uvs = points.map((p) => {
-        let angle = atan2(p[ku] as number, p[kw] as number);
-        while (angle - center > Math.PI) angle -= 2 * Math.PI;
-        while (center - angle > Math.PI) angle += 2 * Math.PI;
-        return [angle * radius, p[k0] as number];
-      });
-    } else {
-      const k =
-        options.mode !== 'box'
-          ? k0
-          : Math.abs(n[0]) >= Math.abs(n[1]) && Math.abs(n[0]) >= Math.abs(n[2])
-            ? 0
-            : Math.abs(n[1]) >= Math.abs(n[2])
-              ? 1
-              : 2;
-      const sign = options.mode === 'box' && (n[k] as number) < 0 ? -1 : 1;
-      uvs = points.map((p) =>
-        k === 0 ? [-sign * p[2], p[1]] : k === 1 ? [p[0], -sign * p[2]] : [sign * p[0], p[1]],
-      );
-    }
-    for (const [i, h] of halves.entries()) {
-      const uv = uvs[i] as [number, number];
-      mesh.setCorner(channel, h, [uv[0] / options.scale, uv[1] / options.scale]);
-    }
-    let area = 0;
-    for (let i = 0; i < uvs.length; i++) {
-      const a = uvs[i] as [number, number];
-      const b = uvs[(i + 1) % uvs.length] as [number, number];
-      area += a[0] * b[1] - b[0] * a[1];
-    }
-    if (Math.abs(area) / 2 <= tolerance * tolerance) flat++;
-  }
   if (flat > 0) {
     diagnostics.push({
       severity: 'warn',
@@ -1210,7 +637,7 @@ export function projectUv(
       detail: { faces: flat },
     });
   }
-  return ok({ projected: faces.length });
+  return ok({ projected: count });
 }
 
 export function markEdges(mesh: EditMesh, edges: readonly number[], flag: number, on: boolean) {

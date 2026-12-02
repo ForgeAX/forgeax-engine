@@ -1,10 +1,10 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import type { ModelingError } from '../../errors';
 import { pcurvePoint } from '../curves';
 import { faceLoops } from '../faces';
 import { surfaceDomain } from '../surfaces';
 import { inTrimCover, type TrimLoop, windingCrossing } from '../trim';
-import { brepError, type Coedge, type Edge, type Face, type PCurve, type Shape } from '../types';
+import { brepFail, type Coedge, type Edge, type Face, type PCurve, type Shape } from '../types';
 import type { P2 } from '../vec';
 
 /** Largest deviation of a trim polyline from its pcurve, in (u, v) units. */
@@ -91,7 +91,7 @@ export function trimIndexOf(shape: Shape, f: number): Result<TrimIndex, Modeling
   const face = shape.faces[f] as Face;
   const { outer, holes } = faceLoops(shape, f);
   if (outer.length === 0)
-    return err(brepError('brep-loop-open', 'a face with an outer loop', { face: f }));
+    return brepFail('brep-loop-open', 'a face with an outer loop', { face: f });
   const loops: TrimLoop[] = [
     { points: ringPoints(shape, outer), outer: true },
     ...holes.map((h) => ({ points: ringPoints(shape, h), outer: false })),
@@ -110,7 +110,7 @@ export function trimIndexOf(shape: Shape, f: number): Result<TrimIndex, Modeling
       if (p[1] > v1) v1 = p[1];
     }
   if (!(u1 >= u0 && v1 >= v0 && Number.isFinite(u0 + u1 + v0 + v1)))
-    return err(brepError('brep-loop-open', 'a face with finite trim loops', { face: f }));
+    return brepFail('brep-loop-open', 'a face with finite trim loops', { face: f });
   const du = (u1 - u0) / GRID || 1;
   const dv = (v1 - v0) / GRID || 1;
   const cell = (x: number, lo: number, d: number): number =>

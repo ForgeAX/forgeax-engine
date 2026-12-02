@@ -41,7 +41,7 @@
   "dependencies": {
     "@forgeax/engine-net": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
-    "ws": "^8.22.0"
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@forgeax/engine-ecs": "workspace:*",

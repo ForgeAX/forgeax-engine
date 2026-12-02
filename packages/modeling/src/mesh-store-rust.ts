@@ -1,13 +1,14 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import {
   createRustEditMesh,
-  getModelingKernelWasm,
+  isModelingKernelExplicitlyInitialized,
   KERNEL_CORNER_CHANNELS,
   type KernelError,
   type RustEditMesh,
 } from '@forgeax/modeling-kernel';
 import { type ModelingError, type ModelingErrorCode, modelingError } from './errors';
-import { type CornerChannelName, EditMesh, NONE } from './mesh';
+import { debugValidate, InvariantError, invariantChecksEnabled } from './invariants';
+import { type CornerChannelName, EditMesh, NONE, takeMeshState } from './mesh';
 import {
   type CornerChannelView,
   type EditMeshSoaViews,
@@ -19,6 +20,27 @@ import {
 import type { Domain, Selector } from './selectors';
 
 const ALIVE = 0x80000000;
+
+/** A kernel cardinality failure named by the selector expression, as the reference names it. */
+function selectorError<D extends Domain>(
+  selector: Selector<D>,
+  error: ModelingError,
+): ModelingError {
+  if (error.code === 'model-selection-empty') {
+    return modelingError(
+      error.code,
+      `selector ${selector.description} matches at least one ${selector.domain}`,
+      { selector: selector.description },
+    );
+  }
+  if (error.code === 'model-selection-cardinality') {
+    return modelingError(error.code, `selector ${selector.description}: ${error.expected}`, {
+      ...error.detail,
+      selector: selector.description,
+    });
+  }
+  return error;
+}
 
 export function kernelErrorToModelingError(error: KernelError): ModelingError {
   const codeMap: Readonly<Record<string, ModelingErrorCode>> = {
@@ -36,7 +58,11 @@ export function kernelErrorToModelingError(error: KernelError): ModelingError {
     'kernel-op-no-effect': 'model-op-no-effect',
   };
   const code = codeMap[error.code] ?? 'model-internal';
-  return modelingError(code, error.reason, { field: error.field, kernelCode: error.code });
+  return modelingError(code, error.reason, {
+    field: error.field,
+    kernelCode: error.code,
+    ...error.detail,
+  });
 }
 
 /**
@@ -175,6 +201,27 @@ export class RustEditMeshStore implements EditMeshStore {
     return idx;
   }
 
+  /** Register names already interned in Rust `EditMesh` so JS mirror tables stay 1:1. */
+  registerRustNames(names: {
+    readonly tags?: readonly string[];
+    readonly labels?: readonly string[];
+    readonly roles?: readonly string[];
+    readonly materials?: readonly string[];
+  }): void {
+    if (names.tags !== undefined) {
+      for (const name of names.tags) this.internTag(name, true);
+    }
+    if (names.labels !== undefined) {
+      for (const name of names.labels) this.internLabel(name);
+    }
+    if (names.roles !== undefined) {
+      for (const name of names.roles) this.internRole(name);
+    }
+    if (names.materials !== undefined) {
+      for (const name of names.materials) this.internMaterial(name);
+    }
+  }
+
   /** Pre-intern all name-table entries from `source` so Rust-side merges stay 1:1 with JS tables. */
   syncNameTablesFrom(source: RustEditMeshStore): void {
     for (const name of source.tagNames) this.internTag(name, true);
@@ -197,7 +244,7 @@ export class RustEditMeshStore implements EditMeshStore {
     const encoded = selector.encode();
     if (!encoded.ok) return encoded;
     const res = this.rustMesh.evalFxsl(encoded.value, true);
-    if (!res.ok) return err(kernelErrorToModelingError(res.error));
+    if (!res.ok) return err(selectorError(selector, kernelErrorToModelingError(res.error)));
     return ok(Array.from(res.value));
   }
 
@@ -244,18 +291,7 @@ export function createEditMeshStore(
   policy: KernelPolicy = 'auto',
 ): Result<EditMeshStore, ModelingError> {
   if (policy === 'ts') return ok(new TsEditMeshStore());
-  const wasm = getModelingKernelWasm();
-  if (wasm === undefined) {
-    if (policy === 'rust') {
-      return err(
-        modelingError(
-          'model-precondition',
-          'Rust WASM modeling kernel is initialized before selecting backend: "rust"',
-          { backend: 'rust' },
-          'call initModelingKernelWasmSync() or use backend: "auto"',
-        ),
-      );
-    }
+  if (policy === 'auto' && !isModelingKernelExplicitlyInitialized()) {
     return ok(new TsEditMeshStore());
   }
   const mesh = createRustEditMesh();
@@ -263,8 +299,16 @@ export function createEditMeshStore(
   return ok(new RustEditMeshStore(mesh.value));
 }
 
+export interface MeshSelectionMapping {
+  readonly domain: 'face' | 'edge' | 'vert';
+  readonly ids: number[];
+}
+
 /** Copy a TS `EditMesh` into a fresh `RustEditMeshStore` (lossless topology, attributes & corners). */
-export function syncTsToRust(source: EditMesh): Result<RustEditMeshStore, ModelingError> {
+export function syncTsToRust(
+  source: EditMesh,
+  selection?: MeshSelectionMapping,
+): Result<RustEditMeshStore, ModelingError> {
   const created = createRustEditMesh();
   if (!created.ok) return err(kernelErrorToModelingError(created.error));
   const store = new RustEditMeshStore(created.value);
@@ -286,6 +330,25 @@ export function syncTsToRust(source: EditMesh): Result<RustEditMeshStore, Modeli
       return err(kernelErrorToModelingError(rv.error));
     }
     vMap[v] = rv.value;
+    if (selection?.domain === 'vert') selection.ids[v] = rv.value;
+  }
+
+  // Pre-allocate edges in source.edges() order so half-edge ordering and polarity stay lossless.
+  const srcEdges: number[] = [];
+  const edgePairs: number[] = [];
+  for (const e of source.edges()) {
+    const a = vMap[source.hVert[e * 2] as number] as number;
+    const b = vMap[source.hVert[e * 2 + 1] as number] as number;
+    if (a === NONE || b === NONE || a === b) continue;
+    srcEdges.push(e);
+    edgePairs.push(a, b);
+  }
+  if (edgePairs.length > 0) {
+    const reserved = rust.reserveEdges(edgePairs);
+    if (!reserved.ok) {
+      store.dispose();
+      return err(kernelErrorToModelingError(reserved.error));
+    }
   }
 
   const channelNames = [...source.channels.keys()];
@@ -300,6 +363,7 @@ export function syncTsToRust(source: EditMesh): Result<RustEditMeshStore, Modeli
       return err(kernelErrorToModelingError(rf.error));
     }
     facePairs.push([f, rf.value]);
+    if (selection?.domain === 'face') selection.ids[f] = rf.value;
   }
 
   // Write face metadata directly into WASM linear memory via zero-copy views.
@@ -315,27 +379,31 @@ export function syncTsToRust(source: EditMesh): Result<RustEditMeshStore, Modeli
     }
   }
 
-  // Copy edge flags
-  for (const e of source.edges()) {
+  // Copy edge flags (reserved in 1:1 source.edges() order).
+  for (let destEdge = 0; destEdge < srcEdges.length; destEdge++) {
+    const e = srcEdges[destEdge] as number;
     const ef = source.eFlags[e] as number;
-    if (ef === 0) continue;
-    const [a, b] = source.edgeVertices(e);
-    const rh = rust.findHalf(vMap[a] as number, vMap[b] as number);
-    if (rh !== NONE) views.eFlags[rh >> 1] = ef;
+    if (ef !== 0) views.eFlags[destEdge] = ef;
+    if (selection?.domain === 'edge') selection.ids[e] = destEdge;
   }
 
-  // Copy corner channels
+  // A corner write may grow WASM memory. Resolve the destination loop before writing it.
   if (channelNames.length > 0) {
+    const destinations: number[] = [];
     for (const [sf, df] of facePairs) {
       const srcHalves = source.faceHalves(sf);
-      const v0 = rust.views();
-      let rh = v0.fHalf[df] as number;
-      for (const sh of srcHalves) {
-        for (const chName of channelNames) {
-          const val = source.corner(chName, sh);
-          if (val !== undefined) rust.setCorner(chName, rh, val);
+      const view = rust.views();
+      destinations.length = srcHalves.length;
+      let h = view.fHalf[df] as number;
+      for (let i = 0; i < srcHalves.length; i++) {
+        destinations[i] = h;
+        h = view.hNext[h] as number;
+      }
+      for (const [i, sh] of srcHalves.entries()) {
+        for (const name of channelNames) {
+          const value = source.corner(name, sh);
+          if (value !== undefined) rust.setCorner(name, destinations[i] as number, value);
         }
-        rh = v0.hNext[rh] as number;
       }
     }
   }
@@ -343,11 +411,61 @@ export function syncTsToRust(source: EditMesh): Result<RustEditMeshStore, Modeli
   return ok(store);
 }
 
+/**
+ * Evaluate an author selector with its ordinary diagnostics and custom callback
+ * support. The editable projection has dense IDs. Mutations still use Rust IDs.
+ */
+export function resolveAuthorSelector(
+  source: RustEditMeshStore,
+  selector: Selector<'face' | 'edge' | 'vert'>,
+): Result<number[], ModelingError> {
+  const sourceIds: number[] = [];
+  const projected = projectRustMesh(source, { domain: selector.domain, ids: sourceIds });
+  if (!projected.ok) return projected;
+  const selected = selector.resolve(projected.value);
+  if (invariantChecksEnabled()) {
+    const violations = debugValidate(projected.value);
+    if (violations.length > 0) throw new InvariantError(selector.description, violations);
+  }
+  return selected.ok ? mapSelectorIds(selector, selected.value, sourceIds) : selected;
+}
+
+export function mapSelectorIds(
+  selector: Selector<'face' | 'edge' | 'vert'>,
+  selected: readonly number[],
+  mapping: readonly number[],
+): Result<number[], ModelingError> {
+  const ids: number[] = [];
+  for (const id of selected) {
+    const sourceId = mapping[id];
+    if (sourceId === undefined) {
+      return err(
+        modelingError('model-invalid-argument', 'a custom selector returns live mesh IDs', {
+          selector: selector.description,
+          id,
+        }),
+      );
+    }
+    ids.push(sourceId);
+  }
+  return ok(ids);
+}
+
 /** Copy a `RustEditMeshStore`'s live SoA state into an existing TS `EditMesh`. */
 export function syncRustToTs(
   source: RustEditMeshStore,
   target: EditMesh,
 ): Result<void, ModelingError> {
+  const projected = projectRustMesh(source);
+  if (!projected.ok) return projected;
+  takeMeshState(target, projected.value);
+  return ok(undefined);
+}
+
+function projectRustMesh(
+  source: RustEditMeshStore,
+  selection?: MeshSelectionMapping,
+): Result<EditMesh, ModelingError> {
   const next = new EditMesh();
   for (const name of source.tagNames) next.tagIndex(name, true);
   for (let i = 1; i < source.labelNames.length; i++) {
@@ -364,7 +482,9 @@ export function syncRustToTs(
   const vMap = new Int32Array(v.vertexHighWater).fill(NONE);
   for (let i = 0; i < v.vertexHighWater; i++) {
     if (((v.vGen[i] ?? 0) & ALIVE) === 0) continue;
-    vMap[i] = next.addVertex(v.pos[i * 3] ?? 0, v.pos[i * 3 + 1] ?? 0, v.pos[i * 3 + 2] ?? 0);
+    const dv = next.addVertex(v.pos[i * 3] ?? 0, v.pos[i * 3 + 1] ?? 0, v.pos[i * 3 + 2] ?? 0);
+    vMap[i] = dv;
+    if (selection?.domain === 'vert') selection.ids[dv] = i;
   }
 
   const activeChannels: {
@@ -392,6 +512,7 @@ export function syncRustToTs(
     const added = next.addFace(loop, v.fMaterial[f] ?? 0);
     if (!added.ok) return added;
     const df = added.value;
+    if (selection?.domain === 'face') selection.ids[df] = f;
     next.fLabel[df] = v.fLabel[f] ?? 0;
     next.fRole[df] = v.fRole[f] ?? 0;
     next.fFlags[df] = v.fFlags[f] ?? 0;
@@ -417,14 +538,16 @@ export function syncRustToTs(
   const edgeHW = v.halfHighWater >> 1;
   for (let e = 0; e < edgeHW; e++) {
     const ef = v.eFlags[e] ?? 0;
-    if (ef === 0) continue;
+    if (ef === 0 && selection?.domain !== 'edge') continue;
     const a = v.hVert[e * 2] ?? NONE;
     const b = v.hVert[e * 2 + 1] ?? NONE;
     if (a === NONE || b === NONE) continue;
     const dh = next.findHalf(vMap[a] ?? NONE, vMap[b] ?? NONE);
-    if (dh !== NONE) next.eFlags[dh >> 1] = ef;
+    if (dh === NONE) continue;
+    const destEdge = dh >> 1;
+    next.eFlags[destEdge] = ef;
+    if (selection?.domain === 'edge') selection.ids[destEdge] = e;
   }
 
-  target.assign(next);
-  return ok(undefined);
+  return ok(next);
 }

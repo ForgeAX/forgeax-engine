@@ -9,7 +9,7 @@ trunk at 14699bb4 plus the coordinator's #609 hygiene merge.
 | Stage | Owner | Today |
 |---|---|---|
 | Face pair dispatch | `src/brep/boolean.ts` `booleanSolids` (~L606-760) | NURBS enters only against a plane (`nurbsPlane`). NURBS x cylinder and NURBS x NURBS return `brep-ssi-unsupported` |
-| Pair intersection | `intersectSurfaces` (`src/brep/intersect.ts` L187) | Dispatches NURBS x analytic to `nurbsAnalyticSection` (L225-227); NURBS x NURBS to `nurbsNurbsSection` (`intersect-nurbs-nurbs.ts`) |
+| Pair intersection | `intersectSurfaces` (`src/brep/intersect.ts` L187) | Dispatches NURBS x analytic to `nurbsAnalyticSection` (L225-227); NURBS x NURBS to `nurbsNurbsSection` (`intersect-nurbs-analytic.ts`) |
 | Marching | `src/brep/ssi/intersect-faces.ts` `intersectFaces` (L256), `march`, `fitBranch` | Yields `SsiBranch` with `closed`, `ends`, `bound` |
 | Section conversion | `sectionFromSsi` (`intersect-nurbs-analytic.ts` L142) | Builds the `IntersectionBranch` list used by the boolean |
 | Chain closure | `joinBranches(branches, eps)` (`src/brep/query/stitch.ts` L114) | Pairs open ends within eps; reasons gap-over-tol / junction / boundary / open |

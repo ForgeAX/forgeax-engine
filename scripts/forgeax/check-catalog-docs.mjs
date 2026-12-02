@@ -1,5 +1,6 @@
 import { access, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const engineRoot = process.cwd();
 const editorRootArg = process.argv.indexOf('--editor-root');
@@ -13,6 +14,7 @@ if (editorRootArg >= 0 && editorRoot === undefined) {
 }
 
 const engineDocuments = [
+  ['packages/pack/README.md', ['SCRIPTABLE_PACK_ASSET_KINDS']],
   [
     'packages/assets-runtime/README.md',
     [
@@ -401,16 +403,11 @@ async function checkAuthorityAuditContract(root) {
 
 async function checkScriptablePackMatrix(root) {
   const failures = [];
-  const matrixPath = 'packages/pack/src/scriptable-pack-kinds.ts';
-  const matrixSource = await readFile(resolve(root, matrixPath), 'utf8');
-  const matrixBody = matrixSource.match(
-    /SCRIPTABLE_PACK_ASSET_KINDS\s*=\s*\[([\s\S]*?)\]\s+as const/,
-  )?.[1];
-  const kinds = [...(matrixBody?.matchAll(/'([^']+)'/g) ?? [])].map((match) => match[1]);
-  if (kinds.length === 0) {
-    failures.push(`engine/${matrixPath}: could not read SCRIPTABLE_PACK_ASSET_KINDS`);
-    return failures;
-  }
+  const matrixPath = 'packages/types/src/asset-runtime.ts';
+  const { builtinAssetKinds } = await import(pathToFileURL(resolve(root, matrixPath)).href);
+  const kinds = builtinAssetKinds();
+  if (kinds.length === 0)
+    return [`engine/${matrixPath}: builtinAssetKinds must list supported kinds`];
   const matrixDocuments = [
     'packages/types/README.md',
     'packages/assets-runtime/README.md',

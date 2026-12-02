@@ -1,5 +1,6 @@
 import { type Mat4, mat4 } from '@forgeax/engine-math';
 import type {
+  GraphBuffer,
   GraphResourceResolver,
   RenderGraphBuilder,
   RenderGraphError,
@@ -14,10 +15,17 @@ import {
   GPU_TEXTURE_USAGE_STORAGE_BINDING,
   GPU_TEXTURE_USAGE_TEXTURE_BINDING,
 } from '../gpu-texture-usage';
+import {
+  GPU_BUFFER_USAGE_COPY_DST,
+  GPU_BUFFER_USAGE_COPY_SRC,
+  GPU_BUFFER_USAGE_UNIFORM,
+} from '../gpu-usage';
+import { hasValidAutoExposureState } from '../pipeline/standard-output/auto-exposure/gpu';
 import type { _InternalRenderPipelineContext } from '../record/render-context';
 import { VIEW_UNIFORM_BYTES } from '../record/view-ubo';
 import {
   createRenderPipelineTarget,
+  importHistorySurface,
   type RenderPipelineFrame,
   type RenderPipelineTarget,
 } from '../render-pipeline';
@@ -62,8 +70,7 @@ function analysisTarget(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   kind: 'guide' | 'moire',
   role: 'read' | 'write',
-  width: number,
-  height: number,
+  size: { readonly width: number; readonly height: number },
   compute: boolean,
 ): Result<RenderPipelineTarget, RenderGraphError> {
   const label = `tsr-${kind}-${role}`;
@@ -72,31 +79,19 @@ function analysisTarget(
     if (state.tsr === undefined) throw new Error('TSR analysis history is not admitted');
     return state.tsr[kind][role === 'read' ? temporalReadIndex(state) : temporalWriteIndex(state)];
   };
-  const texture = graph.importTexture(
+  return importHistorySurface(
+    graph,
     label,
     {
       format: TSR_ANALYSIS_FORMATS[kind],
-      size: { width, height },
+      size,
       usage:
         GPU_TEXTURE_USAGE_COPY_SRC |
         (compute ? GPU_TEXTURE_USAGE_STORAGE_BINDING : GPU_TEXTURE_USAGE_RENDER_ATTACHMENT) |
         GPU_TEXTURE_USAGE_TEXTURE_BINDING,
     },
-    (frame) => surface(frame).texture,
+    surface,
   );
-  if (!texture.ok) return texture;
-  const view = graph.importView(
-    texture.value,
-    { dimension: '2d', label: `${label}.view` },
-    (frame) => surface(frame).view,
-  );
-  if (!view.ok) return view;
-  return ok({
-    texture: texture.value,
-    view: view.value,
-    format: TSR_ANALYSIS_FORMATS[kind],
-    sampleCount: 1,
-  });
 }
 
 type ResurrectionKind = 'guide' | 'color' | 'stability';
@@ -143,7 +138,8 @@ function resurrectionTarget(
       resurrectionStoreSlot(tsr.resurrection);
     return tsr.resurrection.slots[slot][kind];
   };
-  const texture = graph.importTexture(
+  return importHistorySurface(
+    graph,
     label,
     {
       format,
@@ -153,16 +149,8 @@ function resurrectionTarget(
           ? GPU_TEXTURE_USAGE_COPY_DST | GPU_TEXTURE_USAGE_TEXTURE_BINDING
           : GPU_TEXTURE_USAGE_TEXTURE_BINDING,
     },
-    (frame) => surface(frame).texture,
+    surface,
   );
-  if (!texture.ok) return texture;
-  const view = graph.importView(
-    texture.value,
-    { dimension: '2d', label: `${label}.view` },
-    (frame) => surface(frame).view,
-  );
-  if (!view.ok) return view;
-  return ok({ texture: texture.value, view: view.value, format, sampleCount: 1 });
 }
 
 /** Whether this frame publishes a snapshot, and the unjittered view-projection that goes with it. */
@@ -185,6 +173,7 @@ function addResurrectionStore(
   targets: TypedTemporalResolveTargets,
   guideWrite: RenderPipelineTarget,
   capacity: { readonly width: number; readonly height: number },
+  paramsGraphBuffer?: GraphBuffer,
 ): Result<void, RenderGraphError> {
   const guide = resurrectionTarget(graph, 'guide', 'store', TSR_ANALYSIS_FORMATS.guide, capacity);
   if (!guide.ok) return guide;
@@ -205,16 +194,22 @@ function addResurrectionStore(
     [targets.writeStability, stability.value, 'output'],
   ] as const;
   const added = graph.addCopyPass('tsr-resurrection-store', {
-    accesses: pairs.flatMap(([source, destination]) => [
-      { resource: source.view, usage: 'copy-src' as const },
-      { resource: destination.view, usage: 'copy-dst' as const },
-    ]),
+    accesses: [
+      ...pairs.flatMap(([source, destination]) => [
+        { resource: source.view, usage: 'copy-src' as const },
+        { resource: destination.view, usage: 'copy-dst' as const },
+      ]),
+      ...(paramsGraphBuffer === undefined
+        ? []
+        : [{ resource: paramsGraphBuffer, usage: 'copy-src' as const }]),
+    ],
     executeIf: (frame) => resurrectionStore(frame) !== undefined,
     encodeDirect(encoder, frame, resources) {
       const store = resurrectionStore(frame);
       if (store === undefined) return;
       const width = store.view?.input.internalWidth ?? frame.targetW;
       const height = store.view?.input.internalHeight ?? frame.targetH;
+      const slot = resurrectionStoreSlot(store.tsr.resurrection);
       for (const [source, destination, lattice] of pairs)
         encoder.copyTextureToTexture(
           { texture: resources.texture(source.texture).unwrap() },
@@ -223,11 +218,21 @@ function addResurrectionStore(
             ? { width, height, depthOrArrayLayers: 1 }
             : { width: frame.targetW, height: frame.targetH, depthOrArrayLayers: 1 },
         );
+      if (paramsGraphBuffer !== undefined) {
+        encoder.copyBufferToBuffer(
+          resources.buffer(paramsGraphBuffer).unwrap(),
+          22 * 4,
+          store.tsr.exposureHistory,
+          (2 + slot) * 4,
+          4,
+        );
+      }
       store.tsr.resurrection.pending = {
-        slot: resurrectionStoreSlot(store.tsr.resurrection),
+        slot,
         viewProjection: Float32Array.from(store.viewProjection),
         inputWidth: width,
         inputHeight: height,
+        exposure: frame.camera.exposure,
         reset: store.reset,
       };
     },
@@ -280,6 +285,7 @@ function writeResurrectionTerms(
     60,
   );
   words[76] = 1;
+  floats[77] = resurrection.slots[source].exposure;
 }
 
 /** UE WorldDepthToPixelWorldRadius (SceneView.cpp:2680-2685): pixel radius = x * depth + y. */
@@ -299,6 +305,7 @@ function writeDepthModel(
 function writeFlickerTerms(
   floats: Float32Array,
   frame: RenderPipelineFrame,
+  state: TemporalGpuState,
   previousSampleTime: number | undefined,
   width: number,
 ): void {
@@ -308,8 +315,9 @@ function writeFlickerTerms(
   const flicker = flickerTerms(deltaSeconds, width);
   floats[20] = flicker.invThreshold;
   floats[21] = flicker.invMaxParallax;
-  // The Standard output stage applies the camera exposure after TSR (UE accumulates exposed color).
+  // Current & previous guide exposure (auto-exposure overwrites both on GPU in tsr-exposure-sync).
   floats[22] = frame.camera.exposure;
+  floats[23] = state.tsr?.guideExposure[temporalReadIndex(state)] ?? frame.camera.exposure;
 }
 
 function writeClipTerms(
@@ -403,7 +411,7 @@ function parameters(
   floats[15] = frame.targetH;
   const projection = cameraLensProjection(frame.camera, active.matA);
   writeDepthModel(floats, frame, projection, width);
-  writeFlickerTerms(floats, frame, previous?.sampleTimeSeconds, width);
+  writeFlickerTerms(floats, frame, state, previous?.sampleTimeSeconds, width);
   writeClipTerms(floats, active, view, projection);
   writeResurrectionTerms(floats, words, active, view, state, { width, height });
   const written = frame.runtime.device.queue.writeBuffer(buffer, 0, u8);
@@ -482,6 +490,7 @@ function addTsrStage(
   targets: TypedTemporalResolveTargets,
   sceneVelocity: TypedTemporalResolveTargets['sceneVelocity'],
   compute: boolean,
+  paramsGraphBuffer?: GraphBuffer,
 ): Result<void, RenderGraphError> {
   const inputDomain = tsrStageIsInputDomain(stage.stage);
   const wgSize = tsrStageWorkgroupSize(stage.stage);
@@ -554,12 +563,17 @@ function addTsrStage(
   };
   const complete = (frame: RenderPipelineFrame, ready: ReturnType<typeof prepare>) => {
     if (stage.stage !== 'reconstruct') return;
-    if (ready.state.tsr !== undefined)
+    if (ready.state.tsr !== undefined) {
       ready.state.tsr.pendingInput = [ready.params.width, ready.params.height];
+      ready.state.tsr.pendingExposure = frame.camera.exposure;
+    }
     stageTemporalGpuWrite((frame as _InternalRenderPipelineContext).frameState, ready.state);
   };
   const accesses = [
     ...stage.reads.map((resource) => ({ resource, usage: 'sampled-read' as const })),
+    ...(paramsGraphBuffer === undefined
+      ? []
+      : [{ resource: paramsGraphBuffer, usage: 'uniform-read' as const }]),
     ...(velocitySource === undefined
       ? []
       : [
@@ -722,41 +736,13 @@ function declareAnalysisAndResurrection(
   capacity: { readonly width: number; readonly height: number },
   compute: boolean,
 ) {
-  const guideRead = analysisTarget(
-    graph,
-    'guide',
-    'read',
-    capacity.width,
-    capacity.height,
-    compute,
-  );
+  const guideRead = analysisTarget(graph, 'guide', 'read', capacity, compute);
   if (!guideRead.ok) return guideRead;
-  const guideWrite = analysisTarget(
-    graph,
-    'guide',
-    'write',
-    capacity.width,
-    capacity.height,
-    compute,
-  );
+  const guideWrite = analysisTarget(graph, 'guide', 'write', capacity, compute);
   if (!guideWrite.ok) return guideWrite;
-  const moireRead = analysisTarget(
-    graph,
-    'moire',
-    'read',
-    capacity.width,
-    capacity.height,
-    compute,
-  );
+  const moireRead = analysisTarget(graph, 'moire', 'read', capacity, compute);
   if (!moireRead.ok) return moireRead;
-  const moireWrite = analysisTarget(
-    graph,
-    'moire',
-    'write',
-    capacity.width,
-    capacity.height,
-    compute,
-  );
+  const moireWrite = analysisTarget(graph, 'moire', 'write', capacity, compute);
   if (!moireWrite.ok) return moireWrite;
   const decision = createRenderPipelineTarget(graph, 'tsr-rejection', {
     format: TSR_ANALYSIS_FORMATS.decision,
@@ -807,6 +793,7 @@ export function addTsrPasses(
   capacity: { readonly width: number; readonly height: number },
   compute = true,
   writeHalf?: RenderPipelineTarget,
+  autoExposureState?: GraphBuffer,
 ): Result<void, RenderGraphError> {
   const persistent = declareAnalysisAndResurrection(graph, targets, capacity, compute);
   if (!persistent.ok) return persistent;
@@ -820,6 +807,66 @@ export function addTsrPasses(
     resurrectedColor,
     resurrectedStability,
   } = persistent.value;
+  let paramsGraphBuffer: GraphBuffer | undefined;
+  if (autoExposureState !== undefined) {
+    const imported = graph.importBuffer(
+      'tsr-params',
+      {
+        size: TSR_PARAMS_BYTES,
+        usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_COPY_SRC,
+      },
+      (frame) => getTemporalParamsBuffer(stateOf(frame)),
+    );
+    if (!imported.ok) return imported;
+    paramsGraphBuffer = imported.value;
+    const synced = graph.addCopyPass('tsr-exposure-sync', {
+      accesses: [
+        { resource: autoExposureState, usage: 'copy-src' },
+        { resource: paramsGraphBuffer, usage: 'copy-dst' },
+      ],
+      encodeDirect(encoder, frame, resources) {
+        const state = stateOf(frame);
+        const tsr = state.tsr;
+        const params = parameters(
+          frame,
+          state,
+          targets.secondaryReactivity !== undefined,
+          targets.coverage !== undefined,
+        );
+        const frameState = (frame as _InternalRenderPipelineContext).frameState;
+        const auto =
+          frameState.pendingAutoExposureGpuResources ?? frameState.autoExposureGpuResources;
+        const hasGpuExposure = hasValidAutoExposureState(auto);
+        const autoBuf = resources.buffer(autoExposureState).unwrap();
+        if (hasGpuExposure) {
+          encoder.copyBufferToBuffer(autoBuf, 0, params.buffer, 22 * 4, 4);
+        }
+        if (tsr !== undefined) {
+          const readIdx = temporalReadIndex(state);
+          const writeIdx = temporalWriteIndex(state);
+          encoder.copyBufferToBuffer(tsr.exposureHistory, readIdx * 4, params.buffer, 23 * 4, 4);
+          const source = resurrectionSource(frame);
+          if (source !== undefined) {
+            encoder.copyBufferToBuffer(
+              tsr.exposureHistory,
+              (2 + source) * 4,
+              params.buffer,
+              77 * 4,
+              4,
+            );
+          }
+          encoder.copyBufferToBuffer(
+            hasGpuExposure ? autoBuf : params.buffer,
+            hasGpuExposure ? 0 : 22 * 4,
+            tsr.exposureHistory,
+            writeIdx * 4,
+            4,
+          );
+        }
+      },
+    });
+    if (!synced.ok) return synced;
+  }
   const coreResult = createTransientGroup(graph, CORE_TRANSIENTS, capacity);
   if (!coreResult.ok) return coreResult;
   const core = coreResult.value;
@@ -900,8 +947,8 @@ export function addTsrPasses(
     },
   ];
   for (const stage of stages) {
-    const added = addTsrStage(graph, stage, targets, sceneVelocity, compute);
+    const added = addTsrStage(graph, stage, targets, sceneVelocity, compute, paramsGraphBuffer);
     if (!added.ok) return added;
   }
-  return addResurrectionStore(graph, targets, guideWrite, capacity);
+  return addResurrectionStore(graph, targets, guideWrite, capacity, paramsGraphBuffer);
 }

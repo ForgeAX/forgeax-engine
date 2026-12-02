@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { GameProjectSchema } from '../schema.js';
+import { GameProjectSchema } from '../loader.js';
 
 const valid = { id: 'game', name: 'Game', schemaVersion: '3.0.0', roots: {} };
 const guid = '019fb7ce-4200-7000-8000-000000000000';

@@ -7,11 +7,12 @@ import type {
   TextureFormat,
   TextureView,
 } from '@forgeax/engine-rhi';
-import { RhiError } from '@forgeax/engine-rhi';
 import { shaderSourceDescriptor } from '@forgeax/engine-types';
-import { stockUtilityShaderFactory } from '../assembly/utility-shader-prewarm';
+import { createFullscreenRenderPipeline, getOrInit } from '../assembly/bgl-helpers';
+import { samplerDescriptor } from '../gpu-resource';
 import type { RenderPipelineFrame } from '../render-pipeline';
 import { createAtmosphereBackgroundGroup, createAtmosphereBackgroundLayout } from './background';
+import { requireAtmosphereShader } from './luts';
 import { atmosphereVisibilityGroup, atmosphereVisibilityLayout } from './visibility';
 
 interface State {
@@ -32,45 +33,37 @@ export function recordAtmosphereCaptureBackground(
   directional?: TextureView,
 ): void {
   const device = frame.runtime.device;
-  let formats = states.get(device);
-  if (formats === undefined) {
-    formats = new Map();
-    states.set(device, formats);
-  }
+  const formats = getOrInit(states, device, () => new Map());
   let state = formats.get(format);
   if (state === undefined) {
-    const source = frame.atmosphereShaders?.background;
-    const factory = stockUtilityShaderFactory(frame.runtime);
-    if (source === undefined || factory === undefined)
-      throw new RhiError({
-        code: 'shader-compile-failed',
-        expected: 'atmosphere capture background',
-        hint: 'rebuild the engine shader manifest',
-      });
+    const { source, factory } = requireAtmosphereShader(
+      frame.runtime,
+      frame.atmosphereShaders?.background,
+      'atmosphere capture background',
+    );
     const module = factory
       .createShaderModule(shaderSourceDescriptor(source, 'atmosphere_background'))
       .unwrap();
     const layout = createAtmosphereBackgroundLayout(device);
-    const pipeline = device
-      .createRenderPipeline({
-        label: 'atmosphere-capture-background',
-        layout: device
-          .createPipelineLayout({ bindGroupLayouts: [layout, atmosphereVisibilityLayout(device)] })
-          .unwrap(),
-        vertex: { module, entryPoint: 'atmosphere_background_vs', buffers: [] },
-        fragment: { module, entryPoint: 'atmosphere_background_fs', targets: [{ format }] },
-        primitive: { topology: 'triangle-list' },
-        depthStencil: {
-          format: 'depth32float-stencil8',
-          depthWriteEnabled: false,
-          depthCompare: 'always',
-        },
-      })
-      .unwrap();
+    const pipeline = createFullscreenRenderPipeline(device, {
+      label: 'atmosphere-capture-background',
+      layout: device
+        .createPipelineLayout({ bindGroupLayouts: [layout, atmosphereVisibilityLayout(device)] })
+        .unwrap(),
+      module,
+      vertexEntry: 'atmosphere_background_vs',
+      fragmentEntry: 'atmosphere_background_fs',
+      targets: [{ format }],
+      depthStencil: {
+        format: 'depth32float-stencil8',
+        depthWriteEnabled: false,
+        depthCompare: 'always',
+      },
+    }).unwrap();
     state = {
       layout,
       pipeline,
-      sampler: device.createSampler({ minFilter: 'linear', magFilter: 'linear' }).unwrap(),
+      sampler: device.createSampler(samplerDescriptor(undefined, 'linear')).unwrap(),
     };
     formats.set(format, state);
   }

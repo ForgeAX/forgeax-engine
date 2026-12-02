@@ -82,22 +82,11 @@ function finitePoint(point: Vec2): boolean {
 }
 
 function maskRadius(shape: Shape2d): number | undefined {
-  switch (shape.kind) {
-    case 'circle':
-    case 'circular-sector':
-    case 'circular-segment':
-      return shape.radius;
-    case 'ellipse':
-    case 'annulus':
-    case 'capsule':
-    case 'rhombus':
-    case 'rectangle':
-    case 'regular-polygon':
-    case 'triangle':
-    case 'segment':
-    case 'polyline':
-      return undefined;
-  }
+  return shape.kind === 'circle' ||
+    shape.kind === 'circular-sector' ||
+    shape.kind === 'circular-segment'
+    ? shape.radius
+    : undefined;
 }
 
 function validateMeshOptions(
@@ -138,25 +127,26 @@ function counterClockwise(points: readonly Vec2[]): Vec2[] {
   return area(points) < 0 ? [...points].reverse() : [...points];
 }
 
-function circleBoundary(radius: number, count: number, start = -Math.PI / 2): Vec2[] {
+function ellipseBoundary(
+  halfWidth: number,
+  halfHeight: number,
+  count: number,
+  start = -Math.PI / 2,
+): Vec2[] {
   return Array.from({ length: count }, (_, i) => {
     const angle = start + (i / count) * Math.PI * 2;
-    return [Math.cos(angle) * radius, Math.sin(angle) * radius] as const;
+    return [Math.cos(angle) * halfWidth, Math.sin(angle) * halfHeight] as const;
   });
+}
+
+function circleBoundary(radius: number, count: number, start = -Math.PI / 2): Vec2[] {
+  return ellipseBoundary(radius, radius, count, start);
 }
 
 function arcBoundary(radius: number, angle: number, count: number, start: number): Vec2[] {
   return Array.from({ length: count + 1 }, (_, i) => {
-    const t = i / count;
-    const current = start + angle * t;
+    const current = start + (angle * i) / count;
     return [Math.cos(current) * radius, Math.sin(current) * radius] as const;
-  });
-}
-
-function ellipseBoundary(halfWidth: number, halfHeight: number, count: number): Vec2[] {
-  return Array.from({ length: count }, (_, i) => {
-    const angle = -Math.PI / 2 + (i / count) * Math.PI * 2;
-    return [Math.cos(angle) * halfWidth, Math.sin(angle) * halfHeight] as const;
   });
 }
 
@@ -313,10 +303,7 @@ function shapeBoundary(shape: Shape2d, count: number): Vec2[] {
         [-shape.width / 2, shape.height / 2],
       ];
     case 'regular-polygon':
-      return Array.from({ length: shape.sides }, (_, i) => {
-        const angle = -Math.PI / 2 + (i / shape.sides) * Math.PI * 2;
-        return [Math.cos(angle) * shape.radius, Math.sin(angle) * shape.radius] as const;
-      });
+      return circleBoundary(shape.radius, shape.sides);
     case 'triangle':
     case 'segment':
     case 'polyline':
@@ -341,71 +328,54 @@ function withResolution(
   return valid && count !== undefined ? ok(count) : invalid(detail);
 }
 
+const posFinite = (v: number) => v > 0 && Number.isFinite(v);
+const nonNegFinite = (v: number) => v >= 0 && Number.isFinite(v);
+
 function validateCommon(shape: Shape2d): Result<number, AssetError> {
   switch (shape.kind) {
     case 'circle':
       return withResolution(
         shape.resolution,
-        shape.radius > 0 && Number.isFinite(shape.radius),
+        posFinite(shape.radius),
         `circle radius=${shape.radius}, resolution=${shape.resolution}`,
       );
     case 'circular-sector':
     case 'circular-segment':
       return withResolution(
         shape.resolution,
-        shape.radius > 0 &&
-          shape.angle > 0 &&
-          shape.angle <= Math.PI * 2 &&
-          Number.isFinite(shape.radius) &&
-          Number.isFinite(shape.angle),
+        posFinite(shape.radius) && posFinite(shape.angle) && shape.angle <= Math.PI * 2,
         `${shape.kind} radius=${shape.radius}, angle=${shape.angle}, resolution=${shape.resolution}`,
       );
     case 'ellipse':
       return withResolution(
         shape.resolution,
-        shape.halfWidth > 0 &&
-          shape.halfHeight > 0 &&
-          Number.isFinite(shape.halfWidth) &&
-          Number.isFinite(shape.halfHeight),
+        posFinite(shape.halfWidth) && posFinite(shape.halfHeight),
         `ellipse halfWidth=${shape.halfWidth}, halfHeight=${shape.halfHeight}, resolution=${shape.resolution}`,
       );
     case 'annulus':
       return withResolution(
         shape.resolution,
-        shape.innerRadius >= 0 &&
-          shape.outerRadius > shape.innerRadius &&
-          Number.isFinite(shape.innerRadius) &&
-          Number.isFinite(shape.outerRadius),
+        nonNegFinite(shape.innerRadius) &&
+          Number.isFinite(shape.outerRadius) &&
+          shape.outerRadius > shape.innerRadius,
         `annulus innerRadius=${shape.innerRadius}, outerRadius=${shape.outerRadius}, resolution=${shape.resolution}`,
       );
     case 'capsule':
       return withResolution(
         shape.resolution,
-        shape.radius > 0 &&
-          shape.halfLength >= 0 &&
-          Number.isFinite(shape.radius) &&
-          Number.isFinite(shape.halfLength),
+        posFinite(shape.radius) && nonNegFinite(shape.halfLength),
         `capsule radius=${shape.radius}, halfLength=${shape.halfLength}, resolution=${shape.resolution}`,
       );
     case 'rhombus':
-      return shape.halfWidth > 0 &&
-        shape.halfHeight > 0 &&
-        Number.isFinite(shape.halfWidth) &&
-        Number.isFinite(shape.halfHeight)
+      return posFinite(shape.halfWidth) && posFinite(shape.halfHeight)
         ? ok(0)
         : invalid(`rhombus halfWidth=${shape.halfWidth}, halfHeight=${shape.halfHeight}`);
     case 'rectangle':
-      return shape.width > 0 &&
-        shape.height > 0 &&
-        Number.isFinite(shape.width) &&
-        Number.isFinite(shape.height)
+      return posFinite(shape.width) && posFinite(shape.height)
         ? ok(0)
         : invalid(`rectangle width=${shape.width}, height=${shape.height}`);
     case 'regular-polygon':
-      return shape.radius > 0 &&
-        Number.isFinite(shape.radius) &&
-        Number.isInteger(shape.sides) &&
-        shape.sides >= 3
+      return posFinite(shape.radius) && Number.isInteger(shape.sides) && shape.sides >= 3
         ? ok(0)
         : invalid(`regular-polygon radius=${shape.radius}, sides=${shape.sides}`);
     case 'triangle':

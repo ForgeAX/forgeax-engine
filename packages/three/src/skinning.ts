@@ -86,20 +86,11 @@ function nativeJoints(mesh: SkinnedMesh, cache?: JointSnapshots, cursor?: SkinCu
     changes.push({ index, elements, pose: { pos, quat: rotation, scale } });
     return true;
   };
-  // Validate the entire patch before changing any accepted pose.
-  if (dirty) {
-    for (const index of dirty)
-      if (!read(index)) {
-        cache?.delete(mesh);
-        return undefined;
-      }
-  } else {
-    for (let index = 0; index < bones.length; index++)
-      if (!read(index)) {
-        cache?.delete(mesh);
-        return undefined;
-      }
-  }
+  for (const index of dirty ?? bones.keys())
+    if (!read(index)) {
+      cache?.delete(mesh);
+      return undefined;
+    }
   if (!changes.length && comparable) return previous.joints;
   const joints = comparable ? (layout ? previous.joints : previous.joints.slice()) : [];
   const worlds = layout

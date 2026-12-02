@@ -441,36 +441,16 @@ impl NativeDevice {
             .iter()
             .map(|(k, v)| (k.as_str(), *v))
             .collect();
-        let attributes: Vec<Option<Vec<wgpu::VertexAttribute>>> = d
-            .vertex
-            .buffers
-            .iter()
-            .map(|b| {
-                b.as_ref().map(|b| {
-                    b.attributes
-                        .iter()
-                        .map(|a| wgpu::VertexAttribute {
-                            format: a.format,
-                            offset: a.offset,
-                            shader_location: a.shader_location,
-                        })
-                        .collect()
-                })
-            })
-            .collect();
         let buffers: Vec<Option<wgpu::VertexBufferLayout>> = d
             .vertex
             .buffers
             .iter()
-            .zip(&attributes)
-            .map(|(b, attrs)| {
-                b.as_ref()
-                    .zip(attrs.as_ref())
-                    .map(|(b, attrs)| wgpu::VertexBufferLayout {
-                        array_stride: b.array_stride,
-                        step_mode: b.step_mode.unwrap_or(wgpu::VertexStepMode::Vertex),
-                        attributes: attrs,
-                    })
+            .map(|buffer| {
+                buffer.as_ref().map(|buffer| wgpu::VertexBufferLayout {
+                    array_stride: buffer.array_stride,
+                    step_mode: buffer.step_mode.unwrap_or(wgpu::VertexStepMode::Vertex),
+                    attributes: &buffer.attributes,
+                })
             })
             .collect();
         let fragment_constants: Vec<(&str, f64)> = d
@@ -748,6 +728,7 @@ impl NativeDevice {
         encoder: &mut wgpu::CommandEncoder,
         blas_builds: &[desc::BlasBuild],
         tlas_builds: &[desc::TlasBuild],
+        tlas_binary: &[u8],
     ) -> Fallible<()> {
         let mut blas_entries = Vec::with_capacity(blas_builds.len());
         for build in blas_builds {
@@ -780,22 +761,55 @@ impl NativeDevice {
                 .try_borrow_mut()
                 .map_err(|_| "TLAS is listed twice in one build".to_owned())?;
             let capacity = raw.get().len();
-            if build.instances.len() > capacity {
-                return Err(format!(
-                    "{} TLAS instances exceed maxInstances {capacity}",
-                    build.instances.len()
-                ));
-            }
-            for slot in 0..capacity {
-                raw[slot] = match build.instances.get(slot) {
-                    None => None,
-                    Some(instance) => Some(wgpu::TlasInstance::new(
-                        &blas(table, instance.blas)?.raw,
-                        instance.transform,
-                        instance.custom_index,
-                        instance.mask,
-                    )),
-                };
+            if build.binary_count > 0 {
+                let count = build.binary_count as usize;
+                if count > capacity {
+                    return Err(format!(
+                        "{count} TLAS instances exceed maxInstances {capacity}"
+                    ));
+                }
+                let start = build.binary_offset as usize;
+                let end = start
+                    .checked_add(count * desc::TLAS_BINARY_INSTANCE_BYTES)
+                    .ok_or_else(|| "binary TLAS offset overflow".to_owned())?;
+                if end > tlas_binary.len() {
+                    return Err("binary TLAS payload is shorter than declared instances".to_owned());
+                }
+                for slot in 0..capacity {
+                    raw[slot] = if slot < count {
+                        let base = start + slot * desc::TLAS_BINARY_INSTANCE_BYTES;
+                        let (blas_id, transform, custom_index, mask) =
+                            desc::decode_binary_tlas_instance(
+                                &tlas_binary[base..base + desc::TLAS_BINARY_INSTANCE_BYTES],
+                            );
+                        Some(wgpu::TlasInstance::new(
+                            &blas(table, blas_id)?.raw,
+                            transform,
+                            custom_index,
+                            mask,
+                        ))
+                    } else {
+                        None
+                    };
+                }
+            } else {
+                if build.instances.len() > capacity {
+                    return Err(format!(
+                        "{} TLAS instances exceed maxInstances {capacity}",
+                        build.instances.len()
+                    ));
+                }
+                for slot in 0..capacity {
+                    raw[slot] = match build.instances.get(slot) {
+                        None => None,
+                        Some(instance) => Some(wgpu::TlasInstance::new(
+                            &blas(table, instance.blas)?.raw,
+                            instance.transform,
+                            instance.custom_index,
+                            instance.mask,
+                        )),
+                    };
+                }
             }
             drop(raw);
             tlases.push(cell.borrow());
@@ -804,7 +818,12 @@ impl NativeDevice {
         Ok(())
     }
 
-    fn encode(&self, table: &Table, recording: &desc::EncoderRecording) -> Fallible<Res> {
+    fn encode(
+        &self,
+        table: &Table,
+        recording: &desc::EncoderRecording,
+        tlas_binary: &[u8],
+    ) -> Fallible<Res> {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -878,7 +897,7 @@ impl NativeDevice {
                 Command::PopDebugGroup => encoder.pop_debug_group(),
                 Command::InsertDebugMarker { label } => encoder.insert_debug_marker(label),
                 Command::BuildAccelerationStructures { blas, tlas } => {
-                    self.build_acceleration_structures(table, &mut encoder, blas, tlas)?
+                    self.build_acceleration_structures(table, &mut encoder, blas, tlas, tlas_binary)?
                 }
                 _ => return Err("pass command recorded outside a pass".to_owned()),
             }
@@ -1353,7 +1372,11 @@ impl NativeDevice {
     pub fn create_blas(&self, descriptor: String) -> u32 {
         self.create(|_| {
             let d: desc::BlasDesc = parse(&descriptor, "BlasDescriptor")?;
-            let (flags, update_mode) = as_flags(d.preference.as_deref(), d.update_mode.as_deref())?;
+            let (mut flags, update_mode) =
+                as_flags(d.preference.as_deref(), d.update_mode.as_deref())?;
+            if d.allow_compaction {
+                flags |= wgpu::AccelerationStructureFlags::ALLOW_COMPACTION;
+            }
             let sizes: Vec<_> = d
                 .geometries
                 .iter()
@@ -1380,6 +1403,40 @@ impl NativeDevice {
     }
 
     #[napi(catch_unwind)]
+    pub fn prepare_blas_compaction(&self, id: u32) -> bool {
+        let ready = self.guard(|| {
+            let table = self.table.borrow();
+            let entry = blas(&table, id)?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            entry.raw.prepare_compaction_async(move |result| {
+                let _ = tx.send(result);
+            });
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                Ok(Ok(())) => Ok(entry.raw.ready_for_compaction()),
+                Ok(Err(e)) => Err(format!("BLAS compaction preparation failed: {e:?}")),
+                Err(e) => Err(format!("BLAS compaction preparation timed out: {e}")),
+            }
+        });
+        ready.unwrap_or(false)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn compact_blas(&self, id: u32) -> u32 {
+        self.create(|table| {
+            let entry = blas(table, id)?;
+            if !entry.raw.ready_for_compaction() {
+                return Err("BLAS is not ready for compaction".to_owned());
+            }
+            let raw = self.queue.compact_blas(&entry.raw);
+            Ok(Res::Blas(BlasEntry {
+                raw,
+                sizes: entry.sizes.clone(),
+            }))
+        })
+    }
+
+    #[napi(catch_unwind)]
     pub fn create_tlas(&self, descriptor: String) -> u32 {
         self.create(|_| {
             let d: desc::TlasDesc = parse(&descriptor, "TlasDescriptor")?;
@@ -1401,7 +1458,16 @@ impl NativeDevice {
     pub fn finish_encoder(&self, recording: String) -> u32 {
         self.create(|table| {
             let r: desc::EncoderRecording = parse(&recording, "command recording")?;
-            self.encode(table, &r)
+            self.encode(table, &r, &[])
+        })
+    }
+
+    /// Replay a recorded `GPUCommandEncoder` with packed binary TLAS instances (60 bytes/instance).
+    #[napi(catch_unwind)]
+    pub fn finish_encoder_with_tlas(&self, recording: String, tlas_data: Buffer) -> u32 {
+        self.create(|table| {
+            let r: desc::EncoderRecording = parse(&recording, "command recording")?;
+            self.encode(table, &r, &tlas_data)
         })
     }
 

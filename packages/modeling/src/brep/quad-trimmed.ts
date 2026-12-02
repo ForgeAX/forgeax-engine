@@ -1,6 +1,7 @@
-import { atan2 } from '../dmath';
+import { minOf } from '../arrays';
+import { atan2, hypot2 } from '../dmath';
+import { containsPoint as insideRing } from '../polygon2d';
 import { type MatchEdge, minCostPerfectMatching } from './matching';
-import { rowFrontInner } from './quad-row';
 import { surfacePoint } from './surfaces';
 import { type TrimRing, triangulateTrimmed } from './tessellate-trimmed';
 import type { Surface } from './types';
@@ -113,35 +114,36 @@ const SJ_FLOOR = 0.3;
 /** Global-matching cost per unit of scaled-Jacobian shortfall below SJ_FLOOR (soft, not a reject). */
 const SJ_SOFT_WEIGHT = 4;
 
-/** Min over corners of the sine of each corner turn about the face normal, unit edges (scaled Jacobian). */
+/** Smallest signed sine of a corner turn about `unitNormal`; positive when every corner turns the same way. */
+function turnScore(p: readonly P3[], unitNormal: P3): number {
+  let worst = Infinity;
+  for (let k = 0; k < 4; k++) {
+    const cur = p[k] as P3;
+    const e1 = sub3(cur, p[(k + 3) % 4] as P3);
+    const e2 = sub3(p[(k + 1) % 4] as P3, cur);
+    const l = Math.sqrt(dot3(e1, e1) * dot3(e2, e2));
+    worst = Math.min(worst, l === 0 ? -1 : dot3(cross3(e1, e2), unitNormal) / l);
+  }
+  return worst;
+}
+
+/** Min over corners of the sine of each corner turn about `normalRaw`, unit edges (scaled Jacobian). */
 function pairSj(p: readonly P3[], normalRaw: P3): number {
   const nl = len3(normalRaw);
-  if (nl === 0) return 0;
-  const normal = scale3(normalRaw, 1 / nl);
-  let min = Number.POSITIVE_INFINITY;
-  for (let i = 0; i < 4; i++) {
-    const here = p[i] as P3;
-    const d1 = sub3(p[(i + 1) % 4] as P3, here);
-    const d2 = sub3(p[(i + 3) % 4] as P3, here);
-    const l1 = len3(d1);
-    const l2 = len3(d2);
-    if (l1 === 0 || l2 === 0) return 0;
-    min = Math.min(min, dot3(cross3(scale3(d1, 1 / l1), scale3(d2, 1 / l2)), normal));
-  }
-  return min;
+  if (!(nl > 0)) return 0;
+  const score = turnScore(p, scale3(normalRaw, 1 / nl));
+  return score === -1 ? 0 : score;
 }
 
 /** Quad cost: mean deviation of corner angles from a right angle, normalized to [0, 1]. */
 function quadCost(p: readonly P3[]): number {
   let dev = 0;
   for (let k = 0; k < 4; k++) {
-    const a = p[(k + 3) % 4] as P3;
     const b = p[k] as P3;
-    const c = p[(k + 1) % 4] as P3;
-    const u = sub3(a, b);
-    const v = sub3(c, b);
-    const nu = Math.sqrt(dot3(u, u));
-    const nv = Math.sqrt(dot3(v, v));
+    const u = sub3(p[(k + 3) % 4] as P3, b);
+    const v = sub3(p[(k + 1) % 4] as P3, b);
+    const nu = len3(u);
+    const nv = len3(v);
     if (nu === 0 || nv === 0) return 1;
     const cos = Math.max(-1, Math.min(1, dot3(u, v) / (nu * nv)));
     // |acos(cos) - pi/2| = |asin(cos)|; atan2 keeps the dmath (deterministic) path.
@@ -163,35 +165,50 @@ function normalOf(pos: readonly P3[], t: readonly [number, number, number]): P3 
 /** True when every corner turns the same way as `normal`, i.e. the quad has no reflex corner. */
 function convexAbout(p: readonly P3[], normal: P3): boolean {
   for (let k = 0; k < 4; k++) {
-    const prev = p[(k + 3) % 4] as P3;
     const cur = p[k] as P3;
-    const next = p[(k + 1) % 4] as P3;
-    if (dot3(cross3(sub3(cur, prev), sub3(next, cur)), normal) <= 0) return false;
+    if (dot3(cross3(sub3(cur, p[(k + 3) % 4] as P3), sub3(p[(k + 1) % 4] as P3, cur)), normal) <= 0)
+      return false;
   }
   return true;
 }
 
 /** True when every corner's signed sine about `normal` exceeds `FLAT_FLOOR`. */
 function flatSafe(p: readonly P3[], normal: P3): boolean {
-  const length = Math.sqrt(dot3(normal, normal));
-  if (!(length > 0)) return false;
-  const unit: P3 = [normal[0] / length, normal[1] / length, normal[2] / length];
-  return turnScore(p, unit) > FLAT_FLOOR;
+  const nl = len3(normal);
+  return nl > 0 && turnScore(p, scale3(normal, 1 / nl)) > FLAT_FLOOR;
 }
 
-/** Smallest signed sine of a corner turn about `normal`; positive when every corner turns the same way. */
-function turnScore(p: readonly P3[], normal: P3): number {
-  let worst = Infinity;
-  for (let k = 0; k < 4; k++) {
-    const prev = p[(k + 3) % 4] as P3;
-    const cur = p[k] as P3;
-    const next = p[(k + 1) % 4] as P3;
-    const e1 = sub3(cur, prev);
-    const e2 = sub3(next, cur);
-    const l = Math.sqrt(dot3(e1, e1) * dot3(e2, e2));
-    worst = Math.min(worst, l === 0 ? -1 : dot3(cross3(e1, e2), normal) / l);
-  }
-  return worst;
+/** Build combined boundary+interior vertex table and lazy mesh-id allocator for a trimmed CDT. */
+function trimmedVertexTable(
+  surface: Surface,
+  rings: readonly TrimRing[],
+  interior: readonly P2[],
+  position: (id: number) => P3,
+  addVertex: (p: P3) => number,
+) {
+  const meshId: number[] = [];
+  for (const r of rings) for (const id of r.ids) meshId.push(id);
+  const boundaryCount = meshId.length;
+  for (let i = 0; i < interior.length; i++) meshId.push(-1);
+  const pos: P3[] = meshId.map((id, k) =>
+    id >= 0
+      ? position(id)
+      : surfacePoint(
+          surface,
+          (interior[k - boundaryCount] as P2)[0],
+          (interior[k - boundaryCount] as P2)[1],
+        ),
+  );
+  const idOf = new Map<number, number>();
+  const idFor = (k: number): number => {
+    const known = idOf.get(k);
+    if (known !== undefined) return known;
+    const shared = meshId[k] as number;
+    const id = shared >= 0 ? shared : addVertex(pos[k] as P3);
+    idOf.set(k, id);
+    return id;
+  };
+  return { meshId, pos, idFor };
 }
 
 /**
@@ -298,29 +315,7 @@ function splitThreeEven(
     return { ok: false, error: { reason: 'trim-triangulation', detail: trimmed.error.reason } };
   }
   const { interior, triangles } = trimmed.value;
-  const ids: number[] = [];
-  for (const r of halved) for (const id of r.ids) ids.push(id);
-  const boundaryCount = ids.length;
-  const meshId: number[] = ids.slice();
-  for (let i = 0; i < interior.length; i++) meshId.push(-1);
-  const pos: P3[] = meshId.map((id, k) =>
-    id >= 0
-      ? position(id)
-      : surfacePoint(
-          surface,
-          (interior[k - boundaryCount] as P2)[0],
-          (interior[k - boundaryCount] as P2)[1],
-        ),
-  );
-  const idOf = new Map<number, number>();
-  const idFor = (k: number): number => {
-    const known = idOf.get(k);
-    if (known !== undefined) return known;
-    const shared = meshId[k] as number;
-    const id = shared >= 0 ? shared : addVertex(pos[k] as P3);
-    idOf.set(k, id);
-    return id;
-  };
+  const { meshId, pos, idFor } = trimmedVertexTable(surface, halved, interior, position, addVertex);
   // Midpoint of CDT edge (x, y): the skipped shared sample when the edge is a ring segment, otherwise a
   // new interior vertex minted once per edge (both triangles sharing it reuse the same id).
   const owned: number[] = [];
@@ -409,12 +404,7 @@ export function quadrangulateTrimmed(
 ):
   | { readonly ok: true; readonly value: TrimmedQuads }
   | { readonly ok: false; readonly error: TrimmedQuadFailure } {
-  let boundary = 0;
-  const ids: number[] = [];
-  for (const ring of rings) {
-    boundary += ring.uv.length;
-    for (const id of ring.ids) ids.push(id);
-  }
+  const boundary = rings.reduce((s, r) => s + r.uv.length, 0);
   if (boundary % 2 !== 0)
     return { ok: false, error: { reason: 'odd-ring-count', count: boundary } };
 
@@ -485,19 +475,7 @@ export function quadrangulateTrimmed(
   }
 
   // Map combined indices (boundary samples first, then interior points) to mesh ids.
-  const meshId: number[] = ids.slice();
-  for (let i = 0; i < interior.length; i++) meshId.push(-1);
-  const positionOf = (k: number): P3 => {
-    const id = meshId[k] as number;
-    if (id >= 0) return position(id);
-    return surfacePoint(
-      surface,
-      (interior[k - boundary] as P2)[0],
-      (interior[k - boundary] as P2)[1],
-    );
-  };
-  const pos: P3[] = [];
-  for (let k = 0; k < meshId.length; k++) pos.push(positionOf(k));
+  const { meshId, pos, idFor } = trimmedVertexTable(surface, rings, interior, position, addVertex);
 
   // Dual edges: each interior triangle edge (shared by two triangles) joins them once.
   const directed = new Map<number, number>();
@@ -561,17 +539,6 @@ export function quadrangulateTrimmed(
     return { ok: false, error: { reason: 'bad-matching' } };
   }
 
-  // Vertices shared by two triangles are minted once by index, so a quad may reuse interior ids.
-  const idOf = new Map<number, number>();
-  const idFor = (k: number): number => {
-    const known = idOf.get(k);
-    if (known !== undefined) return known;
-    const shared = meshId[k] as number;
-    const id = shared >= 0 ? shared : addVertex(pos[k] as P3);
-    idOf.set(k, id);
-    return id;
-  };
-
   const quads: [number, number, number, number][] = [];
   const singles: [number, number, number][] = [];
   let pairs = 0;
@@ -596,16 +563,24 @@ export function quadrangulateTrimmed(
       continue;
     }
     folded++;
-    if (!splitFold(cp, normal).convex) unresolved++;
     const split = splitFold(cp, normal);
+    if (!split.convex) unresolved++;
     const ids = corners.map(idFor);
     const g = addVertex(split.g);
-    for (const quad of [
-      [ids[split.d], ids[(split.d + 1) % 4], ids[(split.d + 2) % 4], g],
-      [ids[(split.d + 2) % 4], ids[(split.d + 3) % 4], ids[split.d], g],
-    ] as [number, number, number, number][]) {
-      quads.push(quad);
-    }
+    quads.push(
+      [ids[split.d], ids[(split.d + 1) % 4], ids[(split.d + 2) % 4], g] as [
+        number,
+        number,
+        number,
+        number,
+      ],
+      [ids[(split.d + 2) % 4], ids[(split.d + 3) % 4], ids[split.d], g] as [
+        number,
+        number,
+        number,
+        number,
+      ],
+    );
   }
   return {
     ok: true,
@@ -653,4 +628,195 @@ function splitCentre(
     }
   }
   return best?.g;
+}
+
+/**
+ * Boundary-row front for a planar trimmed face. Each trim ring gets one layer of quads: its samples
+ * stay on the boundary and an inner ring is offset into the material by a fraction of the ring's
+ * shortest edge, clamped to the local clearance to other boundaries. A ring whose web is narrower
+ * than two rows is skipped (it keeps its boundary and gets no row). The caller meshes the region
+ * inside the inner rings with the ordinary CDT and matching.
+ */
+
+/** Offset depth as a fraction of the ring's shortest edge length. */
+const ROW_DEPTH = 0.5;
+/** A row may use at most this share of the clearance between its vertex and the other boundaries. */
+const WEB_SHARE = 0.4;
+/** Inner points must stay this fraction of their depth away from every non-incident boundary segment. */
+const ROW_CLEAR = 0.5;
+const EPS = 1e-12;
+
+export type RowFrontResult =
+  | {
+      readonly ok: true;
+      /** Inner ring per trim ring; a skipped ring repeats its boundary. */
+      readonly inner: readonly (readonly P2[])[];
+      /** Rings whose web is narrower than two rows; they get no row quads. */
+      readonly skipped: readonly boolean[];
+    }
+  | { readonly ok: false };
+
+export function rowFrontInner(rings: readonly TrimRing[]): RowFrontResult {
+  const outer = rings[0];
+  if (outer === undefined) return { ok: false };
+  const material = (p: P2): boolean =>
+    insideRing(outer.uv, p) && rings.slice(1).every((h) => !insideRing(h.uv, p));
+
+  const depths: number[] = [];
+  const clearances: number[][] = [];
+  const skipped: boolean[] = [];
+  for (let r = 0; r < rings.length; r++) {
+    const ring = rings[r] as TrimRing;
+    const n = ring.uv.length;
+    if (n < 3) return { ok: false };
+    let shortest = Infinity;
+    for (let k = 0; k < n; k++) {
+      const len = dist(ring.uv[k] as P2, ring.uv[(k + 1) % n] as P2);
+      if (len <= EPS) return { ok: false };
+      shortest = Math.min(shortest, len);
+    }
+    const depth = ROW_DEPTH * shortest;
+    const side = materialSide(ring, depth, material);
+    if (side === 0) return { ok: false };
+    depths.push(depth);
+    const clear = ring.uv.map((p, k) => nonIncidentDist(rings, r, k, p));
+    clearances.push(clear);
+    skipped.push(clear.some((c) => c < 2 * depth));
+  }
+
+  const inner: P2[][] = [];
+  for (let r = 0; r < rings.length; r++) {
+    const ring = rings[r] as TrimRing;
+    const n = ring.uv.length;
+    if (skipped[r]) {
+      inner.push(ring.uv.slice());
+      continue;
+    }
+    const depth = depths[r] as number;
+    const side = materialSide(ring, depth, material);
+    const normals = ring.uv.map((_, k) =>
+      edgeNormal(ring.uv[k] as P2, ring.uv[(k + 1) % n] as P2, side),
+    );
+    // One depth per ring keeps the row quads close to rectangles; the smallest clamped clearance sets it.
+    const ringDepth = Math.min(depth, minOf((clearances[r] as number[]).map((c) => WEB_SHARE * c)));
+    if (ringDepth <= EPS) return { ok: false };
+    const points: P2[] = [];
+    for (let k = 0; k < n; k++) {
+      const nPrev = normals[(k + n - 1) % n] as P2;
+      const nNext = normals[k] as P2;
+      const sum: P2 = [nPrev[0] + nNext[0], nPrev[1] + nNext[1]];
+      const len = hypot2(sum[0], sum[1]);
+      const v: P2 = len <= EPS ? nNext : [sum[0] / len, sum[1] / len];
+      const cos = Math.max(v[0] * nNext[0] + v[1] * nNext[1], 0.5);
+      const p = ring.uv[k] as P2;
+      points.push([p[0] + (ringDepth * v[0]) / cos, p[1] + (ringDepth * v[1]) / cos]);
+    }
+    inner.push(points);
+  }
+
+  // Every inner point must lie in the material and clear the boundary it does not belong to.
+  for (let r = 0; r < rings.length; r++) {
+    if (skipped[r]) continue;
+    const pts = inner[r] as P2[];
+    const ring = rings[r] as TrimRing;
+    const n = ring.uv.length;
+    for (let k = 0; k < n; k++) {
+      const q = pts[k] as P2;
+      const dk = dist(q, ring.uv[k] as P2);
+      if (!material(q) || nonIncidentDist(rings, r, k, q) < ROW_CLEAR * dk) return { ok: false };
+      if (!convexQuad([ring.uv[k] as P2, ring.uv[(k + 1) % n] as P2, pts[(k + 1) % n] as P2, q])) {
+        return { ok: false };
+      }
+    }
+  }
+  const segments: { a: P2; b: P2 }[] = [];
+  rings.forEach((ring, r) => {
+    const n = ring.uv.length;
+    const pts = inner[r] as P2[];
+    for (let k = 0; k < n; k++) {
+      segments.push({ a: ring.uv[k] as P2, b: ring.uv[(k + 1) % n] as P2 });
+      segments.push({ a: pts[k] as P2, b: pts[(k + 1) % n] as P2 });
+    }
+  });
+  for (let i = 0; i < segments.length; i++) {
+    const s = segments[i] as { a: P2; b: P2 };
+    for (let j = i + 1; j < segments.length; j++) {
+      const t = segments[j] as { a: P2; b: P2 };
+      if (crosses(s.a, s.b, t.a, t.b)) return { ok: false };
+    }
+  }
+  return { ok: true, inner, skipped };
+}
+
+/** Distance from point `p` to the nearest boundary segment not incident to vertex `k` of ring `r`. */
+function nonIncidentDist(rings: readonly TrimRing[], r: number, k: number, p: P2): number {
+  let best = Infinity;
+  rings.forEach((ring, s) => {
+    const m = ring.uv.length;
+    for (let j = 0; j < m; j++) {
+      if (s === r && (j === k || (j + 1) % m === k)) continue;
+      best = Math.min(best, segDist(p, ring.uv[j] as P2, ring.uv[(j + 1) % m] as P2));
+    }
+  });
+  return best;
+}
+
+/** Sign (+1 or -1) of the edge normal that points into the material, probed on the first edge. */
+function materialSide(ring: TrimRing, depth: number, material: (p: P2) => boolean): number {
+  const a = ring.uv[0] as P2;
+  const b = ring.uv[1] as P2;
+  const n = edgeNormal(a, b, 1);
+  const mid: P2 = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+  const probe = 0.05 * depth;
+  if (material([mid[0] + n[0] * probe, mid[1] + n[1] * probe])) return 1;
+  if (material([mid[0] - n[0] * probe, mid[1] - n[1] * probe])) return -1;
+  return 0;
+}
+
+function edgeNormal(a: P2, b: P2, side: number): P2 {
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  const len = hypot2(dx, dy) || 1;
+  return [(-dy / len) * side, (dx / len) * side];
+}
+
+function convexQuad(q: readonly P2[]): boolean {
+  let sign = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = q[i] as P2;
+    const b = q[(i + 1) % 4] as P2;
+    const c = q[(i + 2) % 4] as P2;
+    const cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+    if (Math.abs(cross) <= EPS) return false;
+    const s = Math.sign(cross);
+    if (sign === 0) sign = s;
+    else if (s !== sign) return false;
+  }
+  return true;
+}
+
+function dist(a: P2, b: P2): number {
+  return hypot2(a[0] - b[0], a[1] - b[1]);
+}
+
+function segDist(p: P2, a: P2, b: P2): number {
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  const len2 = dx * dx + dy * dy;
+  const t =
+    len2 <= EPS ? 0 : Math.min(1, Math.max(0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2));
+  return hypot2(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dy));
+}
+
+function crosses(a: P2, b: P2, c: P2, d: P2): boolean {
+  const o1 = orient(a, b, c);
+  const o2 = orient(a, b, d);
+  const o3 = orient(c, d, a);
+  const o4 = orient(c, d, b);
+  return o1 * o2 < 0 && o3 * o4 < 0;
+}
+
+function orient(a: P2, b: P2, c: P2): number {
+  const v = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+  return Math.abs(v) <= EPS ? 0 : Math.sign(v);
 }

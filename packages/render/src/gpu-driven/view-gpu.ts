@@ -1,7 +1,9 @@
+import { type GpuSceneTableBindings, sameSceneGeometry } from '../gpu-scene-tables.js';
 import {
   createViewResource,
   type GpuDrivenViewCreationInput,
   type GpuDrivenViewCreationStep,
+  prepareViewModule,
   prepareViewPipeline,
   viewCreationInvalid,
   viewCreationSupported,
@@ -101,8 +103,6 @@ import {
   type GpuViewInputPreparation,
   type InputBindingFacts,
   type InputBindingGroups,
-  inputBindingSceneFacts,
-  inputBindingStorageMatches,
   inputBindingTablesMatch,
   type PreparingInputBindings,
   type ViewInputBuffers,
@@ -129,7 +129,6 @@ import {
   VIEW_BYTES,
   WORKGROUP_SIZE,
 } from './view-layout';
-import { prepareViewModule } from './view-native-module';
 import { decodeCullingCounts, decodeLodSelection } from './view-telemetry';
 
 export { GPU_DRIVEN_VIEW_SHADOW_CAMERA_WGSL, GPU_DRIVEN_VIEW_WGSL } from './view.wgsl';
@@ -180,6 +179,46 @@ interface PreparedViewBufferGeneration {
   readonly initial: InitialViewStorage | undefined;
   readonly groups: InputBindingGroups | undefined;
   readonly consumers: GpuViewInputPreparation | undefined;
+}
+
+function decodeGeometryObservation(
+  values: DataView,
+  buffer: ArrayBufferLike,
+  batches: SubmissionPlan['batches'],
+  commands: readonly GeometryCommandCapture[],
+  indirectBytes: number,
+  visibleBytes: number,
+  viewOffset: number,
+  firstInstanceIndirect: boolean,
+) {
+  const earlyCountOffsets = new Map<string, number>();
+  let batchIndex = 0;
+  for (const batch of batches) {
+    const i = batchIndex++;
+    if (values.getUint32(indirectBytes + visibleBytes + i * COUNTER_STRIDE + 4, true) !== 0)
+      throw Error('selector-overflow');
+    for (let level = 0; level < batchLodLevelCount(batch); level++)
+      earlyCountOffsets.set(
+        `${batch.batchId}:${level}`,
+        i * COUNTER_STRIDE + (EARLY_VISIBLE_COUNTER_OFFSET + level) * 4,
+      );
+  }
+  return {
+    commands: decodeGeometryCommands({
+      bytes: values,
+      commands,
+      indirectBytes,
+      visibleBytes,
+      countersOffset: indirectBytes + visibleBytes,
+      earlyCountOffsets,
+      firstInstanceIndirect,
+    }),
+    viewConstants: decodeGeometryView(
+      new DataView(buffer, viewOffset, VIEW_BYTES),
+      OCCLUSION_CONSTANTS_OFFSET,
+      OCCLUSION_STATE_OFFSET,
+    ),
+  };
 }
 
 interface InitialViewStorage {
@@ -323,17 +362,22 @@ function addSelectionWorkPass<FrameCtx extends RenderGraphFrame>(
  * Declares a view's early readback. A batched selection defers it until the
  * batch has declared its shared selection pass; otherwise it is declared now.
  */
-function addEarlyReadback<FrameCtx extends RenderGraphFrame>(
+function completeEarlySelection<FrameCtx extends RenderGraphFrame>(
+  resources: GpuDrivenViewGraphResources,
   batch: GpuDrivenSelectionBatch<FrameCtx> | undefined,
   work: GpuDrivenSelectionWork<FrameCtx> | undefined,
   addReadback: () => Result<unknown, RenderGraphError>,
-): Result<unknown, RenderGraphError> {
-  if (batch === undefined || work === undefined) return addReadback();
-  batch.add(work, () => {
+): Result<GpuDrivenViewGraphResources, RenderGraphError> {
+  if (batch === undefined || work === undefined) {
     const readback = addReadback();
-    return readback.ok ? ok(undefined) : readback;
-  });
-  return ok(undefined);
+    if (!readback.ok) return readback;
+  } else {
+    batch.add(work, () => {
+      const readback = addReadback();
+      return readback.ok ? ok(undefined) : readback;
+    });
+  }
+  return ok(resources);
 }
 
 export interface GpuDrivenViewGraphResources {
@@ -453,6 +497,57 @@ export interface GpuDrivenLodSelectionInspection {
 
 const VISIBLE_ENTRY_BYTES = 16;
 
+function catchRhi<T>(action: () => Result<T, RhiError>): Result<T, RhiError> {
+  try {
+    return action();
+  } catch (cause) {
+    if (cause instanceof RhiError) return err(cause);
+    throw cause;
+  }
+}
+
+function skinRasterBindingFor(
+  buffers: ViewBuffers,
+  skin: SkinDemandLayout | undefined,
+): SkinTaskBinding | undefined {
+  return skin === undefined
+    ? undefined
+    : {
+        data: buffers.visible,
+        auxiliary: buffers.view,
+        dataOffset: 0,
+        auxiliaryOffset: SKIN_RASTER_OFFSET,
+        dataSize: skin.outputBytes,
+        auxiliarySize: 16,
+      };
+}
+
+function computeBufferLayoutEntries(storageTailCount: 2 | 3) {
+  return [
+    ...[0, 1, 2, 3, 4].map((binding) => ({
+      binding,
+      visibility: COMPUTE_STAGE,
+      buffer: { type: 'read-only-storage' as const },
+    })),
+    { binding: 5, visibility: COMPUTE_STAGE, buffer: { type: 'uniform' as const } },
+    ...(storageTailCount === 3 ? [6, 7, 8] : [6, 7]).map((binding) => ({
+      binding,
+      visibility: COMPUTE_STAGE,
+      buffer: { type: 'storage' as const },
+    })),
+  ];
+}
+
+const VIEW_MAIN_PIPELINES = [
+  'resetView',
+  'cullView',
+  'finalizeView',
+  'finalizeViewLate',
+  'scanVisibleOrder',
+  'placeVisibleOrder',
+  'placeVisibleOrderLate',
+] as const;
+
 const SHADOW_RASTER_PASS = new PreparedRasterPass({
   colorFormats: [],
   depthStencilFormat: 'depth32float',
@@ -502,14 +597,7 @@ export class GpuDrivenView {
   private plan: SubmissionPlan | undefined;
   private sceneInputs: Buffer | undefined;
   private sceneInputBytes = 0;
-  private scenePrimitive: Buffer | undefined;
-  private sceneInstance: Buffer | undefined;
-  private sceneTransform: Buffer | undefined;
-  private sceneTableIdentity: object | undefined;
-  private sceneMaterial: Buffer | undefined;
-  private sceneMaterialBytes = 0;
-  private sceneCapacity = 0;
-  private sceneTransformBytes = 0;
+  private sceneTables: GpuSceneTableBindings | undefined;
   private updateCount = 0;
   private uploadBytes = 0;
   private sharedInputUploadBytes = 0;
@@ -654,16 +742,7 @@ export class GpuDrivenView {
     // writable alias of that buffer, even though finalize writes it earlier.
     const layout = this.device.createBindGroupLayout({
       label: `${this.labelPrefix}-skin-bgl`,
-      entries: [
-        ...[0, 1, 2, 3, 4].map((binding) => ({
-          binding,
-          visibility: COMPUTE_STAGE,
-          buffer: { type: 'read-only-storage' as const },
-        })),
-        { binding: 5, visibility: COMPUTE_STAGE, buffer: { type: 'uniform' } },
-        { binding: 6, visibility: COMPUTE_STAGE, buffer: { type: 'storage' } },
-        { binding: 7, visibility: COMPUTE_STAGE, buffer: { type: 'storage' } },
-      ],
+      entries: computeBufferLayoutEntries(2),
     });
     if (!layout.ok) return layout;
     const pipelineLayout = this.device.createPipelineLayout({
@@ -701,18 +780,24 @@ export class GpuDrivenView {
   }
 
   /**
-   * @internal Whether the next executed cull of a `culling-counts` view is
-   * read back. When false its graph skips the telemetry copy (no GPU copy and
-   * no pending observation); the cull and raster work are unchanged. Views
-   * with complete readback always copy, so inspection stays available.
+   * @internal Whether the next executed cull copies GPU selection buffers to
+   * the CPU readback buffer. Defaults to true for standalone views; production
+   * owners drive it per frame from explicit observation demand so ordinary
+   * frames skip staging copies and pending observations without altering cull
+   * or raster work.
    */
   _setCullingReadbackDemand(demand: boolean): void {
     this.cullingReadbackDemand = demand;
+    if (!demand) this.telemetryPending = undefined;
   }
 
-  /** A counts-only view whose owner will not read this frame's counters. */
+  get selectionReadbackDemanded(): boolean {
+    return this.cullingReadbackDemand;
+  }
+
+  /** A view whose owner will not read this frame's selection buffers. */
   private cullingReadbackSkipped(): boolean {
-    return this.readback === 'culling-counts' && !this.cullingReadbackDemand;
+    return !this.cullingReadbackDemand;
   }
 
   setTelemetrySubmit(identity: GpuDrivenLodSubmitIdentity | undefined): void {
@@ -787,17 +872,7 @@ export class GpuDrivenView {
     const layout = yield* createViewResource(current, () =>
       device.createBindGroupLayout({
         label: `${labelPrefix}-bgl`,
-        entries: [
-          { binding: 0, visibility: COMPUTE_STAGE, buffer: { type: 'read-only-storage' } },
-          { binding: 1, visibility: COMPUTE_STAGE, buffer: { type: 'read-only-storage' } },
-          { binding: 2, visibility: COMPUTE_STAGE, buffer: { type: 'read-only-storage' } },
-          { binding: 3, visibility: COMPUTE_STAGE, buffer: { type: 'read-only-storage' } },
-          { binding: 4, visibility: COMPUTE_STAGE, buffer: { type: 'read-only-storage' } },
-          { binding: 5, visibility: COMPUTE_STAGE, buffer: { type: 'uniform' } },
-          { binding: 6, visibility: COMPUTE_STAGE, buffer: { type: 'storage' } },
-          { binding: 7, visibility: COMPUTE_STAGE, buffer: { type: 'storage' } },
-          { binding: 8, visibility: COMPUTE_STAGE, buffer: { type: 'storage' } },
-        ],
+        entries: computeBufferLayoutEntries(3),
       }),
     );
     if (!layout.ok) return layout;
@@ -815,8 +890,9 @@ export class GpuDrivenView {
       }),
     );
     if (!module.ok) return module;
-    const createPipeline = function* (entryPoint: string) {
-      return yield* prepareViewPipeline(
+    const mainPipelines: ComputePipeline[] = [];
+    for (const entryPoint of VIEW_MAIN_PIPELINES) {
+      const created = yield* prepareViewPipeline(
         device,
         {
           label: `${labelPrefix}.${entryPoint}`,
@@ -833,21 +909,19 @@ export class GpuDrivenView {
         completion,
         current,
       );
-    };
-    const reset = yield* createPipeline('resetView');
-    if (!reset.ok) return reset;
-    const cull = yield* createPipeline('cullView');
-    if (!cull.ok) return cull;
-    const finalize = yield* createPipeline('finalizeView');
-    if (!finalize.ok) return finalize;
-    const lateFinalize = yield* createPipeline('finalizeViewLate');
-    if (!lateFinalize.ok) return lateFinalize;
-    const orderScan = yield* createPipeline('scanVisibleOrder');
-    if (!orderScan.ok) return orderScan;
-    const orderPlace = yield* createPipeline('placeVisibleOrder');
-    if (!orderPlace.ok) return orderPlace;
-    const lateOrderPlace = yield* createPipeline('placeVisibleOrderLate');
-    if (!lateOrderPlace.ok) return lateOrderPlace;
+      if (!created.ok) return created;
+      mainPipelines.push(created.value);
+    }
+    const [reset, cull, finalize, lateFinalize, orderScan, orderPlace, lateOrderPlace] =
+      mainPipelines as ComputePipeline[] as [
+        ComputePipeline,
+        ComputePipeline,
+        ComputePipeline,
+        ComputePipeline,
+        ComputePipeline,
+        ComputePipeline,
+        ComputePipeline,
+      ];
     const pyramidLayout = yield* createViewResource(current, () =>
       device.createBindGroupLayout({
         label: `${labelPrefix}-occlusion-bgl`,
@@ -884,22 +958,22 @@ export class GpuDrivenView {
       device,
       layout.value,
       pipelineLayout.value,
-      reset.value,
-      cull.value,
-      finalize.value,
+      reset,
+      cull,
+      finalize,
       labelPrefix,
       pyramidLayout.value,
       lateCull.value,
-      lateFinalize.value,
+      lateFinalize,
       input.occlusionFootprintScale ?? 1,
       shaderModuleFactory,
       latePipelineLayout.value,
       input.shadowCameraCull === true,
       module.value,
       input.readback ?? 'complete',
-      orderScan.value,
-      orderPlace.value,
-      lateOrderPlace.value,
+      orderScan,
+      orderPlace,
+      lateOrderPlace,
     );
     return yield* view.completeCreation(completion, current);
   }
@@ -1026,11 +1100,8 @@ export class GpuDrivenView {
           if (input === undefined || !scene.inputs.isCurrentBuffer(input))
             return err(viewCreationInvalid());
           const before = this.inputBindingFacts(scene, previous);
-          const groups = createInputBindingGroups(
-            this.device,
-            this.bindGroupLayout,
-            this.labelPrefix,
-            { ...before, ...inputBindingSceneFacts(scene, next, undefined) },
+          const groups = this.makeInputBindingGroups(
+            { ...before, buffers: next },
             input,
             () => live() && this.inputBindingFactsMatch(before),
           );
@@ -1044,17 +1115,7 @@ export class GpuDrivenView {
             lateVisibleBase: lateMirror ? nextVisible : 0,
             previousLateIndirectBase: this.indirectCapacity * INDIRECT_COMMAND_BYTES,
             lateIndirectBase: nextIndirect * INDIRECT_COMMAND_BYTES,
-            skin:
-              skin === undefined
-                ? undefined
-                : {
-                    data: next.visible,
-                    auxiliary: next.view,
-                    dataOffset: 0,
-                    auxiliaryOffset: SKIN_RASTER_OFFSET,
-                    dataSize: skin.outputBytes,
-                    auxiliarySize: 16,
-                  },
+            skin: skinRasterBindingFor(next, skin),
             isCurrent: () => live() && this.inputBindingFactsMatch(before),
           });
           const consumers = prepareConsumers(target);
@@ -1091,13 +1152,42 @@ export class GpuDrivenView {
 
   /** Encode and retain fixed resident member roots; this does not flush or reserve View buffers. */
   prepareResidentMembers(plan: SubmissionPlan, scene: GpuScene): Result<void, RhiError> {
-    try {
+    return catchRhi(() => {
       this.memberResidency.prepareResident(plan, scene.inputs);
       return ok(undefined);
+    });
+  }
+
+  private withCapturedInputs<T>(
+    owner: GpuScene['inputs'],
+    failureMessage: string,
+    body: (reads: GpuInputReadFrame) => T,
+    assertLiveBefore = false,
+  ): T {
+    let reads: GpuInputReadFrame | undefined;
+    let value: T | undefined;
+    let failure: { readonly cause: unknown } | undefined;
+    try {
+      if (assertLiveBefore) this.memberResidency.assertLive(owner);
+      reads = owner.capture();
+      value = body(reads);
     } catch (cause) {
-      if (cause instanceof RhiError) return err(cause);
-      throw cause;
+      failure = { cause };
     }
+    if (reads !== undefined) {
+      try {
+        this.memberResidency.releaseRead(owner, reads);
+      } catch (cause) {
+        failure = {
+          cause:
+            failure === undefined
+              ? cause
+              : new AggregateError([failure.cause, cause], failureMessage),
+        };
+      }
+    }
+    if (failure !== undefined) throw failure.cause;
+    return value as T;
   }
 
   /** Header/member custody only; native upload and View capacity remain separate demands. */
@@ -1105,50 +1195,27 @@ export class GpuDrivenView {
     const owner = scene.inputs;
     const guard = owner.captureGuard();
     const revision = scene.syncRevision;
-    let inputs: GpuInputReadFrame | undefined;
-    let failure: { readonly cause: unknown } | undefined;
-    try {
-      this.memberResidency.assertLive(owner);
-      inputs = owner.capture();
-      const encoded = encodedViewTopology(plan, scene, inputs);
-      inputs.seal().unwrap();
-      this.memberResidency.prepareHeaders(plan, owner, encoded, encoded.rows, encoded.headers);
-    } catch (cause) {
-      failure = { cause };
-    }
-    if (inputs !== undefined)
-      try {
-        this.memberResidency.releaseRead(owner, inputs);
-      } catch (cause) {
-        failure = {
-          cause:
-            failure === undefined
-              ? cause
-              : new AggregateError(
-                  [failure.cause, cause],
-                  'Resident header preparation and retirement failed',
-                ),
-        };
-      }
-    if (failure !== undefined) {
-      if (failure.cause instanceof RhiError) return err(failure.cause);
-      throw failure.cause;
-    }
-    try {
+    return catchRhi(() => {
+      this.withCapturedInputs(
+        owner,
+        'Resident header preparation and retirement failed',
+        (inputs) => {
+          const encoded = encodedViewTopology(plan, scene, inputs);
+          inputs.seal().unwrap();
+          this.memberResidency.prepareHeaders(plan, owner, encoded, encoded.rows, encoded.headers);
+        },
+        true,
+      );
       this.memberResidency.assertLive(owner);
       if (!guard() || scene.inputs !== owner || !scene.live || scene.syncRevision !== revision)
         return err(
-          new RhiError({
-            code: 'rhi-descriptor-invalid',
-            expected: 'current View, Scene and Inputs after all header retirement',
-            hint: 'discard stale header preparation and retry under the source owner guard',
-          }),
+          RhiError.invalidDescriptor(
+            'current View, Scene and Inputs after all header retirement',
+            'discard stale header preparation and retry under the source owner guard',
+          ),
         );
       return ok(undefined);
-    } catch (cause) {
-      if (cause instanceof RhiError) return err(cause);
-      throw cause;
-    }
+    });
   }
 
   /** First, unpublished View only: seed static topology without consuming a warm frame. */
@@ -1169,23 +1236,31 @@ export class GpuDrivenView {
       return err(this.inputReadError('an unbound first View with its original source demand'));
     this.updating = true;
     try {
-      if (!current() || this.buffers !== buffers) return err(viewCreationInvalid());
-      const headers = this.prepareResidentHeaders(plan, scene);
-      if (!headers.ok) return headers;
-      if (!current() || this.buffers !== buffers) return err(viewCreationInvalid());
-      const encoded = this.readInitialTopology(plan, scene);
-      if (!current() || this.buffers !== buffers) return err(viewCreationInvalid());
-      const uploaded = this.uploadTopology(plan, scene, encoded, buffers, true);
-      if (!uploaded.ok) return uploaded;
-      const suppression = this.updateSuppression(buffers.batches, true, undefined);
-      if (!suppression.ok) return suppression;
-      if (!current() || this.buffers !== buffers) return err(viewCreationInvalid());
-      this.plan = plan;
-      this.adoptScene(scene);
-      return ok(undefined);
-    } catch (cause) {
-      if (cause instanceof RhiError) return err(cause);
-      throw cause;
+      return catchRhi(() => {
+        const stillLive = () => current() && this.buffers === buffers;
+        if (!stillLive()) return err(viewCreationInvalid());
+        const headers = this.prepareResidentHeaders(plan, scene);
+        if (!headers.ok) return headers;
+        if (!stillLive()) return err(viewCreationInvalid());
+        const encoded = this.withCapturedInputs(
+          scene.inputs,
+          'Initial topology and read retirement failed',
+          (reads) => {
+            const result = encodedViewTopology(plan, scene, reads);
+            reads.seal().unwrap();
+            return result;
+          },
+        );
+        if (!stillLive()) return err(viewCreationInvalid());
+        const uploaded = this.uploadTopology(plan, scene, encoded, buffers, true);
+        if (!uploaded.ok) return uploaded;
+        const suppression = this.updateSuppression(buffers.batches, true, undefined);
+        if (!suppression.ok) return suppression;
+        if (!stillLive()) return err(viewCreationInvalid());
+        this.plan = plan;
+        this.adoptScene(scene);
+        return ok(undefined);
+      });
     } finally {
       this.updating = false;
     }
@@ -1205,33 +1280,28 @@ export class GpuDrivenView {
     return current() && this.buffers === buffers ? ok(undefined) : err(viewCreationInvalid());
   }
 
-  private readInitialTopology(plan: SubmissionPlan, scene: GpuScene): EncodedViewTopology {
-    const reads = scene.inputs.capture();
-    let encoded: EncodedViewTopology | undefined;
-    let failure: { readonly cause: unknown } | undefined;
+  private runUpdating(action: () => Result<void, RhiError>): Result<void, RhiError> {
+    const wasUpdating = this.updating;
     try {
-      encoded = encodedViewTopology(plan, scene, reads);
-      reads.seal().unwrap();
-    } catch (cause) {
-      failure = { cause };
+      return catchRhi(action);
     } finally {
-      try {
-        this.memberResidency.releaseRead(scene.inputs, reads);
-      } catch (cause) {
-        failure = {
-          cause:
-            failure === undefined
-              ? cause
-              : new AggregateError(
-                  [failure.cause, cause],
-                  'Initial topology and read retirement failed',
-                ),
-        };
-      }
+      this.updating = wasUpdating;
     }
-    if (failure !== undefined) throw failure.cause;
-    if (encoded === undefined) throw viewCreationInvalid();
-    return encoded;
+  }
+
+  private makeInputBindingGroups(
+    facts: InputBindingFacts,
+    input: Buffer,
+    current: () => boolean,
+  ): Result<InputBindingGroups, RhiError> {
+    return createInputBindingGroups(
+      this.device,
+      this.bindGroupLayout,
+      this.labelPrefix,
+      facts,
+      input,
+      current,
+    );
   }
 
   update(
@@ -1251,15 +1321,13 @@ export class GpuDrivenView {
   ): Result<void, RhiError> {
     if (visibleSurfaceRows !== undefined && visibleSurfaceRows.length !== plan.candidateCount) {
       return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'one submitted visible-surface address per view candidate',
-          hint: 'derive receiver addresses from the same ordered submission plan before updating the view',
-        }),
+        RhiError.invalidDescriptor(
+          'one submitted visible-surface address per view candidate',
+          'derive receiver addresses from the same ordered submission plan before updating the view',
+        ),
       );
     }
-    const wasUpdating = this.updating;
-    try {
+    return this.runUpdating(() => {
       this.assertInputMutation(scene, inputs);
       this.updating = true;
       this.resetUpdateTelemetry();
@@ -1330,12 +1398,7 @@ export class GpuDrivenView {
       this.inputReads = inputs;
       this.updateCount += 1;
       return ok(undefined);
-    } catch (cause) {
-      if (cause instanceof RhiError) return err(cause);
-      throw cause;
-    } finally {
-      this.updating = wasUpdating;
-    }
+    });
   }
 
   private retireExitedCommands(plan: SubmissionPlan, replaced: boolean): Result<void, RhiError> {
@@ -1354,8 +1417,7 @@ export class GpuDrivenView {
 
   /** A retained-depth hit still observes this frame's real input lifetime. */
   observeInputReads(scene: GpuScene, reads: GpuInputReadFrame): Result<void, RhiError> {
-    const wasUpdating = this.updating;
-    try {
+    return this.runUpdating(() => {
       this.assertInputMutation(scene, reads);
       if (this.sceneRef !== scene || !scene.inputs.readIsCurrent(reads))
         throw this.inputReadError('a current read from this retained View Scene');
@@ -1380,20 +1442,14 @@ export class GpuDrivenView {
         throw this.inputReadError('unchanged input facts after binding refresh');
       this.inputReads = reads;
       return ok(undefined);
-    } catch (cause) {
-      if (cause instanceof RhiError) return err(cause);
-      throw cause;
-    } finally {
-      this.updating = wasUpdating;
-    }
+    });
   }
 
   private inputReadError(expected: string): RhiError {
-    return new RhiError({
-      code: 'rhi-descriptor-invalid',
+    return RhiError.invalidDescriptor(
       expected,
-      hint: 'refresh the View in its actual open input read domain before encoding compute',
-    });
+      'refresh the View in its actual open input read domain before encoding compute',
+    );
   }
 
   private assertInputScene(scene: GpuScene): void {
@@ -1415,8 +1471,8 @@ export class GpuDrivenView {
       throw this.inputReadError('an observed input read outside View mutation');
     this.assertInputScene(scene);
     if (
-      this.sceneTableIdentity === undefined ||
-      !scene.readHoldsTableRoot(reads, this.sceneTableIdentity)
+      this.sceneTables === undefined ||
+      !scene.readHoldsTableRoot(reads, this.sceneTables.identity)
     )
       throw this.inputReadError('a real held read of every bound Scene table incarnation');
     if (!scene.inputs.ownsRead(reads)) throw this.inputReadError('this Scene input issuer');
@@ -1652,26 +1708,20 @@ export class GpuDrivenView {
     viewU32[31] = this.orderBase();
   }
 
-  /**
-   * The per-frame history words (enabled, parity bases) stay zero here; the
-   * early cull encode fills them only when its graph also records the late
-   * phase, so a graph without it can never skip a previously hidden item.
-   */
-  private writeOcclusionConstants(occlusionCamera: GpuDrivenOcclusionCamera | undefined): void {
-    this.occlusionCamera = occlusionCamera;
-    if (occlusionCamera === undefined) return;
-    const viewFloats = this.viewFloats;
-    viewFloats.set(occlusionCamera.viewProjection.subarray(0, 16), OCCLUSION_CONSTANTS_OFFSET / 4);
-    viewFloats[OCCLUSION_CONSTANTS_OFFSET / 4 + 16] = occlusionCamera.near;
-    viewFloats[OCCLUSION_CONSTANTS_OFFSET / 4 + 17] = occlusionCamera.far;
-    this.viewWords[OCCLUSION_CONSTANTS_OFFSET / 4 + 18] = occlusionCamera.orthographic ? 1 : 0;
-    viewFloats[OCCLUSION_CONSTANTS_OFFSET / 4 + 19] = this.footprintScale;
+  private writeCameraConstants(base: number, camera: GpuDrivenOcclusionCamera): void {
+    this.viewFloats.set(camera.viewProjection.subarray(0, 16), base);
+    this.viewFloats[base + 16] = camera.near;
+    this.viewFloats[base + 17] = camera.far;
+    this.viewWords[base + 18] = camera.orthographic ? 1 : 0;
+    this.viewFloats[base + 19] = this.footprintScale;
   }
 
-  /**
-   * Without a cull input the enable word stays zero, so a graph that binds
-   * the camera cull still draws every caster the frustum admits.
-   */
+  private writeOcclusionConstants(occlusionCamera: GpuDrivenOcclusionCamera | undefined): void {
+    this.occlusionCamera = occlusionCamera;
+    if (occlusionCamera !== undefined)
+      this.writeCameraConstants(OCCLUSION_CONSTANTS_OFFSET / 4, occlusionCamera);
+  }
+
   private writeShadowCameraCullConstants(
     shadowCameraCull: GpuDrivenShadowCameraCull | undefined,
   ): Result<void, RhiError> {
@@ -1683,18 +1733,12 @@ export class GpuDrivenView {
     const cameraPipeline = this.shadowCameraCull();
     if (!cameraPipeline.ok) return cameraPipeline;
     if (cameraPipeline.value === undefined) return ok(undefined);
-    const viewFloats = this.viewFloats;
     const base = SHADOW_CAMERA_CULL_OFFSET / 4;
-    const camera = shadowCameraCull.camera;
-    viewFloats.set(camera.viewProjection.subarray(0, 16), base);
-    viewFloats[base + 16] = camera.near;
-    viewFloats[base + 17] = camera.far;
-    this.viewWords[base + 18] = camera.orthographic ? 1 : 0;
-    viewFloats[base + 19] = this.footprintScale;
-    viewFloats.set(shadowCameraCull.lightViewProjection.subarray(0, 16), base + 20);
-    viewFloats.set(lightInverse, base + 36);
-    viewFloats[base + 52] = shadowCameraCull.ndcDilation;
-    viewFloats[base + 53] = shadowCameraCull.worldDilation;
+    this.writeCameraConstants(base, shadowCameraCull.camera);
+    this.viewFloats.set(shadowCameraCull.lightViewProjection.subarray(0, 16), base + 20);
+    this.viewFloats.set(lightInverse, base + 36);
+    this.viewFloats[base + 52] = shadowCameraCull.ndcDilation;
+    this.viewFloats[base + 53] = shadowCameraCull.worldDilation;
     this.viewWords[base + 54] = 1;
     return ok(undefined);
   }
@@ -1750,10 +1794,8 @@ export class GpuDrivenView {
     buffersRebuilt: boolean,
   ): Result<void, RhiError> {
     const sceneChanged =
-      this.scenePrimitive !== scene.primitiveBuffer ||
-      this.sceneInstance !== scene.instanceBuffer ||
-      this.sceneTransform !== scene.transformBuffer ||
-      this.sceneInputs !== inputBuffer;
+      this.sceneInputs !== inputBuffer ||
+      !sameSceneGeometry(this.sceneTables?.geometry, scene.tableBindings.geometry);
     const skinBindingsReady = this.skinBindingsReady();
     if (this.bindGroup !== undefined && !sceneChanged && !buffersRebuilt && skinBindingsReady)
       return ok(undefined);
@@ -1761,13 +1803,8 @@ export class GpuDrivenView {
     // time, so a scene or input buffer swap alone does not recompile them.
     const graphShapeChanged = this.bindGroup === undefined || buffersRebuilt || !skinBindingsReady;
     const facts = this.inputBindingFacts(scene, buffers);
-    const groups = createInputBindingGroups(
-      this.device,
-      this.bindGroupLayout,
-      this.labelPrefix,
-      facts,
-      inputBuffer,
-      () => this.inputBindingFactsMatch(facts),
+    const groups = this.makeInputBindingGroups(facts, inputBuffer, () =>
+      this.inputBindingFactsMatch(facts),
     );
     if (!groups.ok) return groups;
     if (!this.inputBindingFactsMatch(facts))
@@ -1795,19 +1832,17 @@ export class GpuDrivenView {
     target?: GpuSceneTableBindingTarget,
   ): InputBindingFacts {
     return {
-      ...inputBindingSceneFacts(scene, buffers, target),
+      scene,
+      buffers,
+      tables: scene.tableBindings,
+      ...(target === undefined ? {} : { target }),
       viewScene: this.sceneRef,
       input: this.sceneInputs,
       cull: this.bindGroup,
       skin: this.skinBindGroup,
       finalize: this.skinFinalizeBindGroup,
       skinLayout: buffers.skinIndirect === undefined ? undefined : this.skinPipelineLayout,
-      viewTables: [
-        this.scenePrimitive,
-        this.sceneInstance,
-        this.sceneTransform,
-        this.sceneMaterial,
-      ],
+      viewTables: this.sceneTables,
     };
   }
 
@@ -1826,14 +1861,7 @@ export class GpuDrivenView {
       (facts.buffers.skinIndirect === undefined ? undefined : this.skinPipelineLayout) ===
         facts.skinLayout &&
       this.buffers === facts.buffers &&
-      inputBindingStorageMatches(facts) &&
-      inputBindingTablesMatch(
-        facts,
-        this.scenePrimitive,
-        this.sceneInstance,
-        this.sceneTransform,
-        this.sceneMaterial,
-      )
+      inputBindingTablesMatch(facts, this.sceneTables)
     );
   }
 
@@ -1968,24 +1996,13 @@ export class GpuDrivenView {
     const input = role.facts.input;
     if (batches === undefined || counters === undefined || input === undefined)
       throw this.inputReadError('both private address buffers and original Inputs');
-    const next = { ...(this.buffers as ViewBuffers), batches, counters };
+    const next = Object.freeze({ ...(this.buffers as ViewBuffers), batches, counters });
     this.updating = true;
     try {
-      role.groups = createInputBindingGroups(
-        this.device,
-        this.bindGroupLayout,
-        this.labelPrefix,
-        {
-          ...role.facts,
-          buffers: next,
-          storage: [batches, next.view, counters, next.visible, next.indirect, next.skinIndirect],
-        },
-        input,
-        () => {
-          this.assertAddressPreparation(role);
-          return true;
-        },
-      ).unwrap();
+      role.groups = this.makeInputBindingGroups({ ...role.facts, buffers: next }, input, () => {
+        this.assertAddressPreparation(role);
+        return true;
+      }).unwrap();
       this.assertAddressPreparation(role);
       role.next = next;
     } finally {
@@ -2131,10 +2148,7 @@ export class GpuDrivenView {
     this.updating = true;
     let accepted = false;
     try {
-      const groups = createInputBindingGroups(
-        this.device,
-        this.bindGroupLayout,
-        this.labelPrefix,
+      const groups = this.makeInputBindingGroups(
         facts,
         role.target,
         () =>
@@ -2213,16 +2227,11 @@ export class GpuDrivenView {
 
   /** Retain the scene buffers this view's bind groups and receipts now address. */
   private adoptScene(scene: GpuScene): void {
-    this.sceneTableIdentity = scene.tableBindingIdentity;
-    this.scenePrimitive = scene.primitiveBuffer;
-    this.sceneInstance = scene.instanceBuffer;
-    this.sceneTransform = scene.transformBuffer;
-    if (this.sceneMaterial !== scene.materialBuffer) this.materialResourceGeneration += 1;
-    this.sceneMaterial = scene.materialBuffer;
-    this.sceneMaterialBytes = scene.materialByteLength;
+    const tables = scene.tableBindings;
+    if (this.sceneTables?.materialBuffer !== tables.materialBuffer)
+      this.materialResourceGeneration += 1;
+    this.sceneTables = tables;
     this.sceneRef = scene;
-    this.sceneCapacity = scene.rowCapacity;
-    this.sceneTransformBytes = scene.transformByteLength;
   }
 
   get computeResourceGeneration(): number {
@@ -2293,11 +2302,7 @@ export class GpuDrivenView {
       this.buffers !== undefined &&
       this.bindGroup !== undefined &&
       this.sceneInputs === input &&
-      this.sceneTableIdentity === scene.tableBindingIdentity &&
-      this.scenePrimitive === scene.primitiveBuffer &&
-      this.sceneInstance === scene.instanceBuffer &&
-      this.sceneTransform === scene.transformBuffer &&
-      this.sceneMaterial === scene.materialBuffer &&
+      this.sceneTables?.identity === scene.tableBindingIdentity &&
       scene.inputs.isCurrentBuffer(input)
     );
   }
@@ -2387,22 +2392,13 @@ export class GpuDrivenView {
     try {
       const encoded = this.device.createCommandEncoder({ label: 'geometry-observation-once' });
       if (!encoded.ok) throw encoded.error;
-      encoded.value.copyBufferToBuffer(buffers.indirect, 0, created.value, 0, indirectBytes);
-      encoded.value.copyBufferToBuffer(
-        buffers.visible,
-        0,
-        created.value,
-        indirectBytes,
-        visibleBytes,
-      );
-      encoded.value.copyBufferToBuffer(
-        buffers.counters,
-        0,
-        created.value,
-        indirectBytes + visibleBytes,
-        counterBytes,
-      );
-      encoded.value.copyBufferToBuffer(buffers.view, 0, created.value, viewOffset, VIEW_BYTES);
+      for (const [src, dstOffset, bytes] of [
+        [buffers.indirect, 0, indirectBytes],
+        [buffers.visible, indirectBytes, visibleBytes],
+        [buffers.counters, indirectBytes + visibleBytes, counterBytes],
+        [buffers.view, viewOffset, VIEW_BYTES],
+      ] as const)
+        encoded.value.copyBufferToBuffer(src, 0, created.value, dstOffset, bytes);
       const finished = encoded.value.finish();
       if (!finished.ok) throw finished.error;
       const sent = this.device.queue.submit([finished.value]);
@@ -2414,35 +2410,16 @@ export class GpuDrivenView {
       if (!range.ok) throw range.error;
       if (!current()) throw Error('superseded');
       const values = new DataView(range.value);
-      const earlyCountOffsets = new Map<string, number>();
-      let batchIndex = 0;
-      for (const batch of plan.batches) {
-        const i = batchIndex++;
-        if (values.getUint32(indirectBytes + visibleBytes + i * COUNTER_STRIDE + 4, true) !== 0)
-          throw Error('selector-overflow');
-        for (let level = 0; level < batchLodLevelCount(batch); level++)
-          earlyCountOffsets.set(
-            `${batch.batchId}:${level}`,
-            i * COUNTER_STRIDE + (EARLY_VISIBLE_COUNTER_OFFSET + level) * 4,
-          );
-      }
-      const decodedCommands = decodeGeometryCommands({
-        bytes: values,
+      decoded = decodeGeometryObservation(
+        values,
+        range.value,
+        plan.batches,
         commands,
         indirectBytes,
         visibleBytes,
-        countersOffset: indirectBytes + visibleBytes,
-        earlyCountOffsets,
-        firstInstanceIndirect: this.device.caps.firstInstanceIndirect,
-      });
-      decoded = {
-        commands: decodedCommands,
-        viewConstants: decodeGeometryView(
-          new DataView(range.value, viewOffset, VIEW_BYTES),
-          OCCLUSION_CONSTANTS_OFFSET,
-          OCCLUSION_STATE_OFFSET,
-        ),
-      };
+        viewOffset,
+        this.device.caps.firstInstanceIndirect,
+      );
     } catch (error) {
       failure = error;
     } finally {
@@ -2615,16 +2592,21 @@ export class GpuDrivenView {
       );
   }
 
-  recordViewSelection(
-    pass: RhiComputePassEncoder,
-    late: boolean,
-    receiverDepth?: TextureView,
-  ): void {
+  private requireExecutionInput(): { readonly group: BindGroup; readonly plan: SubmissionPlan } {
     const group = this.bindGroup;
     const plan = this.plan;
     if (plan === undefined || group === undefined || this.sceneInputs === undefined)
       throw viewCreationInvalid();
     this.inputBufferForExecution(this.sceneInputs, true);
+    return { group, plan };
+  }
+
+  recordViewSelection(
+    pass: RhiComputePassEncoder,
+    late: boolean,
+    receiverDepth?: TextureView,
+  ): void {
+    const { group, plan } = this.requireExecutionInput();
     if (this.hasSkinDemand) {
       const args = this.buffers?.skinIndirect;
       if (args === undefined) throw viewCreationInvalid();
@@ -2649,11 +2631,7 @@ export class GpuDrivenView {
   }
 
   recordCameraLateCull(pass: RhiComputePassEncoder, pyramid: TextureView): void {
-    const group = this.bindGroup;
-    const plan = this.plan;
-    if (plan === undefined || group === undefined || this.sceneInputs === undefined)
-      throw viewCreationInvalid();
-    this.inputBufferForExecution(this.sceneInputs, true);
+    const { group, plan } = this.requireExecutionInput();
     this.compactSelection(
       pass,
       this.lateCullPipeline,
@@ -2666,11 +2644,7 @@ export class GpuDrivenView {
   }
 
   recordCameraLateFinalize(pass: RhiComputePassEncoder): void {
-    const group = this.bindGroup;
-    const plan = this.plan;
-    if (plan === undefined || group === undefined || this.sceneInputs === undefined)
-      throw viewCreationInvalid();
-    this.inputBufferForExecution(this.sceneInputs, true);
+    const { group, plan } = this.requireExecutionInput();
     this.dispatchSelection(pass, this.lateFinalizePipeline, group, plan.batches.length);
   }
 
@@ -2681,7 +2655,11 @@ export class GpuDrivenView {
   ): void {
     const buffers = this.buffers;
     if (buffers === undefined) throw viewCreationInvalid();
-    if (!this.cullingReadbackSkipped() && this.readbackAvailable(buffers))
+    if (this.cullingReadbackSkipped()) {
+      this.telemetryPending = undefined;
+      return;
+    }
+    if (this.readbackAvailable(buffers))
       this.writeSelectionReadback(encoder, buffers, late, surfaceObservation);
   }
 
@@ -2811,7 +2789,13 @@ export class GpuDrivenView {
     const buffers = this.buffers;
     const bindGroup = this.bindGroup;
     const plan = this.plan;
-    if (buffers === undefined || bindGroup === undefined || plan === undefined) {
+    const tables = this.sceneTables;
+    if (
+      buffers === undefined ||
+      bindGroup === undefined ||
+      plan === undefined ||
+      tables === undefined
+    ) {
       return err(
         new RenderGraphError({
           code: 'resource-descriptor-invalid',
@@ -2839,8 +2823,7 @@ export class GpuDrivenView {
       });
     // Scene and input buffers may be replaced without a new graph; resolve
     // the current ones when the graph executes.
-    const live = (current: () => Buffer | undefined, fallback: Buffer) => () =>
-      current() ?? fallback;
+    const currentTables = () => this.sceneTables ?? tables;
     const capturedInputs = this.sceneInputs as Buffer;
     const liveBindGroup = () => {
       this.inputBufferForExecution(
@@ -2853,102 +2836,150 @@ export class GpuDrivenView {
     // and readback resolves the current generation when the graph executes.
     const currentBuffers = () => this.buffers ?? buffers;
     const scenePrefix = labelPrefix === 'gpu-driven' ? 'gpu-scene' : `${labelPrefix}.scene`;
-    const primitive = importBuffer(
-      `${scenePrefix}.primitive`,
-      live(() => this.scenePrimitive, this.scenePrimitive as Buffer),
-      this.sceneCapacity * GPU_SCENE_LAYOUTS.primitive.stride,
-      GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_COPY_SRC,
-      resolveDrawResources,
-    );
-    if (!primitive.ok) return primitive;
-    const transform = importBuffer(
-      `${scenePrefix}.transform`,
-      live(() => this.sceneTransform, this.sceneTransform as Buffer),
-      this.sceneTransformBytes,
-      GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_COPY_SRC,
-    );
-    if (!transform.ok) return transform;
-    const instance = importBuffer(
-      `${scenePrefix}.instance`,
-      live(() => this.sceneInstance, this.sceneInstance as Buffer),
-      this.sceneCapacity * GPU_SCENE_LAYOUTS.instance.stride,
-      GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_COPY_SRC,
-    );
-    if (!instance.ok) return instance;
-    const material = importBuffer(
-      `${scenePrefix}.material`,
-      live(() => this.sceneMaterial, this.sceneMaterial as Buffer),
-      this.sceneMaterialBytes,
-      GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_COPY_SRC,
-    );
-    if (!material.ok) return material;
-    const candidates = importBuffer(
-      `${labelPrefix}.candidates`,
-      () => this.inputBufferForExecution(this.sceneInputs ?? capturedInputs, false),
-      this.sceneInputBytes,
-      GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST,
-    );
-    if (!candidates.ok) return candidates;
+    const sceneUsage =
+      GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_COPY_SRC;
+    const importedMap = {} as Record<
+      | 'primitive'
+      | 'transform'
+      | 'instance'
+      | 'material'
+      | 'candidates'
+      | 'batches'
+      | 'view'
+      | 'counters'
+      | 'lodReadback'
+      | 'visible'
+      | 'indirect',
+      GraphBuffer
+    >;
+    const bufferSpecs = [
+      [
+        'primitive',
+        `${scenePrefix}.primitive`,
+        () => currentTables().geometry.primitiveBuffer,
+        tables.geometry.rowCapacity * GPU_SCENE_LAYOUTS.primitive.stride,
+        sceneUsage,
+        resolveDrawResources,
+      ],
+      [
+        'transform',
+        `${scenePrefix}.transform`,
+        () => currentTables().geometry.transformBuffer,
+        tables.geometry.transformBytes,
+        sceneUsage,
+      ],
+      [
+        'instance',
+        `${scenePrefix}.instance`,
+        () => currentTables().geometry.instanceBuffer,
+        tables.geometry.rowCapacity * GPU_SCENE_LAYOUTS.instance.stride,
+        sceneUsage,
+      ],
+      [
+        'material',
+        `${scenePrefix}.material`,
+        () => currentTables().materialBuffer,
+        tables.materialBytes,
+        sceneUsage,
+      ],
+      [
+        'candidates',
+        `${labelPrefix}.candidates`,
+        () => this.inputBufferForExecution(this.sceneInputs ?? capturedInputs, false),
+        this.sceneInputBytes,
+        GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST,
+      ],
+      [
+        'batches',
+        `${labelPrefix}.batches`,
+        () => currentBuffers().batches,
+        this.suppressionBase() + this.suppressionWordCapacity * 4,
+        GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST,
+      ],
+      [
+        'view',
+        `${labelPrefix}.view`,
+        () => currentBuffers().view,
+        VIEW_BYTES,
+        GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
+      ],
+      [
+        'counters',
+        `${labelPrefix}.counters`,
+        () => currentBuffers().counters,
+        this.countersBytes(),
+        GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_SRC,
+      ],
+      [
+        'lodReadback',
+        `${labelPrefix}.lod-selection-readback`,
+        () => currentBuffers().lodReadback,
+        this.readbackBytes(this.batchCapacity, this.visibleBufferCapacity, this.indirectCapacity),
+        GPU_BUFFER_USAGE_MAP_READ | GPU_BUFFER_USAGE_COPY_DST,
+      ],
+      [
+        'visible',
+        `${labelPrefix}.visible`,
+        () => currentBuffers().visible,
+        this.visibleBytes(),
+        GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_SRC,
+      ],
+      [
+        'indirect',
+        `${labelPrefix}.indirect`,
+        () => currentBuffers().indirect,
+        this.indirectBytes(),
+        GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_INDIRECT | GPU_BUFFER_USAGE_COPY_SRC,
+      ],
+    ] as const;
+    for (const spec of bufferSpecs) {
+      const res = importBuffer(spec[1], spec[2], spec[3], spec[4], spec[5]);
+      if (!res.ok) return res;
+      importedMap[spec[0]] = res.value;
+    }
     const importedSurfaceRows = this.importVisibleSurfaceRows(builder, labelPrefix, buffers);
     if (!importedSurfaceRows.ok) return importedSurfaceRows;
     const visibleSurfaceRows = importedSurfaceRows.value;
-    const batches = importBuffer(
-      `${labelPrefix}.batches`,
-      () => currentBuffers().batches,
-      this.suppressionBase() + this.suppressionWordCapacity * 4,
-      GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST,
-    );
-    if (!batches.ok) return batches;
-    const view = importBuffer(
-      `${labelPrefix}.view`,
-      () => currentBuffers().view,
-      VIEW_BYTES,
-      GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-    );
-    if (!view.ok) return view;
-    const counters = importBuffer(
-      `${labelPrefix}.counters`,
-      () => currentBuffers().counters,
-      this.countersBytes(),
-      GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_SRC,
-    );
-    if (!counters.ok) return counters;
-    const lodReadback = importBuffer(
-      `${labelPrefix}.lod-selection-readback`,
-      () => currentBuffers().lodReadback,
-      this.readbackBytes(this.batchCapacity, this.visibleBufferCapacity, this.indirectCapacity),
-      GPU_BUFFER_USAGE_MAP_READ | GPU_BUFFER_USAGE_COPY_DST,
-    );
-    if (!lodReadback.ok) return lodReadback;
-    const visible = importBuffer(
-      `${labelPrefix}.visible`,
-      () => currentBuffers().visible,
-      this.visibleBytes(),
-      GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_SRC,
-    );
-    if (!visible.ok) return visible;
-    const indirect = importBuffer(
-      `${labelPrefix}.indirect`,
-      () => currentBuffers().indirect,
-      this.indirectBytes(),
-      GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_INDIRECT | GPU_BUFFER_USAGE_COPY_SRC,
-    );
-    if (!indirect.ok) return indirect;
+    const {
+      primitive,
+      transform,
+      instance,
+      material,
+      candidates,
+      batches,
+      view,
+      counters,
+      lodReadback,
+      visible,
+      indirect,
+    } = importedMap;
     if (!includeCompute) {
       return ok({
-        visible: visible.value,
-        primitive: primitive.value,
-        instance: instance.value,
-        transform: transform.value,
-        material: material.value,
-        indirect: indirect.value,
-        overflow: counters.value,
+        visible,
+        primitive,
+        instance,
+        transform,
+        material,
+        indirect,
+        overflow: counters,
       });
     }
-    // A compiled graph outlives plan revisions that keep the same buffer
-    // capacities (spawn churn, LOD regrouping). Dispatch sizes therefore
-    // follow the plan uploaded for the submitted frame; the shaders bound
-    // every invocation by the counts in the view constants.
+    const baseComputeAccesses: ComputeGraphPass<FrameCtx>['accesses'] = [
+      { resource: primitive, usage: 'storage-read' },
+      { resource: instance, usage: 'storage-read' },
+      { resource: transform, usage: 'storage-read' },
+      { resource: candidates, usage: 'storage-read' },
+      { resource: batches, usage: 'storage-read' },
+      { resource: view, usage: 'uniform-read' },
+      { resource: counters, usage: 'storage-read-write' },
+      { resource: visible, usage: 'storage-read-write' },
+    ];
+    const finalizeAccesses: ComputeGraphPass<FrameCtx>['accesses'] = [
+      { resource: batches, usage: 'storage-read' },
+      { resource: view, usage: 'uniform-read' },
+      { resource: counters, usage: 'storage-read-write' },
+      { resource: indirect, usage: 'storage-read-write' },
+    ];
     const submitted = (): Pick<SubmissionPlan, 'batches' | 'candidateCount'> => this.plan ?? plan;
     let resolveSkin: ComputeGraphPass<FrameCtx>['encodeDirect'];
     let skinArgs: GraphBuffer | undefined;
@@ -2964,7 +2995,7 @@ export class GpuDrivenView {
         );
       const importedArgs = importBuffer(
         `${labelPrefix}.skin-indirect`,
-        live(() => this.buffers?.skinIndirect, argumentBuffer),
+        () => this.buffers?.skinIndirect ?? argumentBuffer,
         12,
         GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_INDIRECT | GPU_BUFFER_USAGE_COPY_SRC,
       );
@@ -3002,21 +3033,12 @@ export class GpuDrivenView {
         builder.addComputePass(
           `${labelPrefix}.skin-${name}`,
           {
-            accesses: [
-              { resource: primitive.value, usage: 'storage-read' },
-              { resource: instance.value, usage: 'storage-read' },
-              { resource: transform.value, usage: 'storage-read' },
-              { resource: candidates.value, usage: 'storage-read' },
-              { resource: batches.value, usage: 'storage-read' },
-              { resource: view.value, usage: 'uniform-read' },
-              { resource: counters.value, usage: 'storage-read-write' },
-              { resource: visible.value, usage: 'storage-read-write' },
-              ...(indirectUsage === undefined
-                ? []
-                : [{ resource: importedArgs.value, usage: indirectUsage }]),
-            ],
+            accesses:
+              indirectUsage === undefined
+                ? baseComputeAccesses
+                : [...baseComputeAccesses, { resource: importedArgs.value, usage: indirectUsage }],
             executeIf: taskEnabled,
-            encodeDirect: (pass, _graphframe, _graphresources) => {
+            encodeDirect: (pass) => {
               for (let stage = first; stage < end; stage++) encodeSkinStage(pass, stage);
             },
           },
@@ -3024,8 +3046,6 @@ export class GpuDrivenView {
         );
       const declareSkin = (): Result<void, RenderGraphError> => {
         if (computePassMode === 'combined') {
-          // Dedicated Skin arguments stay read-only while selection writes its
-          // separate draw arguments, so resolve can share selection's scope.
           resolveSkin = (pass, frame) => {
             if (taskEnabled(frame)) encodeSkinStage(pass, 4);
           };
@@ -3047,8 +3067,6 @@ export class GpuDrivenView {
       const declaredSkin = declareSkin();
       if (!declaredSkin.ok) return declaredSkin;
     }
-    // Each dispatch has its own WebGPU usage scope. Skin work remains before
-    // reset so its overflow state is propagated into this selection.
     let lateRecorded = false;
     const cameraCull = this.shadowCameraCullEligible ? shadowCameraPyramid : undefined;
     this.cameraCullBound = cameraCull !== undefined;
@@ -3082,32 +3100,29 @@ export class GpuDrivenView {
         liveBindGroup(),
         submitted().batches.length,
       );
-    const compactAccesses: ComputeGraphPass<FrameCtx>['accesses'] = [
-      { resource: primitive.value, usage: 'storage-read' },
-      { resource: instance.value, usage: 'storage-read' },
-      { resource: transform.value, usage: 'storage-read' },
-      { resource: candidates.value, usage: 'storage-read' },
-      { resource: batches.value, usage: 'storage-read' },
-      { resource: view.value, usage: 'uniform-read' },
-      { resource: counters.value, usage: 'storage-read-write' },
-      { resource: visible.value, usage: 'storage-read-write' },
-      ...(cameraCull === undefined
-        ? []
-        : [{ resource: cameraCull, usage: 'sampled-read' as const }]),
-    ];
-    // A batch encodes this selection in a shared pass; late occlusion keeps
-    // its own early pass because its late phase follows the camera pyramid.
+    const compactAccesses: ComputeGraphPass<FrameCtx>['accesses'] =
+      cameraCull === undefined
+        ? baseComputeAccesses
+        : [...baseComputeAccesses, { resource: cameraCull, usage: 'sampled-read' as const }];
     const batched = isSelectionBatched(selectionBatch, lateOcclusion);
     let batchedWork: GpuDrivenSelectionWork<FrameCtx> | undefined;
-    // Physical pass declaration is independent from the selection kernels,
-    // Skin program and readback/late-occlusion graph lifetime.
+    const optExec = executeIf === undefined ? {} : { executeIf };
+    const addFinalizePass = (
+      name: string,
+      encodeDirect: NonNullable<ComputeGraphPass<FrameCtx>['encodeDirect']>,
+    ) =>
+      builder.addComputePass(
+        `${labelPrefix}.${name}`,
+        { accesses: finalizeAccesses, ...optExec, encodeDirect },
+        'transfer',
+      );
     const declareSelection = (): Result<void, RenderGraphError> => {
       if (computePassMode === 'combined') {
         const work: GpuDrivenSelectionWork<FrameCtx> = {
           name: `${labelPrefix}.view-selection`,
           accesses: [
             ...compactAccesses,
-            { resource: indirect.value, usage: 'storage-read-write' },
+            { resource: indirect, usage: 'storage-read-write' },
             ...(skinArgs === undefined
               ? []
               : [{ resource: skinArgs, usage: 'indirect-read' as const }]),
@@ -3131,10 +3146,10 @@ export class GpuDrivenView {
           `${labelPrefix}.view-reset`,
           {
             accesses: [
-              { resource: view.value, usage: 'uniform-read' },
-              { resource: counters.value, usage: 'storage-read-write' },
+              { resource: view, usage: 'uniform-read' },
+              { resource: counters, usage: 'storage-read-write' },
             ],
-            ...(executeIf === undefined ? {} : { executeIf }),
+            ...optExec,
             encodeDirect: resetSelection,
           },
           'transfer',
@@ -3142,25 +3157,11 @@ export class GpuDrivenView {
         if (!reset.ok) return reset;
         const cull = builder.addComputePass(`${labelPrefix}.frustum-compact`, {
           accesses: compactAccesses,
-          ...(executeIf === undefined ? {} : { executeIf }),
+          ...optExec,
           encodeDirect: compactSelection,
         });
         if (!cull.ok) return cull;
-        const finalize = builder.addComputePass(
-          `${labelPrefix}.finalize-indirect`,
-          {
-            accesses: [
-              { resource: batches.value, usage: 'storage-read' },
-              { resource: view.value, usage: 'uniform-read' },
-              // Read-write: the finalize snapshots the early per-level counts.
-              { resource: counters.value, usage: 'storage-read-write' },
-              { resource: indirect.value, usage: 'storage-read-write' },
-            ],
-            ...(executeIf === undefined ? {} : { executeIf }),
-            encodeDirect: finalizeSelection,
-          },
-          'transfer',
-        );
+        const finalize = addFinalizePass('finalize-indirect', finalizeSelection);
         if (!finalize.ok) return finalize;
       }
       return ok(undefined);
@@ -3172,16 +3173,16 @@ export class GpuDrivenView {
         `${labelPrefix}.lod-selection-readback`,
         {
           accesses: [
-            { resource: counters.value, usage: 'copy-src' },
+            { resource: counters, usage: 'copy-src' },
             ...(this.readback === 'complete'
               ? [
-                  { resource: visible.value, usage: 'copy-src' as const },
-                  { resource: indirect.value, usage: 'copy-src' as const },
+                  { resource: visible, usage: 'copy-src' as const },
+                  { resource: indirect, usage: 'copy-src' as const },
                 ]
               : []),
-            { resource: lodReadback.value, usage: 'copy-dst' },
+            { resource: lodReadback, usage: 'copy-dst' },
           ],
-          ...(executeIf === undefined ? {} : { executeIf }),
+          ...optExec,
           encodeDirect: (encoder, _graphframe, resources) => {
             const current = currentBuffers();
             if (this.cullingReadbackSkipped() || !this.readbackAvailable(current)) return;
@@ -3190,14 +3191,10 @@ export class GpuDrivenView {
               current,
               occlusion,
               surfaceSubmissionObservation,
-              resources.buffer(counters.value).unwrap(),
-              resources.buffer(lodReadback.value).unwrap(),
-              this.readback === 'complete'
-                ? resources.buffer(visible.value).unwrap()
-                : current.visible,
-              this.readback === 'complete'
-                ? resources.buffer(indirect.value).unwrap()
-                : current.indirect,
+              resources.buffer(counters).unwrap(),
+              resources.buffer(lodReadback).unwrap(),
+              this.readback === 'complete' ? resources.buffer(visible).unwrap() : current.visible,
+              this.readback === 'complete' ? resources.buffer(indirect).unwrap() : current.indirect,
             );
           },
         },
@@ -3205,19 +3202,18 @@ export class GpuDrivenView {
       );
     const resources = {
       ...(visibleSurfaceRows === undefined ? {} : { visibleSurfaceRows }),
-      visible: visible.value,
-      primitive: primitive.value,
-      instance: instance.value,
-      transform: transform.value,
-      material: material.value,
-      indirect: indirect.value,
-      overflow: counters.value,
+      visible,
+      primitive,
+      instance,
+      transform,
+      material,
+      indirect,
+      overflow: counters,
     };
-    if (!lateOcclusion) {
-      const readback = addEarlyReadback(selectionBatch, batchedWork, () => addReadback(false));
-      if (!readback.ok) return readback;
-      return ok(resources);
-    }
+    if (!lateOcclusion)
+      return completeEarlySelection(resources, selectionBatch, batchedWork, () =>
+        addReadback(false),
+      );
     const owner = this;
     const addLateOcclusion = (
       pyramid: GraphTextureView,
@@ -3226,18 +3222,8 @@ export class GpuDrivenView {
       const lateCull = builder.addComputePass(
         `${labelPrefix}.occlusion-cull`,
         {
-          accesses: [
-            { resource: primitive.value, usage: 'storage-read' },
-            { resource: instance.value, usage: 'storage-read' },
-            { resource: transform.value, usage: 'storage-read' },
-            { resource: candidates.value, usage: 'storage-read' },
-            { resource: batches.value, usage: 'storage-read' },
-            { resource: view.value, usage: 'uniform-read' },
-            { resource: counters.value, usage: 'storage-read-write' },
-            { resource: visible.value, usage: 'storage-read-write' },
-            { resource: pyramid, usage: 'sampled-read' },
-          ],
-          ...(executeIf === undefined ? {} : { executeIf }),
+          accesses: [...baseComputeAccesses, { resource: pyramid, usage: 'sampled-read' }],
+          ...optExec,
           preparedResourcesCurrent: () =>
             owner.buffers !== undefined &&
             preparedPyramid !== undefined &&
@@ -3265,26 +3251,13 @@ export class GpuDrivenView {
         'transfer',
       );
       if (!lateCull.ok) return lateCull;
-      const lateFinalize = builder.addComputePass(
-        `${labelPrefix}.occlusion-finalize-indirect`,
-        {
-          accesses: [
-            { resource: batches.value, usage: 'storage-read' },
-            { resource: view.value, usage: 'uniform-read' },
-            { resource: counters.value, usage: 'storage-read-write' },
-            { resource: indirect.value, usage: 'storage-read-write' },
-          ],
-          ...(executeIf === undefined ? {} : { executeIf }),
-          encodeDirect: (pass, _graphframe, _graphresources) => {
-            this.dispatchSelection(
-              pass,
-              this.lateFinalizePipeline,
-              liveBindGroup(),
-              submitted().batches.length,
-            );
-          },
-        },
-        'transfer',
+      const lateFinalize = addFinalizePass('occlusion-finalize-indirect', (pass) =>
+        this.dispatchSelection(
+          pass,
+          this.lateFinalizePipeline,
+          liveBindGroup(),
+          submitted().batches.length,
+        ),
       );
       if (!lateFinalize.ok) return lateFinalize;
       const readback = addReadback(true);
@@ -3295,7 +3268,6 @@ export class GpuDrivenView {
           `${labelPrefix}.occlusion-cull`,
           `${labelPrefix}.occlusion-finalize-indirect`,
         ]),
-        // Late regions start after the current early capacities.
         get lateIndirectByteOffset() {
           return owner.indirectCapacity * INDIRECT_COMMAND_BYTES;
         },
@@ -3429,13 +3401,7 @@ export class GpuDrivenView {
     this.lateMirror = false;
     this.sceneInputs = undefined;
     this.sceneInputBytes = 0;
-    this.scenePrimitive = undefined;
-    this.sceneInstance = undefined;
-    this.sceneTransform = undefined;
-    this.sceneTableIdentity = undefined;
-    this.sceneMaterial = undefined;
-    this.sceneCapacity = 0;
-    this.sceneTransformBytes = 0;
+    this.sceneTables = undefined;
     this.suppressionWordCapacity = 0;
     this.suppressionMirror = new Uint32Array(0);
     this.suppressionSource = null;
@@ -3509,31 +3475,20 @@ export class GpuDrivenView {
     reseed: boolean,
     target: Uint32Array | undefined,
   ): Result<void, RhiError> {
-    const base = this.suppressionBase();
+    if (!reseed && target === this.suppressionSource) return ok(undefined);
+    const patch = target && suppressionPatchOf(target);
     if (reseed) {
-      this.suppressionReseed = false;
       this.suppressionMirror = new Uint32Array(this.suppressionWordCapacity);
       if (target !== undefined) this.suppressionMirror.set(target);
-      const initial = this.device.queue.writeBuffer(
-        buffer,
-        base,
-        new Uint8Array(this.suppressionMirror.buffer),
-      );
-      if (!initial.ok) return initial;
-      this.suppressionUploadBytes += this.suppressionMirror.byteLength;
-    } else if (target === this.suppressionSource) {
-      // Same bitmap object: the mirror already equals it.
+      const written = this.uploadSuppressionRange(buffer, 0, this.suppressionMirror.length);
+      if (!written.ok) return written;
     } else if (
       target !== undefined &&
-      this.suppressionSource !== null &&
-      this.suppressionSource !== undefined &&
-      suppressionPatchOf(target)?.base === this.suppressionSource
+      patch !== undefined &&
+      this.suppressionSource != null &&
+      patch.base === this.suppressionSource
     ) {
-      // A patched successor of the uploaded bitmap: visit only the words it
-      // changed, so the upload cost follows the changes rather than capacity.
-      const patch = suppressionPatchOf(target)?.words ?? [];
-      const mirror = this.suppressionMirror;
-      const dirty = [...patch].sort((a, b) => a - b);
+      const dirty = patch.words;
       let index = 0;
       while (index < dirty.length) {
         const first = dirty[index] as number;
@@ -3542,40 +3497,47 @@ export class GpuDrivenView {
           word = (dirty[index] as number) + 1;
           index += 1;
         }
-        for (let at = first; at < word; at++) mirror[at] = target[at] ?? 0;
-        const written = this.device.queue.writeBuffer(
-          buffer,
-          base + first * 4,
-          new Uint8Array(mirror.buffer, first * 4, (word - first) * 4),
-        );
+        for (let at = first; at < word; at++) this.suppressionMirror[at] = target[at] ?? 0;
+        const written = this.uploadSuppressionRange(buffer, first, word);
         if (!written.ok) return written;
-        this.suppressionUploadBytes += (word - first) * 4;
       }
     } else {
       const mirror = this.suppressionMirror;
-      let word = 0;
-      while (word < mirror.length) {
-        if (mirror[word] === (target?.[word] ?? 0)) {
-          word += 1;
-          continue;
-        }
+      for (let word = 0; word < mirror.length; word++) {
         const first = word;
-        while (word < mirror.length && mirror[word] !== (target?.[word] ?? 0)) {
-          mirror[word] = target?.[word] ?? 0;
-          word += 1;
+        while (word < mirror.length) {
+          const value = target?.[word] ?? 0;
+          if (mirror[word] === value) break;
+          mirror[word++] = value;
         }
-        const written = this.device.queue.writeBuffer(
-          buffer,
-          base + first * 4,
-          new Uint8Array(mirror.buffer, first * 4, (word - first) * 4),
-        );
+        if (word === first) continue;
+        const written = this.uploadSuppressionRange(buffer, first, word);
         if (!written.ok) return written;
-        this.suppressionUploadBytes += (word - first) * 4;
       }
     }
+    this.suppressionReseed = false;
     this.suppressionSource = target;
-    this.uploadBytes += this.suppressionUploadBytes;
     return ok(undefined);
+  }
+
+  private uploadSuppressionRange(
+    buffer: Buffer,
+    first: number,
+    end: number,
+  ): Result<void, RhiError> {
+    // A rejected range may follow accepted writes. Only a complete update can publish a patch base.
+    this.suppressionReseed = true;
+    const bytes = new Uint8Array(this.suppressionMirror.buffer, first * 4, (end - first) * 4);
+    const written = this.device.queue.writeBuffer(
+      buffer,
+      this.suppressionBase() + first * 4,
+      bytes,
+    );
+    if (written.ok) {
+      this.suppressionUploadBytes += bytes.byteLength;
+      this.uploadBytes += bytes.byteLength;
+    }
+    return written;
   }
 
   private rebuildBuffers(
@@ -3629,17 +3591,7 @@ export class GpuDrivenView {
     this.skinJointCapacity = skinJointCapacity;
     this.skinBindGroup = undefined;
     this.skinFinalizeBindGroup = undefined;
-    this.skinRasterBinding =
-      skinLayout === undefined
-        ? undefined
-        : {
-            data: buffers.visible,
-            auxiliary: buffers.view,
-            dataOffset: 0,
-            auxiliaryOffset: SKIN_RASTER_OFFSET,
-            dataSize: skinLayout.outputBytes,
-            auxiliarySize: 16,
-          };
+    this.skinRasterBinding = skinRasterBindingFor(buffers, skinLayout);
   }
 
   private *rebuildBufferSteps(
@@ -3799,7 +3751,7 @@ export class GpuDrivenView {
         if (!result.ok) return result;
       }
       if (!live()) return err(viewCreationInvalid());
-      const next = created as ViewBuffers;
+      const next = Object.freeze(created) as ViewBuffers;
       const preparedGroups = prepareGroups?.(next, skinLayout, nextVisible, nextIndirect);
       if (preparedGroups !== undefined && !preparedGroups.ok) return preparedGroups;
       consumers = preparedGroups?.value.consumers;
@@ -3915,7 +3867,8 @@ export class GpuDrivenView {
     skin: SkinDemandLayout | undefined,
   ): Result<Uint32Array<ArrayBuffer>, RhiError> {
     const encoded = this.encodedTopology;
-    if (this.plan === undefined || encoded === undefined) return err(viewCreationInvalid());
+    if (this.plan === undefined || encoded === undefined || this.suppressionReseed)
+      return err(viewCreationInvalid());
     const written = this.device.queue.writeBuffer(next.batches, 0, encoded.batchBytes);
     if (!written.ok) return written;
     const suppressed = this.device.queue.writeBuffer(

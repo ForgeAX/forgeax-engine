@@ -8,9 +8,8 @@ import type { DevKitAppOptions } from '../plugin-build.js';
 type Declaration = NonNullable<DevKitAppOptions['renderFeatures']>[number];
 
 function requireJsonProperty(value: object, key: string, descriptor: PropertyDescriptor): void {
-  if (!descriptor.enumerable || (Array.isArray(value) && !/^(0|[1-9][0-9]*)$/.test(key))) {
+  if (!descriptor.enumerable || (Array.isArray(value) && !/^(0|[1-9][0-9]*)$/.test(key)))
     throw new TypeError('Render feature config cannot contain properties omitted by JSON');
-  }
   if (!('value' in descriptor))
     throw new TypeError('Render feature config cannot contain accessors');
 }
@@ -18,13 +17,11 @@ function requireJsonProperty(value: object, key: string, descriptor: PropertyDes
 function requireDataConfig(value: unknown, ancestors = new Set<object>()): void {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return;
   if (typeof value === 'number' && Number.isFinite(value)) return;
-  if (typeof value !== 'object' || ancestors.has(value)) {
+  if (typeof value !== 'object' || ancestors.has(value))
     throw new TypeError('Render feature config must contain finite JSON data without cycles');
-  }
   const prototype = Object.getPrototypeOf(value);
-  if (!Array.isArray(value) && prototype !== Object.prototype && prototype !== null) {
+  if (!Array.isArray(value) && prototype !== Object.prototype && prototype !== null)
     throw new TypeError('Render feature config requires plain data objects');
-  }
   if (Object.getOwnPropertySymbols(value).length !== 0)
     throw new TypeError('Render feature config cannot contain symbol keys');
   ancestors.add(value);
@@ -75,11 +72,10 @@ export function validateRenderFeatureContributions(value: unknown): void {
       !/^[A-Za-z_$][\w$]*$/.test(row.export) ||
       (row.config !== undefined &&
         (!row.config || typeof row.config !== 'object' || Array.isArray(row.config)))
-    ) {
+    )
       throw new TypeError(
         'Each render feature requires a unique id, project-relative module, named factory export and data config',
       );
-    }
     ids.add(row.id);
     if (row.config !== undefined) requireDataConfig(row.config);
   }

@@ -1,6 +1,7 @@
 # Game-grade asset pipeline: form, seams, low, bake
 
-A game asset made with this kernel goes through one fixed chain. The chain exists to stop
+A game asset made from **closed solid parts** with this kernel goes through one fixed chain. The chain
+exists to stop
 the older result: a low mesh built from many appended instances, cut into thousands of small
 UV islands (the turret example had 2229) with strips a few texels wide. Each stage below
 removes one cause of that result. The API owners are [`reference/uv-bake.md`](../reference/uv-bake.md)
@@ -76,6 +77,18 @@ vertices and 1 material after the Atlas merge. The 1024 normal bake takes about 
 `deliverAsset` call, of which about 10 s is the base delivery. Breakdown and open items are in
 [design-asset-delivery.md](notes/design-asset-delivery.md).
 
+## Scope: what the chain accepts
+
+`lowpoly` takes closed parts with positive volume; an open or inside-out part is `model-precondition`
+([voxels-remesh](../reference/voxels-remesh.md)). `deliverAsset` takes exact B-rep `Shape` parts
+(`DeliveryPart.shape`). The measured assets (turret, blaster) are machined solids.
+
+A body built from NURBS patches with `m.surface` is an open shell. No example runs such a body
+through `uv.plan`, `lowpoly` and `bakeMaps`, so that route is **unproven**: closing the shell into a
+solid first, or remeshing it with `remesh`, are candidates to try and measure, not documented
+practice. Vehicle bodies are in this case ([vehicle-design](vehicle-design.md#9-hand-off-to-the-game-asset)).
+Record what a trial gives (islands, stretch, bake clipping) before treating it as a rule.
+
 ## Where a detail lives
 
 Decide per detail what it changes. A detail that changes the silhouette or a shadow edge
@@ -88,7 +101,7 @@ mirror only anonymous parts. See [hard-surface-mech](hard-surface-mech.md#detail
 
 ## The constraints
 
-These are rules of the chain, not options. Each has a measured reason.
+These are rules of the chain, not options, for closed rigid parts. Each has a measured reason.
 
 1. **One shell per rigid part.** Boolean-merge the raw parts of a rigid part into one `form`
    (`lowpoly` unions with the exact boolean). Appended overlapping instances bake buried faces

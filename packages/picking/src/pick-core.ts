@@ -14,12 +14,115 @@
 // a `undefined` return, which callers translate to their own miss shape
 // (`undefined` for pick, `[]`/`undefined` for the vertex queries).
 
-import type { EntityHandle, World } from '@forgeax/engine-ecs';
+import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
+import { Entity, type EntityHandle, type World } from '@forgeax/engine-ecs';
+import { decodeTileBits } from '@forgeax/engine-graphics-extras';
 import { box3, mat4, ray, type Vec3Like, vec3 } from '@forgeax/engine-math';
-import { Camera, cameraProjectionFromF32 } from '@forgeax/engine-render';
-import { GlobalTransform } from '@forgeax/engine-scene';
-import type { MeshAsset } from '@forgeax/engine-types';
-import { PickError } from './pick-errors';
+import {
+  Camera,
+  cameraProjectionFromF32,
+  glyphTextGeometry,
+  MeshFilter,
+  MeshRenderer,
+  tilemapGeometry,
+} from '@forgeax/engine-render';
+import { GlyphText, Tilemap } from '@forgeax/engine-render/authoring';
+import { GlobalTransform, Transform } from '@forgeax/engine-scene';
+import {
+  type AssetError,
+  type AssetHandle,
+  err,
+  type MeshAsset,
+  ok,
+  type Result,
+} from '@forgeax/engine-types';
+
+export interface PickCameraMissingDetail {
+  readonly cameraEntity: number;
+}
+
+export class PickError extends Error {
+  readonly code = 'camera-component-missing';
+  readonly expected = 'cameraEntity holds a Camera component';
+  readonly hint: string;
+  readonly detail: PickCameraMissingDetail;
+
+  constructor(cameraEntity: number) {
+    super(`pick: cameraEntity ${cameraEntity} has no Camera component`);
+    this.name = 'PickError';
+    this.hint =
+      `cameraEntity ${cameraEntity} has no Camera component; spawn or attach one before ` +
+      'picking, e.g. world.set(cameraEntity, Camera, { fov: Math.PI / 4, aspect, near, far })';
+    this.detail = { cameraEntity };
+  }
+}
+
+export type PickErrorCode = PickError['code'];
+
+export function* meshQueryEntities(world: World): Generator<EntityHandle> {
+  for (const row of world
+    .query({ read: [Transform, GlobalTransform, MeshFilter, MeshRenderer] })
+    .unwrap())
+    if (!world.hasComponent(row.entity, GlyphText) && !world.hasComponent(row.entity, Tilemap))
+      yield row.entity;
+  for (const row of world.query({ read: [Transform, GlobalTransform, GlyphText] }).unwrap())
+    yield row.entity;
+  for (const row of world.query({ read: [Transform, GlobalTransform, Tilemap] }).unwrap())
+    yield row.entity;
+}
+
+export function queryMesh(
+  world: World,
+  entity: EntityHandle,
+):
+  | { readonly mesh: MeshAsset; readonly assetHandle?: AssetHandle<'mesh'> }
+  | { readonly bounds: MeshAsset['aabb']; readonly unavailable: AssetError }
+  | undefined {
+  if (world.hasComponent(entity, Tilemap)) {
+    const mesh = tilemapGeometry(world, entity);
+    return mesh === undefined ? undefined : { mesh };
+  }
+  if (world.hasComponent(entity, GlyphText)) {
+    const mesh = glyphTextGeometry(world, entity);
+    return mesh === undefined ? undefined : { mesh };
+  }
+  const binding = world.get(entity, MeshFilter);
+  if (!binding.ok || binding.value.assetHandle === 0) return undefined;
+  const records = runtimeAssets(world.assets);
+  const handle = binding.value.assetHandle;
+  const resolved = records.resolveAsset<MeshAsset>(handle);
+  if (resolved.ok) return { mesh: resolved.value, assetHandle: handle };
+  if (resolved.error.code !== 'asset-cpu-data-unavailable') return undefined;
+  return { bounds: records.meshDraw(handle).unwrap().aabb, unavailable: resolved.error };
+}
+
+/** Same look-at billboard basis as msdf-text.wgsl; label rotation/scale do not deform glyphs. */
+export function queryMeshMatrix(world: World, entity: EntityHandle, screen: ScreenRay) {
+  const matrix = readWorldMatrix(world, entity);
+  if (matrix === undefined || !world.hasComponent(entity, GlyphText)) return matrix;
+  const glyph = world.get(entity, GlyphText);
+  if (glyph.ok && glyph.value.worldOriented) return matrix;
+  const camera = mat4.invert(mat4.create(), screen.view);
+  const forward = vec3.normalize(
+    vec3.create(),
+    vec3.create(
+      (camera[12] ?? 0) - (matrix[12] ?? 0),
+      (camera[13] ?? 0) - (matrix[13] ?? 0),
+      (camera[14] ?? 0) - (matrix[14] ?? 0),
+    ),
+  );
+  const reference = Math.abs(forward[1] ?? 0) > 0.999 ? vec3.create(0, 0, 1) : vec3.create(0, 1, 0);
+  const right = vec3.normalize(vec3.create(), vec3.cross(vec3.create(), reference, forward));
+  const up = vec3.cross(vec3.create(), forward, right);
+  const result = mat4.identity(mat4.create());
+  result.set(right, 0);
+  result.set(up, 4);
+  result.set(forward, 8);
+  result[12] = matrix[12] ?? 0;
+  result[13] = matrix[13] ?? 0;
+  result[14] = matrix[14] ?? 0;
+  return result;
+}
 
 /**
  * Read an entity's resolved world mat4 (16 column-major floats) from the
@@ -188,4 +291,151 @@ export function meshBoundsEntry(
   });
   const hit = ray.rayAabbIntersects(screenRay, worldBounds);
   return hit.hit ? Math.max(hit.tmin, 0) : undefined;
+}
+
+/** Unproject a viewport pixel into a world-space ray. */
+export function viewportToWorld(
+  world: World,
+  cameraEntity: EntityHandle,
+  screenX: number,
+  screenY: number,
+  viewportWidth: number,
+  viewportHeight: number,
+): ray.Ray | undefined {
+  return computeScreenRay(world, cameraEntity, screenX, screenY, viewportWidth, viewportHeight)
+    ?.ray;
+}
+
+/** Private primitive traversal. Callers select supported topologies and own hit policy. */
+export function visitSubmeshTriangles(
+  submesh: MeshAsset['submeshes'][number],
+  indices: MeshAsset['indices'],
+  firstTriangle: number,
+  visit: (i0: number, i1: number, i2: number, triangleIndex: number) => void,
+): number {
+  const strip = submesh.topology === 'triangle-strip';
+  const indexed = indices !== undefined && indices.length > 0 && submesh.indexCount > 0;
+  const size = indexed ? submesh.indexCount : submesh.vertexCount;
+  const count = strip ? Math.max(0, size - 2) : Math.floor(size / 3);
+  for (let triangle = 0; triangle < count; triangle++) {
+    const base = (indexed ? submesh.indexOffset : 0) + triangle * (strip ? 1 : 3);
+    const i0 = indexed ? (indices[base] as number) : base;
+    const i1 = indexed ? (indices[base + 1] as number) : base + 1;
+    const i2 = indexed ? (indices[base + 2] as number) : base + 2;
+    if (strip && (triangle & 1) !== 0) visit(i2, i1, i0, firstTriangle + triangle);
+    else visit(i0, i1, i2, firstTriangle + triangle);
+  }
+  return firstTriangle + count;
+}
+
+/** Transform one packed XYZ vertex in the caller's query-local scratch. */
+export function transformMeshVertex(
+  out: vec3.Vec3,
+  positions: Float32Array,
+  index: number,
+  matrix: mat4.Mat4Like,
+  offset = 0,
+  stride = 3,
+): void {
+  out[0] = positions[offset + index * stride] as number;
+  out[1] = positions[offset + index * stride + 1] as number;
+  out[2] = positions[offset + index * stride + 2] as number;
+  mat4.transformPoint(out, matrix, out);
+}
+
+export interface PickHit {
+  readonly entity: EntityHandle;
+  readonly point: Vec3Like;
+  readonly distance: number;
+}
+
+export function pick(
+  world: World,
+  cameraEntity: EntityHandle,
+  screenX: number,
+  screenY: number,
+  viewportWidth: number,
+  viewportHeight: number,
+): PickHit | undefined {
+  const screenRay = computeScreenRay(
+    world,
+    cameraEntity,
+    screenX,
+    screenY,
+    viewportWidth,
+    viewportHeight,
+  );
+  return screenRay === undefined ? undefined : pickWithScreenRay(world, screenRay);
+}
+
+export function pickWithScreenRay(world: World, screenRay: ScreenRay): PickHit | undefined {
+  const r = screenRay.ray;
+  const worldAabb = box3.create();
+  let bestDistance = Number.POSITIVE_INFINITY;
+  let bestEntity: EntityHandle | undefined;
+  for (const entity of meshQueryEntities(world)) {
+    const value = queryMesh(world, entity);
+    const localAabb =
+      value === undefined ? undefined : 'mesh' in value ? value.mesh.aabb : value.bounds;
+    if (localAabb === undefined || (localAabb[0] as number) > (localAabb[3] as number)) continue;
+    const entityWorld = queryMeshMatrix(world, entity, screenRay);
+    if (entityWorld === undefined) continue;
+    box3.transformBox3(
+      worldAabb,
+      localAabb,
+      entityWorld as unknown as Parameters<typeof box3.transformBox3>[2],
+    );
+    const result = ray.rayAabbIntersects(r, worldAabb);
+    if (result.hit && result.tmin < bestDistance) {
+      bestDistance = result.tmin;
+      bestEntity = entity;
+    }
+  }
+  if (bestEntity === undefined) return undefined;
+  const point = vec3.create(
+    (r[0] as number) + (r[3] as number) * bestDistance,
+    (r[1] as number) + (r[4] as number) * bestDistance,
+    (r[2] as number) + (r[5] as number) * bestDistance,
+  );
+  return { entity: bestEntity, point, distance: bestDistance };
+}
+
+export type PickTileError =
+  | { readonly code: 'tilemap-not-found'; readonly tilemapEntity: EntityHandle }
+  | { readonly code: 'tilemap-component-missing'; readonly tilemapEntity: EntityHandle };
+
+export interface PickTileHit {
+  readonly tilemapEntity: EntityHandle;
+  readonly cellX: number;
+  readonly cellY: number;
+  readonly tileId: number;
+}
+
+export function pickTile(
+  world: World,
+  tilemapEntity: EntityHandle,
+  worldX: number,
+  worldY: number,
+): Result<PickTileHit | null, PickTileError> {
+  if (!world.get(tilemapEntity, Entity).ok)
+    return err({ code: 'tilemap-not-found', tilemapEntity });
+  const row = world.get(tilemapEntity, Tilemap);
+  if (!row.ok) return err({ code: 'tilemap-component-missing', tilemapEntity });
+  const tilemap = row.value;
+  const transform = world.get(tilemapEntity, GlobalTransform);
+  const local = transform.ok
+    ? mat4.transformPoint(vec3.create(), mat4.invert(mat4.create(), transform.value.world), [
+        worldX,
+        worldY,
+        0,
+      ])
+    : ([worldX, worldY] as const);
+  const width = tilemap.tileSize[0] ?? 0,
+    height = tilemap.tileSize[1] ?? 0;
+  if (!(width > 0) || !(height > 0) || !local.every(Number.isFinite)) return ok(null);
+  const cellX = Math.floor(local[0] / width),
+    cellY = Math.floor(local[1] / height);
+  if (cellX < 0 || cellY < 0 || cellX >= tilemap.cols || cellY >= tilemap.rows) return ok(null);
+  const tileId = decodeTileBits(tilemap.tiles[cellY * tilemap.cols + cellX] ?? 0).tileId;
+  return ok(tileId === 0 ? null : { tilemapEntity, cellX, cellY, tileId });
 }

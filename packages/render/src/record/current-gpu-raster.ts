@@ -81,9 +81,10 @@ export function currentGpuRaster(
     executeIf: () => view() !== undefined,
     commandsDirect(_frame, _resources, issue, recording) {
       state.gpuDrivenFrame?.prepared?.captureCameraMeshes?.();
-      if (view()?.hasSkinDemand) issue(recording, skin);
+      const activeView = view();
+      if (activeView?.hasSkinDemand) issue(recording, skin);
       issue(recording, select);
-      if (!late) issue(recording, readback);
+      if (!late && activeView?.selectionReadbackDemanded === true) issue(recording, readback);
     },
   });
   if (!added.ok) return added;
@@ -109,22 +110,17 @@ export function currentGpuRaster(
         const made = source.projectCamera(target);
         if (!made.ok)
           return err(
-            new RhiError({
-              code: 'rhi-not-available',
-              expected: 'the prospective camera raster classes',
-              hint: made.error.message,
-            }),
+            RhiError.unavailable('the prospective camera raster classes', made.error.message),
           );
         for (const args of registrations) made.value.registerPipelinePreparation?.(...args);
         const jobs = made.value.prepareSource?.(source, graphCurrent);
         if (jobs !== undefined) return yield* jobs;
       }
       return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: 'a GPU camera projection for the staged Source',
-          hint: 'project its Scene input and prepare the actual view passes',
-        }),
+        RhiError.unavailable(
+          'a GPU camera projection for the staged Source',
+          'project its Scene input and prepare the actual view passes',
+        ),
       );
     },
     hasWork: (filter, entry) => raster()?.hasWork(filter, entry) ?? false,

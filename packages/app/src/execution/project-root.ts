@@ -19,14 +19,13 @@ export async function activateExecutionRoot(
       inject: ['assets', 'pluginPrograms'],
       async apply(ctx) {
         const mounted = await mountPluginAsset(ctx, root.guid, options.signal);
-        if (!mounted.ok) {
+        if (!mounted.ok)
           throw Object.assign(
             new Error(`Root PluginAsset mount failed: ${mounted.error.code}`, {
               cause: mounted.error,
             }),
             mounted.error,
           );
-        }
       },
     },
     undefined,

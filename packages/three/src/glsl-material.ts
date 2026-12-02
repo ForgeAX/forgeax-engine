@@ -12,6 +12,7 @@ import { CubeTexture, DataTexture, DepthTexture, Matrix4 } from 'three/src/Three
 import { invalidError, unsupportedError } from './compatibility-error';
 import {
   assembleThreeGlsl,
+  flipGlslTexelFetchY,
   GLSL_UNIFORMITY_DIRECTIVE,
   MESH_CLIP_FROM_WORLD,
   MESH_HOST_UNIFORMS,
@@ -22,19 +23,11 @@ import {
 import { isTargetTexture } from './render-targets';
 import { layeredTexture } from './texture';
 
-/**
- * A mesh `ShaderMaterial` as a native material. The shader compiler links the
- * two GLSL stages into one WGSL module; this file gives that module the native
- * vertex entry, describes its uniform block as material parameters, and keeps
- * those parameters equal to the material's `uniforms`.
- */
-
 export function isShaderMaterial(material: Material): material is ShaderMaterial {
   return material.type === 'ShaderMaterial' || material.type === 'RawShaderMaterial';
 }
 const isRaw = (material: ShaderMaterial) => material.type === 'RawShaderMaterial';
 
-/** Native vertex stream of each r187 built-in attribute. */
 const ATTRIBUTE_LOCATIONS: Readonly<Record<string, number>> = {
   position: 0,
   normal: 1,
@@ -45,10 +38,8 @@ const ATTRIBUTE_LOCATIONS: Readonly<Record<string, number>> = {
   uv3: 8,
   color: 13,
 };
-/** Stage inputs the native vertex entry computes; they occupy no vertex stream. */
 const HOST_INPUTS: Readonly<Record<string, string>> = {
   [MESH_MODEL_MATRIX]: 'three_model',
-  // r187 `USE_INSTANCING`: the instance's own matrix, applied by the program.
   instanceMatrix: 'instances[three_instance].localFromInstance',
   [MESH_CLIP_FROM_WORLD]: 'view.worldViewProj',
 };
@@ -56,14 +47,10 @@ const VERTEX_FUNCTION = 'three_vertex';
 const RENDER_HEIGHT = 'three_renderHeight';
 const MODULE_NAMESPACE = 'three_glsl';
 
-/** A sampler uniform of a program: its name and what kind of image it reads. */
 export interface ThreeGlslSampler {
   readonly name: string;
-  /** Render targets are stored top row first; GLSL reads them from the bottom row. */
   readonly target: boolean;
-  /** A target's depth: stored reversed and loaded, never filtered. */
   readonly depth: boolean;
-  /** The view its GLSL sampler type names. */
   readonly dimension: '2d' | '3d' | '2d-array' | 'cube';
 }
 
@@ -126,21 +113,15 @@ export function glslSamplerBindings(samplers: readonly ThreeGlslSampler[]) {
 
 export interface ThreeGlslMaterialProgram {
   readonly key: string;
-  /** Module id of the pass program and its source, ready for the material compiler. */
   readonly module: string;
   readonly source: string;
-  /** Uniform block words first, then one texture per sampler in binding order. */
   readonly parameters: readonly MaterialParameter[];
   readonly samplers: readonly ThreeGlslSampler[];
   readonly members: readonly ShaderReflectionMember[];
   readonly byteSize: number;
-  /** A Standard Surface module instead of a whole program; see glsl-stock. */
   readonly surface?: boolean;
-  /** Whether that Surface moves vertices. */
   readonly deforms?: boolean;
-  /** Sampler uniforms the program declares that held no texture: WebGL reads zeros from them. */
   readonly emptySamplers?: readonly string[];
-  /** Parameter of each 4-byte word of the block. */
   readonly words: readonly {
     readonly name: string;
     readonly lane: number;
@@ -148,10 +129,6 @@ export interface ThreeGlslMaterialProgram {
   }[];
 }
 
-/**
- * What an unassigned sampler reads, as WebGL binds a zero texture to a
- * sampler uniform whose value is null.
- */
 const EMPTY_TEXTURE = (() => {
   const texture = new DataTexture(new Uint8Array(4), 1, 1);
   texture.name = 'three-empty-sampler';
@@ -159,24 +136,26 @@ const EMPTY_TEXTURE = (() => {
   return texture;
 })();
 
-/**
- * The sampler uniforms of a material by name: every uniform holding a
- * texture, and each name in `empty`, a sampler its program declares that
- * holds none, bound to a zero texture.
- */
-export function shaderMaterialSamplers(
-  material: ShaderMaterial,
+export function collectUniformSamplers(
+  uniforms: Readonly<Record<string, { readonly value: unknown } | undefined>>,
   empty: readonly string[] = [],
 ): [string, Texture][] {
   const samplers: [string, Texture][] = [];
-  for (const name of Object.keys(material.uniforms).sort()) {
-    const value: unknown = material.uniforms[name]?.value;
+  for (const name of Object.keys(uniforms).sort()) {
+    const value: unknown = uniforms[name]?.value;
     if (value !== null && typeof value === 'object' && 'isTexture' in value)
       samplers.push([name, value as Texture]);
     else if ((value === null || value === undefined) && empty.includes(name))
       samplers.push([name, EMPTY_TEXTURE]);
   }
   return samplers;
+}
+
+export function shaderMaterialSamplers(
+  material: ShaderMaterial,
+  empty: readonly string[] = [],
+): [string, Texture][] {
+  return collectUniformSamplers(material.uniforms, empty);
 }
 
 /** What selects a program: the source r187 would compile, and what each sampler reads. */
@@ -274,34 +253,38 @@ async function translateMaterialProgram(
   const { translateGlslProgram } = await import('@forgeax/engine-shader-compiler/program');
   // The native material layout: the block at binding 0, then a sampler and
   // its texture for each texture parameter.
-  const translated = await translateGlslProgram(source.vertex, source.fragment, {
-    fragmentEntry: 'fs_main',
-    webgl: {
-      group: 1,
-      uniformBinding: 0,
-      ...bindings.options,
-      ...(isRaw(material) ? { hostUniforms: MESH_HOST_UNIFORMS } : {}),
-      inputLocations: {
-        ...ATTRIBUTE_LOCATIONS,
-        ...Object.fromEntries(Object.keys(HOST_INPUTS).map((name, index) => [name, 16 + index])),
-      },
-      renderHeightUniform: RENDER_HEIGHT,
-      vertexFunction: VERTEX_FUNCTION,
-      // The native material buffer is a list of parameters: the block is bound
-      // as rows under the names the material compiler knows an authored
-      // parameter block by, followed by each texture's coordinate record.
-      uniformRows: {
-        variable: 'material',
-        type: 'Material',
-        prefix: ROW_PREFIX,
-        trailing: samplers.flatMap(({ name }) => [
-          `${name}CoordinatesTransform`,
-          `${name}CoordinatesMetadata`,
-          `${name}CoordinatesRotation`,
-        ]),
+  const translated = await translateGlslProgram(
+    source.vertex,
+    flipGlslTexelFetchY(source.fragment, bindings.options.flippedSamplers),
+    {
+      fragmentEntry: 'fs_main',
+      webgl: {
+        group: 1,
+        uniformBinding: 0,
+        ...bindings.options,
+        ...(isRaw(material) ? { hostUniforms: MESH_HOST_UNIFORMS } : {}),
+        inputLocations: {
+          ...ATTRIBUTE_LOCATIONS,
+          ...Object.fromEntries(Object.keys(HOST_INPUTS).map((name, index) => [name, 16 + index])),
+        },
+        renderHeightUniform: RENDER_HEIGHT,
+        vertexFunction: VERTEX_FUNCTION,
+        // The native material buffer is a list of parameters: the block is bound
+        // as rows under the names the material compiler knows an authored
+        // parameter block by, followed by each texture's coordinate record.
+        uniformRows: {
+          variable: 'material',
+          type: 'Material',
+          prefix: ROW_PREFIX,
+          trailing: samplers.flatMap(({ name }) => [
+            `${name}CoordinatesTransform`,
+            `${name}CoordinatesMetadata`,
+            `${name}CoordinatesRotation`,
+          ]),
+        },
       },
     },
-  });
+  );
   if (!translated.ok) throw invalidError(`ShaderMaterial ${label}: ${translated.error.message}`);
   const { wgsl, vertexArguments, reflection, uniforms: members } = translated.value;
   const globals = reflection.boundGlobals.filter((global) => global.group === 1);

@@ -78,6 +78,14 @@ pub struct DynamicTextureMeta {
     pub reallocations: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DynamicTextureUpdateOutcome {
+    Unchanged = 0,
+    UpdatedInPlace = 1,
+    Reallocated = 2,
+}
+
 #[derive(Debug, Clone)]
 pub struct MaterialMeta {
     pub shader_program_id: u32,
@@ -288,9 +296,22 @@ impl RetainedRenderScene {
         width: u32,
         height: u32,
     ) -> Result<bool, HandleError> {
+        Ok(self.update_dynamic_texture_outcome(id, revision, width, height)?
+            == DynamicTextureUpdateOutcome::Reallocated)
+    }
+
+    /// Updates a DynamicTexture revision with a 3-state outcome so GPU uploaders can skip
+    /// unchanged revisions without flushing or touching the GPU queue.
+    pub fn update_dynamic_texture_outcome(
+        &mut self,
+        id: u32,
+        revision: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<DynamicTextureUpdateOutcome, HandleError> {
         let meta = self.dynamic_textures.get_mut(id)?;
         if revision == meta.revision && width == meta.width && height == meta.height {
-            return Ok(false);
+            return Ok(DynamicTextureUpdateOutcome::Unchanged);
         }
         meta.revision = revision;
         if width != meta.width || height != meta.height {
@@ -298,10 +319,10 @@ impl RetainedRenderScene {
             meta.height = height;
             meta.view_generation = meta.view_generation.wrapping_add(1);
             meta.reallocations += 1;
-            Ok(true)
+            Ok(DynamicTextureUpdateOutcome::Reallocated)
         } else {
             meta.in_place_updates += 1;
-            Ok(false)
+            Ok(DynamicTextureUpdateOutcome::UpdatedInPlace)
         }
     }
 
@@ -366,7 +387,6 @@ impl RetainedRenderScene {
         if !is_baseline && (epoch != self.epoch || base_revision != self.revision) {
             return Err(DeltaError::BaseMismatch);
         }
-        self.lights_dirty = false;
         if is_baseline || (flags & DELTA_FLAG_CLEAR_SCENE) != 0 {
             self.clear_objects();
             self.lights.clear();
@@ -379,7 +399,6 @@ impl RetainedRenderScene {
         self.delta_seconds = read_f64(bytes, 40);
         self.sample_time_seconds = read_f64(bytes, 48);
         self.sort_config_bits = read_u32(bytes, 56);
-        self.clear_dirty_rows();
 
         let mut cursor = SCENE_DELTA_HEADER_BYTES;
         let end = SCENE_DELTA_HEADER_BYTES + payload_bytes;

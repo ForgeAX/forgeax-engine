@@ -401,7 +401,7 @@ export async function captureAutoExposureForgeax(options: AutoExposureForgeaxCap
   };
   const constructed = await constructRuntimeRendererHost(
     surface.canvas,
-    { standardProfile },
+    { surfaceAlphaMode: 'premultiplied', standardProfile },
     options.forgeaxBundler as never,
   );
   if (!constructed.ok) {

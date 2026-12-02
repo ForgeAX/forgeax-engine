@@ -91,7 +91,21 @@ export function textureUploadPending(texture: Texture): boolean {
   );
 }
 
-/** Preserve Three's loading state through ordinary native asset publications. */
+function textureChannels(texture: Texture): 1 | 2 | 4 {
+  return texture.format === RGBAFormat ? 4 : texture.format === RGFormat ? 2 : 1;
+}
+
+function validTypedStorage(
+  texture: Texture,
+  data: unknown,
+): data is Uint8Array | Uint8ClampedArray | Uint16Array | Float32Array {
+  return texture.type === FloatType
+    ? data instanceof Float32Array
+    : texture.type === HalfFloatType
+      ? data instanceof Uint16Array
+      : data instanceof Uint8Array || data instanceof Uint8ClampedArray;
+}
+
 export function projectTextureUpload(
   texture: Texture,
   previous: TextureAsset | undefined,
@@ -104,11 +118,10 @@ export function projectTextureUpload(
   if (previous !== undefined) return ok(previous);
   const image = texture.image as { width?: number; height?: number } | null | undefined;
   const allocate = texture.version > 0 && !texture.source.dataReady && image != null;
-  const channels = texture.format === RGBAFormat ? 4 : texture.format === RGFormat ? 2 : 1;
   const format =
     texture instanceof CompressedTexture && Number(texture.format) !== RGBAFormat
       ? compressedTextureFormat(texture)
-      : textureStorageFormat(texture, channels);
+      : textureStorageFormat(texture, textureChannels(texture));
   const block = textureFormatBlock(format);
   const width = allocate ? (image.width ?? 0) : block.blockWidth;
   const height = allocate ? (image.height ?? 0) : block.blockHeight;
@@ -177,36 +190,30 @@ function uploadShape(texture: Texture, width: number, height: number) {
     : layeredShape(layered, width, height, 1);
 }
 
-/** Layers are stored one after another, each as WebGL uploads it: no row flip. */
 function projectLayeredTexture(
   texture: Texture,
   dimension: '3d' | '2d-array',
 ): Result<TextureAsset, Error | TextureError> {
-  const channels = texture.format === RGBAFormat ? 4 : texture.format === RGFormat ? 2 : 1;
-  const format = textureStorageFormat(texture, channels);
-  const image = texture.image as {
+  const format = textureStorageFormat(texture, textureChannels(texture));
+  const {
+    width = 0,
+    height = 0,
+    depth = 0,
+    data,
+  } = texture.image as {
     data?: unknown;
     width?: number;
     height?: number;
     depth?: number;
   };
-  const { width = 0, height = 0, depth = 0, data } = image;
   if (![width, height, depth].every((extent) => Number.isInteger(extent) && extent >= 1))
     return invalid('Texture image extent', texture.uuid);
-  if (
-    texture.type === FloatType
-      ? !(data instanceof Float32Array)
-      : texture.type === HalfFloatType
-        ? !(data instanceof Uint16Array)
-        : !(data instanceof Uint8Array || data instanceof Uint8ClampedArray)
-  )
-    return invalid('DataTexture storage', texture.uuid);
+  if (!validTypedStorage(texture, data)) return invalid('DataTexture storage', texture.uuid);
   const shape = layeredShape(dimension, width, height, depth);
   const mips = { kind: 'none' as const };
   const layout = deriveTextureLayout({ shape, format, mips });
   if (!layout.ok) return layout;
-  const view = data as Uint8Array | Uint16Array | Float32Array;
-  if (view.byteLength < layout.value.byteLength)
+  if (data.byteLength < layout.value.byteLength)
     return invalid('DataTexture byte length', texture.uuid);
   return ok({
     kind: 'texture',
@@ -214,7 +221,7 @@ function projectLayeredTexture(
     format,
     colorSpace: texture.colorSpace === SRGBColorSpace ? 'srgb' : 'linear',
     mips,
-    data: new Uint8Array(view.buffer, view.byteOffset, layout.value.byteLength).slice(),
+    data: new Uint8Array(data.buffer, data.byteOffset, layout.value.byteLength).slice(),
   });
 }
 
@@ -269,12 +276,11 @@ export function projectTexture(
   return projectImageTexture(texture, flipY);
 }
 
-/** A 2D image or data texture with its authored or generated mip chain. */
 function projectImageTexture(
   texture: Texture,
   flipY: boolean,
 ): Result<TextureAsset, Error | TextureError> {
-  const channels = texture.format === RGBAFormat ? 4 : texture.format === RGFormat ? 2 : 1;
+  const channels = textureChannels(texture);
   const srgb = texture.colorSpace === SRGBColorSpace;
   const format = textureStorageFormat(texture, channels);
   const images: readonly unknown[] = texture.mipmaps.length > 0 ? texture.mipmaps : [texture.image];
@@ -306,26 +312,11 @@ function projectImageTexture(
   return ok({ kind: 'texture', shape, format, colorSpace: srgb ? 'srgb' : 'linear', mips, data });
 }
 
-function textureStorageFormat(texture: Texture, channels: number): GPUTextureFormat {
-  return texture.type === FloatType
-    ? channels === 4
-      ? 'rgba32float'
-      : channels === 2
-        ? 'rg32float'
-        : 'r32float'
-    : texture.type === HalfFloatType
-      ? channels === 4
-        ? 'rgba16float'
-        : channels === 2
-          ? 'rg16float'
-          : 'r16float'
-      : channels === 4
-        ? texture.colorSpace === SRGBColorSpace
-          ? 'rgba8unorm-srgb'
-          : 'rgba8unorm'
-        : channels === 2
-          ? 'rg8unorm'
-          : 'r8unorm';
+function textureStorageFormat(texture: Texture, channels: 1 | 2 | 4): GPUTextureFormat {
+  const size =
+    texture.type === FloatType ? '32float' : texture.type === HalfFloatType ? '16float' : '8unorm';
+  const prefix = channels === 4 ? 'rgba' : channels === 2 ? 'rg' : 'r';
+  return `${prefix}${size}${channels === 4 && size === '8unorm' && texture.colorSpace === SRGBColorSpace ? '-srgb' : ''}` as GPUTextureFormat;
 }
 
 function readImage(
@@ -354,56 +345,42 @@ function readImage(
   const row = width * bytesPerPixel;
   if (dimensions.data !== undefined) {
     const source = dimensions.data;
-    if (
-      texture.type === FloatType
-        ? !(source instanceof Float32Array)
-        : texture.type === HalfFloatType
-          ? !(source instanceof Uint16Array)
-          : !(source instanceof Uint8Array || source instanceof Uint8ClampedArray)
-    )
-      return invalid('DataTexture storage', texture.uuid);
-    const view = source as Uint8Array | Uint8ClampedArray | Uint16Array | Float32Array;
-    const stride = row;
-    if (view.byteLength < stride * (height - 1) + row)
-      return invalid('DataTexture byte length', texture.uuid);
-    const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+    if (!validTypedStorage(texture, source)) return invalid('DataTexture storage', texture.uuid);
+    if (source.byteLength < row * height) return invalid('DataTexture byte length', texture.uuid);
+    const bytes = new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
     return ok({ width, height, data: copyImageRows(bytes, row, height, flipY) });
-  } else {
-    if (typeof document === 'undefined')
-      return unsupported('image texture requires a browser or RGBA DataTexture', texture.uuid);
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const context = canvas.getContext('2d', { willReadFrequently: true, colorSpace: 'srgb' });
-    if (context === null)
-      return unsupported('CanvasRenderingContext2D for image decode', texture.uuid);
-    try {
-      context.drawImage(image as CanvasImageSource, 0, 0, width, height);
-      const rgba = context.getImageData(0, 0, width, height).data;
-      const premultiply = texture.premultiplyAlpha;
-      if (channels === 4 && !premultiply) {
-        // ImageData is a new, independent snapshot of the converted sRGB canvas.
-        const bytes = new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
-        return ok({ width, height, data: flipY ? copyImageRows(bytes, row, height, true) : bytes });
-      }
-      const pixels = new Uint8Array(row * height);
-      for (let y = 0; y < height; y++) {
-        for (let x = 0; x < width; x++) {
-          const target = ((flipY ? height - 1 - y : y) * width + x) * channels;
-          for (let channel = 0; channel < channels; channel++)
-            pixels[target + channel] = Math.round(
-              (rgba[(y * width + x) * 4 + channel] ?? 0) *
-                (premultiply && channel < 3 ? (rgba[(y * width + x) * 4 + 3] ?? 255) / 255 : 1),
-            );
-        }
-      }
-      return ok({ width, height, data: pixels });
-    } catch {
-      return unsupported(
-        'Texture image read; check CORS and decoded image readiness',
-        texture.uuid,
-      );
+  }
+  if (typeof document === 'undefined')
+    return unsupported('image texture requires a browser or RGBA DataTexture', texture.uuid);
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext('2d', { willReadFrequently: true, colorSpace: 'srgb' });
+  if (context === null)
+    return unsupported('CanvasRenderingContext2D for image decode', texture.uuid);
+  try {
+    context.drawImage(image as CanvasImageSource, 0, 0, width, height);
+    const rgba = context.getImageData(0, 0, width, height).data;
+    const premultiply = texture.premultiplyAlpha;
+    if (channels === 4 && !premultiply) {
+      // ImageData is a new, independent snapshot of the converted sRGB canvas.
+      const bytes = new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+      return ok({ width, height, data: flipY ? copyImageRows(bytes, row, height, true) : bytes });
     }
+    const pixels = new Uint8Array(row * height);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const target = ((flipY ? height - 1 - y : y) * width + x) * channels;
+        for (let channel = 0; channel < channels; channel++)
+          pixels[target + channel] = Math.round(
+            (rgba[(y * width + x) * 4 + channel] ?? 0) *
+              (premultiply && channel < 3 ? (rgba[(y * width + x) * 4 + 3] ?? 255) / 255 : 1),
+          );
+      }
+    }
+    return ok({ width, height, data: pixels });
+  } catch {
+    return unsupported('Texture image read; check CORS and decoded image readiness', texture.uuid);
   }
 }
 
@@ -415,46 +392,35 @@ function copyImageRows(bytes: Uint8Array, row: number, height: number, flipY: bo
   return pixels;
 }
 
+const ADDRESS_MODES: Readonly<Record<number, GPUAddressMode>> = {
+  [ClampToEdgeWrapping]: 'clamp-to-edge',
+  [RepeatWrapping]: 'repeat',
+  [MirroredRepeatWrapping]: 'mirror-repeat',
+};
+const MIN_FILTERS: Readonly<Record<number, 'nearest' | 'linear'>> = {
+  [NearestFilter]: 'nearest',
+  [NearestMipmapNearestFilter]: 'nearest',
+  [NearestMipmapLinearFilter]: 'nearest',
+  [LinearFilter]: 'linear',
+  [LinearMipmapNearestFilter]: 'linear',
+  [LinearMipmapLinearFilter]: 'linear',
+};
+
 export function projectSampler(texture: Texture): Result<SamplerAsset, Error> {
-  const address = (value: number): GPUAddressMode | undefined =>
-    value === ClampToEdgeWrapping
-      ? 'clamp-to-edge'
-      : value === RepeatWrapping
-        ? 'repeat'
-        : value === MirroredRepeatWrapping
-          ? 'mirror-repeat'
-          : undefined;
-  const min = texture.minFilter;
-  if (
-    ![
-      NearestFilter,
-      LinearFilter,
-      NearestMipmapNearestFilter,
-      NearestMipmapLinearFilter,
-      LinearMipmapNearestFilter,
-      LinearMipmapLinearFilter,
-    ].includes(min)
-  )
-    return unsupported('Texture.minFilter', texture.uuid);
-  const u = address(texture.wrapS),
-    v = address(texture.wrapT),
-    // A volume's third axis: r187 Data3DTexture.wrapR.
-    w = texture instanceof Data3DTexture ? address(texture.wrapR) : 'clamp-to-edge';
+  const filter = MIN_FILTERS[texture.minFilter];
+  if (filter === undefined) return unsupported('Texture.minFilter', texture.uuid);
+  const u = ADDRESS_MODES[texture.wrapS],
+    v = ADDRESS_MODES[texture.wrapT],
+    w = texture instanceof Data3DTexture ? ADDRESS_MODES[texture.wrapR] : 'clamp-to-edge';
   if (
     u === undefined ||
     v === undefined ||
     w === undefined ||
-    ![NearestFilter, LinearFilter].includes(texture.magFilter)
+    (texture.magFilter !== NearestFilter && texture.magFilter !== LinearFilter)
   )
     return unsupported('Texture wrapping/magFilter', texture.uuid);
   if (!Number.isInteger(texture.anisotropy) || texture.anisotropy < 1)
     return invalid('Texture.anisotropy', texture.uuid);
-  const filter = [NearestFilter, NearestMipmapNearestFilter, NearestMipmapLinearFilter].some(
-    (value) => value === min,
-  )
-    ? ('nearest' as const)
-    : ('linear' as const);
-  // r187 WebGPU converts the minification constant once for both filter modes.
   const anisotropy =
     texture.magFilter === LinearFilter && filter === 'linear' ? texture.anisotropy : 1;
   if (anisotropy > 16) return invalid('Texture.anisotropy exceeds WebGPU maximum 16', texture.uuid);

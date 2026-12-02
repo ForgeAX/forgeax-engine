@@ -5,7 +5,7 @@ import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 import type { Renderer } from '@forgeax/engine-render';
 import { defaultConnect } from '@forgeax/engine-types/inspector-client';
 import { expect, it } from 'vitest';
-import { createApp } from '../create-app';
+import { createAppFromAssemble as createApp } from '../app-assembly';
 import { testPlatform } from './platform-fixture';
 import { provideRuntimePackTestResources } from './runtime-pack-resources.fixture';
 

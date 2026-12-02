@@ -36,52 +36,38 @@ let importer: ZstdImporter = defaultImporter;
  */
 let _initPromise: Promise<ZstdDecompress> | null = null;
 
-function getDecompressor(): Promise<ZstdDecompress> {
-  if (_initPromise !== null) {
-    return _initPromise;
-  }
-  _initPromise = importer().catch((cause: unknown) => {
-    // Clear cached failure so subsequent calls retry (do not permanently cache).
+const getDecompressor = (): Promise<ZstdDecompress> =>
+  (_initPromise ??= importer().catch((cause: unknown) => {
     _initPromise = null;
     throw new Error('codec-init-failed', { cause });
-  });
-  return _initPromise;
-}
+  }));
 
-/**
- * Test-only: reset the lazy singleton and optionally override the importer, so
- * lazy import / concurrency / failure-retry can be exercised deterministically.
- * Call with no argument to restore the default importer.
- * @internal
- */
 export function _setZstdImporter(next?: ZstdImporter): void {
   importer = next ?? defaultImporter;
   _initPromise = null;
 }
 
-/**
- * Decompress zstd bytes with lazy WASM initialization and a pure-JS init fallback.
- *
- * On success returns `{ ok: true, value: decompressed }`.
- * On failure returns a CodecError with `codec-init-failed` or
- * `decompression-failed` per the closed CodecErrorCode union (D-8).
- */
-export async function decompressZstd(bytes: Uint8Array): Promise<CodecResult<Uint8Array>> {
-  let decompress: ZstdDecompress;
+async function loadDecompressor(): Promise<CodecResult<ZstdDecompress>> {
   try {
-    decompress = await getDecompressor();
+    return { ok: true, value: await getDecompressor() };
   } catch {
     return codecError('codec-init-failed', { stage: 'dynamic-import-fzstd' });
   }
+}
 
+function tryDecompress(decompress: ZstdDecompress, bytes: Uint8Array): CodecResult<Uint8Array> {
   try {
-    const result = decompress(bytes);
-    return { ok: true, value: result };
+    return { ok: true, value: decompress(bytes) };
   } catch {
     return codecError('decompression-failed', {
       reason: 'zstd decompression failed: corrupt or invalid compressed data',
     });
   }
+}
+
+export async function decompressZstd(bytes: Uint8Array): Promise<CodecResult<Uint8Array>> {
+  const loaded = await loadDecompressor();
+  return loaded.ok ? tryDecompress(loaded.value, bytes) : loaded;
 }
 
 /** A verified transport can retain compressed storage without pinning decoded output. */
@@ -132,13 +118,8 @@ export async function decompressRetainedZstd(bytes: Uint8Array): Promise<CodecRe
   if (typeof WeakRef !== 'function') return decompressZstd(bytes);
   // Capture before awaiting: transport publishers still own their input.
   const encoded = new Uint8Array(bytes);
-  let decompress: ZstdDecompress;
-  try {
-    decompress = await getDecompressor();
-  } catch {
-    return codecError('codec-init-failed', { stage: 'dynamic-import-fzstd' });
-  }
-  return decodeRetained(encoded, decompress);
+  const loaded = await loadDecompressor();
+  return loaded.ok ? decodeRetained(encoded, loaded.value) : loaded;
 }
 
 /** Initialize once before a synchronous consumer selects an embedded compressed record. */
@@ -150,16 +131,11 @@ export async function prepareRetainedZstdDecoder(): Promise<
 }
 
 function decodeRetained(encoded: Uint8Array, decompress: ZstdDecompress): CodecResult<Uint8Array> {
-  let decoded: Uint8Array;
-  try {
-    decoded = decompress(encoded);
-  } catch {
-    return codecError('decompression-failed', {
-      reason: 'zstd decompression failed: corrupt or invalid compressed data',
-    });
-  }
+  const decodedResult = tryDecompress(decompress, encoded);
+  if (!decodedResult.ok) return decodedResult;
+  const decoded = decodedResult.value;
   if (typeof WeakRef !== 'function' || encoded.byteLength >= decoded.byteLength)
-    return { ok: true, value: decoded };
+    return decodedResult;
   // Keep the initialized synchronous decoder and compressed frame, not decoded.
   const length = decoded.byteLength;
   const identity = Object.freeze({});

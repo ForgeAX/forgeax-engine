@@ -10,6 +10,7 @@ import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_UNIFORM } from '../gpu-usag
 import { PostProcessError } from '../post-process-errors';
 import type { RenderSystemInternals } from '../record/render-context';
 import type { RecoveryPostProcessResources } from '../recovery/types';
+import { getOrInit } from './bgl-helpers';
 import {
   isDeferredPostProcessEntry,
   preparedPostProcessSource,
@@ -20,25 +21,49 @@ interface PostProcessParamsCandidate {
   readonly created: Buffer[];
 }
 
+function paramsByteSize(id: string, entry: PostProcessShaderEntry): number {
+  if (id === 'forgeax.taa-resolve') return 0;
+  return entry.params?.byteSize ?? (entryHasDepthRead(entry) ? DEPTH_MIN_PARAMS_BYTE_SIZE : 0);
+}
+
+/** A successful return transfers ownership of the initialized buffer to its caller. */
+function createParamsBuffer(
+  device: RhiDevice,
+  id: string,
+  entry: PostProcessShaderEntry,
+  size: number,
+): Buffer {
+  const created = device.createBuffer({
+    label: `post-process-params-${id}`,
+    size,
+    usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
+    mappedAtCreation: false,
+  });
+  if (!created.ok) throw created.error;
+  try {
+    if (entry.params) {
+      const written = device.queue.writeBuffer(created.value, 0, entry.params.defaultValue);
+      if (!written.ok) throw written.error;
+    }
+    return created.value;
+  } catch (cause) {
+    device.destroyBuffer(created.value);
+    throw cause;
+  }
+}
+
 /** Own post-process declarations and their device-bound parameter buffer lifecycle. */
 export function createPostProcessParamsOwner(
   internals: Pick<RenderSystemInternals, 'device' | 'errorRegistry'>,
   invalidate: (id: string, moduleLabel: string | undefined) => void,
   afterSubmission?: (device: RhiDevice, release: () => void) => void,
 ) {
-  // CPU post-process declarations are owned by the feature host and remain live
-  // across recovery. Only device-bound buffers and pipelines are rebuilt here.
-  // D-3 / D-8: per-shader params UBO resource table (id -> GPU Buffer).
-  // Eager-created at register time when entry.params is present (byteSize >= 16,
-  // defaultValue.length === byteSize); reused frame-to-frame via queue.writeBuffer.
   let postProcessParamsBuffers = new Map<string, Buffer>();
   let postProcessParamsDevice = internals.device;
   const builtinPostProcessEntries = new Map<string, PostProcessShaderEntry>();
   let activeFeaturePostProcessEntries: ReadonlyMap<string, PostProcessShaderEntry> = new Map();
   const lookupPostProcess = (id: string): PostProcessShaderEntry | undefined =>
     builtinPostProcessEntries.get(id) ?? activeFeaturePostProcessEntries.get(id);
-  // Queue writes issued before a submit are visible to every command in that
-  // submit. Each overlapping draw needs its own physical uniform contents.
   const writtenIn = new WeakMap<Buffer, number>();
   const repeated = new Map<Buffer, { slots: Buffer[]; used: number }>();
   let sequence = 0;
@@ -50,11 +75,7 @@ export function createPostProcessParamsOwner(
       writtenIn.set(base, sequence);
       return base;
     }
-    let row = repeated.get(base);
-    if (row === undefined) {
-      row = { slots: [], used: 0 };
-      repeated.set(base, row);
-    }
+    const row = getOrInit(repeated, base, () => ({ slots: [], used: 0 }));
     let buffer = row.slots[row.used];
     if (buffer === undefined) {
       const params = lookupPostProcess(id)?.params;
@@ -86,57 +107,34 @@ export function createPostProcessParamsOwner(
     repeated.clear();
     recording = false;
   };
-  const postProcessDeclarations = (): readonly (readonly [string, PostProcessShaderEntry])[] => [
-    ...builtinPostProcessEntries.entries(),
-    ...activeFeaturePostProcessEntries.entries(),
-  ];
-  const disposePostProcessResources = (resources: RecoveryPostProcessResources): void => {
-    for (const buffer of resources.paramsBuffers.values()) {
-      const destroyed = resources.device.destroyBuffer(buffer);
-      if (!destroyed.ok) internals.errorRegistry.fire(destroyed.error);
+  function* declarations(features: ReadonlyMap<string, PostProcessShaderEntry>) {
+    for (const builtin of builtinPostProcessEntries) {
+      const override = features.get(builtin[0]);
+      yield override === undefined ? builtin : ([builtin[0], override] as const);
     }
-  };
+    for (const feature of features) {
+      if (!builtinPostProcessEntries.has(feature[0])) yield feature;
+    }
+  }
+  const disposePostProcessResources = (resources: RecoveryPostProcessResources): void =>
+    destroyPostProcessParams(resources.paramsBuffers.values(), resources.device);
   const prepareRecoveryPostProcessResources = (
     device: RhiDevice,
   ): Result<RecoveryPostProcessResources, RhiError> => {
     const paramsBuffers = new Map<string, Buffer>();
     try {
-      for (const [id, entry] of postProcessDeclarations()) {
-        if (id === 'forgeax.taa-resolve') continue;
-        let buffer: Buffer | undefined;
-        if (entry.params !== undefined) {
-          const created = device.createBuffer({
-            label: `post-process-params-${id}`,
-            size: entry.params.byteSize,
-            usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-            mappedAtCreation: false,
-          });
-          if (!created.ok) throw created.error;
-          buffer = created.value;
-          paramsBuffers.set(id, buffer);
-          const written = device.queue.writeBuffer(buffer, 0, entry.params.defaultValue);
-          if (!written.ok) throw written.error;
-        } else if (entryHasDepthRead(entry)) {
-          const created = device.createBuffer({
-            label: `post-process-params-${id}`,
-            size: DEPTH_MIN_PARAMS_BYTE_SIZE,
-            usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-            mappedAtCreation: false,
-          });
-          if (!created.ok) throw created.error;
-          buffer = created.value;
-        }
-        if (buffer !== undefined) paramsBuffers.set(id, buffer);
+      for (const [id, entry] of declarations(activeFeaturePostProcessEntries)) {
+        const size = paramsByteSize(id, entry);
+        if (size) paramsBuffers.set(id, createParamsBuffer(device, id, entry, size));
       }
     } catch (cause) {
       disposePostProcessResources({ device, paramsBuffers });
       if (cause instanceof RhiError) return err(cause);
       return err(
-        new RhiError({
-          code: 'webgpu-runtime-error',
-          expected: 'post-process recovery resources are created on the candidate device',
-          hint: cause instanceof Error ? cause.message : String(cause),
-        }),
+        RhiError.runtimeFailure(
+          'post-process recovery resources are created on the candidate device',
+          cause instanceof Error ? cause.message : String(cause),
+        ),
       );
     }
     return ok({ device, paramsBuffers });
@@ -153,15 +151,11 @@ export function createPostProcessParamsOwner(
     if (candidate.paramsBuffers === postProcessParamsBuffers) {
       releaseRepeated();
       postProcessParamsBuffers = new Map();
-      disposePostProcessResources(candidate);
-      return;
     }
     disposePostProcessResources(candidate);
   };
-  const postProcessParamsByteSize = (entry: PostProcessShaderEntry): number =>
-    entry.params?.byteSize ?? (entryHasDepthRead(entry) ? DEPTH_MIN_PARAMS_BYTE_SIZE : 0);
   const destroyPostProcessParams = (
-    buffers: readonly Buffer[],
+    buffers: Iterable<Buffer>,
     device = postProcessParamsDevice,
   ): void => {
     for (const buffer of buffers) {
@@ -175,16 +169,20 @@ export function createPostProcessParamsOwner(
     postProcessParamsBuffers = new Map();
     disposePostProcessResources(resources);
   };
-  /** Whether the active params buffer still serves this declaration (0 = needs none). */
-  const retainsParamsBuffer = (id: string, entry: PostProcessShaderEntry): boolean | 0 => {
-    if (id === 'forgeax.taa-resolve' || postProcessParamsByteSize(entry) === 0) return 0;
-    const accepted = postProcessParamsBuffers.has(id) ? lookupPostProcess(id) : undefined;
-    return (
-      accepted !== undefined &&
+  const matchingBuffer = (id: string, entry: PostProcessShaderEntry): Buffer | undefined => {
+    const buffer = postProcessParamsBuffers.get(id);
+    if (!buffer) return undefined;
+    const accepted = lookupPostProcess(id);
+    if (
+      accepted &&
       ((accepted === entry && isDeferredPostProcessEntry(entry)) ||
         postProcessShaderEntrySignature(accepted) === postProcessShaderEntrySignature(entry))
-    );
+    )
+      return buffer;
+    return undefined;
   };
+  const retainsParamsBuffer = (id: string, entry: PostProcessShaderEntry): boolean | 0 =>
+    paramsByteSize(id, entry) === 0 ? 0 : matchingBuffer(id, entry) !== undefined;
   /**
    * Allocation-free steady-state check run before every frame's preparation:
    * every declaration keeps its active buffer and no active buffer is
@@ -195,7 +193,7 @@ export function createPostProcessParamsOwner(
   ): boolean => {
     let retained = 0;
     for (const id of builtinPostProcessEntries.keys()) {
-      // The declaration map below lets a feature entry replace a builtin one.
+      // An admitted feature declaration takes precedence for parameter allocation.
       const entry = (featureEntries.get(id) ??
         builtinPostProcessEntries.get(id)) as PostProcessShaderEntry;
       const kept = retainsParamsBuffer(id, entry);
@@ -215,48 +213,25 @@ export function createPostProcessParamsOwner(
   ): Result<PostProcessParamsCandidate, RhiError> => {
     if (paramsBuffersUnchanged(featureEntries))
       return ok({ buffers: postProcessParamsBuffers, created: [] });
-    const declarations = new Map<string, PostProcessShaderEntry>([
-      ...builtinPostProcessEntries.entries(),
-      ...featureEntries.entries(),
-    ]);
     const next = new Map<string, Buffer>();
     const allocated: Buffer[] = [];
-    const discardCreated = (): void => destroyPostProcessParams(allocated);
-    for (const [id, entry] of declarations) {
-      if (id === 'forgeax.taa-resolve') continue;
-      const byteSize = postProcessParamsByteSize(entry);
-      if (byteSize === 0) continue;
-      const existing = postProcessParamsBuffers.get(id);
-      const accepted = lookupPostProcess(id);
-      if (
-        existing !== undefined &&
-        accepted !== undefined &&
-        ((accepted === entry && isDeferredPostProcessEntry(entry)) ||
-          postProcessShaderEntrySignature(accepted) === postProcessShaderEntrySignature(entry))
-      ) {
-        next.set(id, existing);
-        continue;
-      }
-      const created = internals.device.createBuffer({
-        label: `post-process-params-${id}`,
-        size: byteSize,
-        usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-        mappedAtCreation: false,
-      });
-      if (!created.ok) {
-        discardCreated();
-        return err(created.error);
-      }
-      const buffer = created.value;
-      allocated.push(buffer);
-      if (entry.params !== undefined) {
-        const written = internals.device.queue.writeBuffer(buffer, 0, entry.params.defaultValue);
-        if (!written.ok) {
-          discardCreated();
-          return err(written.error);
+    try {
+      for (const [id, entry] of declarations(featureEntries)) {
+        const size = paramsByteSize(id, entry);
+        if (!size) continue;
+        const existing = matchingBuffer(id, entry);
+        if (existing !== undefined) {
+          next.set(id, existing);
+        } else {
+          const buffer = createParamsBuffer(internals.device, id, entry, size);
+          allocated.push(buffer);
+          next.set(id, buffer);
         }
       }
-      next.set(id, buffer);
+    } catch (cause) {
+      destroyPostProcessParams(allocated, internals.device);
+      if (cause instanceof RhiError) return err(cause);
+      throw cause;
     }
     return ok({ buffers: next, created: allocated });
   };
@@ -334,26 +309,9 @@ export function createPostProcessParamsOwner(
               detail: { byteSize, actualLength: defaultValue.length },
             });
           }
-          const paramsBufferResult = internals.device.createBuffer({
-            label: `post-process-params-${id}`,
-            size: byteSize,
-            usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-            mappedAtCreation: false,
-          });
-          if (!paramsBufferResult.ok) throw paramsBufferResult.error;
-          paramsBuffer = paramsBufferResult.value;
-          const writeResult = internals.device.queue.writeBuffer(paramsBuffer, 0, defaultValue);
-          if (!writeResult.ok) throw writeResult.error;
-        } else if (id !== 'forgeax.taa-resolve' && entryHasDepthRead(entry)) {
-          const paramsBufferResult = internals.device.createBuffer({
-            label: `post-process-params-${id}`,
-            size: DEPTH_MIN_PARAMS_BYTE_SIZE,
-            usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-            mappedAtCreation: false,
-          });
-          if (!paramsBufferResult.ok) throw paramsBufferResult.error;
-          paramsBuffer = paramsBufferResult.value;
         }
+        const size = paramsByteSize(id, entry);
+        if (size) paramsBuffer = createParamsBuffer(internals.device, id, entry, size);
         if (builtinPostProcessEntries.has(id)) {
           throw new PostProcessError({
             code: 'post-process-already-registered',

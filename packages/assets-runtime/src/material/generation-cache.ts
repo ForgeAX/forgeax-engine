@@ -73,9 +73,8 @@ export class MaterialGenerationCache {
   bump(dependency: string): number {
     const generation = (this.#generations.get(dependency) ?? 0) + 1;
     this.#generations.set(dependency, generation);
-    for (const materialGuid of this.#dependents.get(dependency) ?? []) {
+    for (const materialGuid of this.#dependents.get(dependency) ?? [])
       this.#materials.get(materialGuid)?.resolved.clear();
-    }
     return generation;
   }
 

@@ -20,7 +20,6 @@ import type {
   MaterialRenderState,
   ResultOk,
 } from '@forgeax/engine-types';
-import { requiresProbeBlendRecord } from '../assembly/material/artifact-probe-blend';
 import { materialArtifactProgramIdentity } from '../assembly/material/artifact-program-identity';
 import { toGpuVertexBufferLayouts } from '../assembly/webgpu-vertex-layouts';
 import type { MeshGpuHandles } from '../device/gpu-residency';
@@ -28,6 +27,7 @@ import { GpuDrivenPreparationError } from '../errors/gpu-driven';
 import type { GpuSceneTableBindingTarget } from '../gpu-scene';
 import type { GpuSceneInputs } from '../gpu-scene-inputs';
 import { GPU_SCENE_LAYOUTS } from '../gpu-scene-schema';
+import { type GpuSceneGeometryBindings, sameSceneGeometry } from '../gpu-scene-tables.js';
 import {
   GPU_BUFFER_USAGE_COPY_DST,
   GPU_BUFFER_USAGE_STORAGE,
@@ -64,9 +64,9 @@ import {
   createRasterWindowBinding,
   type GpuRasterInputPreparation,
   type PreparingRasterInputBindings,
+  type RasterFrameStorage,
   type RasterInputDemand,
   type RasterSceneTables,
-  type RasterWindowStorage,
   rasterInputCurrent,
   rasterInputTarget,
   remapRasterWindowBase,
@@ -226,6 +226,10 @@ function bufferBinding(buffer: Buffer, offset?: number, size?: number) {
     },
   };
 }
+const bufEntry = (binding: number, buffer: Buffer, offset?: number, size?: number) => ({
+  binding,
+  resource: bufferBinding(buffer, offset, size),
+});
 
 function writeSurfaceFrameRecord(
   view: DataView,
@@ -248,8 +252,10 @@ function writeSurfaceFrameRecord(
 }
 
 function surfaceDynamicInputError(expected: string, hint: string): RhiError {
-  return new RhiError({ code: 'rhi-descriptor-invalid', expected, hint });
+  return RhiError.invalidDescriptor(expected, hint);
 }
+const surfaceDynamicInputErr = (expected: string, hint: string) =>
+  err(surfaceDynamicInputError(expected, hint));
 
 function sameDynamicInputLayout(
   actual: MaterialDynamicInputLayout,
@@ -397,46 +403,31 @@ function beginSurfacePageUpload(
   expectedLayout: MaterialDynamicInputLayout | undefined,
   expectedDeviceGeneration: number | undefined,
 ): Result<DynamicInputUploadReceipt, RhiError> {
-  if (!sameDynamicInputLayout(page.layout, expectedLayout ?? page.layout)) {
-    return err(
-      surfaceDynamicInputError(
-        'the submitted Surface dynamic page matches the cooked MaterialProgramAbi layout',
-        'recreate the page from the published dynamicInput layout before drawing',
-      ),
+  if (!sameDynamicInputLayout(page.layout, expectedLayout ?? page.layout))
+    return surfaceDynamicInputErr(
+      'the submitted Surface dynamic page matches the cooked MaterialProgramAbi layout',
+      'recreate the page from the published dynamicInput layout before drawing',
     );
-  }
-  if (
-    expectedDeviceGeneration !== undefined &&
-    page.deviceGeneration !== expectedDeviceGeneration
-  ) {
-    return err(
-      surfaceDynamicInputError(
-        'the submitted Surface dynamic page belongs to the current renderer device generation',
-        'reconfigure the page and retry after device recovery',
-      ),
+  if (expectedDeviceGeneration !== undefined && page.deviceGeneration !== expectedDeviceGeneration)
+    return surfaceDynamicInputErr(
+      'the submitted Surface dynamic page belongs to the current renderer device generation',
+      'reconfigure the page and retry after device recovery',
     );
-  }
   if (
     page.bytes.byteLength !== page.schema.maxPageBytes ||
     page.layout.stride * page.schema.maxRecords > page.bytes.byteLength
-  ) {
-    return err(
-      surfaceDynamicInputError(
-        'the dynamic page byte length covers its derived bounded record layout',
-        'recreate the page through ReadonlyDynamicInputPage.create()',
-      ),
+  )
+    return surfaceDynamicInputErr(
+      'the dynamic page byte length covers its derived bounded record layout',
+      'recreate the page through ReadonlyDynamicInputPage.create()',
     );
-  }
   const begun = page.beginUpload();
-  if (!begun.ok) {
-    return err(
-      surfaceDynamicInputError(
+  return begun.ok
+    ? ok(begun.value)
+    : surfaceDynamicInputErr(
         'a live Surface dynamic input page can produce an upload receipt',
         begun.error.hint,
-      ),
-    );
-  }
-  return ok(begun.value);
+      );
 }
 
 type MaterialPipelineFactory = NonNullable<RenderSystemInternals['getMaterialShaderPipelineEntry']>;
@@ -554,11 +545,10 @@ export function requestMaterialAbiRasterPipeline(
 }
 
 function rasterInputBindingError(): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
-    expected: 'unchanged native raster windows and their original Inputs target',
-    hint: 'release this private window preparation and retry against the current owner',
-  });
+  return RhiError.invalidDescriptor(
+    'unchanged native raster windows and their original Inputs target',
+    'release this private window preparation and retry against the current owner',
+  );
 }
 
 export class MaterialAbiRasterAdapter {
@@ -583,7 +573,6 @@ export class MaterialAbiRasterAdapter {
     >
   >();
   private readonly pendingRetirements = new Set<Buffer>();
-  private readonly destroyedBuffers = new WeakSet<Buffer>();
   private disposed = false;
   private visibleWindowBindGroups = new WeakMap<Buffer, Map<string, BindGroup>>();
   readonly visibleWindowCounters = { creates: 0, hits: 0, resets: 0 };
@@ -594,21 +583,17 @@ export class MaterialAbiRasterAdapter {
   }
   private sceneTables: RasterSceneTables | undefined;
   private preparingInputBindings: PreparingRasterInputBindings | undefined;
-  private readonly surfaceInputBuffers = new Set<Buffer>();
   /**
    * Material-raster-owned buffers only. Visible, probe, palette and mesh
    * buffers are supplied by their respective owners and are deliberately not
    * registered here, so the production projection cannot double-count them.
    */
-  private readonly allocationTokens = new WeakMap<Buffer, GpuResourceAllocationToken>();
-  private readonly allocationLedger: GpuResourceAllocationLedger;
+  private readonly surfaceInputBuffers = new Map<Buffer, GpuResourceAllocationToken>();
+  private readonly allocationLedger = new GpuResourceAllocationLedger();
   private dynamicInputPage: ReadonlyDynamicInputPage | undefined;
   private dynamicInputPageGeneration = 0;
-  private dynamicInputBuffer: Buffer;
-  private dynamicInputBufferSize: number;
-  private dynamicFrameBuffer: Buffer;
-  private dynamicFrameBufferSize: number;
-  private boundSharedFrame: Buffer;
+  private frameStorage: RasterFrameStorage;
+  private instancesBindGroup!: BindGroup;
   private readonly dynamicSharedFrame: SurfaceSharedFrameState;
   private readonly emptySurfaceBuffer: Buffer;
   private directAddressBuffer: Buffer;
@@ -642,31 +627,30 @@ export class MaterialAbiRasterAdapter {
     private readonly instancesBindGroupLayout: BindGroupLayout,
     private readonly surfaceDirectInstancesBindGroupLayout: BindGroupLayout | null,
     private readonly programs: GpuDrivenPbrPrograms | undefined,
-    private instancesBindGroup: BindGroup,
     private readonly instanceBuffer: Buffer,
     private readonly instanceBufferSize: number,
     private visibleBuffer: Buffer,
-    private probeBlendRecordBuffer: Buffer | undefined,
+    probeBlendRecordBuffer: Buffer | undefined,
     private readonly artifact: MaterialShaderArtifact,
     private readonly deformation: 'rigid' | 'skin',
     private readonly pipelineFactory: MaterialPipelineFactory | undefined,
     dynamicSharedFrame: SurfaceSharedFrameState,
     directAddressBuffer: Buffer,
-    allocationLedger: GpuResourceAllocationLedger,
   ) {
-    this.allocationLedger = allocationLedger;
     // The original zeroed address stripe also covers legacy layouts whose
     // selected entries never touch dynamic Surface slots.
-    this.dynamicInputBuffer = directAddressBuffer;
-    this.dynamicInputBufferSize = 16;
-    this.dynamicFrameBuffer = directAddressBuffer;
-    this.dynamicFrameBufferSize = 0;
+    this.frameStorage = {
+      dynamicInput: directAddressBuffer,
+      inputBytes: 16,
+      dynamicFrame: directAddressBuffer,
+      frameBytes: 0,
+      sharedFrame: dynamicSharedFrame.buffer,
+      probe: probeBlendRecordBuffer,
+    };
     this.dynamicSharedFrame = dynamicSharedFrame;
-    this.boundSharedFrame = dynamicSharedFrame.buffer;
     this.emptySurfaceBuffer = directAddressBuffer;
     this.directAddressBuffer = directAddressBuffer;
     this.directAddressBufferSize = SURFACE_DIRECT_ADDRESS_STRIDE;
-    this.surfaceInputBuffers.add(directAddressBuffer);
     this.trackOwnedBuffer(instanceBuffer, instanceBufferSize);
     this.trackOwnedBuffer(directAddressBuffer, SURFACE_DIRECT_ADDRESS_STRIDE);
   }
@@ -686,14 +670,13 @@ export class MaterialAbiRasterAdapter {
     const receipt = input.artifact.receipt;
     if (receipt === undefined) {
       return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: 'published MaterialProgramAbi receipt for the selected material artifact',
-          hint: 'recook and publish the material before creating a GPU-driven raster owner',
-        }),
+        RhiError.unavailable(
+          'published MaterialProgramAbi receipt for the selected material artifact',
+          'recook and publish the material before creating a GPU-driven raster owner',
+        ),
       );
     }
-    const probeBlendRequested = requiresProbeBlendRecord(input.artifact);
+    const probeBlendRequested = input.artifact.program.probeBlendRecordRequired;
     if (probeBlendRequested && input.probeBlendRecordBuffer === undefined) {
       return err(
         new GpuDrivenPreparationError('resource-not-ready', {
@@ -728,11 +711,10 @@ export class MaterialAbiRasterAdapter {
       receipt.resourceSlots.some((slot) => slot.group !== 1)
     ) {
       return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: `complete selected MaterialProgramAbi reflection, scene row stride ${GPU_SCENE_LAYOUTS.material.stride}, and resource slots`,
-          hint: 'repair the producer publication or use the owner for its non-scene material layout',
-        }),
+        RhiError.invalidDescriptor(
+          `complete selected MaterialProgramAbi reflection, scene row stride ${GPU_SCENE_LAYOUTS.material.stride}, and resource slots`,
+          'repair the producer publication or use the owner for its non-scene material layout',
+        ),
       );
     }
     // Scene-index shaders declare the dedicated slot-3 ABI. Keep the legacy
@@ -746,11 +728,10 @@ export class MaterialAbiRasterAdapter {
     const instancesBindGroupLayout = input.pipelineState.gpuDrivenInstancesBindGroupLayout;
     if (pipelineLayout == null || instancesBindGroupLayout == null) {
       return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: `${deformation === 'skin' ? 'skinned ' : ''}published material pipeline layout`,
-          hint: 'initialize the producer material pipeline before enabling GPU-driven raster',
-        }),
+        RhiError.unavailable(
+          `${deformation === 'skin' ? 'skinned ' : ''}published material pipeline layout`,
+          'initialize the producer material pipeline before enabling GPU-driven raster',
+        ),
       );
     }
     const programs = input.pipelineState.gpuDrivenPbrPrograms;
@@ -763,11 +744,10 @@ export class MaterialAbiRasterAdapter {
       )?.module === undefined
     ) {
       return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: `producer-owned ${deformation === 'skin' ? 'skinned ' : ''}material shader module for the current device generation`,
-          hint: 'publish the selected material module from buildReadyWebGPU before enabling GPU-driven raster',
-        }),
+        RhiError.unavailable(
+          `producer-owned ${deformation === 'skin' ? 'skinned ' : ''}material shader module for the current device generation`,
+          'publish the selected material module from buildReadyWebGPU before enabling GPU-driven raster',
+        ),
       );
     }
     const meshLayout =
@@ -776,11 +756,10 @@ export class MaterialAbiRasterAdapter {
         : input.pipelineState.gpuDrivenPrimitiveBindGroupLayout;
     if (meshLayout == null) {
       return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: `${deformation === 'skin' ? 'skinned ' : ''}material mesh bind-group layout`,
-          hint: 'publish the exact mesh-array layout selected by the material receipt',
-        }),
+        RhiError.unavailable(
+          `${deformation === 'skin' ? 'skinned ' : ''}material mesh bind-group layout`,
+          'publish the exact mesh-array layout selected by the material receipt',
+        ),
       );
     }
     const identity = new Float32Array(16);
@@ -792,21 +771,15 @@ export class MaterialAbiRasterAdapter {
       new Float32Array(INSTANCE_STORAGE_STRIDE_FLOATS),
       identity,
     );
-    const createdBuffers: Buffer[] = [];
-    const cleanupCreatedBuffers = (): void => {
-      for (const buffer of createdBuffers) input.device.destroyBuffer(buffer);
-      createdBuffers.length = 0;
-    };
     const instanceBuffer = input.device.createBuffer({
       label: 'standard-pbr-gpu-driven-instance-data',
       size: instancePayload.byteLength,
       usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST,
     });
     if (!instanceBuffer.ok) return instanceBuffer;
-    createdBuffers.push(instanceBuffer.value);
     const instanceWrite = input.device.queue.writeBuffer(instanceBuffer.value, 0, instancePayload);
     if (!instanceWrite.ok) {
-      cleanupCreatedBuffers();
+      input.device.destroyBuffer(instanceBuffer.value);
       return instanceWrite;
     }
     const directAddressBuffer = input.device.createBuffer({
@@ -815,140 +788,95 @@ export class MaterialAbiRasterAdapter {
       usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST,
     });
     if (!directAddressBuffer.ok) {
-      cleanupCreatedBuffers();
+      input.device.destroyBuffer(instanceBuffer.value);
       return directAddressBuffer;
     }
-    createdBuffers.push(directAddressBuffer.value);
     const dynamicSharedFrame = input.sharedSurfaceFrame ?? {
       buffer: directAddressBuffer.value,
       fallback: directAddressBuffer.value,
       frameTime: 0,
       writes: 0,
     };
-    const instancesBindGroup = input.device.createBindGroup({
-      label: 'standard-pbr-gpu-driven-visible-instances-bg',
-      layout: instancesBindGroupLayout,
-      entries: [
-        {
-          binding: 0,
-          resource: bufferBinding(instanceBuffer.value, 0, instancePayload.byteLength),
-        },
-        {
-          binding: 1,
-          resource: bufferBinding(input.probeBlendRecordBuffer ?? input.visibleBuffer),
-        },
-        {
-          binding: 2,
-          resource: bufferBinding(input.visibleBuffer),
-        },
-        { binding: 3, resource: bufferBinding(directAddressBuffer.value, 0, 16) },
-        {
-          binding: 4,
-          resource: bufferBinding(directAddressBuffer.value, 0, SURFACE_FRAME_RECORD_BYTES),
-        },
-        {
-          binding: 5,
-          resource: bufferBinding(dynamicSharedFrame.buffer, 0, SURFACE_SHARED_FRAME_BYTES),
-        },
-        // Frame-level placeholder; scene-index draws bind visible windows.
-        {
-          binding: 6,
-          resource: bufferBinding(instanceBuffer.value, 0, instancePayload.byteLength),
-        },
-        { binding: 7, resource: bufferBinding(input.visibleBuffer) },
-        { binding: 8, resource: bufferBinding(input.visibleBuffer) },
-        { binding: 9, resource: bufferBinding(instanceBuffer.value) },
-      ],
-    });
-    if (!instancesBindGroup.ok) {
-      cleanupCreatedBuffers();
-      return instancesBindGroup;
-    }
-    const allocationLedger = new GpuResourceAllocationLedger();
-    return ok(
-      new MaterialAbiRasterAdapter(
-        input.device,
-        pipelineLayout,
-        meshLayout,
-        instancesBindGroupLayout,
-        input.pipelineState.surfaceDirectInstancesBindGroupLayout ?? null,
-        programs,
-        instancesBindGroup.value,
-        instanceBuffer.value,
-        instancePayload.byteLength,
-        input.visibleBuffer,
-        input.probeBlendRecordBuffer,
-        input.artifact,
-        deformation,
-        input.pipelineFactory,
-        dynamicSharedFrame,
-        directAddressBuffer.value,
-        allocationLedger,
-      ),
+    const adapter = new MaterialAbiRasterAdapter(
+      input.device,
+      pipelineLayout,
+      meshLayout,
+      instancesBindGroupLayout,
+      input.pipelineState.surfaceDirectInstancesBindGroupLayout ?? null,
+      programs,
+      instanceBuffer.value,
+      instancePayload.byteLength,
+      input.visibleBuffer,
+      input.probeBlendRecordBuffer,
+      input.artifact,
+      deformation,
+      input.pipelineFactory,
+      dynamicSharedFrame,
+      directAddressBuffer.value,
     );
+    const group = adapter.createVisibleBufferBinding(input.visibleBuffer);
+    if (!group.ok) {
+      adapter.dispose();
+      return group;
+    }
+    adapter.instancesBindGroup = group.value;
+    return ok(adapter);
   }
 
   ensureVisibleBuffer(visibleBuffer: Buffer): Result<void, RhiError> {
     if (this.visibleBuffer === visibleBuffer) return ok(undefined);
-    const created = this.createVisibleBufferBinding(visibleBuffer);
+    const created = this.createCurrentBufferBinding(visibleBuffer, this.frameStorage);
     if (!created.ok) return created;
     this.instancesBindGroup = created.value;
     this.visibleBuffer = visibleBuffer;
     return ok(undefined);
   }
 
+  private createCurrentBufferBinding(
+    visible: Buffer,
+    frame: RasterFrameStorage,
+  ): Result<BindGroup, RhiError> {
+    if (this.disposed) return err(rasterInputBindingError());
+    const tables = this.sceneTables;
+    const previous = this.instancesBindGroup;
+    const created = this.createVisibleBufferBinding(visible, tables, frame);
+    if (!created.ok) return created;
+    if (this.disposed || this.sceneTables !== tables || this.instancesBindGroup !== previous)
+      return err(rasterInputBindingError());
+    return created;
+  }
+
   private createVisibleBufferBinding(
     visibleBuffer: Buffer,
     tables = this.sceneTables,
+    frame = this.frameStorage,
   ): Result<BindGroup, RhiError> {
     return this.device.createBindGroup({
       label: 'standard-pbr-gpu-driven-visible-instances-bg',
       layout: this.instancesBindGroupLayout,
       entries: [
-        {
-          binding: 0,
-          resource: bufferBinding(this.instanceBuffer, 0, this.instanceBufferSize),
-        },
-        { binding: 1, resource: bufferBinding(this.probeBlendRecordBuffer ?? visibleBuffer) },
-        { binding: 2, resource: bufferBinding(visibleBuffer) },
-        {
-          binding: 3,
-          resource: bufferBinding(this.dynamicInputBuffer, 0, this.dynamicInputBufferSize),
-        },
-        {
-          binding: 4,
-          resource: bufferBinding(this.dynamicFrameBuffer, 0, this.surfaceDynamicFrameBufferSize),
-        },
-        {
-          binding: 5,
-          resource: bufferBinding(this.boundSharedFrame, 0, SURFACE_SHARED_FRAME_BYTES),
-        },
-        { binding: 6, resource: bufferBinding(this.instanceBuffer, 0, this.instanceBufferSize) },
-        {
-          binding: 7,
-          resource: bufferBinding(tables?.visibleSurfaceRows ?? visibleBuffer),
-        },
-        { binding: 8, resource: bufferBinding(tables?.sceneInputs ?? visibleBuffer) },
-        {
-          binding: 9,
-          resource: bufferBinding(
-            tables?.transformBuffer ?? this.instanceBuffer,
-            0,
-            tables?.transformBytes,
-          ),
-        },
+        bufEntry(0, this.instanceBuffer, 0, this.instanceBufferSize),
+        bufEntry(1, frame.probe ?? visibleBuffer),
+        bufEntry(2, visibleBuffer),
+        bufEntry(3, frame.dynamicInput, 0, frame.inputBytes),
+        bufEntry(4, frame.dynamicFrame, 0, Math.max(SURFACE_FRAME_RECORD_BYTES, frame.frameBytes)),
+        bufEntry(5, frame.sharedFrame, 0, SURFACE_SHARED_FRAME_BYTES),
+        bufEntry(6, this.instanceBuffer, 0, this.instanceBufferSize),
+        bufEntry(7, tables?.visibleSurfaceRows ?? visibleBuffer),
+        bufEntry(8, tables?.sceneInputs ?? visibleBuffer),
+        bufEntry(
+          9,
+          tables?.geometry.transformBuffer ?? this.instanceBuffer,
+          0,
+          tables?.geometry.transformBytes,
+        ),
       ],
     });
   }
 
   ensureProbeBlendRecordBuffer(buffer: Buffer | undefined): Result<void, RhiError> {
-    if (buffer === undefined || buffer === this.probeBlendRecordBuffer) return ok(undefined);
-    this.probeBlendRecordBuffer = buffer;
-    const rebound = this.rebuildInstancesBindGroup();
-    if (!rebound.ok) return rebound;
-    this.resetVisibleWindows();
-    this.directBindGroups.clear();
-    return ok(undefined);
+    if (buffer === undefined || buffer === this.frameStorage.probe) return ok(undefined);
+    return this.publishFrameStorage({ ...this.frameStorage, probe: buffer });
   }
 
   /**
@@ -956,24 +884,18 @@ export class MaterialAbiRasterAdapter {
    * visible index windows. Rebind the windows when a table handle or range changes.
    */
   ensureSceneTables(
-    transformBuffer: Buffer,
-    transformBytes: number,
-    instanceBuffer: Buffer,
-    instanceBytes: number,
-    primitiveBuffer: Buffer,
-    primitiveBytes: number,
+    geometry: GpuSceneGeometryBindings,
     visibleSurfaceRows?: Buffer,
     sceneInputs?: Buffer,
     inputOwner?: GpuSceneInputs,
   ): void {
     const current = this.sceneTables;
     if (
-      current?.transformBuffer === transformBuffer &&
-      current.transformBytes === transformBytes &&
-      current.instanceBuffer === instanceBuffer &&
-      current.instanceBytes === instanceBytes &&
-      current.primitiveBuffer === primitiveBuffer &&
-      current.primitiveBytes === primitiveBytes &&
+      current !== undefined &&
+      (current.geometry === geometry ||
+        (sameSceneGeometry(current.geometry, geometry) &&
+          current.geometry.rowCapacity === geometry.rowCapacity &&
+          current.geometry.transformBytes === geometry.transformBytes)) &&
       current.visibleSurfaceRows === visibleSurfaceRows &&
       current.sceneInputs === sceneInputs &&
       current.inputOwner === inputOwner
@@ -981,12 +903,7 @@ export class MaterialAbiRasterAdapter {
       return;
     }
     this.sceneTables = {
-      transformBuffer,
-      transformBytes,
-      instanceBuffer,
-      instanceBytes,
-      primitiveBuffer,
-      primitiveBytes,
+      geometry,
       visibleSurfaceRows,
       sceneInputs,
       ...(inputOwner === undefined ? {} : { inputOwner }),
@@ -1012,11 +929,7 @@ export class MaterialAbiRasterAdapter {
         !target.owner.capacityTargetMatches(target)
       )
         return 'stale';
-      if (
-        tables.transformBuffer !== target.owner.transformBuffer ||
-        tables.instanceBuffer !== target.owner.instanceBuffer ||
-        tables.primitiveBuffer !== target.owner.primitiveBuffer
-      )
+      if (!sameSceneGeometry(tables.geometry, target.owner.tableBindings.geometry))
         return 'foreign';
       if (tables.sceneInputs === undefined) return 'current';
     }
@@ -1052,11 +965,10 @@ export class MaterialAbiRasterAdapter {
   ): Result<BindGroup, RhiError> {
     const invalid = () =>
       err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'current original raster window storage',
-          hint: 'reprepare from the live native Scene/View owners',
-        }),
+        RhiError.invalidDescriptor(
+          'current original raster window storage',
+          'reprepare from the live native Scene/View owners',
+        ),
       );
     if (this.disposed || (current !== undefined && !current()) || this.disposed) return invalid();
     const cache = this.visibleWindowBindGroups;
@@ -1064,21 +976,19 @@ export class MaterialAbiRasterAdapter {
     const size = visibleCapacity * 16;
     if (offset % 256 !== 0 || size <= 0) {
       return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: '256-byte-aligned non-empty visible window',
-          hint: `allocate each GPU-driven batch visible window on the portable storage-buffer boundary (base=${visibleBase}, capacity=${visibleCapacity}, offset=${offset}, size=${size})`,
-        }),
+        RhiError.invalidDescriptor(
+          '256-byte-aligned non-empty visible window',
+          `allocate each GPU-driven batch visible window on the portable storage-buffer boundary (base=${visibleBase}, capacity=${visibleCapacity}, offset=${offset}, size=${size})`,
+        ),
       );
     }
     const sceneTables = this.sceneTables;
     if (sceneTables === undefined) {
       return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: 'GPU Scene instance and primitive tables before a scene-index visible window',
-          hint: 'call ensureSceneTables with the frame GPU Scene before binding visible windows',
-        }),
+        RhiError.unavailable(
+          'GPU Scene instance and primitive tables before a scene-index visible window',
+          'call ensureSceneTables with the frame GPU Scene before binding visible windows',
+        ),
       );
     }
     let groups = this.visibleWindowBindGroups.get(visibleBuffer);
@@ -1100,7 +1010,7 @@ export class MaterialAbiRasterAdapter {
     const created = createRasterWindowBinding(
       this.device,
       this.instancesBindGroupLayout,
-      this.windowStorage(sceneTables),
+      { tables: sceneTables, frame: this.frameStorage },
       visibleBuffer,
       visibleBase,
       visibleCapacity,
@@ -1124,16 +1034,6 @@ export class MaterialAbiRasterAdapter {
     return owned() && (current === undefined || current()) && owned();
   }
 
-  private windowStorage(tables: RasterSceneTables): RasterWindowStorage {
-    return {
-      tables,
-      probe: this.probeBlendRecordBuffer,
-      dynamicInput: this.dynamicInputBuffer,
-      dynamicFrame: this.dynamicFrameBuffer,
-      sharedFrame: this.boundSharedFrame,
-    };
-  }
-
   /** Existing cached windows only; the caller must close its real View/bundle roster. */
   prepareInputBindings(
     inputs: GpuSceneInputs,
@@ -1152,7 +1052,7 @@ export class MaterialAbiRasterAdapter {
       return err(rasterInputBindingError());
     const role: PreparingRasterInputBindings = {
       facts: {
-        storage: this.windowStorage(tables),
+        storage: { tables, frame: this.frameStorage },
         cache: this.visibleWindowBindGroups,
         visible: this.visibleBuffer,
         whole: this.device.caps.firstInstanceIndirect,
@@ -1168,16 +1068,7 @@ export class MaterialAbiRasterAdapter {
       nextTables: {
         ...tables,
         sceneInputs: tables.sceneInputs === undefined ? undefined : target.buffer,
-        ...(tableTarget === undefined
-          ? {}
-          : {
-              transformBuffer: tableTarget.transformBuffer,
-              transformBytes: tableTarget.transformBytes,
-              primitiveBuffer: tableTarget.primitiveBuffer,
-              primitiveBytes: tableTarget.rowCapacity * GPU_SCENE_LAYOUTS.primitive.stride,
-              instanceBuffer: tableTarget.instanceBuffer,
-              instanceBytes: tableTarget.rowCapacity * GPU_SCENE_LAYOUTS.instance.stride,
-            }),
+        geometry: tableTarget?.geometry ?? tables.geometry,
       },
       ready: false,
       closeOwner: undefined,
@@ -1336,10 +1227,7 @@ export class MaterialAbiRasterAdapter {
       this.visibleBuffer !== facts.visible ||
       this.device.caps.firstInstanceIndirect !== facts.whole ||
       role.sceneTablesCurrent?.() === false ||
-      this.probeBlendRecordBuffer !== storage.probe ||
-      this.dynamicInputBuffer !== storage.dynamicInput ||
-      this.dynamicFrameBuffer !== storage.dynamicFrame ||
-      this.boundSharedFrame !== storage.sharedFrame
+      this.frameStorage !== storage.frame
     )
       return false;
     // Each private map only appends on a miss; reset/replacement changes the root identity.
@@ -1427,24 +1315,18 @@ export class MaterialAbiRasterAdapter {
       }
     }
     const replacementSize = Math.max(this.directAddressBufferSize, payload.byteLength);
-    const replacement = this.device.createBuffer({
-      label: 'surface-direct-addresses',
-      size: replacementSize,
-      usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-    });
+    const replacement = this.allocateOwnedBuffer(
+      'surface-direct-addresses',
+      replacementSize,
+      GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
+      payload,
+    );
     if (!replacement.ok) return replacement;
-    this.trackOwnedBuffer(replacement.value, replacementSize);
-    const write = this.device.queue.writeBuffer(replacement.value, 0, payload);
-    if (!write.ok) {
-      this.rollbackOwnedBuffer(replacement.value);
-      return write;
-    }
     const previous = this.directAddressBuffer;
     this.directAddressBuffer = replacement.value;
     this.directAddressBufferSize = replacementSize;
     this.directAddresses = addresses.layout;
     this.directBindGroups.clear();
-    this.surfaceInputBuffers.add(replacement.value);
     this.retireSurfaceBuffer(previous);
     return ok(undefined);
   }
@@ -1466,14 +1348,11 @@ export class MaterialAbiRasterAdapter {
     RhiError
   > {
     const layout = this.surfaceDirectInstancesBindGroupLayout;
-    if (layout === null) {
-      return err(
-        surfaceDynamicInputError(
-          'the current device publishes the direct Surface slot-3 layout',
-          'keep the draw on recovery until the storage-backed Surface ABI is ready',
-        ),
+    if (layout === null)
+      return surfaceDynamicInputErr(
+        'the current device publishes the direct Surface slot-3 layout',
+        'keep the draw on recovery until the storage-backed Surface ABI is ready',
       );
-    }
     const ordinal = input.firstInstanceOrdinal ?? 0;
     const run = this.directAddresses.get(input.entityKey, input.drawItemIndex);
     if (
@@ -1484,81 +1363,54 @@ export class MaterialAbiRasterAdapter {
       ordinal < 0 ||
       ordinal >= run.count ||
       run.count - ordinal < input.instanceCount
-    ) {
-      return err(
-        surfaceDynamicInputError(
-          'the direct Surface draw resolves one retained frame base with the same instance count',
-          `rebuild the producer projection for draw [${input.entityKey},${input.drawItemIndex}] at ordinal ${ordinal} (instances=${input.instanceCount})`,
-        ),
+    )
+      return surfaceDynamicInputErr(
+        'the direct Surface draw resolves one retained frame base with the same instance count',
+        `rebuild the producer projection for draw [${input.entityKey},${input.drawItemIndex}] at ordinal ${ordinal} (instances=${input.instanceCount})`,
       );
-    }
     const key = run.start + ordinal;
     const frameBase = run.frameBase + ordinal;
     const probeOffset = input.probeOffset ?? 0;
-    if (!Number.isSafeInteger(probeOffset) || probeOffset < 0) {
-      return err(
-        surfaceDynamicInputError(
-          'the direct Surface Probe offset is a non-negative safe integer',
-          'discard the draw and rebuild its producer-owned Probe binding before retrying',
-        ),
+    if (!Number.isSafeInteger(probeOffset) || probeOffset < 0)
+      return surfaceDynamicInputErr(
+        'the direct Surface Probe offset is a non-negative safe integer',
+        'discard the draw and rebuild its producer-owned Probe binding before retrying',
       );
-    }
-    const retainedProbeBuffer = input.probeBuffer ?? this.probeBlendRecordBuffer;
-    if (probeOffset !== 0 && retainedProbeBuffer === undefined) {
-      return err(
-        surfaceDynamicInputError(
-          'a non-zero direct Surface Probe offset has its matched producer Probe buffer',
-          'forward the producer Probe buffer with the direct draw or use a zero Probe offset',
-        ),
+    const retainedProbeBuffer = input.probeBuffer ?? this.frameStorage.probe;
+    if (probeOffset !== 0 && retainedProbeBuffer === undefined)
+      return surfaceDynamicInputErr(
+        'a non-zero direct Surface Probe offset has its matched producer Probe buffer',
+        'forward the producer Probe buffer with the direct draw or use a zero Probe offset',
       );
-    }
-    const probeBuffer = retainedProbeBuffer ?? this.dynamicInputBuffer;
+    const probeBuffer = retainedProbeBuffer ?? this.frameStorage.dynamicInput;
     const cached = this.directBindGroups.get(key);
     if (
       cached !== undefined &&
       cached.instanceBuffer === input.instanceBuffer &&
       cached.probeBuffer === probeBuffer &&
       cached.addressBuffer === this.directAddressBuffer
-    ) {
-      return ok({
-        bindGroup: cached.bindGroup,
-        dynamicOffsets: [probeOffset],
-        frameBase,
-      });
-    }
+    )
+      return ok({ bindGroup: cached.bindGroup, dynamicOffsets: [probeOffset], frameBase });
     const created = this.device.createBindGroup({
       label: `surface-direct-instances--${input.entityKey}-${input.drawItemIndex}`,
       layout,
       entries: [
-        { binding: 0, resource: bufferBinding(input.instanceBuffer) },
-        {
-          binding: 1,
-          resource: bufferBinding(
-            probeBuffer,
-            0,
-            retainedProbeBuffer === undefined ? 16 : PROBE_BLEND_RECORD_BYTE_SIZE,
-          ),
-        },
-        {
-          binding: 3,
-          resource: bufferBinding(this.dynamicInputBuffer, 0, this.dynamicInputBufferSize),
-        },
-        {
-          binding: 4,
-          resource: bufferBinding(this.dynamicFrameBuffer, 0, this.surfaceDynamicFrameBufferSize),
-        },
-        {
-          binding: 5,
-          resource: bufferBinding(this.boundSharedFrame, 0, SURFACE_SHARED_FRAME_BYTES),
-        },
-        {
-          binding: 6,
-          resource: bufferBinding(
-            this.directAddressBuffer,
-            key * SURFACE_DIRECT_ADDRESS_STRIDE,
-            SURFACE_SHARED_FRAME_BYTES,
-          ),
-        },
+        bufEntry(0, input.instanceBuffer),
+        bufEntry(
+          1,
+          probeBuffer,
+          0,
+          retainedProbeBuffer === undefined ? 16 : PROBE_BLEND_RECORD_BYTE_SIZE,
+        ),
+        bufEntry(3, this.frameStorage.dynamicInput, 0, this.frameStorage.inputBytes),
+        bufEntry(4, this.frameStorage.dynamicFrame, 0, this.surfaceDynamicFrameBufferSize),
+        bufEntry(5, this.frameStorage.sharedFrame, 0, SURFACE_SHARED_FRAME_BYTES),
+        bufEntry(
+          6,
+          this.directAddressBuffer,
+          key * SURFACE_DIRECT_ADDRESS_STRIDE,
+          SURFACE_SHARED_FRAME_BYTES,
+        ),
       ],
     });
     if (!created.ok) return created;
@@ -1568,11 +1420,7 @@ export class MaterialAbiRasterAdapter {
       addressBuffer: this.directAddressBuffer,
       bindGroup: created.value,
     });
-    return ok({
-      bindGroup: created.value,
-      dynamicOffsets: [probeOffset],
-      frameBase,
-    });
+    return ok({ bindGroup: created.value, dynamicOffsets: [probeOffset], frameBase });
   }
 
   /**
@@ -1712,13 +1560,13 @@ export class MaterialAbiRasterAdapter {
       'reduce the published dynamic page budget before entering the GPU lane',
     );
     if (limit !== undefined) return err(limit);
-    if (requiredBytes > this.dynamicInputBufferSize || pageChanged || pageGenerationChanged) {
+    if (requiredBytes > this.frameStorage.inputBytes || pageChanged || pageGenerationChanged) {
       const replaced = this.replaceSurfacePageBuffer(page, requiredBytes);
       if (!replaced.ok) return replaced;
     } else {
       for (const range of uploaded?.ranges ?? []) {
         const write = this.device.queue.writeBuffer(
-          this.dynamicInputBuffer,
+          this.frameStorage.dynamicInput,
           range.byteStart,
           page.bytes.slice(range.byteStart, range.byteEnd),
         );
@@ -1748,58 +1596,54 @@ export class MaterialAbiRasterAdapter {
     });
   }
 
+  private replaceFrameStorageBuffer(
+    label: string,
+    bytes: number,
+    previous: Buffer,
+    next: (buffer: Buffer) => RasterFrameStorage,
+    initialData?: Uint8Array,
+  ): Result<void, RhiError> {
+    const replacement = this.allocateOwnedBuffer(
+      label,
+      bytes,
+      GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST,
+      initialData,
+    );
+    if (!replacement.ok) return replacement;
+    const rebound = this.publishFrameStorage(next(replacement.value));
+    if (!rebound.ok) {
+      this.destroyOwnedBuffer(replacement.value, true);
+      return rebound;
+    }
+    this.retireSurfaceBuffer(previous);
+    return ok(undefined);
+  }
+
   /** Publish a fully written page buffer; a failed rebind restores the previous one. */
   private replaceSurfacePageBuffer(
     page: ReadonlyDynamicInputPage,
     requiredBytes: number,
   ): Result<void, RhiError> {
-    const replacement = this.device.createBuffer({
-      label: 'surface-dynamic-input-page',
-      size: requiredBytes,
-      usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST,
-    });
-    if (!replacement.ok) return replacement;
-    this.trackOwnedBuffer(replacement.value, requiredBytes);
-    const initialWrite = this.device.queue.writeBuffer(replacement.value, 0, page.bytes);
-    if (!initialWrite.ok) {
-      this.rollbackOwnedBuffer(replacement.value);
-      return initialWrite;
-    }
-    const previous = this.dynamicInputBuffer;
-    const previousSize = this.dynamicInputBufferSize;
-    const previousPage = this.dynamicInputPage;
-    const previousGeneration = this.dynamicInputPageGeneration;
-    this.dynamicInputBuffer = replacement.value;
-    this.dynamicInputBufferSize = requiredBytes;
+    const replaced = this.replaceFrameStorageBuffer(
+      'surface-dynamic-input-page',
+      requiredBytes,
+      this.frameStorage.dynamicInput,
+      (dynamicInput) => ({ ...this.frameStorage, dynamicInput, inputBytes: requiredBytes }),
+      page.bytes,
+    );
+    if (!replaced.ok) return replaced;
     this.dynamicInputPage = page;
     this.dynamicInputPageGeneration = page.bufferGeneration;
-    this.surfaceInputBuffers.add(replacement.value);
-    const rebound = this.rebuildInstancesBindGroup();
-    if (!rebound.ok) {
-      this.dynamicInputBuffer = previous;
-      this.dynamicInputBufferSize = previousSize;
-      this.dynamicInputPage = previousPage;
-      this.dynamicInputPageGeneration = previousGeneration;
-      this.surfaceInputBuffers.delete(replacement.value);
-      this.rollbackOwnedBuffer(replacement.value);
-      return rebound;
-    }
-    this.resetVisibleWindows();
-    this.directBindGroups.clear();
-    this.retireSurfaceBuffer(previous);
     return ok(undefined);
   }
 
   /** Grow the frame record buffer to `capacity` rows; `true` when it was replaced. */
   private ensureSurfaceFrameBuffer(capacity: number): Result<boolean, RhiError> {
-    if (capacity > Number.MAX_SAFE_INTEGER / SURFACE_FRAME_RECORD_BYTES) {
-      return err(
-        surfaceDynamicInputError(
-          'the Surface frame record allocation fits the JavaScript safe integer range',
-          'reduce the explicit instance address range before preparing the frame',
-        ),
+    if (capacity > Number.MAX_SAFE_INTEGER / SURFACE_FRAME_RECORD_BYTES)
+      return surfaceDynamicInputErr(
+        'the Surface frame record allocation fits the JavaScript safe integer range',
+        'reduce the explicit instance address range before preparing the frame',
       );
-    }
     const requiredFrameBytes = capacity * SURFACE_FRAME_RECORD_BYTES;
     const limit = this.storageBindingLimitError(
       requiredFrameBytes,
@@ -1807,30 +1651,14 @@ export class MaterialAbiRasterAdapter {
       'reduce the explicit instance address range or the batch capacity',
     );
     if (limit !== undefined) return err(limit);
-    if (requiredFrameBytes <= this.dynamicFrameBufferSize) return ok(false);
-    const replacement = this.device.createBuffer({
-      label: 'surface-dynamic-frame-input',
-      size: requiredFrameBytes,
-      usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST,
-    });
-    if (!replacement.ok) return replacement;
-    this.trackOwnedBuffer(replacement.value, requiredFrameBytes);
-    const previous = this.dynamicFrameBuffer;
-    const previousSize = this.dynamicFrameBufferSize;
-    this.dynamicFrameBuffer = replacement.value;
-    this.dynamicFrameBufferSize = requiredFrameBytes;
-    this.surfaceInputBuffers.add(replacement.value);
-    const rebound = this.rebuildInstancesBindGroup();
-    if (!rebound.ok) {
-      this.dynamicFrameBuffer = previous;
-      this.dynamicFrameBufferSize = previousSize;
-      this.surfaceInputBuffers.delete(replacement.value);
-      this.rollbackOwnedBuffer(replacement.value);
-      return rebound;
-    }
-    this.resetVisibleWindows();
-    this.directBindGroups.clear();
-    this.retireSurfaceBuffer(previous);
+    if (requiredFrameBytes <= this.frameStorage.frameBytes) return ok(false);
+    const replaced = this.replaceFrameStorageBuffer(
+      'surface-dynamic-frame-input',
+      requiredFrameBytes,
+      this.frameStorage.dynamicFrame,
+      (dynamicFrame) => ({ ...this.frameStorage, dynamicFrame, frameBytes: requiredFrameBytes }),
+    );
+    if (!replaced.ok) return replaced;
     this.dynamicFrameRows.clear();
     this.dynamicFrameRangeSource = undefined;
     return ok(true);
@@ -1839,34 +1667,23 @@ export class MaterialAbiRasterAdapter {
   private ensureSurfaceSharedFrame(): Result<void, RhiError> {
     const state = this.dynamicSharedFrame;
     if (state.buffer === state.fallback && state.fallback === this.emptySurfaceBuffer) {
-      const created = this.device.createBuffer({
-        label: 'surface-dynamic-shared-frame-input',
-        size: SURFACE_SHARED_FRAME_BYTES,
-        usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-      });
+      const created = this.allocateOwnedBuffer(
+        'surface-dynamic-shared-frame-input',
+        SURFACE_SHARED_FRAME_BYTES,
+        GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
+      );
       if (!created.ok) return created;
-      this.trackOwnedBuffer(created.value, SURFACE_SHARED_FRAME_BYTES);
-      this.surfaceInputBuffers.add(created.value);
       state.buffer = created.value;
     }
-    if (this.boundSharedFrame === state.buffer) return ok(undefined);
-    const previous = this.boundSharedFrame;
-    this.boundSharedFrame = state.buffer;
-    const rebound = this.rebuildInstancesBindGroup();
-    if (!rebound.ok) {
-      this.boundSharedFrame = previous;
-      return rebound;
-    }
-    this.resetVisibleWindows();
-    this.directBindGroups.clear();
-    return ok(undefined);
+    if (this.frameStorage.sharedFrame === state.buffer) return ok(undefined);
+    return this.publishFrameStorage({ ...this.frameStorage, sharedFrame: state.buffer });
   }
 
   private writeSurfaceFrameTime(frameTime: number): Result<void, RhiError> {
     if (frameTime === this.dynamicSharedFrame.frameTime) return ok(undefined);
     const payload = new Float32Array(4);
     payload[0] = frameTime;
-    const write = this.device.queue.writeBuffer(this.boundSharedFrame, 0, payload);
+    const write = this.device.queue.writeBuffer(this.frameStorage.sharedFrame, 0, payload);
     if (!write.ok) return write;
     this.dynamicSharedFrame.frameTime = frameTime;
     this.dynamicSharedFrame.writes += 1;
@@ -1899,7 +1716,7 @@ export class MaterialAbiRasterAdapter {
     // CPU cache and therefore costs one write only at retirement.
     for (const [frameIndex] of this.dynamicFrameRows) {
       if (desiredFrameRows.has(frameIndex)) continue;
-      if ((frameIndex + 1) * SURFACE_FRAME_RECORD_BYTES > this.dynamicFrameBufferSize) {
+      if ((frameIndex + 1) * SURFACE_FRAME_RECORD_BYTES > this.frameStorage.frameBytes) {
         continue;
       }
       desiredFrameRows.set(frameIndex, {
@@ -1925,7 +1742,7 @@ export class MaterialAbiRasterAdapter {
         row.backgroundAvailable,
       );
       const frameWrite = this.device.queue.writeBuffer(
-        this.dynamicFrameBuffer,
+        this.frameStorage.dynamicFrame,
         frameIndex * SURFACE_FRAME_RECORD_BYTES,
         payload,
       );
@@ -1955,10 +1772,14 @@ export class MaterialAbiRasterAdapter {
     this.pendingDynamicInputUpload = undefined;
   }
 
-  private rebuildInstancesBindGroup(): Result<void, RhiError> {
-    const created = this.createVisibleBufferBinding(this.visibleBuffer);
+  /** Publish the buffer generation only after its native group exists. */
+  private publishFrameStorage(next: RasterFrameStorage): Result<void, RhiError> {
+    const created = this.createCurrentBufferBinding(this.visibleBuffer, next);
     if (!created.ok) return created;
+    this.frameStorage = next;
     this.instancesBindGroup = created.value;
+    this.resetVisibleWindows();
+    this.directBindGroups.clear();
     return ok(undefined);
   }
 
@@ -2000,11 +1821,10 @@ export class MaterialAbiRasterAdapter {
     const receipt = selectedArtifact.receipt;
     if (receipt === undefined) {
       return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: 'selected MaterialProgramAbi receipt for GPU-driven raster',
-          hint: 'keep the draw on the producer recovery path until its ABI is published',
-        }),
+        RhiError.unavailable(
+          'selected MaterialProgramAbi receipt for GPU-driven raster',
+          'keep the draw on the producer recovery path until its ABI is published',
+        ),
       );
     }
     // Discards are a compile-time program axis. The factory compiles the
@@ -2032,11 +1852,10 @@ export class MaterialAbiRasterAdapter {
       : receipt.sceneIndexEntry;
     if (sceneEntry === undefined)
       return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'a published scene-index vertex entry',
-          hint: 'keep this material on the direct lane',
-        }),
+        RhiError.invalidDescriptor(
+          'a published scene-index vertex entry',
+          'keep this material on the direct lane',
+        ),
       );
     const cached = this.pipelines.get(key);
     if (cached !== undefined) return ok(cached);
@@ -2064,11 +1883,10 @@ export class MaterialAbiRasterAdapter {
       );
       if (pipelineEntry === null) {
         return err(
-          new RhiError({
-            code: 'rhi-not-available',
-            expected: `producer-owned scene-index pipeline for material '${selectedArtifact.material}'`,
-            hint: 'publish a matching program, entry, layout and resource contract before GPU admission',
-          }),
+          RhiError.unavailable(
+            `producer-owned scene-index pipeline for material '${selectedArtifact.material}'`,
+            'publish a matching program, entry, layout and resource contract before GPU admission',
+          ),
         );
       }
       const expectedGroup2Contract = expectsClusteredGroup
@@ -2080,11 +1898,10 @@ export class MaterialAbiRasterAdapter {
           : 'mesh';
       if (pipelineEntry.group2Contract !== expectedGroup2Contract) {
         return err(
-          new RhiError({
-            code: 'rhi-descriptor-invalid',
-            expected: `GPU-driven ${this.deformation === 'skin' ? 'skinned ' : ''}material pipeline group(2) ${expectedGroup2Contract} contract`,
-            hint: 'custom attachment or incompatible group(2) layouts remain on their specialized lane',
-          }),
+          RhiError.invalidDescriptor(
+            `GPU-driven ${this.deformation === 'skin' ? 'skinned ' : ''}material pipeline group(2) ${expectedGroup2Contract} contract`,
+            'custom attachment or incompatible group(2) layouts remain on their specialized lane',
+          ),
         );
       }
       this.pipelines.set(key, pipelineEntry.pipeline);
@@ -2102,11 +1919,10 @@ export class MaterialAbiRasterAdapter {
       selectedArtifact.receipt?.receiptIdentity !== this.artifact.receipt?.receiptIdentity
     ) {
       return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: 'selected material pipeline factory for the requested ABI artifact',
-          hint: 'do not pair a receipt-backed custom or color variant with the legacy fixed module',
-        }),
+        RhiError.unavailable(
+          'selected material pipeline factory for the requested ABI artifact',
+          'do not pair a receipt-backed custom or color variant with the legacy fixed module',
+        ),
       );
     }
     // The factory above consumes the original projection; only this legacy
@@ -2168,11 +1984,10 @@ export class MaterialAbiRasterAdapter {
     }
     if (task === undefined)
       return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: 'the selected view physical Skin task buffers',
-          hint: 'prepare Skin demand before binding this view for raster',
-        }),
+        RhiError.unavailable(
+          'the selected view physical Skin task buffers',
+          'prepare Skin demand before binding this view for raster',
+        ),
       );
     const { data, auxiliary } = task;
     let byAuxiliary = this.skinPrimitives.get(data);
@@ -2204,8 +2019,6 @@ export class MaterialAbiRasterAdapter {
     this.directBindGroups.clear();
     if (this.preparingInputBindings !== undefined)
       this.releaseInputBindings(this.preparingInputBindings);
-    for (const buffer of this.pendingRetirements) this.destroyOwnedBuffer(buffer);
-    this.pendingRetirements.clear();
     this.rigidPrimitive = undefined;
     this.sceneTables = undefined;
     this.dynamicFrameRows.clear();
@@ -2213,59 +2026,59 @@ export class MaterialAbiRasterAdapter {
     this.dynamicInputRangeSource = undefined;
     this.dynamicInputFrameRanges = undefined;
     this.dynamicFrameRangeCapacity = 0;
-    this.destroyOwnedBuffer(this.instanceBuffer);
-    for (const buffer of this.surfaceInputBuffers) this.destroyOwnedBuffer(buffer);
-    this.surfaceInputBuffers.clear();
+    for (const buffer of this.surfaceInputBuffers.keys()) this.destroyOwnedBuffer(buffer);
   }
 
   private retireSurfaceBuffer(buffer: Buffer): void {
-    if (buffer === this.emptySurfaceBuffer) return;
-    this.retireOwnedBuffer(buffer);
-  }
-
-  private retireOwnedBuffer(buffer: Buffer): void {
-    if (this.destroyedBuffers.has(buffer)) return;
+    const token = this.surfaceInputBuffers.get(buffer);
+    if (
+      buffer === this.emptySurfaceBuffer ||
+      token === undefined ||
+      this.pendingRetirements.has(buffer)
+    )
+      return;
     if (this.disposed) {
       this.destroyOwnedBuffer(buffer);
       return;
     }
-    if (!this.pendingRetirements.add(buffer)) return;
-    const token = this.allocationTokens.get(buffer);
-    if (token !== undefined) this.allocationLedger.retire(token);
-    void this.device.queue.onSubmittedWorkDone().then(
-      () => {
-        this.pendingRetirements.delete(buffer);
-        this.destroyOwnedBuffer(buffer);
-      },
-      () => {
-        this.pendingRetirements.delete(buffer);
-        this.destroyOwnedBuffer(buffer);
-      },
-    );
+    this.pendingRetirements.add(buffer);
+    this.allocationLedger.retire(token);
+    const finish = () => this.destroyOwnedBuffer(buffer);
+    void this.device.queue.onSubmittedWorkDone().then(finish, finish);
   }
 
-  private destroyOwnedBuffer(buffer: Buffer): void {
-    if (this.destroyedBuffers.has(buffer)) return;
-    this.destroyedBuffers.add(buffer);
+  private destroyOwnedBuffer(buffer: Buffer, rollback = false): void {
+    const token = this.surfaceInputBuffers.get(buffer);
+    if (token === undefined) return;
     this.surfaceInputBuffers.delete(buffer);
-    const token = this.allocationTokens.get(buffer);
-    if (token !== undefined) this.allocationLedger.release(token);
+    this.pendingRetirements.delete(buffer);
+    if (rollback) this.allocationLedger.rollback(token);
+    else this.allocationLedger.release(token);
     this.device.destroyBuffer(buffer);
+  }
+
+  private allocateOwnedBuffer(
+    label: string,
+    size: number,
+    usage: number,
+    initialData?: Uint8Array,
+  ): Result<Buffer, RhiError> {
+    const created = this.device.createBuffer({ label, size, usage });
+    if (!created.ok) return created;
+    this.trackOwnedBuffer(created.value, size);
+    if (initialData !== undefined) {
+      const written = this.device.queue.writeBuffer(created.value, 0, initialData);
+      if (!written.ok) {
+        this.destroyOwnedBuffer(created.value, true);
+        return written;
+      }
+    }
+    return created;
   }
 
   private trackOwnedBuffer(buffer: Buffer, bytes: number): void {
-    if (this.allocationTokens.has(buffer)) return;
-    this.allocationTokens.set(buffer, this.allocationLedger.allocate(bytes));
-  }
-
-  private rollbackOwnedBuffer(buffer: Buffer): void {
-    if (this.destroyedBuffers.has(buffer)) return;
-    this.destroyedBuffers.add(buffer);
-    this.surfaceInputBuffers.delete(buffer);
-    this.pendingRetirements.delete(buffer);
-    const token = this.allocationTokens.get(buffer);
-    if (token !== undefined) this.allocationLedger.rollback(token);
-    this.device.destroyBuffer(buffer);
+    if (!this.surfaceInputBuffers.has(buffer))
+      this.surfaceInputBuffers.set(buffer, this.allocationLedger.allocate(bytes));
   }
 
   get instancesFrameGroup(): BindGroup {
@@ -2273,23 +2086,23 @@ export class MaterialAbiRasterAdapter {
   }
 
   get surfaceDynamicInputBuffer(): Buffer {
-    return this.dynamicInputBuffer;
+    return this.frameStorage.dynamicInput;
   }
 
   get surfaceDynamicFrameBuffer(): Buffer {
-    return this.dynamicFrameBuffer;
+    return this.frameStorage.dynamicFrame;
   }
 
   get surfaceDynamicSharedFrameBuffer(): Buffer {
-    return this.boundSharedFrame;
+    return this.frameStorage.sharedFrame;
   }
 
   get surfaceDynamicInputBufferSize(): number {
-    return this.dynamicInputBufferSize;
+    return this.frameStorage.inputBytes;
   }
 
   get surfaceDynamicFrameBufferSize(): number {
-    return Math.max(SURFACE_FRAME_RECORD_BYTES, this.dynamicFrameBufferSize);
+    return Math.max(SURFACE_FRAME_RECORD_BYTES, this.frameStorage.frameBytes);
   }
 
   get surfaceDynamicSharedFrameBufferSize(): number {
@@ -2406,12 +2219,10 @@ function buildProjectedSurfaceFrameRanges(
       const frameIndex = firstRow + index;
       if (slot === undefined || worldIdentity === undefined) {
         return err(
-          new RhiError({
-            code: 'rhi-descriptor-invalid',
-            expected:
-              'every admitted medium draw member has a renderer slot and public World identity',
-            hint: `rebuild the persistent scene projection before publishing Surface ranges (primitive=${candidate.primitiveIndex})`,
-          }),
+          RhiError.invalidDescriptor(
+            'every admitted medium draw member has a renderer slot and public World identity',
+            `rebuild the persistent scene projection before publishing Surface ranges (primitive=${candidate.primitiveIndex})`,
+          ),
         );
       }
       surfaceMembers.push({
@@ -2431,11 +2242,10 @@ function buildProjectedSurfaceFrameRanges(
     const identity = publicSurfaceMemberId(range.member);
     if (rangeByIdentity.has(identity)) {
       return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'at most one Surface dynamic range for each stable draw member',
-          hint: `remove the duplicate producer range for member ${identity}`,
-        }),
+        RhiError.invalidDescriptor(
+          'at most one Surface dynamic range for each stable draw member',
+          `remove the duplicate producer range for member ${identity}`,
+        ),
       );
     }
     rangeByIdentity.set(identity, range);
@@ -2446,11 +2256,10 @@ function buildProjectedSurfaceFrameRanges(
     const range = rangeByIdentity.get(identity);
     if (range === undefined) {
       return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'every admitted medium draw member resolves one stable-identity Surface range',
-          hint: `publish the missing producer range for member ${identity}`,
-        }),
+        RhiError.invalidDescriptor(
+          'every admitted medium draw member resolves one stable-identity Surface range',
+          `publish the missing producer range for member ${identity}`,
+        ),
       );
     }
     rangeByIdentity.delete(identity);
@@ -2464,11 +2273,10 @@ function buildProjectedSurfaceFrameRanges(
   }
   if (rangeByIdentity.size !== 0) {
     return err(
-      new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'every Surface range identifies an admitted medium draw member',
-        hint: `remove ranges for non-admitted members: ${[...rangeByIdentity.keys()].join(', ')}`,
-      }),
+      RhiError.invalidDescriptor(
+        'every Surface range identifies an admitted medium draw member',
+        `remove ranges for non-admitted members: ${[...rangeByIdentity.keys()].join(', ')}`,
+      ),
     );
   }
   return ok(Object.freeze(frameRanges));

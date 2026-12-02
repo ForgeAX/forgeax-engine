@@ -6,8 +6,19 @@
 
 #import forgeax_clipping::planes::{applyViewClipping}
 #import forgeax_view::common::{View, Mesh, meshMotionValid, InstanceData, view, meshes, instances, sampleMaterialTexture}
+#ifdef SPRITE_LIT
+#import forgeax_view::atmosphere::{view_apply_direct_solar}
+#endif
 #import forgeax_view::fog::{forward_fog, vertex_height_fog}
+#import forgeax_material::fragment_output::{applyViewPremultipliedOutput}
+#ifdef SPRITE_LIT
+#import forgeax_scene_temporal::{encodeSceneVelocityWithDepth, packSceneTemporalV1WithValidity, sceneViewZ}
+#ifdef CLUSTER_FORWARD_AVAILABLE
+#import forgeax_standard::cluster::{evaluateStandardClusterLights}
+#endif
+#else
 #import forgeax_scene_temporal::{encodeSceneVelocityWithDepth, packSceneTemporalV1WithValidity}
+#endif
 
 // @forgeax/engine-shader - sprite.wgsl (feat-20260520-2d-sprite-layer-mvp /
 // M-3 / w19). 2D sprite material — third variant of the MaterialAsset
@@ -144,6 +155,10 @@ struct VsOut {
   // re-write per draw.
   @location(0) uv_atlas       : vec2<f32>,
   @location(1) worldPos        : vec4<f32>,
+#ifdef SPRITE_LIT
+  @location(2) ndc             : vec3<f32>,
+  @location(3) viewZ           : f32,
+#endif
 };
 
 struct SpriteVertex {
@@ -184,6 +199,9 @@ fn resolveSpriteVertex(in : VsIn, idx : u32, vertex_index : u32) -> SpriteVertex
     selectedRegion.w = -selectedRegion.w;
   }
   let pivot = material.pivotAndSize.xy;
+#ifdef SPRITE_LIT
+  let size = material.pivotAndSize.zw;
+#endif
 
   // feat-20260527-sprite-nineslice M3 / w15 (plan-strategy section D-3 + D-4):
   // 9-region map. Early-out when slicesAndMode is the all-zero sentinel so
@@ -220,7 +238,11 @@ fn resolveSpriteVertex(in : VsIn, idx : u32, vertex_index : u32) -> SpriteVertex
     let v_pos_top = v_pos_arr[j];
     // Flip V to bottom-left convention before the legacy `(u - pivot) * 1`.
     let v_pos_eff = 1.0 - v_pos_top;
+#ifdef SPRITE_LIT
+    pos_local = vec3<f32>((u_pos - pivot.x) * size.x, (v_pos_eff - pivot.y) * size.y, 0.0);
+#else
     pos_local = vec3<f32>(u_pos - pivot.x, v_pos_eff - pivot.y, 0.0);
+#endif
 
     // UV anchors. Stretch == position anchors. Tile pushes middle past 1.
     var u_uv_arr = array<f32, 4>(0.0, abs_slices.x, 1.0 - abs_slices.z, 1.0);
@@ -241,7 +263,11 @@ fn resolveSpriteVertex(in : VsIn, idx : u32, vertex_index : u32) -> SpriteVertex
     uv_atlas = vec2<f32>(uv_u, uv_v_eff) * selectedRegion.zw + selectedRegion.xy;
   } else {
     let uv_eff = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
+#ifdef SPRITE_LIT
+    pos_local = vec3<f32>((uv_eff - pivot) * size, 0.0);
+#else
     pos_local = vec3<f32>(uv_eff - pivot, 0.0);
+#endif
     uv_atlas = uv_eff * selectedRegion.zw + selectedRegion.xy;
   }
 
@@ -263,6 +289,11 @@ fn vs_main(in : VsIn, @builtin(instance_index) idx : u32, @builtin(vertex_index)
   out.clip = view.worldViewProj * world;
   out.uv_atlas = vertex.uvAtlas;
   out.worldPos = vec4<f32>(world.xyz, vertex_height_fog(view, world.xyz));
+#ifdef SPRITE_LIT
+  let clipPos = out.clip;
+  out.ndc = clipPos.xyz / clipPos.w;
+  out.viewZ = sceneViewZ(clipPos, view.temporalProjection);
+#endif
   return out;
 }
 
@@ -276,15 +307,50 @@ fn linear_to_srgb(linear : f32) -> f32 {
   return select(c * 12.92, pow(c, 1.0 / 2.4) * 1.055 - 0.055, c > 0.0031308);
 }
 
+#ifdef SPRITE_LIT
+fn spriteLitDirectional(albedo : vec3<f32>) -> vec3<f32> {
+  return albedo * view.lightColor;
+}
+
+fn spriteLitShadeAccum(
+  albedo : vec3<f32>,
+  worldPos : vec3<f32>,
+  ndc : vec3<f32>,
+  pixel : vec2<f32>,
+  viewZ : f32,
+) -> vec3<f32> {
+  var lit = view_apply_direct_solar(view, spriteLitDirectional(albedo), worldPos);
+#ifdef CLUSTER_FORWARD_AVAILABLE
+  let viewDir = normalize(view.cameraPos - worldPos);
+  lit = lit + evaluateStandardClusterLights(
+    ndc, pixel, viewZ, worldPos, vec3<f32>(0.0, 0.0, 1.0),
+    viewDir, albedo, 0.0, 1.0, vec3<f32>(0.04), vec3<f32>(0.0), true, true, 0xffffffffu,
+    false,
+  );
+#endif
+  return lit;
+}
+#endif
+
 @fragment
 fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
   applyViewClipping(in.worldPos.xyz, false);
   let texel = sampleMaterialTexture(baseColorTexture, baseColorSampler, in.uv_atlas, material.baseColorTextureCoordinatesMetadata.zw);
+#ifdef SPRITE_LIT
+  let albedo4 = texel * material.colorTint;
+  let lit = spriteLitShadeAccum(albedo4.rgb, in.worldPos.xyz, in.ndc, in.clip.xy, in.viewZ);
+  let rgba = clamp(vec4<f32>(lit, albedo4.a), vec4<f32>(0.0), vec4<f32>(1.0));
+#else
   // R6 mitigation: strict clamp 0..1 before premultiplied alpha multiply.
   let rgba = clamp(texel * material.colorTint, vec4<f32>(0.0), vec4<f32>(1.0));
+#endif
   // Premultiplied alpha: rgb pre-multiplied by alpha for srcFactor='one' /
   // dstFactor='one-minus-src-alpha' blend.
   let premult = vec4<f32>(forward_fog(view, in.worldPos.xyz, in.worldPos.w, rgba.rgb * rgba.a, rgba.a), rgba.a);
+  if (view.ssrParams.w < -0.5) {
+    let encoded = applyViewPremultipliedOutput(premult, view.ssrParams);
+    return vec4<f32>(encoded.rgb, encoded.a);
+  }
   // LDR target is bgra8unorm (blendable per WebGPU spec); hardware does not
   // sRGB-encode bgra8unorm, so apply the transfer function in the shader.
   // Only RGB channels are encoded; alpha is linear throughout the blend.
@@ -302,9 +368,24 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
 fn fs_main_hdr(in : VsOut) -> @location(0) vec4<f32> {
   applyViewClipping(in.worldPos.xyz, false);
   let texel = sampleMaterialTexture(baseColorTexture, baseColorSampler, in.uv_atlas, material.baseColorTextureCoordinatesMetadata.zw);
+#ifdef SPRITE_LIT
+  let albedo4 = texel * material.colorTint;
+  let lit = spriteLitShadeAccum(albedo4.rgb, in.worldPos.xyz, in.ndc, in.clip.xy, in.viewZ);
+  let alpha = clamp(albedo4.a, 0.0, 1.0);
+  let encoded = applyViewPremultipliedOutput(
+    vec4<f32>(forward_fog(view, in.worldPos.xyz, in.worldPos.w, lit * alpha, alpha), alpha),
+    view.ssrParams,
+  );
+  return vec4<f32>(encoded.rgb, encoded.a);
+#else
   // R6 mitigation: strict clamp 0..1 before premultiplied alpha multiply.
   let rgba = clamp(texel * material.colorTint, vec4<f32>(0.0), vec4<f32>(1.0));
-  return vec4<f32>(forward_fog(view, in.worldPos.xyz, in.worldPos.w, rgba.rgb * rgba.a, rgba.a), rgba.a);
+  let encoded = applyViewPremultipliedOutput(
+    vec4<f32>(forward_fog(view, in.worldPos.xyz, in.worldPos.w, rgba.rgb * rgba.a, rgba.a), rgba.a),
+    view.ssrParams,
+  );
+  return vec4<f32>(encoded.rgb, encoded.a);
+#endif
 }
 
 struct TemporalVsOut {

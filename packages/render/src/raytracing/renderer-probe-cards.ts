@@ -19,7 +19,8 @@ import {
   createGlobalSdfCardLookupRecorder,
   GLOBAL_SDF_CARD_LOOKUP_WGSL,
 } from './global-card-lookup';
-import type { packGlobalSdfComposition } from './global-sdf';
+import type { planGlobalSdfComposition } from './global-sdf';
+import { createRayBuffer } from './global-sdf-buffers.js';
 import { IRRADIANCE_FIELD_SURFACE_BYTES } from './irradiance-field';
 import { prepareSurfaceMaterialTextures } from './material-residency';
 import { createProbeCardSupportRecorder, PROBE_CARD_SUPPORT_WGSL } from './probe-card-support';
@@ -86,7 +87,7 @@ export async function prepareProbeCards(
   sources: readonly SceneFieldSource[],
   instances: readonly SdfMeshInstance[],
   globalSources: Extract<
-    ReturnType<typeof packGlobalSdfComposition>,
+    ReturnType<typeof planGlobalSdfComposition>,
     { ok: true }
   >['value']['sources'],
   profile: NonNullable<StandardProbeGlobal['cards']>,
@@ -482,11 +483,8 @@ export async function prepareProbeCards(
     }
     const projections = { bytes: projectionBytes, count: packedProjections.count };
     const buffer = (label: string, data: Uint8Array, uniform = false) => {
-      const value = device
-        .createBuffer({ label, size: data.byteLength, usage: (uniform ? 64 : 128) | 12 })
-        .unwrap();
+      const value = createRayBuffer(device, label, data, (uniform ? 64 : 128) | 12).unwrap();
       owned.push(value);
-      device.queue.writeBuffer(value, 0, data).unwrap();
       return { buffer: value, size: data.byteLength };
     };
     const cards = {

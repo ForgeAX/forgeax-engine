@@ -17,9 +17,9 @@ import {
 export const WHEEL_RIM_LODS: PackMeshLodRequest = {
   maxError: 0.005,
   levels: [
-    { triangleRatio: 0.6, screenCoverage: 0.5 },
-    { triangleRatio: 0.4, screenCoverage: 0.25, maxError: 0.02 },
-    { triangleRatio: 0.25, screenCoverage: 0.1, maxError: 0.05 },
+    { triangleRatio: 0.6, screenSize: 0.5 },
+    { triangleRatio: 0.4, screenSize: 0.25, maxError: 0.02 },
+    { triangleRatio: 0.25, screenSize: 0.1, maxError: 0.05 },
   ],
 };
 

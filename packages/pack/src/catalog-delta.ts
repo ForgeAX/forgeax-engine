@@ -108,9 +108,8 @@ export function calculateCatalogDelta(
       diff.removed.length > 0 ||
       diff.changedKind.length > 0 ||
       diff.ambiguous.length > 0
-    ) {
+    )
       topology.push(diff);
-    }
   }
 
   const hasChanges =
@@ -121,7 +120,7 @@ export function calculateCatalogDelta(
   if (revision === undefined) return delta;
 
   const diagnostic = checkCatalogRevisionContinuity(revision, hasChanges);
-  if (diagnostic !== undefined) {
+  if (diagnostic !== undefined)
     return {
       added: [],
       changed: [],
@@ -130,7 +129,6 @@ export function calculateCatalogDelta(
       diagnostics: [diagnostic],
       revisions: revision,
     };
-  }
 
   return {
     ...delta,

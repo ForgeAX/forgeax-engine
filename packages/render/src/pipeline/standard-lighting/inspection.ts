@@ -49,7 +49,11 @@ export interface StandardAmbientOcclusionInspection {
   readonly levels: number;
   readonly historyFrames?: number | undefined;
   readonly execution: 'none' | 'fragment' | 'compute';
-  readonly reason?: 'disabled' | 'requested-passes-not-in-active-graph';
+  readonly reason?:
+    | 'disabled'
+    | 'requested-passes-not-in-active-graph'
+    | 'forward-direct-output'
+    | 'forward-prepass-disabled';
   readonly producerId: 'forgeax::standard::surface-data';
   readonly input: {
     readonly normalSchema:
@@ -175,6 +179,8 @@ type SubmittedAmbientOcclusion = {
   readonly installedGraphGeneration?: number | undefined;
   readonly deviceGeneration: number;
   readonly gtaoHistoryFrames?: number | undefined;
+  readonly forwardPrepass?: boolean | undefined;
+  readonly directOutput?: boolean | undefined;
 };
 
 type TransportInspection = Omit<StandardClusterTransportInspection, 'ambientOcclusion'>;
@@ -462,48 +468,43 @@ function collectAmbientOcclusionFacts(input: {
   };
 }
 
+function freezeExtent(extent: { readonly width: number; readonly height: number } | undefined) {
+  return extent === undefined
+    ? {}
+    : { extent: Object.freeze({ width: extent.width, height: extent.height }) };
+}
+
 function ambientOcclusionInputInspection(facts: ReturnType<typeof collectAmbientOcclusionFacts>) {
+  const noNormal = facts.calc !== undefined && facts.normal === undefined;
+  const rg32 = facts.normal?.format === 'rg32uint';
   const compact = facts.normal?.label === 'gbuffer-a';
   return Object.freeze({
-    normalSchema:
-      facts.calc !== undefined && facts.normal === undefined
-        ? ('depth-reconstruction' as const)
-        : facts.normal?.format === 'rg32uint'
-          ? ('forgeax::scene-data::standard-gbuffer-normal-v2' as const)
-          : compact
-            ? ('standard-gbuffer/4' as const)
-            : ('forgeax::scene-data::standard-surface-normal-v1' as const),
-    normalSpace:
-      facts.calc !== undefined && facts.normal === undefined
-        ? ('view' as const)
-        : ('world' as const),
-    normalEncoding:
-      facts.calc !== undefined && facts.normal === undefined
-        ? ('depth-reconstructed' as const)
-        : facts.normal?.format === 'rg32uint'
-          ? ('xyz10-valid30-dfg31-roughness8-occlusion8' as const)
-          : compact
-            ? ('xyz10' as const)
-            : ('octahedral-normal-x12-y12-roughness-u8' as const),
-    normalFormat:
-      facts.calc !== undefined && facts.normal === undefined
-        ? ('none' as const)
-        : facts.normal?.format === 'rg32uint'
-          ? ('rg32uint' as const)
-          : ('r32uint' as const),
+    normalSchema: noNormal
+      ? ('depth-reconstruction' as const)
+      : rg32
+        ? ('forgeax::scene-data::standard-gbuffer-normal-v2' as const)
+        : compact
+          ? ('standard-gbuffer/4' as const)
+          : ('forgeax::scene-data::standard-surface-normal-v1' as const),
+    normalSpace: noNormal ? ('view' as const) : ('world' as const),
+    normalEncoding: noNormal
+      ? ('depth-reconstructed' as const)
+      : rg32
+        ? ('xyz10-valid30-dfg31-roughness8-occlusion8' as const)
+        : compact
+          ? ('xyz10' as const)
+          : ('octahedral-normal-x12-y12-roughness-u8' as const),
+    normalFormat: noNormal
+      ? ('none' as const)
+      : rg32
+        ? ('rg32uint' as const)
+        : ('r32uint' as const),
     depthSchema: 'forgeax::scene-data::standard-surface-depth-v1' as const,
     depthSpace: 'camera-device-depth' as const,
     depthEncoding: 'rhi-zero-to-one' as const,
     depthFormat: 'depth32float-stencil8' as const,
     coverage: 'opaque-alpha-mask' as const,
-    ...(facts.inputExtent === undefined
-      ? {}
-      : {
-          extent: Object.freeze({
-            width: facts.inputExtent.width,
-            height: facts.inputExtent.height,
-          }),
-        }),
+    ...freezeExtent(facts.inputExtent),
     ...(facts.normalDepthBytes === undefined ? {} : { bytes: facts.normalDepthBytes }),
     ...(facts.additionalInputBytes === undefined
       ? {}
@@ -516,14 +517,7 @@ function ambientOcclusionOutputInspection(facts: ReturnType<typeof collectAmbien
     rawFormat: facts.raw?.format === 'rgba8unorm' ? ('rgba8unorm' as const) : ('r8unorm' as const),
     filteredFormat: facts.fused === undefined ? ('r8unorm' as const) : ('rgba8unorm' as const),
     ...(facts.fused === undefined ? {} : { channel: 'a' as const }),
-    ...(facts.outputExtent === undefined
-      ? {}
-      : {
-          extent: Object.freeze({
-            width: facts.outputExtent.width,
-            height: facts.outputExtent.height,
-          }),
-        }),
+    ...freezeExtent(facts.outputExtent),
     ...(facts.raw?.byteSize === undefined ? {} : { rawBytes: facts.raw.byteSize }),
     ...(facts.filtered?.byteSize === undefined ? {} : { filteredBytes: facts.filtered.byteSize }),
     ...(facts.horizontal?.byteSize === undefined
@@ -533,12 +527,32 @@ function ambientOcclusionOutputInspection(facts: ReturnType<typeof collectAmbien
   });
 }
 
+function ambientOcclusionReason(input: {
+  readonly requested: boolean;
+  readonly unavailable: boolean;
+  readonly renderPath: 'forward' | 'deferred';
+  readonly forwardPrepass?: boolean | undefined;
+  readonly directOutput?: boolean | undefined;
+}):
+  | { readonly reason: NonNullable<StandardAmbientOcclusionInspection['reason']> }
+  | Record<string, never> {
+  if (!input.requested) return { reason: 'disabled' };
+  if (!input.unavailable) return {};
+  if (input.renderPath === 'forward' && input.directOutput === true)
+    return { reason: 'forward-direct-output' };
+  if (input.renderPath === 'forward' && input.forwardPrepass === false)
+    return { reason: 'forward-prepass-disabled' };
+  return { reason: 'requested-passes-not-in-active-graph' };
+}
+
 function inspectStandardAmbientOcclusion(input: {
   readonly config: AmbientOcclusionConfig | undefined;
   readonly graph: AmbientOcclusionViewFacts | undefined;
   readonly installedGraphGeneration?: number | undefined;
   readonly renderPath: 'forward' | 'deferred';
   readonly gtaoHistoryFrames?: number | undefined;
+  readonly forwardPrepass?: boolean | undefined;
+  readonly directOutput?: boolean | undefined;
   readonly deviceGeneration: number;
 }): StandardAmbientOcclusionInspection {
   const facts = collectAmbientOcclusionFacts(input);
@@ -557,11 +571,13 @@ function inspectStandardAmbientOcclusion(input: {
       ? { historyFrames: input.gtaoHistoryFrames ?? 0 }
       : {}),
     execution: !active ? 'none' : calc?.name === 'gtao-calc-compute' ? 'compute' : 'fragment',
-    ...(!requested
-      ? { reason: 'disabled' as const }
-      : unavailable
-        ? { reason: 'requested-passes-not-in-active-graph' as const }
-        : {}),
+    ...ambientOcclusionReason({
+      requested,
+      unavailable,
+      renderPath: input.renderPath,
+      forwardPrepass: input.forwardPrepass,
+      directOutput: input.directOutput,
+    }),
     producerId: 'forgeax::standard::surface-data',
     input: ambientOcclusionInputInspection(facts),
     numerical: Object.freeze({

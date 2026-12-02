@@ -1,3 +1,4 @@
+import { IndexedFaceTriangles } from '../face-triangles';
 // M-QF5: the cross field of B-rep faces under a FeatureConstraintSet. Opt-in layer over `crossField`:
 // it tessellates the shape once (sharing every edge's samples between faces), maps each constraint
 // edge to mesh edges through those samples, and asks `crossField` for
@@ -17,8 +18,7 @@ import {
 import { type TessellateOptions, tessellateSampled } from '../brep/tessellate';
 import type { Shape } from '../brep/types';
 import { atan2 } from '../dmath';
-import { type ModelingError, modelingError } from '../errors';
-import { triangulateLoop } from '../geom';
+import { invalidArgument, type ModelingError, modelingError } from '../errors';
 import type { EditMesh } from '../mesh';
 import { type CrossFieldReport, crossField } from './cross-field';
 import type { CrossField } from './field';
@@ -95,36 +95,14 @@ function soupOf(
   owner: readonly number[],
   keep: ReadonlySet<number> | null,
 ): Result<Soup, ModelingError> {
-  const vertexOf = new Map<number, number>();
-  const positions: number[] = [];
-  const triangles: number[] = [];
-  const faceOf: number[] = [];
-  const id = (v: number): number => {
-    let k = vertexOf.get(v);
-    if (k === undefined) {
-      k = vertexOf.size;
-      vertexOf.set(v, k);
-      const p = mesh.position(v);
-      positions.push(p[0], p[1], p[2]);
-    }
-    return k;
-  };
+  const surface = new IndexedFaceTriangles();
   for (const f of mesh.faces()) {
     const brepFace = owner[f] as number;
     if (keep !== null && !keep.has(brepFace)) continue;
-    const loop = mesh.faceVertices(f);
-    let corners = [0, 1, 2];
-    if (loop.length !== 3) {
-      const fan = triangulateLoop(loop.map((v) => mesh.position(v)));
-      if (fan === undefined)
-        return err(partial('face-not-triangulable', { face: brepFace, meshFace: f }));
-      corners = fan;
-    }
-    for (let i = 0; i < corners.length; i += 3) {
-      for (let k = 0; k < 3; k++) triangles.push(id(loop[corners[i + k] as number] as number));
-      faceOf.push(brepFace);
-    }
+    if (!surface.append(mesh, f, brepFace))
+      return err(partial('face-not-triangulable', { face: brepFace, meshFace: f }));
   }
+  const { positions, indices: triangles, faceOf, vertexOf } = surface;
   return ok({
     mesh: { positions: new Float64Array(positions), triangles: new Uint32Array(triangles) },
     faceOf,
@@ -212,19 +190,15 @@ export function constrainedFaceField(
   const rings = options.zoneWidth ?? 2;
   const maxJump = options.maxPinJumpDegrees ?? 40;
   if (!(Number.isFinite(rings) && rings >= 0))
-    return err(
-      modelingError('model-invalid-argument', 'zoneWidth is a finite number >= 0', {
-        reason: 'bad-zone-width',
-        zoneWidth: rings,
-      }),
-    );
+    return invalidArgument('zoneWidth is a finite number >= 0', {
+      reason: 'bad-zone-width',
+      zoneWidth: rings,
+    });
   if (!(maxJump > 0 && maxJump <= 45))
-    return err(
-      modelingError('model-invalid-argument', 'maxPinJumpDegrees in (0, 45]', {
-        reason: 'bad-pin-jump',
-        maxPinJumpDegrees: maxJump,
-      }),
-    );
+    return invalidArgument('maxPinJumpDegrees in (0, 45]', {
+      reason: 'bad-pin-jump',
+      maxPinJumpDegrees: maxJump,
+    });
   const set = deriveFeatureConstraints(shape);
   if (!set.ok) return set;
   const sampled = tessellateSampled(shape, options.tessellate);
@@ -233,12 +207,10 @@ export function constrainedFaceField(
   if (options.faces !== undefined) {
     for (const f of options.faces)
       if (!Number.isInteger(f) || f < 0 || f >= shape.faces.length)
-        return err(
-          modelingError('model-invalid-argument', 'faces are B-rep face ids', {
-            reason: 'unknown-face',
-            face: f,
-          }),
-        );
+        return invalidArgument('faces are B-rep face ids', {
+          reason: 'unknown-face',
+          face: f,
+        });
     keep = new Set(options.faces);
   }
   const soup = soupOf(sampled.value.mesh, sampled.value.owner, keep);

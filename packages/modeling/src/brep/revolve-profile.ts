@@ -18,7 +18,7 @@ import { RING_CIRCLE, RING_CIRCLE_WEIGHTS, ringTrimCurve } from './ring-fit';
 import { frameDefect } from './surfaces';
 import type { ToleranceOptions } from './tolerance';
 import type { Frame, Shape } from './types';
-import { cross3, dist3, madd3, type P2, type P3, scale3, sub3, TWO_PI, unit3 } from './vec';
+import { cross3, dist3, madd3, type P2, type P3, scale3, TWO_PI } from './vec';
 
 /** One profile edge in the (radius, z) plane, from the previous point to `to`. */
 export type ProfileSegment =
@@ -335,18 +335,6 @@ export function revolveProfile(options: RevolveProfileOptions): Result<Shape, Mo
   };
   const at = (p: P2, theta: number): P3 => pt([p[0] * cos(theta), p[0] * sin(theta), p[1]]);
 
-  const lines = new Map<string, number>();
-  const lineEdge = (a: P3, b: P3): LoopEdge => {
-    const va = asm.vertex(a);
-    const vb = asm.vertex(b);
-    const key = va < vb ? `${va}:${vb}` : `${vb}:${va}`;
-    const known = lines.get(key);
-    if (known !== undefined) return { edge: known };
-    const curve = asm.curve({ kind: 'line', o: a, d: unit3(sub3(b, a)) });
-    const edge = asm.edge(curve, 0, dist3(a, b));
-    lines.set(key, edge);
-    return { edge };
-  };
   const rings = new Map<number, LoopEdge>();
   const ringAt = (k: number): LoopEdge | undefined => {
     const p = corners[k] as P2;
@@ -361,7 +349,7 @@ export function revolveProfile(options: RevolveProfileOptions): Result<Shape, Mo
   };
   const seamAt = (s: Seg, theta: number): LoopEdge => {
     if (s.arc === undefined) {
-      return lineEdge(at(corners[s.from] as P2, theta), at(corners[s.to] as P2, theta));
+      return asm.line(at(corners[s.from] as P2, theta), at(corners[s.to] as P2, theta));
     }
     const { c, radius, a0, sweep: arcSweep, ccw } = s.arc;
     const x = dir([cos(theta), sin(theta), 0]);
@@ -476,13 +464,7 @@ export function revolveProfile(options: RevolveProfileOptions): Result<Shape, Mo
     reversed: boolean,
     name: string,
   ): Result<number, ModelingError> => {
-    const ids: number[] = [];
-    for (let i = 0; i < loops.length; i++) {
-      const l = asm.loop(surface, loops[i] as readonly LoopEdge[], i === 0);
-      if (!l.ok) return l;
-      ids.push(l.value);
-    }
-    return ok(asm.face(surface, ids, reversed, `${label}.${name}`, role));
+    return asm.boundedFace(surface, loops, reversed, `${label}.${name}`, role);
   };
 
   const faces: number[] = [];
@@ -588,7 +570,7 @@ export function revolveProfile(options: RevolveProfileOptions): Result<Shape, Mo
   }
 
   if (!full) {
-    const axis: LoopEdge[] = closed ? [] : [lineEdge(pt([0, 0, last[1]]), pt([0, 0, first[1]]))];
+    const axis: LoopEdge[] = closed ? [] : [asm.line(pt([0, 0, last[1]]), pt([0, 0, first[1]]))];
     const cap0 = asm.surface({
       kind: 'plane',
       frame: local([0, 0, 0], [0, -1, 0], [1, 0, 0]),

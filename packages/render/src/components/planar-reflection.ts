@@ -27,9 +27,12 @@ import { defineComponent, type SchemaOf, type ShapeOf } from '@forgeax/engine-ec
  *
  * `generateMipmaps` builds the capture's mip chain on the GPU after every update
  * (full chain for the engine-owned target; a game target's own `mipLevels`, so
- * only when it has more than one). Planar receivers then sample trilinearly at
- * lod = roughness * (levels - 1), blurring the mirror with roughness instead of
- * fading it out. Three.js reference: `reflector({ resolutionScale,
+ * only when it has more than one). Planar receivers then filter the mirror along
+ * their GGX lobe instead of fading it out: the mip follows the lobe's width and
+ * up to 12 taps follow its length, which is 1 / N.V times the width, so a rough
+ * floor seen at a grazing angle reflects a lamp as a streak toward the camera.
+ * Roughness at or below 0.04 stays an exact mirror; a capture without mips keeps
+ * the mirror tap. Three.js reference: `reflector({ resolutionScale,
  * generateMipmaps })` with `textureBicubic(reflection, roughness)`.
  */
 export const PlanarReflection = defineComponent('PlanarReflection', {

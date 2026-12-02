@@ -34,13 +34,7 @@ import {
   GPUValidationError,
   NativeGPU,
 } from './gpu';
-import {
-  GPUBufferUsageFlags,
-  GPUColorWriteFlags,
-  GPUMapModeFlags,
-  GPUShaderStageFlags,
-  GPUTextureUsageFlags,
-} from './objects';
+import { nativeGpuFlags } from './objects';
 
 export { NATIVE_ADDON_PATH } from './binding';
 export type { NativeGPU, NativeGPUAdapter, NativeGPUDevice } from './gpu';
@@ -125,11 +119,7 @@ export function nativeWgpuVersion(): string | null {
 
 /** W3C global constants and classes a WebGPU consumer may read from `globalThis`. */
 export const globals = {
-  GPUBufferUsage: GPUBufferUsageFlags,
-  GPUTextureUsage: GPUTextureUsageFlags,
-  GPUMapMode: GPUMapModeFlags,
-  GPUShaderStage: GPUShaderStageFlags,
-  GPUColorWrite: GPUColorWriteFlags,
+  ...nativeGpuFlags,
   GPUValidationError,
   GPUOutOfMemoryError,
   GPUInternalError,

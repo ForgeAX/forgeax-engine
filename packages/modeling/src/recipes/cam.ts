@@ -1,15 +1,17 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { minOf } from '../arrays';
 import { atan, cos, hypot2, sin } from '../dmath';
-import { type ModelingError, modelingError } from '../errors';
+import { invalidArgument, type ModelingError } from '../errors';
 import type { Tuple3 } from '../geom';
 import { type Model, model } from '../model';
+import { signedArea } from '../polygon2d';
 import type { Point2 } from '../primitives';
 import { sel } from '../selectors';
 import {
-  checkAll,
+  checkRanges,
   circle,
   degrees,
+  extrudedPart,
   finishPart,
   inRange,
   type Range,
@@ -89,16 +91,6 @@ function lawAt(theta: number, motionShare: number, lift: number) {
   };
 }
 
-function signedArea(points: readonly Point2[]): number {
-  let twice = 0;
-  for (let i = 0; i < points.length; i++) {
-    const a = points[i] as Point2;
-    const b = points[(i + 1) % points.length] as Point2;
-    twice += a[0] * b[1] - b[0] * a[1];
-  }
-  return twice / 2;
-}
-
 /**
  * Derived facts of a cam, from the lift law alone: the largest pressure angle (radians) and the
  * smallest radius of curvature of the cam profile (meters). Roller: pitch-curve radius of
@@ -168,33 +160,27 @@ export function cam(options: CamOptions): Result<RecipePart, ModelingError> {
   const { baseRadius, lift, motionShare, width, follower } = options;
   const bore = options.bore ?? 0;
   const maxPressureDeg = options.maxPressureAngle ?? 30;
-  const checked = checkAll([
-    () => inRange('baseRadius', baseRadius, CAM_RANGES.baseRadius),
-    () => inRange('lift', lift, CAM_RANGES.lift),
-    () => inRange('motionShare', motionShare, CAM_RANGES.motionShare),
-    () => inRange('width', width, CAM_RANGES.width),
-    () => inRange('maxPressureAngle', maxPressureDeg, CAM_RANGES.maxPressureAngle),
+  const checked = checkRanges([
+    ['baseRadius', baseRadius, CAM_RANGES.baseRadius],
+    ['lift', lift, CAM_RANGES.lift],
+    ['motionShare', motionShare, CAM_RANGES.motionShare],
+    ['width', width, CAM_RANGES.width],
+    ['maxPressureAngle', maxPressureDeg, CAM_RANGES.maxPressureAngle],
   ]);
   if (!checked.ok) return checked;
   if (follower !== 'flat' && follower !== 'roller') {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        "a cam follower is 'flat' or 'roller'",
-        { follower },
-        'choose the follower kind',
-      ),
+    return invalidArgument(
+      "a cam follower is 'flat' or 'roller'",
+      { follower },
+      'choose the follower kind',
     );
   }
   if (follower === 'roller') {
     if (options.rollerRadius === undefined) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'a roller follower needs rollerRadius',
-          { follower },
-          'pass the roller radius',
-        ),
+      return invalidArgument(
+        'a roller follower needs rollerRadius',
+        { follower },
+        'pass the roller radius',
       );
     }
     const rolled = inRange('rollerRadius', options.rollerRadius, CAM_RANGES.rollerRadius);
@@ -202,49 +188,38 @@ export function cam(options: CamOptions): Result<RecipePart, ModelingError> {
   }
   const { maxPressure, minCurvature } = derive({ ...options, follower });
   if (!(minCurvature > 0)) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        follower === 'roller'
-          ? 'the roller undercuts the cam profile'
-          : 'the flat face loses contact on the cam profile',
-        { minCurvature, rollerRadius: options.rollerRadius ?? 0, baseRadius, lift },
-        follower === 'roller'
-          ? 'use a smaller roller or a larger base circle'
-          : 'use a larger base circle or a shorter lift',
-      ),
+    return invalidArgument(
+      follower === 'roller'
+        ? 'the roller undercuts the cam profile'
+        : 'the flat face loses contact on the cam profile',
+      { minCurvature, rollerRadius: options.rollerRadius ?? 0, baseRadius, lift },
+      follower === 'roller'
+        ? 'use a smaller roller or a larger base circle'
+        : 'use a larger base circle or a shorter lift',
     );
   }
   const pressureDeg = degrees(maxPressure);
   if (follower === 'roller' && pressureDeg > maxPressureDeg) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'the pressure angle exceeds maxPressureAngle',
-        { pressureAngle: pressureDeg, maxPressureAngle: maxPressureDeg },
-        'lengthen the motion share or enlarge the base circle',
-      ),
+    return invalidArgument(
+      'the pressure angle exceeds maxPressureAngle',
+      { pressureAngle: pressureDeg, maxPressureAngle: maxPressureDeg },
+      'lengthen the motion share or enlarge the base circle',
     );
   }
   const outline = profile({ ...options, follower });
   const reach = minOf(outline.map((p) => hypot2(p[0], p[1])));
   if (bore > 0 && !(bore / 2 < reach)) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'the bore reaches the cam profile',
-        { bore, minProfileRadius: reach },
-        'reduce the bore',
-      ),
+    return invalidArgument(
+      'the bore reaches the cam profile',
+      { bore, minProfileRadius: reach },
+      'reduce the bore',
     );
   }
-  const m = model();
-  const holes: Point2[][] = bore > 0 ? [circle(bore / 2, 32)] : [];
-  m.extrudePolygon({ points: outline, holes, depth: width, label: name });
-  m.translate(sel.all(), [0, 0, -width / 2]);
-  return finishPart(
-    m,
+  return extrudedPart(
     name,
+    outline,
+    width,
+    bore,
     { hub: [0, 0, 0] },
     {
       baseRadius,
@@ -305,29 +280,23 @@ export function camFollowerGuide(
   const name = options.name ?? 'cam-follower';
   const { baseRadius: rb, lift, rollerRadius: rr, stemRadius: rs, clearance: c } = options;
   const { stemLength: stem, guideStart: gs, guideLength: gl, guideHalfWidth: h } = options;
-  const checked = checkAll([
-    () => inRange('stemRadius', rs, CAM_GUIDE_RANGES.stemRadius),
-    () => inRange('clearance', c, CAM_GUIDE_RANGES.clearance),
+  const checked = checkRanges([
+    ['stemRadius', rs, CAM_GUIDE_RANGES.stemRadius],
+    ['clearance', c, CAM_GUIDE_RANGES.clearance],
   ]);
   if (!checked.ok) return checked;
   if (!(h > rs + c)) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'the guide block is too narrow for the stem bore',
-        { guideHalfWidth: h, boreRadius: rs + c },
-        'widen the guide block',
-      ),
+    return invalidArgument(
+      'the guide block is too narrow for the stem bore',
+      { guideHalfWidth: h, boreRadius: rs + c },
+      'widen the guide block',
     );
   }
   if (!(rb + rr + stem > gs)) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'the stem does not reach the guide at rest',
-        { stemLength: stem, guideStart: gs, rollerOuterEdge: rb + rr },
-        'lengthen the stem',
-      ),
+    return invalidArgument(
+      'the stem does not reach the guide at rest',
+      { stemLength: stem, guideStart: gs, rollerOuterEdge: rb + rr },
+      'lengthen the stem',
     );
   }
   const bore = rs + c;

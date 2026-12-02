@@ -1,8 +1,8 @@
 import { rhi } from '@forgeax/engine-rhi-null';
 import { expect, it, vi } from 'vitest';
-import { registerAnalyticFogPostProcess } from '../assembly/analytic-fog-registration';
 import { deferredPostProcessEntry } from '../assembly/deferred-post-process-entry';
 import { createPostProcessParamsOwner } from '../assembly/post-process-params';
+import { registerAnalyticFogPostProcess } from '../assembly/render-feature-post-processes';
 import { RhiErrorListenerRegistry } from '../lifecycle';
 
 it('keeps screen fog source lazy until a screen-transport view consumes it', () => {

@@ -13,9 +13,10 @@ import { prepareBatchExecution } from '../gpu-driven/batch-execution';
 import { BatchTopology } from '../gpu-driven/batch-topology';
 import { GpuDrivenProduction } from '../gpu-driven/production-raster';
 import {
+  createRasterPipelines,
   type ProjectedRasterClass,
+  type RasterPipelineShape,
   rasterClassFor,
-  selectRasterPipeline,
 } from '../gpu-driven/production-raster-classes';
 import { prepareBatchRows } from '../gpu-driven/production-raster-prepare';
 import { GpuBuffer } from '../gpu-resource';
@@ -55,10 +56,27 @@ function updateSnapshot(value: RenderableSnapshot) {
   };
 }
 
+function selectedFragment(entry: string): string | undefined {
+  let selected: MaterialShaderArtifact | undefined;
+  const shape = {
+    artifact: { material: 'fixture', pass: 'forward' },
+    layoutProjection: {},
+    topology: 'triangle-list',
+    format: 'rgba8unorm',
+    sampleCount: 1,
+    raster: {
+      pipeline: (...args: unknown[]) => {
+        selected = args[7] as MaterialShaderArtifact;
+        return ok({});
+      },
+    },
+  } as unknown as RasterPipelineShape;
+  createRasterPipelines(shape)(entry)(['rgba8unorm']).unwrap();
+  return selected?.fragmentEntry;
+}
+
 it('selects the dedicated colorless coverage pipeline', () => {
-  const predepthPipelineFor = vi.fn();
-  const batch = { pipelines: { predepthPipelineFor } } as unknown as ProjectedRasterClass;
-  expect(selectRasterPipeline(batch, 'fs_depth_masked', false)).toBe(predepthPipelineFor);
+  expect(selectedFragment('fs_depth_masked')).toBe('fs_depth_masked');
 });
 
 it('keeps an authored Forward program without proven depth coverage out of the GPU scene prepasses', () => {
@@ -80,11 +98,7 @@ it('keeps an authored Forward program without proven depth coverage out of the G
 });
 
 it('preserves the explicit Forward screen entry and the prepared Cluster authority', () => {
-  const screenPipelineFor = vi.fn();
-  const batch = {
-    pipelines: { pipelineFor: vi.fn(), screenPipelineFor },
-  } as unknown as ProjectedRasterClass;
-  expect(selectRasterPipeline(batch, 'fs_forward_screen', false)).toBe(screenPipelineFor);
+  expect(selectedFragment('fs_forward_screen')).toBe('fs_forward_screen');
   expect(
     clusteredLightingActive({
       kind: 'clustered',
@@ -607,9 +621,8 @@ it('separates physical layouts, specializations and selected programs after reso
       () => selected,
     ).unwrap();
     const rows = prepareBatchRows(batch, { mesh: resident, execution });
-    const key = rows.fact?.rasterClassKey;
-    if (key === undefined) throw Error('missing prepared raster class');
-    return key;
+    if (rows.fact === undefined) throw Error('missing prepared raster class');
+    return rows.fact;
   };
   const materialSource = (snapshot: MaterialSnapshot): RenderableSnapshot => {
     const material = new MaterialResource(snapshot);
@@ -634,6 +647,8 @@ it('separates physical layouts, specializations and selected programs after reso
       { ...originalMesh, indexBuffer: replacedMesh.indexBuffer },
       artifact,
     ],
+    ['vertex bytes', original, { ...originalMesh, vboBytes: originalMesh.vboBytes + 4 }, artifact],
+    ['index bytes', original, { ...originalMesh, iboBytes: originalMesh.iboBytes + 4 }, artifact],
     ['index format', original, { ...originalMesh, indexFormat: 'uint32' }, artifact],
     ['shader UV ABI', original, originalMesh, { ...artifact, uvSetCount: 2 }],
     [
@@ -685,7 +700,17 @@ it('separates physical layouts, specializations and selected programs after reso
   ];
   try {
     for (const [name, source, resident, selected] of cases) {
-      expect(classFor(source, resident, selected), name).not.toBe(baseline);
+      const facts = classFor(source, resident, selected);
+      expect(facts.rasterClassKey, name).not.toBe(baseline.rasterClassKey);
+      expect(facts.recordingRasterClassKey === baseline.recordingRasterClassKey, name).toBe(
+        [
+          'physical buffers',
+          'vertex buffer',
+          'index buffer',
+          'vertex bytes',
+          'index bytes',
+        ].includes(name),
+      );
     }
     const customId = 'game::custom-coverage';
     const customMaterial = { ...original.material.snapshot, materialShaderId: customId };
@@ -702,9 +727,9 @@ it('separates physical layouts, specializations and selected programs after reso
         };
       }),
     };
-    expect(classFor(customSource, originalMesh, { ...artifact, material: customId })).not.toBe(
-      baseline,
-    );
+    const custom = classFor(customSource, originalMesh, { ...artifact, material: customId });
+    expect(custom.rasterClassKey).not.toBe(baseline.rasterClassKey);
+    expect(custom.recordingRasterClassKey).not.toBe(baseline.recordingRasterClassKey);
   } finally {
     for (const resident of [originalMesh, replacedMesh]) {
       resident.vertexBuffer.destroy().unwrap();

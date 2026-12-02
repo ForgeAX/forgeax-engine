@@ -1,20 +1,14 @@
-import {
-  defineTool,
-  type SnapshotRef,
-  type ToolContribution,
-  type ToolSchema,
-  type ToolSubjectRef,
-} from '@forgeax/engine-tool-runtime';
+import type { SnapshotRef, ToolContribution, ToolSubjectRef } from '@forgeax/engine-tool-runtime';
 import { nativePreviewPlugin, nativePreviewTool } from './domains/subject.js';
 import { executeTexturePreview } from './domains/texture.js';
 import {
-  domainFailure,
+  createPreviewContribution,
   enginePreviewDescriptor,
+  isNonemptyString,
+  isSafeInteger,
   type PreviewDomainRunner,
-  previewRuntimeUnavailable,
-  validateDomainValue,
+  previewArgsSchema,
 } from './host.js';
-import { isNonemptyString, isSafeInteger, parsePreviewRequest } from './request-schema.js';
 
 export type TextureColorSpace = 'linear' | 'srgb' | 'hdr';
 
@@ -50,27 +44,24 @@ export interface TexturePreviewReport {
   readonly subjectNonBlackPixels: number;
 }
 
-const texturePreviewArgsSchema: ToolSchema<TexturePreviewRequest> = {
-  parse(value) {
-    const envelope = parsePreviewRequest(value, 'TextureAsset');
-    if (!envelope.ok) return envelope;
-    const request = envelope.value;
-    const binding = request.binding;
+const COLOR_SPACES = new Set<string>(['linear', 'srgb', 'hdr']);
+const isPosInt = (v: unknown): v is number => isSafeInteger(v) && v >= 1;
+
+const texturePreviewArgsSchema = previewArgsSchema<TexturePreviewRequest>(
+  'TextureAsset',
+  ['guid', 'width', 'height', 'format', 'colorSpace', 'alpha', 'mipLevels', 'channels'],
+  (request) => {
+    const { width, height, format, colorSpace, alpha, mipLevels, channels } = request.binding;
     if (
-      !isSafeInteger(binding.width) ||
-      binding.width < 1 ||
-      !isSafeInteger(binding.height) ||
-      binding.height < 1 ||
-      !isNonemptyString(binding.format) ||
-      (binding.colorSpace !== 'linear' &&
-        binding.colorSpace !== 'srgb' &&
-        binding.colorSpace !== 'hdr') ||
-      typeof binding.alpha !== 'boolean' ||
-      !isSafeInteger(binding.mipLevels) ||
-      binding.mipLevels < 1 ||
-      !isSafeInteger(binding.channels) ||
-      binding.channels < 1 ||
-      binding.channels > 4
+      !isPosInt(width) ||
+      !isPosInt(height) ||
+      !isNonemptyString(format) ||
+      typeof colorSpace !== 'string' ||
+      !COLOR_SPACES.has(colorSpace) ||
+      typeof alpha !== 'boolean' ||
+      !isPosInt(mipLevels) ||
+      !isPosInt(channels) ||
+      channels > 4
     )
       return {
         ok: false,
@@ -82,20 +73,18 @@ const texturePreviewArgsSchema: ToolSchema<TexturePreviewRequest> = {
         ...request,
         binding: {
           guid: request.subject.guid,
-          width: binding.width,
-          height: binding.height,
-          format: binding.format,
-          colorSpace: binding.colorSpace,
-          alpha: binding.alpha,
-          mipLevels: binding.mipLevels,
-          channels: binding.channels,
+          width,
+          height,
+          format,
+          colorSpace: colorSpace as TextureColorSpace,
+          alpha,
+          mipLevels,
+          channels,
         },
       },
     };
   },
-  describe:
-    '{"type":"object","required":["subject","snapshot","binding"],"properties":{"subject":{"type":"object","required":["kind","guid"],"properties":{"kind":{"const":"TextureAsset"},"guid":{"type":"string"}}},"snapshot":{"type":"object","required":["revision","digest"]},"binding":{"type":"object","required":["guid","width","height","format","colorSpace","alpha","mipLevels","channels"]}}}',
-};
+);
 
 export const texturePreviewDescriptor = enginePreviewDescriptor(
   'texture',
@@ -106,44 +95,36 @@ export const texturePreviewDescriptor = enginePreviewDescriptor(
 );
 
 export function createTexturePreviewContribution(
-  runner: PreviewDomainRunner<TexturePreviewRequest, TexturePreviewReport> = async (request) =>
-    previewRuntimeUnavailable(request.subject, request.snapshot, 'texture'),
+  runner?: PreviewDomainRunner<TexturePreviewRequest, TexturePreviewReport>,
 ): ToolContribution<TexturePreviewRequest, unknown> {
-  return defineTool(texturePreviewDescriptor, async (request, context) => {
-    const result = await runner(request, context);
-    if (!result.ok) return result;
-    const report = result.value.report;
-    const binding = request.binding;
-    if (
-      report.bindingGuid !== request.subject.guid ||
-      report.width !== binding.width ||
-      report.height !== binding.height ||
-      report.format !== binding.format ||
-      report.colorSpace !== binding.colorSpace ||
-      report.alpha !== binding.alpha ||
-      report.mipLevels !== binding.mipLevels ||
-      report.channels !== binding.channels ||
-      report.aspectRatio !== binding.width / binding.height ||
+  return createPreviewContribution('texture', texturePreviewDescriptor, runner, (req, report) => {
+    const b = req.binding;
+    return report.bindingGuid !== req.subject.guid ||
+      report.width !== b.width ||
+      report.height !== b.height ||
+      report.format !== b.format ||
+      report.colorSpace !== b.colorSpace ||
+      report.alpha !== b.alpha ||
+      report.mipLevels !== b.mipLevels ||
+      report.channels !== b.channels ||
+      report.aspectRatio !== b.width / b.height ||
       report.checkerPixels <= 0 ||
       report.subjectNonBlackPixels <= 0
-    ) {
-      return domainFailure(
-        'preview-subject-falsified',
-        'the texture binding facts and aspect-correct checker presentation to agree',
-        'Reject texture replacement, color-space drift, and background-only captures.',
-        {
-          requestGuid: request.subject.guid,
-          reportBindingGuid: report.bindingGuid,
-          expectedFormat: binding.format,
-          actualFormat: report.format,
-          expectedColorSpace: binding.colorSpace,
-          actualColorSpace: report.colorSpace,
-          expectedAspectRatio: binding.width / binding.height,
-          actualAspectRatio: report.aspectRatio,
-        },
-      );
-    }
-    return validateDomainValue(result.value, request);
+      ? {
+          expected: 'the texture binding facts and aspect-correct checker presentation to agree',
+          hint: 'Reject texture replacement, color-space drift, and background-only captures.',
+          detail: {
+            requestGuid: req.subject.guid,
+            reportBindingGuid: report.bindingGuid,
+            expectedFormat: b.format,
+            actualFormat: report.format,
+            expectedColorSpace: b.colorSpace,
+            actualColorSpace: report.colorSpace,
+            expectedAspectRatio: b.width / b.height,
+            actualAspectRatio: report.aspectRatio,
+          },
+        }
+      : undefined;
   });
 }
 

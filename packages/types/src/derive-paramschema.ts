@@ -1,5 +1,7 @@
+import { alignUp } from './_guards.js';
 import { stripWgslComments } from './wgsl-comments.js';
 import { WGSL_NUMERIC_LAYOUT } from './wgsl-numeric-layout.js';
+
 // derive(schema) — paramSchema -> one DerivedMaterialInterface.
 // feat-20260613-material-paramschema-driven-binding M1 / w3
 //
@@ -21,8 +23,6 @@ import { WGSL_NUMERIC_LAYOUT } from './wgsl-numeric-layout.js';
 //   - vec4 / color (rgba) size 16  align 16
 //   - struct round-up: totalBytes is rounded up to 16-byte alignment.
 
-import { sha256 } from '@noble/hashes/sha2.js';
-import { bytesToHex } from '@noble/hashes/utils.js';
 import type {
   BindGroupLayoutEntry,
   MaterialParamType,
@@ -30,6 +30,7 @@ import type {
   ParamSchemaEntry,
   TextureBindingParamType,
 } from './index.js';
+import { sha256 } from './sha256.js';
 
 const FRAGMENT = 0x2 as GPUShaderStageFlags;
 
@@ -51,50 +52,27 @@ const NUMERIC_TYPES = new Set<string>(Object.keys(MATERIAL_NUMERIC_LAYOUT));
 
 type TextureViewParamType = Exclude<TextureBindingParamType, 'sampler' | 'sampler_comparison'>;
 
+const texLayout = <
+  S extends GPUTextureSampleType,
+  D extends GPUTextureViewDimension,
+  E extends boolean,
+  W extends string,
+>(
+  viewDimension: D,
+  wgslType: W,
+  sampleType: S,
+  external: E,
+) => ({ sampleType, viewDimension, external, wgslType }) as const;
+
 /** Sampled texture ABI; sampler declarations are a separate parameter family. */
 export const MATERIAL_TEXTURE_LAYOUT = {
-  texture2d: {
-    sampleType: 'float',
-    viewDimension: '2d',
-    external: false,
-    wgslType: 'texture_2d<f32>',
-  },
-  texture2d_array: {
-    sampleType: 'float',
-    viewDimension: '2d-array',
-    external: false,
-    wgslType: 'texture_2d_array<f32>',
-  },
-  texture3d: {
-    sampleType: 'float',
-    viewDimension: '3d',
-    external: false,
-    wgslType: 'texture_3d<f32>',
-  },
-  texture_cube: {
-    sampleType: 'float',
-    viewDimension: 'cube',
-    external: false,
-    wgslType: 'texture_cube<f32>',
-  },
-  texture_depth_2d: {
-    sampleType: 'depth',
-    viewDimension: '2d',
-    external: false,
-    wgslType: 'texture_depth_2d',
-  },
-  texture_cube_array: {
-    sampleType: 'float',
-    viewDimension: 'cube-array',
-    external: false,
-    wgslType: 'texture_cube_array<f32>',
-  },
-  texture_external: {
-    sampleType: 'float',
-    viewDimension: '2d',
-    external: true,
-    wgslType: 'texture_external',
-  },
+  texture2d: texLayout('2d', 'texture_2d<f32>', 'float', false),
+  texture2d_array: texLayout('2d-array', 'texture_2d_array<f32>', 'float', false),
+  texture3d: texLayout('3d', 'texture_3d<f32>', 'float', false),
+  texture_cube: texLayout('cube', 'texture_cube<f32>', 'float', false),
+  texture_depth_2d: texLayout('2d', 'texture_depth_2d', 'depth', false),
+  texture_cube_array: texLayout('cube-array', 'texture_cube_array<f32>', 'float', false),
+  texture_external: texLayout('2d', 'texture_external', 'float', true),
 } as const satisfies Record<
   TextureViewParamType,
   {
@@ -123,10 +101,6 @@ const ALL_TYPES: ReadonlySet<string> = new Set<string>([
   ...SAMPLER_TYPES,
   'storage_buffer',
 ]);
-
-function alignUp(value: number, alignment: number): number {
-  return (value + alignment - 1) & ~(alignment - 1);
-}
 
 function samplerBindingType(t: 'sampler' | 'sampler_comparison'): GPUSamplerBindingType {
   return t === 'sampler' ? 'filtering' : 'comparison';
@@ -524,6 +498,24 @@ function deriveUnadmitted(
   return { cacheHit: false, derivedInterface };
 }
 
+function copyShapePrefix(
+  comparable: ParamSchemaShape,
+  count: number,
+  namesLength: number,
+  typesLength: number,
+  sampleTypesLength: number,
+) {
+  const names = new Array<string>(namesLength);
+  const types = new Array<MaterialParamType>(typesLength);
+  const sampleTypes = new Array<string | undefined>(sampleTypesLength);
+  for (let prefix = 0; prefix < count; prefix++) {
+    names[prefix] = comparable.names[prefix] as string;
+    types[prefix] = comparable.types[prefix] as MaterialParamType;
+    sampleTypes[prefix] = comparable.sampleTypes[prefix];
+  }
+  return { names, types, sampleTypes };
+}
+
 function captureParamSchemaShape(
   schema: readonly ParamSchemaEntry[],
   previous?: ParamSchemaShape,
@@ -560,14 +552,13 @@ function captureParamSchemaShape(
         type !== comparable.types[index] ||
         sampleType !== comparable.sampleTypes[index])
     ) {
-      names = new Array(namesLength);
-      types = new Array(typesLength);
-      sampleTypes = new Array(sampleTypesLength);
-      for (let prefix = 0; prefix < index; prefix++) {
-        names[prefix] = comparable.names[prefix] as string;
-        types[prefix] = comparable.types[prefix] as MaterialParamType;
-        sampleTypes[prefix] = comparable.sampleTypes[prefix];
-      }
+      ({ names, types, sampleTypes } = copyShapePrefix(
+        comparable,
+        index,
+        namesLength,
+        typesLength,
+        sampleTypesLength,
+      ));
     }
     if (names !== undefined && types !== undefined && sampleTypes !== undefined) {
       names[index] = name;
@@ -579,14 +570,13 @@ function captureParamSchemaShape(
   // evidence only when that exact shape actually changed.
   if (names === undefined && comparable !== undefined) {
     if (visited === namesLength) return comparable;
-    names = new Array(namesLength);
-    types = new Array(typesLength);
-    sampleTypes = new Array(sampleTypesLength);
-    for (let prefix = 0; prefix < visited; prefix++) {
-      names[prefix] = comparable.names[prefix] as string;
-      types[prefix] = comparable.types[prefix] as MaterialParamType;
-      sampleTypes[prefix] = comparable.sampleTypes[prefix];
-    }
+    ({ names, types, sampleTypes } = copyShapePrefix(
+      comparable,
+      visited,
+      namesLength,
+      typesLength,
+      sampleTypesLength,
+    ));
   }
   const shape = Object.freeze({
     names: Object.freeze(names ?? []),
@@ -629,24 +619,29 @@ function derivePure(
   const textureFieldNames = new Set<string>();
   const samplerForTexture = new Map<string, string>();
   const parameterTypes = new Map<string, MaterialParamType>();
-  const seenNames = new Set<string>();
   const reservedSamplerNames = new Set<string>();
 
   let nextBinding = 0;
   let uboCursor = 0;
-  let uboBinding: number | null = null;
+  let uniformSpan: { group: 1; binding: number; start: number; end: number } | undefined;
 
-  const ensureUboBinding = (): number => {
-    if (uboBinding !== null) return uboBinding;
-    uboBinding = nextBinding;
-    nextBinding += 1;
-    bglEntries.push({
-      binding: uboBinding,
-      visibility: FRAGMENT,
-      buffer: { type: 'uniform' },
-    });
-    bindingSpans.push({ group: 1, binding: uboBinding, start: 0, end: 0 });
-    return uboBinding;
+  const ensureUboBinding = (): void => {
+    if (uniformSpan !== undefined) return;
+    const binding = nextBinding++;
+    bglEntries.push({ binding, visibility: FRAGMENT, buffer: { type: 'uniform' } });
+    uniformSpan = { group: 1, binding, start: 0, end: 0 };
+    bindingSpans.push(uniformSpan);
+  };
+  const bindResource = (
+    name: string,
+    parameter: string,
+    kind: MaterialResourceKind,
+    entry: Omit<BindGroupLayoutEntry, 'binding' | 'visibility'>,
+  ): void => {
+    const binding = nextBinding++;
+    bindingSpans.push({ group: 1, binding, start: 0, end: 0 });
+    resourceBindings.push({ name, parameter, kind, binding });
+    bglEntries.push({ binding, visibility: FRAGMENT, ...entry });
   };
 
   for (let index = 0; index < shape.names.length; index += 1) {
@@ -658,13 +653,12 @@ function derivePure(
     if (!ALL_TYPES.has(type)) {
       throw new Error(`derive: unrecognised paramSchema type literal '${type}'`);
     }
-    if (seenNames.has(name)) {
+    if (parameterTypes.has(name)) {
       throw new Error(`derive: duplicate paramSchema entry name '${name}'`);
     }
     if (reservedSamplerNames.has(name)) {
       throw new Error(`derive: paramSchema entry '${name}' collides with auto-paired sampler name`);
     }
-    seenNames.add(name);
     parameterTypes.set(name, type);
 
     if (NUMERIC_TYPES.has(type)) {
@@ -708,36 +702,21 @@ function derivePure(
       // WGSL @binding declaration order in the 5 built-in shaders (sampler
       // declared on the odd binding, texture on the even+1 binding).
       const samplerName = `${name}_sampler`;
-      if (seenNames.has(samplerName)) {
+      if (parameterTypes.has(samplerName)) {
         throw new Error(
           `derive: auto-paired sampler name '${samplerName}' collides with existing entry`,
         );
       }
       reservedSamplerNames.add(samplerName);
       samplerForTexture.set(name, samplerName);
-      const samplerBinding = nextBinding;
-      nextBinding += 1;
-      bglEntries.push({
-        binding: samplerBinding,
-        visibility: FRAGMENT,
-        sampler: { type: 'filtering' },
-      });
-      bindingSpans.push({ group: 1, binding: samplerBinding, start: 0, end: 0 });
-      resourceBindings.push({
-        name: samplerName,
-        parameter: name,
-        kind: 'sampler',
-        binding: samplerBinding,
-      });
-
-      const texBinding = nextBinding;
-      nextBinding += 1;
-      bglEntries.push(
+      bindResource(samplerName, name, 'sampler', { sampler: { type: 'filtering' } });
+      bindResource(
+        name,
+        name,
+        'texture',
         textureDescriptor.external
-          ? { binding: texBinding, visibility: FRAGMENT, externalTexture: {} }
+          ? { externalTexture: {} }
           : {
-              binding: texBinding,
-              visibility: FRAGMENT,
               texture: {
                 sampleType: sampleType as GPUTextureSampleType,
                 viewDimension,
@@ -745,69 +724,36 @@ function derivePure(
               },
             },
       );
-      bindingSpans.push({ group: 1, binding: texBinding, start: 0, end: 0 });
-      resourceBindings.push({
-        name,
-        parameter: name,
-        kind: 'texture',
-        binding: texBinding,
-      });
       textureFieldNames.add(name);
       continue;
     }
 
     if (SAMPLER_TYPES.has(type)) {
-      const samplerType = type as 'sampler' | 'sampler_comparison';
-      const samplerBinding = nextBinding;
-      nextBinding += 1;
-      bglEntries.push({
-        binding: samplerBinding,
-        visibility: FRAGMENT,
-        sampler: { type: samplerBindingType(samplerType) },
-      });
-      bindingSpans.push({ group: 1, binding: samplerBinding, start: 0, end: 0 });
-      resourceBindings.push({
-        name,
-        parameter: name,
-        kind: 'sampler',
-        binding: samplerBinding,
+      bindResource(name, name, 'sampler', {
+        sampler: { type: samplerBindingType(type as 'sampler' | 'sampler_comparison') },
       });
       continue;
     }
 
     // entry.type === 'storage_buffer'
-    const storageBinding = nextBinding;
-    nextBinding += 1;
-    bglEntries.push({
-      binding: storageBinding,
-      visibility: FRAGMENT,
-      buffer: { type: 'read-only-storage' },
-    });
-    bindingSpans.push({ group: 1, binding: storageBinding, start: 0, end: 0 });
-    resourceBindings.push({
-      name,
-      parameter: name,
-      kind: 'storage-buffer',
-      binding: storageBinding,
-    });
+    bindResource(name, name, 'storage-buffer', { buffer: { type: 'read-only-storage' } });
   }
 
   const totalBytes = uboCursor === 0 ? 0 : alignUp(uboCursor, 16);
-  const uniformSpan = bindingSpans.find((span) => span.binding === uboBinding);
-  if (uniformSpan !== undefined) {
-    const index = bindingSpans.indexOf(uniformSpan);
-    bindingSpans[index] = { ...uniformSpan, end: totalBytes };
-  }
+  if (uniformSpan !== undefined) uniformSpan.end = totalBytes;
   const userRegion: MaterialUserRegion = { group: 1, bindingStart: 0, bindingEnd: nextBinding };
-  const layoutIdentity = sha256LayoutIdentity({
-    bglEntries,
-    numericMembers,
-    coordinateRecords,
-    resourceBindings,
-    totalBytes,
-    bindingSpans,
-    userRegion,
-  });
+  const layoutIdentity = `sha256-${sha256(
+    JSON.stringify({
+      version: 2,
+      bglEntries,
+      numericMembers,
+      coordinateRecords,
+      resourceBindings,
+      totalBytes,
+      bindingSpans,
+      userRegion,
+    }),
+  )}`;
 
   return {
     schemaVersion: 'material-abi/1',
@@ -858,9 +804,9 @@ function freezeDerivedMaterialInterface(
   deepFreeze(derived.userRegion);
   return Object.freeze({
     ...derived,
-    parameterTypes: new ImmutableMapView(derived.parameterTypes),
-    textureFieldNames: new ImmutableSetView(derived.textureFieldNames),
-    samplerForTexture: new ImmutableMapView(derived.samplerForTexture),
+    parameterTypes: readonlyMap(derived.parameterTypes),
+    textureFieldNames: readonlySet(derived.textureFieldNames),
+    samplerForTexture: readonlyMap(derived.samplerForTexture),
   });
 }
 
@@ -870,82 +816,38 @@ function deepFreeze<T>(value: T): T {
   return Object.freeze(value);
 }
 
-class ImmutableSetView<T> implements ReadonlySet<T> {
-  readonly #values: Set<T>;
-
-  constructor(values: Iterable<T>) {
-    this.#values = new Set(values);
-    Object.freeze(this);
-  }
-
-  get size(): number {
-    return this.#values.size;
-  }
-
-  has(value: T): boolean {
-    return this.#values.has(value);
-  }
-
-  entries(): SetIterator<[T, T]> {
-    return this.#values.entries();
-  }
-
-  keys(): SetIterator<T> {
-    return this.#values.keys();
-  }
-
-  values(): SetIterator<T> {
-    return this.#values.values();
-  }
-
-  forEach(callbackfn: (value: T, value2: T, set: ReadonlySet<T>) => void, thisArg?: unknown): void {
-    for (const value of this.#values) callbackfn.call(thisArg, value, value, this);
-  }
-
-  [Symbol.iterator](): SetIterator<T> {
-    return this.#values[Symbol.iterator]();
-  }
+function readonlyCollection<T extends Set<unknown> | Map<unknown, unknown>>(inner: T) {
+  return {
+    size: inner.size,
+    has: (value: never) => inner.has(value),
+    entries: () => inner.entries(),
+    keys: () => inner.keys(),
+    values: () => inner.values(),
+    [Symbol.iterator]: () => inner[Symbol.iterator](),
+  };
 }
 
-class ImmutableMapView<K, V> implements ReadonlyMap<K, V> {
-  readonly #values: Map<K, V>;
+function readonlySet<T>(values: Iterable<T>): ReadonlySet<T> {
+  const inner = new Set(values);
+  const view: ReadonlySet<T> = Object.freeze({
+    ...(readonlyCollection(inner) as Omit<ReadonlySet<T>, 'forEach'>),
+    forEach(callbackfn: (value: T, value2: T, set: ReadonlySet<T>) => void, thisArg?: unknown) {
+      for (const value of inner) callbackfn.call(thisArg, value, value, view);
+    },
+  });
+  return view;
+}
 
-  constructor(values: Iterable<readonly [K, V]>) {
-    this.#values = new Map(values);
-    Object.freeze(this);
-  }
-
-  get size(): number {
-    return this.#values.size;
-  }
-
-  get(key: K): V | undefined {
-    return this.#values.get(key);
-  }
-
-  has(key: K): boolean {
-    return this.#values.has(key);
-  }
-
-  entries(): MapIterator<[K, V]> {
-    return this.#values.entries();
-  }
-
-  keys(): MapIterator<K> {
-    return this.#values.keys();
-  }
-
-  values(): MapIterator<V> {
-    return this.#values.values();
-  }
-
-  forEach(callbackfn: (value: V, key: K, map: ReadonlyMap<K, V>) => void, thisArg?: unknown): void {
-    for (const [key, value] of this.#values) callbackfn.call(thisArg, value, key, this);
-  }
-
-  [Symbol.iterator](): MapIterator<[K, V]> {
-    return this.#values[Symbol.iterator]();
-  }
+function readonlyMap<K, V>(values: Iterable<readonly [K, V]>): ReadonlyMap<K, V> {
+  const inner = new Map(values);
+  const view: ReadonlyMap<K, V> = Object.freeze({
+    ...(readonlyCollection(inner) as Omit<ReadonlyMap<K, V>, 'get' | 'forEach'>),
+    get: (key: K) => inner.get(key),
+    forEach(callbackfn: (value: V, key: K, map: ReadonlyMap<K, V>) => void, thisArg?: unknown) {
+      for (const [key, value] of inner) callbackfn.call(thisArg, value, key, view);
+    },
+  });
+  return view;
 }
 
 export function inferMaterialParameterKind(
@@ -955,28 +857,6 @@ export function inferMaterialParameterKind(
   if (TEXTURE_VIEW_TYPES.has(entry.type)) return 'texture';
   if (entry.type === 'storage_buffer') return 'storage-buffer';
   return 'sampler';
-}
-
-function sha256LayoutIdentity(value: {
-  readonly bglEntries: readonly BindGroupLayoutEntry[];
-  readonly numericMembers: readonly DerivedNumericMember[];
-  readonly coordinateRecords: readonly MaterialCoordinateRecordLayout[];
-  readonly resourceBindings: readonly MaterialResourceBindingLayout[];
-  readonly totalBytes: number;
-  readonly bindingSpans: readonly MaterialBindingSpan[];
-  readonly userRegion: MaterialUserRegion;
-}): string {
-  const canonical = JSON.stringify({
-    version: 2,
-    bglEntries: value.bglEntries,
-    numericMembers: value.numericMembers,
-    coordinateRecords: value.coordinateRecords,
-    resourceBindings: value.resourceBindings,
-    totalBytes: value.totalBytes,
-    bindingSpans: value.bindingSpans,
-    userRegion: value.userRegion,
-  });
-  return `sha256-${bytesToHex(sha256(new TextEncoder().encode(canonical)))}`;
 }
 
 /**

@@ -9,6 +9,7 @@ import type {
   TerrainAsset,
 } from '@forgeax/engine-types';
 import type { ColliderDesc, Shape } from '../pkg/rapier.mjs';
+import { toRapierVec3 } from './physics-entity-records.js';
 import type { Rapier3DModule } from './wasm-loader.js';
 
 type GeometryKind = 'convexHull' | 'trimesh' | 'heightfield';
@@ -77,16 +78,17 @@ export class SharedCollisionGeometry {
       const terrain = this.records.borrow<TerrainAsset>(handle).unwrap();
       validateTerrain(terrain).unwrap();
       const field = terrainHeightfield(terrain);
-      const shape = this.rapier.ColliderDesc.heightfield(field.rows, field.columns, field.heights, {
-        x: field.scale[0],
-        y: field.scale[1],
-        z: field.scale[2],
-      }).shape;
+      const shape = this.rapier.ColliderDesc.heightfield(
+        field.rows,
+        field.columns,
+        field.heights,
+        toRapierVec3(field.scale),
+      ).shape;
       // Source extent owns this recentering. Keeping it in the shared root makes
       // topology/spacing edits independent of the number of terrain instances.
       return this.rapier.ColliderDesc.compound(
         [shape],
-        [{ x: field.origin[0], y: field.origin[1], z: field.origin[2] }],
+        [toRapierVec3(field.origin)],
         [{ x: 0, y: 0, z: 0, w: 1 }],
       ).shape;
     }

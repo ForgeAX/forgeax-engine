@@ -4,7 +4,7 @@ import { GPU_SCENE_PRIMITIVE_FLAGS } from '../gpu-scene-row-encoding';
 
 describe('GPU LOD selector lane', () => {
   it('contains the same absolute threshold and readiness inputs as the CPU reference', () => {
-    expect(GPU_DRIVEN_VIEW_WGSL).toContain('screenCoverage');
+    expect(GPU_DRIVEN_VIEW_WGSL).toContain('screenSize');
     expect(GPU_DRIVEN_VIEW_WGSL).toContain('hysteresis');
     expect(GPU_DRIVEN_VIEW_WGSL).toContain('ready');
     expect(GPU_DRIVEN_VIEW_WGSL).toContain('selectLodLevel');

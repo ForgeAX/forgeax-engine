@@ -7,7 +7,6 @@ import {
   readConservativeAnimatedBounds,
   type SkeletonPod,
 } from '@forgeax/engine-types';
-import { deriveFbxAnimatedBounds } from './animated-bounds';
 import { fbxErr } from './errors.js';
 import { type FbxLodGroupInput, parseFbxLodGroup } from './lod/parse-lod-group.js';
 import {
@@ -21,7 +20,7 @@ import { type FbxRawNodes, parseScene } from './parse-scene.js';
 import { type FbxRawSkeletonDoc, parseSkeleton } from './parse-skeleton.js';
 import { type FbxRawSkinDoc, parseSkin } from './parse-skin.js';
 import { parseTextures } from './parse-texture.js';
-import { deriveFbxShadowCapsules } from './shadow-capsules';
+import { deriveFbxAnimatedBounds, deriveFbxShadowCapsules } from './skeleton-geometry.js';
 import { toAssetPack } from './to-asset-pack.js';
 import { initFbxWasm, parseFbx } from './wasm.js';
 
@@ -36,6 +35,12 @@ export type FbxSourceKeyResult =
       readonly ok: false;
       readonly code: 'missing-source-key' | 'duplicate-source-key' | 'ambiguous-source-key';
     };
+
+function throwWithCause(message: string, cause: unknown): never {
+  const wrapper = new Error(message);
+  (wrapper as { cause?: unknown }).cause = cause;
+  throw wrapper;
+}
 
 /** Derive FBX output identity from producer semantics, never from sourceIndex. */
 export function sourceKeyForFbxOutput(output: FbxSourceKeyOutput): string | undefined {
@@ -80,66 +85,41 @@ export const fbxImporter: Importer = {
   capabilities: { parallelPreparation: true },
 
   async import(ctx: ImportContext): Promise<ImportResult<unknown>> {
-    // ufbx WASM path: read raw FBX bytes via the import context (browser +
-    // Node both resolve through readSource), then parse in-memory. No native
-    // addon / SDK build step (the WASM module self-loads its .wasm).
     const read = await ctx.readSource();
-    if (!read.ok) {
-      const wrapper = new Error(`fbx-source-unreadable: ${ctx.source}`);
-      (wrapper as { cause?: unknown }).cause = read.error;
-      throw wrapper;
-    }
+    if (!read.ok) throwWithCause(`fbx-source-unreadable: ${ctx.source}`, read.error);
 
     await initFbxWasm();
-    const jsonStr = parseFbx(read.value);
-    const doc = JSON.parse(jsonStr) as FbxRawDocument &
+    const doc = JSON.parse(parseFbx(read.value)) as FbxRawDocument &
+      FbxRawNodes &
       FbxRawSkeletonDoc &
       FbxRawSkinDoc &
-      FbxRawAnimDoc;
+      FbxRawAnimDoc & {
+        error?: { code: string; meshType: string; meshName: string };
+        lodGroups?: readonly FbxLodGroupInput[];
+        textures?: readonly unknown[];
+        materials?: readonly FbxRawMaterial[];
+      };
 
-    // NURBS / patch fail-fast: the bridge emits an error envelope for
-    // unsupported surface types (charter P3 explicit failure).
-    const maybeError = doc as unknown as {
-      error?: { code: string; meshType: string; meshName: string };
-    };
-    if (maybeError.error?.code === 'fbx-mesh-type-unsupported') {
+    if (doc.error?.code === 'fbx-mesh-type-unsupported') {
       const e = fbxErr('fbx-mesh-type-unsupported', {
-        meshType: maybeError.error.meshType as 'nurbs' | 'patch',
-        meshName: maybeError.error.meshName,
+        meshType: doc.error.meshType as 'nurbs' | 'patch',
+        meshName: doc.error.meshName,
       });
-      // The Importer interface returns Promise<ImportedAsset[]> (not Result),
-      // so structural FbxError cannot flow through the import-runner's typed
-      // error return. Throw a plain Error with the code in the message so
-      // AI users can grep import-internal-error.detail.reason for the
-      // 'fbx-mesh-type-unsupported' substring; the structural error rides on
-      // `.cause`.
-      const wrapper = new Error(`${e.code}: ${e.expected}`);
-      (wrapper as { cause?: unknown }).cause = e;
-      throw wrapper;
+      throwWithCause(`${e.code}: ${e.expected}`, e);
     }
 
-    const rawMeshes: readonly FbxRawMesh[] = doc.meshes ?? [];
-    const meshes = rawMeshes.map((raw, i) => parseMesh(raw, i));
-
-    const scene = parseScene(doc as unknown as FbxRawNodes);
-    const rawLodGroups =
-      (doc as unknown as { lodGroups?: readonly FbxLodGroupInput[] }).lodGroups ?? [];
+    const meshes = (doc.meshes ?? ([] as readonly FbxRawMesh[])).map((raw, i) => parseMesh(raw, i));
+    const scene = parseScene(doc);
     const lodGroups = [];
-    for (const rawGroup of rawLodGroups) {
+    for (const rawGroup of doc.lodGroups ?? []) {
       const parsed = parseFbxLodGroup(rawGroup);
-      if (!parsed.ok) {
-        const wrapper = new Error(`${parsed.error.code}: ${parsed.error.expected}`);
-        (wrapper as { cause?: unknown }).cause = parsed.error;
-        throw wrapper;
-      }
+      if (!parsed.ok)
+        throwWithCause(`${parsed.error.code}: ${parsed.error.expected}`, parsed.error);
       lodGroups.push(parsed.value);
     }
 
-    const texturesModule = doc as unknown as { textures?: readonly unknown[] };
-    const textures = parseTextures({ textures: texturesModule.textures as never });
-
-    const materialDocs =
-      (doc as unknown as { materials?: readonly FbxRawMaterial[] }).materials ?? [];
+    const textures = parseTextures({ textures: doc.textures as never });
+    const materialDocs = doc.materials ?? [];
     const materials =
       materialDocs.length > 0
         ? materialDocs.map(parseMaterial)
@@ -147,20 +127,16 @@ export const fbxImporter: Importer = {
 
     const authoredSkeleton = applyFbxImportSettingsBounds(parseSkeleton(doc), ctx.importSettings);
     const skin = parseSkin(doc);
-    const animationTargets = resolveAnimationTargetIds(
-      (doc as unknown as FbxRawNodes).nodes ?? [],
-      doc.clips ?? [],
-    );
+    const animationTargets = resolveAnimationTargetIds(doc.nodes ?? [], doc.clips ?? []);
     if (!animationTargets.ok) {
-      const wrapper = new Error(
+      throwWithCause(
         `${animationTargets.error.code}: ${animationTargets.error.expected}`,
+        animationTargets.error,
       );
-      (wrapper as { cause?: unknown }).cause = animationTargets.error;
-      throw wrapper;
     }
     const animationClips = parseAnimationClips(doc);
     const skeleton = deriveFbxShadowCapsules(
-      deriveFbxAnimatedBounds(authoredSkeleton, doc as typeof doc & FbxRawNodes, animationClips),
+      deriveFbxAnimatedBounds(authoredSkeleton, doc, animationClips),
       doc,
     );
     const standardMaterialGuid =

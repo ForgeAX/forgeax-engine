@@ -1,12 +1,12 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { atan2, hypot2 } from '../dmath';
 import type { ModelingError } from '../errors';
 import { type LoopEdge, ShapeAssembler } from './assembler';
 import { area2, isPointList, ringDefect, windPolygon } from './profile';
 import { frameDefect } from './surfaces';
 import type { ToleranceOptions } from './tolerance';
-import { brepError, type Frame, type Shape } from './types';
-import { cross3, dist3, madd3, type P2, type P3, scale3, sub3, TWO_PI, unit3 } from './vec';
+import { brepFail, type Frame, type Shape } from './types';
+import { cross3, madd3, type P2, type P3, scale3, TWO_PI } from './vec';
 
 /** Placement, naming and tolerance shared by every builder. Shapes are built in the local frame `z` up. */
 /** Rounding of a coordinate relative to its magnitude, with margin for a few additions. */
@@ -66,7 +66,7 @@ export interface RevolveOptions extends BuildOptions {
 const WORLD: Frame = { o: [0, 0, 0], x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] };
 
 function bad(why: string, ids?: Record<string, unknown>): Result<never, ModelingError> {
-  return err(brepError('brep-bad-argument', why, ids));
+  return brepFail('brep-bad-argument', why, ids);
 }
 
 function positive(name: string, value: number): Result<number, ModelingError> {
@@ -78,7 +78,6 @@ function positive(name: string, value: number): Result<number, ModelingError> {
 /** Assembler plus frame placement, deduplicated line and circle edges and the face naming policy. */
 class Builder {
   readonly asm: ShapeAssembler;
-  private readonly lines = new Map<string, number>();
   private readonly labelBase: string;
   private readonly role: string;
 
@@ -141,18 +140,7 @@ class Builder {
 
   /** The straight edge between two local points, shared by every face that asks for it. */
   line(a: P3, b: P3): LoopEdge {
-    const pa = this.pt(a);
-    const pb = this.pt(b);
-    const va = this.asm.vertex(pa);
-    const vb = this.asm.vertex(pb);
-    const key = va < vb ? `${va}:${vb}` : `${vb}:${va}`;
-    const known = this.lines.get(key);
-    if (known !== undefined) return { edge: known };
-    const length = dist3(pa, pb);
-    const curve = this.asm.curve({ kind: 'line', o: pa, d: unit3(sub3(pb, pa)) });
-    const edge = this.asm.edge(curve, 0, length);
-    this.lines.set(key, edge);
-    return { edge };
+    return this.asm.line(this.pt(a), this.pt(b));
   }
 
   /** A full circle of local radius `r` at local height `z` about the local axis, starting on local +x. */
@@ -172,13 +160,7 @@ class Builder {
     reversed: boolean,
     face: string,
   ): Result<number, ModelingError> {
-    const ids: number[] = [];
-    for (let i = 0; i < loops.length; i++) {
-      const l = this.asm.loop(surface, loops[i] as readonly LoopEdge[], i === 0);
-      if (!l.ok) return l;
-      ids.push(l.value);
-    }
-    return ok(this.asm.face(surface, ids, reversed, this.name(face), this.role));
+    return this.asm.boundedFace(surface, loops, reversed, this.name(face), this.role);
   }
 
   /** A planar face from closed polylines of local points (first = outline); `frame` carries the outward normal. */

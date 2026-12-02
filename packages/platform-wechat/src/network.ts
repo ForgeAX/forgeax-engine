@@ -242,37 +242,13 @@ function nativeCause(cause: unknown): string {
   return String(cause);
 }
 
-function connectionFailure(address: string, cause: unknown): EndpointError {
-  return new EndpointError({
-    code: 'connection-failed',
-    detail: { address, cause: nativeCause(cause) },
-  });
-}
-
-function sendFailure(peerId: PeerId, cause: unknown): EndpointError {
-  return new EndpointError({
-    code: 'send-failed',
-    detail: { peerId, cause: nativeCause(cause) },
-  });
-}
-
-function peerNotFound(peerId: PeerId): EndpointError {
-  return new EndpointError({
-    code: 'peer-not-found',
-    detail: { peerId },
-  });
-}
-
-function connectionClosed(peerId: PeerId): EndpointError {
-  return new EndpointError({
-    code: 'connection-closed',
-    detail: { peerId },
-  });
-}
-
-function alreadyClosed(cause: unknown = 'Endpoint is closed'): EndpointError {
-  return new EndpointError({
-    code: 'already-closed',
-    detail: { cause: nativeCause(cause) },
-  });
-}
+const connectionFailure = (address: string, cause: unknown) =>
+  new EndpointError({ code: 'connection-failed', detail: { address, cause: nativeCause(cause) } });
+const sendFailure = (peerId: PeerId, cause: unknown) =>
+  new EndpointError({ code: 'send-failed', detail: { peerId, cause: nativeCause(cause) } });
+const peerNotFound = (peerId: PeerId) =>
+  new EndpointError({ code: 'peer-not-found', detail: { peerId } });
+const connectionClosed = (peerId: PeerId) =>
+  new EndpointError({ code: 'connection-closed', detail: { peerId } });
+const alreadyClosed = (cause: unknown = 'Endpoint is closed') =>
+  new EndpointError({ code: 'already-closed', detail: { cause: nativeCause(cause) } });

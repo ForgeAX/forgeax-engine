@@ -3,7 +3,7 @@ import { type gltfErr, gltfFailure, ok, type Result } from '../errors.js';
 export interface GltfLodRelation {
   readonly rootNode: number;
   readonly lodNodeIds: readonly number[];
-  readonly screenCoverages: readonly number[];
+  readonly screenSizes: readonly number[];
   /** All node-level MSFT_lod groups, retained for multi-root scenes. */
   readonly groups: readonly GltfLodGroup[];
 }
@@ -11,7 +11,7 @@ export interface GltfLodRelation {
 export interface GltfLodGroup {
   readonly rootNode: number;
   readonly lodNodeIds: readonly number[];
-  readonly screenCoverages: readonly number[];
+  readonly screenSizes: readonly number[];
 }
 
 interface RawNode {
@@ -70,7 +70,7 @@ export function parseGltfLodExtension(
       return gltfFailure('gltf-lod-invalid', { rootNode, ids, reason: 'missing-node' });
     }
     const nodeCoverage = nodes[rootNode]?.extras?.MSFT_screencoverage;
-    const coverage = normalizeScreenCoverages(
+    const coverage = normalizeScreenSizes(
       nodeCoverage === undefined ? rawCoverage : nodeCoverage,
       ids.length,
       nodeCoverage !== undefined,
@@ -81,7 +81,7 @@ export function parseGltfLodExtension(
     groups.push({
       rootNode,
       lodNodeIds: ids,
-      screenCoverages: coverage ?? [],
+      screenSizes: coverage ?? [],
     });
   }
   const first = groups[0];
@@ -89,12 +89,12 @@ export function parseGltfLodExtension(
     if (doc.extensionsRequired?.some((extension) => extension === 'MSFT_lod')) {
       return gltfFailure('gltf-lod-invalid', { rootNode: 0, ids: [], reason: 'missing-node' });
     }
-    return ok({ rootNode: 0, lodNodeIds: [], screenCoverages: [], groups: [] });
+    return ok({ rootNode: 0, lodNodeIds: [], screenSizes: [], groups: [] });
   }
   return ok({
     rootNode: first.rootNode,
     lodNodeIds: first.lodNodeIds,
-    screenCoverages: first.screenCoverages,
+    screenSizes: first.screenSizes,
     groups,
   });
 }
@@ -105,7 +105,7 @@ export function parseGltfLodExtension(
  * includes one terminal threshold for the discard range, while MeshAsset
  * stores only the thresholds that select lower geometry levels.
  */
-function normalizeScreenCoverages(
+function normalizeScreenSizes(
   raw: unknown,
   lodCount: number,
   officialNodeForm: boolean,

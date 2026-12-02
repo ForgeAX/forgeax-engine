@@ -51,8 +51,8 @@ export const VARIANT_PERMUTATION_RULES: readonly VariantPermutationRule[] = [
   {
     axis: 'FORWARD_INLINE_SSR',
     value: false,
-    when: { EXTENDED_LIGHTING_AVAILABLE: false },
-    reason: 'inline SSR needs the extended View texture contract',
+    when: { EXTENDED_LIGHTING_AVAILABLE: false, STORAGE_BUFFER_AVAILABLE: true },
+    reason: 'the limited storage-buffer profile retains spatial SSR',
   },
   {
     axis: 'FORWARD_INLINE_SSR',

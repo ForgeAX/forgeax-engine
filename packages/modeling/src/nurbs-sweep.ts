@@ -1,7 +1,11 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { hypot3 } from './dmath';
-import { type ModelingError, modelingError } from './errors';
-import type { Tuple3 } from './geom';
+import {
+  degenerateGeometry,
+  failedPrecondition,
+  type ModelingError,
+  modelingError,
+} from './errors';
+import { add, cross, dot, length, scale, sub, type Tuple3 } from './geom';
 import {
   checkCurve,
   compatibleCurves,
@@ -96,30 +100,6 @@ function invalid(expected: string, detail: Record<string, unknown> = {}): Modeli
   return modelingError('model-invalid-argument', expected, detail);
 }
 
-function sub(a: Tuple3, b: Tuple3): Tuple3 {
-  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-}
-
-function add(a: Tuple3, b: Tuple3): Tuple3 {
-  return [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
-}
-
-function scale(a: Tuple3, factor: number): Tuple3 {
-  return [a[0] * factor, a[1] * factor, a[2] * factor];
-}
-
-function dot(a: Tuple3, b: Tuple3): number {
-  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-
-function cross(a: Tuple3, b: Tuple3): Tuple3 {
-  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-}
-
-function length(v: Tuple3): number {
-  return hypot3(v[0], v[1], v[2]);
-}
-
 function unit(v: Tuple3): Tuple3 | undefined {
   const magnitude = length(v);
   if (!(magnitude > 0) || !Number.isFinite(magnitude)) return undefined;
@@ -200,19 +180,15 @@ function makeRailTable(curve: NurbsCurve): Result<RailTable, ModelingError> {
   }
   const totalLength = lengths[ARC_SAMPLES] as number;
   if (!(totalLength > 0) || !Number.isFinite(totalLength)) {
-    return err(
-      modelingError('model-degenerate', 'the rail has positive finite arc length', {
-        length: totalLength,
-      }),
-    );
+    return degenerateGeometry('the rail has positive finite arc length', {
+      length: totalLength,
+    });
   }
   for (let i = 0; i <= ARC_SAMPLES; i++) {
     const derivative = curveDerivatives(curve, parameters[i] as number, 1)[1] as Tuple3;
     tangents[i] = unit(derivative) ?? tangentFromDifference(points, i) ?? [0, 0, 0];
     if (length(tangents[i] as Tuple3) === 0) {
-      return err(
-        modelingError('model-degenerate', 'the rail has a defined tangent', { sample: i }),
-      );
+      return degenerateGeometry('the rail has a defined tangent', { sample: i });
     }
   }
   return ok({ curve, parameters, points, lengths, tangents, totalLength });
@@ -317,13 +293,9 @@ function sweepFrame(
   if (up !== undefined) {
     const upAxis = projectedUnit(up, tangent);
     if (upAxis === undefined) {
-      return err(
-        modelingError(
-          'model-degenerate',
-          'the fixed up direction is not parallel to the rail tangent',
-          { station },
-        ),
-      );
+      return degenerateGeometry('the fixed up direction is not parallel to the rail tangent', {
+        station,
+      });
     }
     y = upAxis;
     x = unit(cross(y, tangent)) as Tuple3;
@@ -351,22 +323,18 @@ function birailFrame(
   const chord = sub(b.point, a.point);
   const chordLength = length(chord);
   if (!(chordLength > 0) || !Number.isFinite(chordLength)) {
-    return err(
-      modelingError('model-degenerate', 'the rails have positive separation at every station', {
-        station,
-        chordLength,
-      }),
-    );
+    return degenerateGeometry('the rails have positive separation at every station', {
+      station,
+      chordLength,
+    });
   }
   const x = scale(chord, 1 / chordLength);
   let z = projectedUnit(add(a.tangent, b.tangent), x);
   if (z === undefined) z = projectedUnit(a.tangent, x) ?? projectedUnit(b.tangent, x);
   if (z === undefined) {
-    return err(
-      modelingError('model-degenerate', 'the mean rail tangent defines the birail frame', {
-        station,
-      }),
-    );
+    return degenerateGeometry('the mean rail tangent defines the birail frame', {
+      station,
+    });
   }
   const y = unit(cross(z, x)) as Tuple3;
   return ok({ origin: a.point, x, y, z, chordLength });
@@ -758,23 +726,19 @@ function checkBirailSection(
   const railEnd = curvePoint(railB.curve, locate(railB, station).parameter);
   const gapA = distance(sectionStart, railStart);
   if (gapA > tolerance) {
-    return err(
-      modelingError('model-precondition', 'section starts on rail A within tolerance', {
-        section: index,
-        rail: 'A',
-        gap: gapA,
-      }),
-    );
+    return failedPrecondition('section starts on rail A within tolerance', {
+      section: index,
+      rail: 'A',
+      gap: gapA,
+    });
   }
   const gapB = distance(sectionEnd, railEnd);
   if (gapB > tolerance) {
-    return err(
-      modelingError('model-precondition', 'section ends on rail B within tolerance', {
-        section: index,
-        rail: 'B',
-        gap: gapB,
-      }),
-    );
+    return failedPrecondition('section ends on rail B within tolerance', {
+      section: index,
+      rail: 'B',
+      gap: gapB,
+    });
   }
   return ok(Math.max(gapA, gapB));
 }
@@ -821,7 +785,7 @@ export function birailSurface(
     const a = pointAndTangent(tableA.value, station).point;
     const b = pointAndTangent(tableB.value, station).point;
     if (!(distance(a, b) > 0)) {
-      return err(modelingError('model-degenerate', 'the birail curves do not touch', { station }));
+      return degenerateGeometry('the birail curves do not touch', { station });
     }
   }
   const checkEndpoints = (section: NurbsCurve, index: number, station: number) =>

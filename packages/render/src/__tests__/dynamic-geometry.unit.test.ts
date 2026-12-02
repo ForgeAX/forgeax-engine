@@ -305,13 +305,13 @@ describe('standard dynamic geometry lifecycle', () => {
     const olderLod = AssetGuid.random();
     const olderMesh = {
       ...mesh(),
-      lods: [{ mesh: olderLod, screenCoverage: 0.5 }],
+      lods: [{ mesh: olderLod, screenSize: 0.5 }],
     };
     olderMesh.vertices[0] = 3;
     const newerLod = AssetGuid.random();
     const newerMesh = {
       ...mesh(),
-      lods: [{ mesh: newerLod, screenCoverage: 0.5 }],
+      lods: [{ mesh: newerLod, screenSize: 0.5 }],
     };
     newerMesh.vertices[0] = 4;
     const older = lifecycle.prepare(

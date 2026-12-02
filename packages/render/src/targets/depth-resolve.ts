@@ -2,11 +2,10 @@ import type {
   BindGroup,
   BindGroupLayout,
   RenderPipeline,
-  Result,
   RhiDevice,
-  RhiError,
   RhiRenderPassEncoder,
 } from '@forgeax/engine-rhi';
+import { bglTex, bgView, createFullscreenRenderPipeline, STAGE_F } from '../assembly/bgl-helpers';
 import type { RenderSystemInternals } from '../record/render-context';
 import type { RenderTargetPhysical } from './physical';
 
@@ -36,11 +35,6 @@ interface DepthResolvePrograms {
 const programs = new WeakMap<RhiDevice, DepthResolvePrograms>();
 const bindings = new WeakMap<RenderTargetPhysical, BindGroup>();
 
-function value<T>(result: Result<T, RhiError>): T {
-  if (!result.ok) throw result.error;
-  return result.value;
-}
-
 function depthResolvePrograms(
   internals: Pick<RenderSystemInternals, 'immediateShaderModuleFactory'>,
   device: RhiDevice,
@@ -49,32 +43,25 @@ function depthResolvePrograms(
   if (existing !== undefined) return existing;
   const factory = internals.immediateShaderModuleFactory;
   if (factory === undefined) throw new Error('A depth resolve needs the immediate shader factory');
-  const module = value(factory.createShaderModule({ code: SOURCE, label: 'target-depth-resolve' }));
-  const layout = value(
-    device.createBindGroupLayout({
-      entries: [
-        {
-          binding: 0,
-          visibility: 2,
-          texture: { sampleType: 'depth', viewDimension: '2d', multisampled: true },
-        },
-      ],
-    }),
-  );
-  const pipeline = value(
-    device.createRenderPipeline({
-      label: 'target-depth-resolve',
-      layout: value(device.createPipelineLayout({ bindGroupLayouts: [layout] })),
-      vertex: { module, entryPoint: 'vertex', buffers: [] },
-      fragment: { module, entryPoint: 'fragment', targets: [] },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
-      depthStencil: {
-        format: RESOLVED_DEPTH_FORMAT,
-        depthWriteEnabled: true,
-        depthCompare: 'always',
-      },
-    }),
-  );
+  const module = factory
+    .createShaderModule({ code: SOURCE, label: 'target-depth-resolve' })
+    .unwrap();
+  const layout = device
+    .createBindGroupLayout({ entries: [bglTex(0, STAGE_F, 'depth', '2d', true)] })
+    .unwrap();
+  const pipeline = createFullscreenRenderPipeline(device, {
+    label: 'target-depth-resolve',
+    layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }).unwrap(),
+    module,
+    vertexEntry: 'vertex',
+    fragmentEntry: 'fragment',
+    targets: [],
+    depthStencil: {
+      format: RESOLVED_DEPTH_FORMAT,
+      depthWriteEnabled: true,
+      depthCompare: 'always',
+    },
+  }).unwrap();
   const created = { layout, pipeline };
   programs.set(device, created);
   return created;
@@ -91,12 +78,9 @@ export function encodeTargetDepthResolve(
   const { layout, pipeline } = depthResolvePrograms(internals, physical.device);
   let group = bindings.get(physical);
   if (group === undefined) {
-    group = value(
-      physical.device.createBindGroup({
-        layout,
-        entries: [{ binding: 0, resource: { kind: 'textureView', value: resolve.source } }],
-      }),
-    );
+    group = physical.device
+      .createBindGroup({ layout, entries: [bgView(0, resolve.source)] })
+      .unwrap();
     bindings.set(physical, group);
   }
   pass.setPipeline(pipeline);

@@ -1,5 +1,8 @@
+import { ok, type Result } from '@forgeax/engine-types';
+import type { ModelingError } from '../errors';
 import type { LoopEdge, ShapeAssembler } from './assembler';
-import type { Curve, Shape, Surface } from './types';
+import type { Coedge, Curve, Face, Shape, Surface } from './types';
+import type { P3 } from './vec';
 
 /** Carries one input solid's surfaces, curves and edges into the output assembler, once each. */
 export class Copier {
@@ -47,10 +50,50 @@ export class Copier {
     return id;
   }
 
-  loopEdges(loop: number): LoopEdge[] {
+  loopEdges(loop: number, preserveTrims = false): LoopEdge[] {
     const l = this.src.loops[loop];
-    return (l?.coedges ?? []).map((c) => ({
-      edge: this.edge(this.src.coedges[c]?.edge ?? -1),
-    }));
+    return (l?.coedges ?? []).map((c) => {
+      const co = this.src.coedges[c] as Coedge;
+      const edge = this.edge(co?.edge ?? -1);
+      return preserveTrims ? { edge, pcurve: co.pcurve } : { edge };
+    });
+  }
+
+  /** Carry an entire unchanged boundary and its face provenance through a Boolean operation. */
+  face(input: Face, reversed: boolean, preserveTrims = false): Result<number, ModelingError> {
+    const surface = this.surface(input.surface);
+    const loops: number[] = [];
+    for (const l of input.loops) {
+      const loop = this.asm.loop(
+        surface,
+        this.loopEdges(l, preserveTrims),
+        this.src.loops[l]?.outer ?? true,
+      );
+      if (!loop.ok) return loop;
+      loops.push(loop.value);
+    }
+    return ok(this.asm.face(surface, loops, reversed, input.label, input.role));
+  }
+
+  /** Mean of the directed boundary start points, preserving the loop and coedge order. */
+  boundaryCenter(face: Face): P3 | undefined {
+    let x = 0,
+      y = 0,
+      z = 0,
+      count = 0;
+    for (const l of face.loops) {
+      for (const ci of this.src.loops[l]?.coedges ?? []) {
+        const co = this.src.coedges[ci] as Coedge;
+        const edge = this.src.edges[co.edge];
+        const p = this.src.vertices[(co.reversed ? edge?.v1 : edge?.v0) ?? 0]?.p;
+        if (p !== undefined) {
+          x += p[0];
+          y += p[1];
+          z += p[2];
+        }
+        count++;
+      }
+    }
+    return count === 0 ? undefined : [x / count, y / count, z / count];
   }
 }

@@ -27,14 +27,13 @@ import {
 
 export { measureCanvasDrawingBuffer, syncCanvasDrawingBuffer } from './canvas-sizing';
 
-import { APP_ERROR_HINTS, APP_EXPECTED, type AppError, makeAppError } from './errors';
+import { APP_ERROR_HINTS, APP_EXPECTED, AppError } from './errors';
 import { normalizeExecutionBootstrapUrl } from './execution/bootstrap-url';
 import { probeExecutionCapabilities } from './execution/capabilities';
 import { installCarriedGpuStub } from './execution/gpu-stub';
 import { createWorkerExecutionApp } from './execution/host-controller';
 import { selectExecutionWorkers } from './execution/selector';
 import type { ExecutionCapabilities, ExecutionSelection } from './execution/types';
-import { createIdempotentRelease } from './internal/browser-bridge-release';
 import type {
   App,
   AppHostAdapter,
@@ -177,16 +176,15 @@ async function createConfiguredBrowserApp(
   // the canvas is not in the document tree, including a freshly created canvas
   // without appendChild. Returning before createRenderer avoids async adapter /
   // device / shader work that would only fail later.
-  if (!canvas.isConnected) {
+  if (!canvas.isConnected)
     return err(
-      makeAppError(
-        'app-canvas-detached',
-        'canvas.isConnected === true at createApp(canvas) entry',
-        'append the canvas to the document tree before calling createApp; or use the assemble entry createApp({ renderer, world }) when the host already manages canvas lifetime',
-        {},
-      ),
+      new AppError({
+        code: 'app-canvas-detached',
+        expected: 'canvas.isConnected === true at createApp(canvas) entry',
+        hint: 'append the canvas to the document tree before calling createApp; or use the assemble entry createApp({ renderer, world }) when the host already manages canvas lifetime',
+        detail: {},
+      }),
     );
-  }
 
   opts = ownAppPipelineInputs(opts);
 
@@ -260,11 +258,11 @@ function realmBoundExecutionOptionError(
     realmBoundOption === 'bundler.readShaderManifest'
       ? 'Set bundler.shaderManifestUrl to the manifest URL; a host reader callback cannot cross the execution realm boundary'
       : APP_ERROR_HINTS['app-execution-bootstrap-failed'];
-  return makeAppError(
-    'app-execution-bootstrap-failed',
-    APP_EXPECTED['app-execution-bootstrap-failed'],
-    hint,
-    {
+  return new AppError({
+    code: 'app-execution-bootstrap-failed',
+    expected: APP_EXPECTED['app-execution-bootstrap-failed'],
+    hint: hint,
+    detail: {
       phase: 'prepare',
       moduleUrl,
       realmBoundOption,
@@ -274,7 +272,7 @@ function realmBoundExecutionOptionError(
           : `${realmBoundOption} must be constructed by the execution bootstrap module`,
       ),
     },
-  );
+  });
 }
 
 /** The selected Engine Worker owns the World; this realm only hosts its canvas. */
@@ -311,29 +309,29 @@ async function withBrowserExecutionBridge(
   execute: NonNullable<ExecutionApp['remoteEval']>,
   bridge: BrowserRemoteBridgeAdapter,
 ): Promise<ExecutionApp> {
-  const release = createIdempotentRelease(
-    await bridge.installExecutionBridge({
-      execute,
-      readStatus: () => {
-        const execution = workerExecutionApp.execution.report();
-        return {
-          worldIdentity: execution.world.identity,
-          execution,
-          workers: execution.workers,
-        };
-      },
-      port: bridge.port,
-      ...(workerExecutionApp.clearInput === undefined
-        ? {}
-        : { clearInput: workerExecutionApp.clearInput }),
-      ...(workerExecutionApp.beginInputLease === undefined
-        ? {}
-        : { beginInputLease: workerExecutionApp.beginInputLease }),
-      ...(workerExecutionApp.finishProfiler === undefined
-        ? {}
-        : { finishProfiler: workerExecutionApp.finishProfiler }),
-    }),
-  );
+  let released = false;
+  const rawRelease = await bridge.installExecutionBridge({
+    execute,
+    readStatus: () => {
+      const execution = workerExecutionApp.execution.report();
+      return { worldIdentity: execution.world.identity, execution, workers: execution.workers };
+    },
+    port: bridge.port,
+    ...(workerExecutionApp.clearInput === undefined
+      ? {}
+      : { clearInput: workerExecutionApp.clearInput }),
+    ...(workerExecutionApp.beginInputLease === undefined
+      ? {}
+      : { beginInputLease: workerExecutionApp.beginInputLease }),
+    ...(workerExecutionApp.finishProfiler === undefined
+      ? {}
+      : { finishProfiler: workerExecutionApp.finishProfiler }),
+  });
+  const release = () => {
+    if (released) return;
+    released = true;
+    rawRelease();
+  };
   bridge.registerDispose(release);
   // The worker path returns a realm-local App before the browser bridge
   // is installed. Tie the bridge to that App's existing lifecycle so a

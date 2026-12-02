@@ -1,7 +1,10 @@
 import type { World } from '@forgeax/engine-ecs';
 import { err, ok, type Result, RhiError } from '@forgeax/engine-rhi';
-import { sameInputViews } from '../gpu-driven/production-input-bindings';
-import type { GpuViewInputPreparation } from '../gpu-driven/view-input-bindings';
+import { sameInputViews } from '../gpu-driven/production-raster-inputs.js';
+import {
+  bindingPublication,
+  type GpuViewInputPreparation,
+} from '../gpu-driven/view-input-bindings';
 import type { GpuScene, GpuSceneTableBindingTarget } from '../gpu-scene';
 import type { GpuSceneInputPreparation } from '../gpu-scene-inputs';
 import type { MaterialTableBindingPreparation } from '../record/material-bg-assembly-cache';
@@ -20,12 +23,10 @@ interface CameraInputHost {
 }
 
 function stale(): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
-    expected:
-      'one current idle Renderer input handoff with unchanged camera owners and device scopes',
-    hint: 'release the candidate and retry after camera, source or device changes settle',
-  });
+  return RhiError.invalidDescriptor(
+    'one current idle Renderer input handoff with unchanged camera owners and device scopes',
+    'release the candidate and retry after camera, source or device changes settle',
+  );
 }
 
 function ownerFacts(owner: ViewSettlementOwner, scene: GpuScene) {
@@ -213,114 +214,74 @@ function prepareCameraInputs(
   finished: (task: GpuViewInputPreparation) => void,
   tables?: GpuSceneTableBindingTarget,
 ): Result<GpuViewInputPreparation, RhiError> {
-  let tableTarget = tables;
-  let owner: CameraInputHost | undefined = host;
-  let source: GpuScene | undefined = scene;
-  let candidate: GpuSceneInputPreparation | undefined = input;
-  let ownerCurrent: typeof current | undefined = current;
-  let done: typeof finished | undefined = finished;
-  let entry = host.composition.entry;
+  const entry = host.composition.entry;
   const records = [...host.recorders()];
   const facts = [ownerFacts(host.primary, scene)];
   for (const record of records) facts.push(ownerFacts(record.owner, scene));
   const tasks: GpuViewInputPreparation[] = [];
   let closed = false;
-  let observing = false;
   const scopeCurrent = () => {
+    if (closed || !current() || closed || !scene.live) return false;
     if (
-      closed ||
-      ownerCurrent?.() !== true ||
-      closed ||
-      owner === undefined ||
-      source === undefined ||
-      !source.live
+      renderSubmission(host.world).open ||
+      host.composition.entry !== entry ||
+      host.composition.gpuSceneResident !== scene
     )
       return false;
-    if (
-      renderSubmission(owner.world).open ||
-      owner.composition.entry !== entry ||
-      owner.composition.gpuSceneResident !== source
-    )
-      return false;
-    const now = owner.recorders();
+    const now = host.recorders();
     return (
       !closed &&
       now.length === records.length &&
       now.every((record, index) => record === records[index] && !record.retired) &&
-      facts.every((fact) => sameOwner(fact, source as GpuScene))
+      facts.every((fact) => sameOwner(fact, scene))
     );
   };
+  const tableCurrent = () => tables === undefined || scene.capacityTargetCurrent(tables);
   const live = () =>
     scopeCurrent() &&
-    candidate !== undefined &&
-    source?.inputs.preparationIsCurrent(candidate) === true &&
-    (tableTarget === undefined || source?.capacityTargetCurrent(tableTarget) === true) &&
+    scene.inputs.preparationIsCurrent(input) &&
+    tableCurrent() &&
     tasks.every((task) => task.isCurrent()) &&
     scopeCurrent() &&
-    (tableTarget === undefined || source?.capacityTargetCurrent(tableTarget) === true);
-  const release = () => {
-    if (closed) return;
-    closed = true;
-    for (const task of tasks) task.release();
-    tasks.length = 0;
-    records.length = 0;
-    facts.length = 0;
-    owner = undefined;
-    source = undefined;
-    candidate = undefined;
-    tableTarget = undefined;
-    entry = undefined;
-    ownerCurrent = undefined;
-    const notify = done;
-    done = undefined;
-    notify?.(api);
-  };
-  const api: GpuViewInputPreparation = Object.freeze({
-    isCurrent: () => {
-      if (observing) return false;
-      observing = true;
-      try {
-        return live();
-      } finally {
-        observing = false;
-      }
-    },
-    publish: () => {
-      if (observing) return err(stale());
-      observing = true;
-      let committedInput = false;
-      try {
-        if (!live() || candidate === undefined) return err(stale());
-        if (
-          tableTarget !== undefined &&
-          source?.canPublishCapacityTarget(tableTarget, candidate) !== true
-        )
-          return err(stale());
-        // Consumer publication consumes prebuilt bindings. Source preflight can
-        // still run callbacks; any refusal after Inputs transfer faults the Scene.
-        const committed = candidate.commitPrepared();
-        if (!committed.ok) return committed;
-        committedInput = true;
-        if (tableTarget !== undefined) {
-          const published = source?.publishCapacityTarget(tableTarget);
-          if (published === undefined || !published.ok)
-            return source?.failBindingPublication(published) ?? err(stale());
+    tableCurrent();
+  const api = bindingPublication(
+    {
+      isCurrent: live,
+      publish: () => {
+        let committedInput = false;
+        try {
+          if (
+            !live() ||
+            (tables !== undefined && !scene.canPublishCapacityTarget(tables, input)) ||
+            closed
+          )
+            return err(stale());
+          const committed = input.commitPrepared();
+          if (!committed.ok) return committed;
+          committedInput = true;
+          // After numeric transfer a refusal faults the Scene, preserving one handoff owner.
+          if (tables !== undefined) {
+            const published = scene.publishCapacityTarget(tables);
+            if (!published.ok) return scene.failBindingPublication(published);
+          }
+          for (const task of tasks) {
+            const published = task.publish();
+            if (!published.ok) return scene.failBindingPublication(published.error);
+          }
+          return ok(undefined);
+        } catch (cause) {
+          if (committedInput) return scene.failBindingPublication(cause);
+          throw cause;
         }
-        for (const task of tasks) {
-          const published = task.publish();
-          if (!published.ok) return source?.failBindingPublication(published.error) ?? published;
-        }
-        release();
-        return ok(undefined);
-      } catch (cause) {
-        if (committedInput) return source?.failBindingPublication(cause) ?? err(stale());
-        throw cause;
-      } finally {
-        observing = false;
-      }
+      },
+      release: () => {
+        closed = true;
+        for (const task of tasks) task.release();
+        finished(api);
+      },
     },
-    release,
-  });
+    stale,
+  );
   let accepted = false;
   try {
     if (entry === undefined || !live()) return err(stale());
@@ -333,28 +294,24 @@ function prepareCameraInputs(
       let transferred = false;
       try {
         const preparedMaterial =
-          tableTarget === undefined || tableTarget.materialBuffer === scene.materialBuffer
+          tables === undefined || tables.materialBuffer === scene.materialBuffer
             ? undefined
-            : fact.materialCache.prepareTableBindings(
-                fact.owner.internals,
-                tableTarget,
-                scopeCurrent,
-              );
+            : fact.materialCache.prepareTableBindings(fact.owner.internals, tables, scopeCurrent);
         if (preparedMaterial !== undefined && !preparedMaterial.ok) return preparedMaterial;
         material = preparedMaterial?.value;
-        if (material !== undefined && tableTarget !== undefined)
+        if (material !== undefined && tables !== undefined)
           material = prepareShadowMaterialTableBindings(
             material,
             fact.device,
             fact.owner.frameState.shadowMaterialBindGroups,
-            tableTarget,
+            tables,
             scopeCurrent,
           );
         const result = fact.production.prepareInputBindings(
           scene,
           input,
           scopeCurrent,
-          tableTarget,
+          tables,
           material,
         );
         if (!result.ok) return result;
@@ -371,6 +328,6 @@ function prepareCameraInputs(
     accepted = true;
     return ok(api);
   } finally {
-    if (!accepted) release();
+    if (!accepted) api.release();
   }
 }

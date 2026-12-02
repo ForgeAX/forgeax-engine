@@ -22,7 +22,7 @@ import { testPlatform } from '../src/__tests__/platform-fixture';
 // input-attach.browser.test.ts -- M3 (w6) acceptanceCheck: 5-path coverage
 // for the auto-attach + auto-detach wiring landing in
 // packages/app/src/internal/input-attach.ts (w7) + the createApp(canvas, opts?)
-// wiring in packages/app/src/create-app.ts.
+// wiring in packages/app/src/app-assembly.ts.
 //
 // Anchors:
 //   - AC-05 four-step input ergonomics:

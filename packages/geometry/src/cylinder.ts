@@ -15,29 +15,21 @@
 import type { AssetError, MeshAsset } from '@forgeax/engine-types';
 import { err, type Result } from '@forgeax/engine-types';
 import { degenerate } from './box';
+import { poleGridIndices, writeQuadGrid } from './grid-indices';
 import {
   createPrimitiveAttributes,
   finishPrimitiveMesh,
   type PrimitiveAttributes,
+  set2,
+  set3,
 } from './primitive-attributes';
-
-type Cap = readonly [radius: number, direction: 1 | -1];
-
-/** Closed ends with a positive radius; an open-ended surface has none. */
-function cylinderCaps(radiusTop: number, radiusBottom: number, openEnded: boolean): Cap[] {
-  if (openEnded) return [];
-  const caps: Cap[] = [
-    [radiusTop, 1],
-    [radiusBottom, -1],
-  ];
-  return caps.filter(([radius]) => radius > 0);
-}
 
 /** Write one cap fan (centre + ring) at `vIdx`/`iIdx`; returns the next cursors. */
 function writeCap(
   attributes: PrimitiveAttributes,
   indices: Uint32Array,
-  [radius, direction]: Cap,
+  radius: number,
+  direction: 1 | -1,
   halfHeight: number,
   rs: number,
   cursor: { vIdx: number; iIdx: number },
@@ -46,20 +38,16 @@ function writeCap(
   const centerIdx = vIdx;
   attributes.position[vIdx * 3 + 1] = direction * halfHeight;
   attributes.normal[vIdx * 3 + 1] = direction;
-  attributes.uv[vIdx * 2 + 0] = 0.5;
-  attributes.uv[vIdx * 2 + 1] = 0.5;
+  set2(attributes.uv, vIdx, 0.5, 0.5);
   vIdx++;
   const ringStart = vIdx;
   for (let ix = 0; ix <= rs; ix++) {
     const theta = (ix / rs) * Math.PI * 2;
     const sinT = Math.sin(theta);
     const cosT = Math.cos(theta);
-    attributes.position[vIdx * 3 + 0] = radius * sinT;
-    attributes.position[vIdx * 3 + 1] = direction * halfHeight;
-    attributes.position[vIdx * 3 + 2] = radius * cosT;
+    set3(attributes.position, vIdx, radius * sinT, direction * halfHeight, radius * cosT);
     attributes.normal[vIdx * 3 + 1] = direction;
-    attributes.uv[vIdx * 2 + 0] = sinT * 0.5 + 0.5;
-    attributes.uv[vIdx * 2 + 1] = cosT * 0.5 + 0.5;
+    set2(attributes.uv, vIdx, sinT * 0.5 + 0.5, cosT * 0.5 + 0.5);
     vIdx++;
   }
   const flip = direction < 0 ? 1 : 0;
@@ -80,31 +68,24 @@ export function createCylinderGeometry(
   heightSegments: number = 1,
   openEnded: boolean = false,
 ): Result<MeshAsset, AssetError> {
-  if (radiusTop < 0 || radiusBottom < 0 || height <= 0) {
+  if (radiusTop < 0 || radiusBottom < 0 || height <= 0)
     return err(
       degenerate(`radiusTop=${radiusTop}, radiusBottom=${radiusBottom}, height=${height}`),
     );
-  }
-  if (radiusTop === 0 && radiusBottom === 0) {
-    return err(degenerate(`radiusTop=0 and radiusBottom=0; at least one must be > 0`));
-  }
+  if (radiusTop === 0 && radiusBottom === 0)
+    return err(degenerate('radiusTop=0 and radiusBottom=0; at least one must be > 0'));
   const rs = radialSegments | 0;
   const hs = heightSegments | 0;
   if (rs < 3) return err(degenerate(`radialSegments=${rs}; minimum 3`));
   if (hs < 1) return err(degenerate(`heightSegments=${hs}; minimum 1`));
 
   const halfHeight = height / 2;
-  // Side: (rs + 1) * (hs + 1) vertices
-  const sideVertexCount = (rs + 1) * (hs + 1);
-  // Caps: each cap has 1 center + (rs + 1) ring vertices and rs triangles.
-  const caps = cylinderCaps(radiusTop, radiusBottom, openEnded);
-  const vertexCount = sideVertexCount + caps.length * (rs + 2);
-  const indexCount = rs * hs * 6 + caps.length * rs * 3;
+  const topCap = !openEnded && radiusTop > 0;
+  const bottomCap = !openEnded && radiusBottom > 0;
+  const capCount = Number(topCap) + Number(bottomCap);
+  const attributes = createPrimitiveAttributes((rs + 1) * (hs + 1) + capCount * (rs + 2));
+  const indices = new Uint32Array(rs * hs * 6 + capCount * rs * 3);
 
-  const attributes = createPrimitiveAttributes(vertexCount);
-  const indices = new Uint32Array(indexCount);
-
-  // --- side ---
   let vIdx = 0;
   const slope = (radiusBottom - radiusTop) / height;
   for (let iy = 0; iy <= hs; iy++) {
@@ -116,45 +97,116 @@ export function createCylinderGeometry(
       const theta = u * Math.PI * 2;
       const sinT = Math.sin(theta);
       const cosT = Math.cos(theta);
-      const x = radius * sinT;
-      const z = radius * cosT;
-      const nx = sinT;
-      const ny = slope;
-      const nz = cosT;
-      // normalize
-      const nlen = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
-      attributes.position[vIdx * 3 + 0] = x;
-      attributes.position[vIdx * 3 + 1] = y;
-      attributes.position[vIdx * 3 + 2] = z;
-      attributes.normal[vIdx * 3 + 0] = nx / nlen;
-      attributes.normal[vIdx * 3 + 1] = ny / nlen;
-      attributes.normal[vIdx * 3 + 2] = nz / nlen;
-      attributes.uv[vIdx * 2 + 0] = u;
-      // UV.v uses the WebGPU top-left convention (V=0 = image top).
-      attributes.uv[vIdx * 2 + 1] = v;
+      const nlen = Math.hypot(sinT, slope, cosT) || 1;
+      set3(attributes.position, vIdx, radius * sinT, y, radius * cosT);
+      set3(attributes.normal, vIdx, sinT / nlen, slope / nlen, cosT / nlen);
+      set2(attributes.uv, vIdx, u, v);
       vIdx++;
     }
   }
 
-  let iIdx = 0;
-  for (let iy = 0; iy < hs; iy++) {
-    for (let ix = 0; ix < rs; ix++) {
-      const a = (rs + 1) * iy + ix;
-      const b = (rs + 1) * (iy + 1) + ix;
-      const c = (rs + 1) * (iy + 1) + ix + 1;
-      const d = (rs + 1) * iy + ix + 1;
-      indices[iIdx++] = a;
-      indices[iIdx++] = b;
-      indices[iIdx++] = d;
-      indices[iIdx++] = b;
-      indices[iIdx++] = c;
-      indices[iIdx++] = d;
+  const iIdx = writeQuadGrid(indices, rs, hs);
+  const cursor = { vIdx, iIdx };
+  if (topCap) writeCap(attributes, indices, radiusTop, 1, halfHeight, rs, cursor);
+  if (bottomCap) writeCap(attributes, indices, radiusBottom, -1, halfHeight, rs, cursor);
+
+  return finishPrimitiveMesh(attributes, indices);
+}
+
+/** A cone has one cylindrical side with a zero top radius. */
+export function createConeGeometry(
+  radius: number,
+  height: number,
+  radialSegments: number = 16,
+  heightSegments: number = 1,
+  openEnded: boolean = false,
+): Result<MeshAsset, AssetError> {
+  if (radius <= 0) return err(degenerate(`radius=${radius}`));
+  if (height <= 0) return err(degenerate(`height=${height}`));
+  return createCylinderGeometry(0, radius, height, radialSegments, heightSegments, openEnded);
+}
+
+/** Build a procedural capsule geometry aligned with Bevy Capsule3d / Three.js CapsuleGeometry. */
+export function createCapsuleGeometry(
+  radius: number,
+  length: number,
+  capSegments: number = 4,
+  radialSegments: number = 8,
+): Result<MeshAsset, AssetError> {
+  if (radius <= 0) return err(degenerate(`radius=${radius}`));
+  if (length < 0) return err(degenerate(`length=${length}`));
+  const cs = capSegments | 0;
+  const rs = radialSegments | 0;
+  if (cs < 1) return err(degenerate(`capSegments=${cs}; minimum 1`));
+  if (rs < 3) return err(degenerate(`radialSegments=${rs}; minimum 3`));
+
+  const halfLength = length / 2;
+  const latRows = 2 * (cs + 1);
+  const attributes = createPrimitiveAttributes(latRows * (rs + 1));
+
+  let vIdx = 0;
+  for (let row = 0; row < latRows; row++) {
+    const topHemi = row <= cs;
+    const a = ((topHemi ? row : row - (cs + 1)) / cs) * (Math.PI / 2);
+    const ringR = radius * (topHemi ? Math.sin(a) : Math.cos(a));
+    const centerY = topHemi ? halfLength : -halfLength;
+    const y = centerY + radius * (topHemi ? Math.cos(a) : -Math.sin(a));
+    const v = row / (latRows - 1);
+    for (let ix = 0; ix <= rs; ix++) {
+      const u = ix / rs;
+      const theta = u * Math.PI * 2;
+      const x = ringR * Math.sin(theta);
+      const z = ringR * Math.cos(theta);
+      const ny = y - centerY;
+      const nlen = Math.hypot(x, ny, z) || 1;
+      set3(attributes.position, vIdx, x, y, z);
+      set3(attributes.normal, vIdx, x / nlen, ny / nlen, z / nlen);
+      set2(attributes.uv, vIdx, u, v);
+      vIdx++;
     }
   }
 
-  // Caps share their geometry; their orientation supplies the normal and winding.
-  const cursor = { vIdx, iIdx };
-  for (const cap of caps) writeCap(attributes, indices, cap, halfHeight, rs, cursor);
+  return finishPrimitiveMesh(attributes, poleGridIndices(rs, latRows));
+}
 
+export function createTorusGeometry(
+  radius: number,
+  tube: number,
+  radialSegments: number = 8,
+  tubularSegments: number = 24,
+): Result<MeshAsset, AssetError> {
+  if (radius <= 0) return err(degenerate(`radius=${radius}`));
+  if (tube <= 0) return err(degenerate(`tube=${tube}`));
+  const rs = radialSegments | 0;
+  const ts = tubularSegments | 0;
+  if (rs < 3) return err(degenerate(`radialSegments=${rs}; minimum 3`));
+  if (ts < 3) return err(degenerate(`tubularSegments=${ts}; minimum 3`));
+
+  const attributes = createPrimitiveAttributes((rs + 1) * (ts + 1));
+  const indices = new Uint32Array(rs * ts * 6);
+
+  let vIdx = 0;
+  for (let j = 0; j <= rs; j++) {
+    const v = (j / rs) * Math.PI * 2;
+    const cosV = Math.cos(v);
+    const sinV = Math.sin(v);
+    for (let i = 0; i <= ts; i++) {
+      const u = (i / ts) * Math.PI * 2;
+      const cosU = Math.cos(u);
+      const sinU = Math.sin(u);
+      const x = (radius + tube * cosV) * cosU;
+      const y = (radius + tube * cosV) * sinU;
+      const z = tube * sinV;
+      const nx = x - radius * cosU;
+      const ny = y - radius * sinU;
+      const nlen = Math.hypot(nx, ny, z) || 1;
+      set3(attributes.position, vIdx, x, y, z);
+      set3(attributes.normal, vIdx, nx / nlen, ny / nlen, z / nlen);
+      set2(attributes.uv, vIdx, i / ts, j / rs);
+      vIdx++;
+    }
+  }
+
+  writeQuadGrid(indices, ts, rs, true);
   return finishPrimitiveMesh(attributes, indices);
 }

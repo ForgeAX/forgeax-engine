@@ -1,8 +1,7 @@
 import { pcurvePoint } from '../../src/brep/curves.ts';
 import { splitFace } from '../../src/brep/edit.ts';
 import { pipeElbow } from '../../src/brep/elbow.ts';
-import { filletBox } from '../../src/brep/fillet-box.ts';
-import { filletCylinder } from '../../src/brep/fillet-cylinder.ts';
+import { filletBox, filletCylinder } from '../../src/brep/fillet.ts';
 import { compact, draftOf } from '../../src/brep/rebuild.ts';
 import { transformShape } from '../../src/brep/transform.ts';
 import type { Coedge, Edge, Frame, Shape, Surface } from '../../src/brep/types.ts';

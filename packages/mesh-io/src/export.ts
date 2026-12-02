@@ -4,9 +4,7 @@ import { Worker } from 'node:worker_threads';
 import { type AssetError, ok, type Result } from '@forgeax/engine-types';
 import { OBJExporter } from 'three/addons/exporters/OBJExporter.js';
 import { STLExporter } from 'three/addons/exporters/STLExporter.js';
-import { formatFailure } from './errors.js';
-import { exportObject, type MeshExportItem } from './geometry.js';
-import { runMeshWorker } from './worker.js';
+import { exportObject, formatFailure, type MeshExportItem, runMeshWorker } from './geometry.js';
 
 export type MeshExportFormat = 'gltf' | 'glb' | 'obj' | 'stl';
 

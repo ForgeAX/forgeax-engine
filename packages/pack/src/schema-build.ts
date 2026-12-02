@@ -12,9 +12,7 @@ export function buildSceneAssetValidator(
   addFormats(localAjv, ['uuid']);
 
   const componentsProperties: Record<string, object> = {};
-  for (const [name, sub] of Object.entries(componentSchemas)) {
-    componentsProperties[name] = sub;
-  }
+  for (const [name, sub] of Object.entries(componentSchemas)) componentsProperties[name] = sub;
 
   const componentsSchema = {
     type: 'object',

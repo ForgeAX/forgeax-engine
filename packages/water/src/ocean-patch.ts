@@ -7,6 +7,7 @@ import type {
   WaterAdvancedTextureReadback,
 } from './advanced-simulation';
 import type { Vec3, WaterError, WaterQueryInput, WaterQueryResult } from './contracts';
+import { AdvancedSimLifecycle, immutableClone, isValidCompletion } from './gpu-sim-lifecycle.js';
 import {
   composeWaterQueryResidual,
   residualQueryFailure,
@@ -19,6 +20,7 @@ import {
   type WaterResidualQuerySource,
 } from './query-residual';
 import { validateWaterAsset } from './validate';
+import { gpuFinite, gpuPositive, nonnegative, safeInt } from './validation-schema.js';
 
 type OceanRecipe = WaterAdvancedRecipe & {
   readonly asset: WaterAdvancedRecipe['asset'] & {
@@ -26,17 +28,12 @@ type OceanRecipe = WaterAdvancedRecipe & {
   };
 };
 
-function hasOceanPatchConfig(recipe: WaterAdvancedRecipe): recipe is OceanRecipe {
-  return recipe.asset.oceanPatchConfig !== undefined;
-}
+const nonnegInt = safeInt();
+const ACTIVE_QUERY_STATUSES = new Set(['ready', 'paused', 'stale']);
+const INACTIVE_FRAME_STATUSES = new Set(['retired', 'unavailable', 'unsupported']);
 
-function freezeRecipe<T>(value: T): T {
-  if (value && typeof value === 'object') {
-    for (const child of Object.values(value)) freezeRecipe(child);
-    Object.freeze(value);
-  }
-  return value;
-}
+const hasOceanPatchConfig = (recipe: WaterAdvancedRecipe): recipe is OceanRecipe =>
+  recipe.asset.oceanPatchConfig !== undefined;
 
 export type WaterOceanPatchState =
   | Readonly<{ status: 'disabled' | 'retired' }>
@@ -58,6 +55,7 @@ export type WaterOceanPatchState =
       generation: number;
       error: WaterAdvancedError;
     }>;
+
 /** A zero-volume localized vertical-velocity impulse, evolved by the gravity-wave field. */
 export type WaterWaveImpulse = Readonly<{
   positionXZ: readonly [number, number];
@@ -101,6 +99,22 @@ export type WaterOceanPatchTextureReadback = Omit<WaterAdvancedTextureReadback, 
       'generation' | 'sequence' | 'timeSeconds' | 'nativeSourceStep'
     >;
   }>;
+type VisualNormalOutput = Readonly<{
+  generation: number;
+  revision: number;
+  noiseRevision: number | null;
+  size: number;
+  completion: WaterAdvancedCompletion;
+}>;
+
+type QueryReadbackInput = Readonly<{
+  width: number;
+  height: number;
+  bytesPerRow: number;
+  bytes: Uint8Array;
+  completion: WaterAdvancedCompletion;
+}>;
+
 export type WaterOceanPatchInspection = Readonly<{
   recipeGuid: string;
   recipeVersion: string;
@@ -113,13 +127,7 @@ export type WaterOceanPatchInspection = Readonly<{
     noiseRevision: number | null;
     valid: boolean;
     error?: WaterAdvancedError;
-    output?: Readonly<{
-      generation: number;
-      revision: number;
-      noiseRevision: number | null;
-      size: number;
-      completion: WaterAdvancedCompletion;
-    }>;
+    output?: VisualNormalOutput;
   }>;
   submittedSequence: number;
   completedSequence: number;
@@ -177,16 +185,25 @@ export function waterOceanPatchOutputNames(recipeGuid: string, worldIdentity: st
   });
 }
 
+type IssuedFrameRecord = {
+  submitted: boolean;
+  captureStages: boolean;
+  reset: boolean;
+  references: number;
+  completion?: WaterAdvancedCompletion;
+  stageCompletion?: WaterAdvancedCompletion;
+  visualNormalDetailFft?: Readonly<{
+    revision: number;
+    size: number;
+    deviceGeneration: number;
+  }>;
+};
+
 /** One World owns the request, clock and receipts; Render alone owns its GPU resources. */
 export class WaterOceanPatch {
   readonly recipe: OceanRecipe;
-  #generation = 1;
-  #sequence = 0;
-  #submittedSequence = 0;
-  #completedSequence = 0;
-  #enabled = true;
+  readonly #sim: AdvancedSimLifecycle<WaterOceanPatchFrame, WaterOceanPatchTextureReadback>;
   #paused = false;
-  #reset = true;
   #timeSeconds = 0;
   #deltaSeconds: number | undefined;
   #nativeSourceTimeSeconds: number | undefined;
@@ -198,42 +215,15 @@ export class WaterOceanPatch {
   #visualNoiseRevision: number | null = null;
   #visualRevision = 1;
   #visualOutputValid = false;
-  #visualOutput:
-    | Readonly<{
-        generation: number;
-        revision: number;
-        noiseRevision: number | null;
-        size: number;
-        completion: WaterAdvancedCompletion;
-      }>
-    | undefined;
+  #visualOutput: VisualNormalOutput | undefined;
   #visualError: WaterAdvancedError | undefined;
   #state: WaterOceanPatchState;
   #events: WaterOceanPatchInspection['events'][number][] = [];
-  #pending: WaterOceanPatchFrame | undefined;
   #waveImpulses: (WaterWaveImpulse & { readonly sequence: number })[] = [];
   #waveImpulseSequence = 0;
   #captureRequest = 0;
   #submittedCaptureRequest = 0;
-  #issued = new WeakMap<
-    WaterOceanPatchFrame,
-    {
-      submitted: boolean;
-      captureStages: boolean;
-      reset: boolean;
-      references: number;
-      completion?: WaterAdvancedCompletion;
-      stageCompletion?: WaterAdvancedCompletion;
-      visualNormalDetailFft?: Readonly<{
-        revision: number;
-        size: number;
-        deviceGeneration: number;
-      }>;
-    }
-  >();
-  #completion: WaterAdvancedCompletion | undefined;
-  #readbacks: readonly WaterOceanPatchTextureReadback[] = [];
-  #readbackError: WaterAdvancedError | undefined;
+  #issued = new WeakMap<WaterOceanPatchFrame, IssuedFrameRecord>();
   #queryBinding: WaterResidualQueryBinding | undefined;
   #queryRegion: WaterResidualQueryRegion | undefined;
   #queryField: WaterResidualQueryField | undefined;
@@ -249,7 +239,11 @@ export class WaterOceanPatch {
   #queryLifecycle = 0;
 
   private constructor(recipe: OceanRecipe) {
-    this.recipe = freezeRecipe(structuredClone(recipe));
+    this.recipe = immutableClone(recipe);
+    this.#sim = new AdvancedSimLifecycle<WaterOceanPatchFrame, WaterOceanPatchTextureReadback>(
+      recipe.guid,
+      'inspect the World OceanPatch recipe and current device generation before resetting',
+    );
     this.#state = {
       status: 'initializing',
       generation: 1,
@@ -257,6 +251,7 @@ export class WaterOceanPatch {
       requestedSize: recipe.asset.oceanPatchConfig.fftResolution,
     };
   }
+
   static create(recipe: WaterAdvancedRecipe): Result<WaterOceanPatch, WaterAdvancedError> {
     const valid = validateWaterAsset(recipe.asset);
     if (
@@ -278,41 +273,40 @@ export class WaterOceanPatch {
       });
     return ok(new WaterOceanPatch(recipe));
   }
+
   failure(code: WaterAdvancedError['code'], expected: string, cause?: unknown): WaterAdvancedError {
-    return Object.freeze({
-      code,
-      expected,
-      hint: 'inspect the World OceanPatch recipe and current device generation before resetting',
-      detail: Object.freeze({
-        recipeGuid: this.recipe.guid,
-        generation: this.#generation,
-        ...(cause === undefined ? {} : { cause }),
-      }),
-    });
+    return this.#sim.failure(code, expected, cause);
   }
+
   update(deltaSeconds: number): Result<void, WaterAdvancedError> {
     if (this.#state.status === 'retired')
       return err(this.failure('water-advanced-disabled', 'a live World OceanPatch'));
-    if (!Number.isFinite(deltaSeconds) || deltaSeconds < 0)
+    if (!nonnegative(deltaSeconds))
       return err(
         this.failure('water-advanced-invalid-input', 'finite nonnegative frame delta seconds'),
       );
     this.#deltaSeconds = deltaSeconds;
     return ok(undefined);
   }
+
   bindNoiseRevision(revision: number | null): void {
     if (revision === this.#noiseRevision || this.#state.status === 'retired') return;
     this.#noiseRevision = revision;
     this.reset();
   }
+
+  #hasVisualNormalDetailFft(): boolean {
+    return (
+      this.recipe.asset.configurationVersion === 2 &&
+      'visualNormalDetailFft' in this.recipe.asset.oceanPatchConfig
+    );
+  }
+
   /** A visual child revision never invalidates residual, query, foam or force history. */
   bindVisualNormalDetailNoiseRevision(revision: number | null): void {
-    const config = this.recipe.asset.oceanPatchConfig;
     if (
       this.#state.status === 'retired' ||
-      this.recipe.asset.configurationVersion !== 2 ||
-      !config ||
-      !('visualNormalDetailFft' in config) ||
+      !this.#hasVisualNormalDetailFft() ||
       revision === this.#visualNoiseRevision
     )
       return;
@@ -320,18 +314,15 @@ export class WaterOceanPatch {
     this.#visualRevision++;
     this.#visualOutputValid = false;
     this.#visualError = undefined;
-    this.abandonUnretainedPending();
+    this.#abandonUnretainedPending();
   }
+
   unavailableVisualNormalDetailFft(error: WaterAdvancedError): void {
-    if (
-      this.#state.status === 'retired' ||
-      this.recipe.asset.configurationVersion !== 2 ||
-      !('visualNormalDetailFft' in this.recipe.asset.oceanPatchConfig)
-    )
-      return;
+    if (this.#state.status === 'retired' || !this.#hasVisualNormalDetailFft()) return;
     this.#visualOutputValid = false;
     this.#visualError = error;
   }
+
   /** The opt-in rigid source and its waves share the completed native solver clock. */
   bindNativeSourceTime(
     source: object,
@@ -342,9 +333,8 @@ export class WaterOceanPatch {
       return err(this.failure('water-advanced-disabled', 'a live World OceanPatch'));
     if (
       this.recipe.asset.oceanPatchConfig.algorithm !== 'mode-projected-gravity/1' ||
-      !Number.isFinite(timeSeconds) ||
-      timeSeconds < 0 ||
-      (completedStep !== undefined && (!Number.isSafeInteger(completedStep) || completedStep < 0))
+      !nonnegative(timeSeconds) ||
+      (completedStep !== undefined && !nonnegInt(completedStep))
     )
       return err(
         this.failure(
@@ -363,45 +353,48 @@ export class WaterOceanPatch {
     if (this.#nativeSourceTimeSeconds !== timeSeconds || this.#nativeSourceStep !== completedStep) {
       this.#nativeSourceTimeSeconds = timeSeconds;
       this.#nativeSourceStep = completedStep;
-      this.#pending = undefined;
+      this.#sim.pending = undefined;
     }
     return ok(undefined);
   }
+
   setEnabled(enabled: boolean): void {
-    if (this.#enabled === enabled || this.#state.status === 'retired') return;
-    this.#enabled = enabled;
+    if (this.#sim.enabled === enabled || this.#state.status === 'retired') return;
+    this.#sim.enabled = enabled;
     if (enabled) this.reset();
     else {
-      this.#generation++;
+      this.#sim.generation++;
       this.#state = { status: 'disabled' };
       this.#visualOutputValid = false;
       this.#visualError = undefined;
-      this.clearPending();
+      this.#clearPending();
     }
   }
+
   setPaused(paused: boolean): void {
     if (this.#paused === paused || this.#state.status === 'retired') return;
     this.#paused = paused;
     this.#queryLifecycle++;
     this.#queryField = undefined;
     if (!paused) this.#sourceRevision++;
-    this.#pending = undefined;
+    this.#sim.pending = undefined;
     if (this.#state.status === 'ready' || this.#state.status === 'paused')
       this.#state = { ...this.#state, status: paused ? 'paused' : 'ready' };
-    if (paused) this.event('paused', this.recipe.asset.oceanPatchConfig.fftResolution);
+    if (paused) this.#event('paused', this.recipe.asset.oceanPatchConfig.fftResolution);
   }
+
   enqueueWaveImpulse(input: WaterWaveImpulse): Result<number, WaterAdvancedError> {
     const config = this.recipe.asset.oceanPatchConfig;
-    if (!this.#enabled || this.#state.status === 'retired')
+    if (!this.#sim.enabled || this.#state.status === 'retired')
       return err(this.failure('water-advanced-disabled', 'an enabled live wave field'));
-    const finiteF32 = (value: number) => Number.isFinite(Math.fround(value));
     if (
       config.algorithm !== 'mode-projected-gravity/1' ||
       input.positionXZ.length !== 2 ||
-      ![...input.positionXZ, input.radiusM, input.velocityImpulseMps, input.timeSeconds].every(
-        finiteF32,
-      ) ||
-      Math.fround(input.radiusM) <= 0 ||
+      !gpuFinite(input.positionXZ[0]) ||
+      !gpuFinite(input.positionXZ[1]) ||
+      !gpuPositive(input.radiusM) ||
+      !gpuFinite(input.velocityImpulseMps) ||
+      !gpuFinite(input.timeSeconds) ||
       input.radiusM > config.domainLengthM / 8 ||
       input.timeSeconds < 0 ||
       input.timeSeconds < (this.#waveImpulses.at(-1)?.timeSeconds ?? 0) ||
@@ -409,9 +402,7 @@ export class WaterOceanPatch {
         (value, axis) => Math.abs(value - (config.centerXZ[axis] ?? 0)) > config.domainLengthM / 2,
       ) ||
       (input.sourceReceiver !== undefined &&
-        ![input.sourceReceiver.entity, input.sourceReceiver.generation].every(
-          (value) => Number.isSafeInteger(value) && value >= 0,
-        )) ||
+        (!nonnegInt(input.sourceReceiver.entity) || !nonnegInt(input.sourceReceiver.generation))) ||
       this.#waveImpulses.length >= 64
     )
       return err(
@@ -431,71 +422,75 @@ export class WaterOceanPatch {
         sequence,
       }),
     );
-    this.abandonUnretainedPending();
+    this.#abandonUnretainedPending();
     return ok(sequence);
   }
+
   reset(): void {
     if (this.#state.status === 'retired') return;
-    this.#generation++;
+    this.#sim.generation++;
     this.#timeSeconds = 0;
-    this.#reset = true;
+    this.#sim.resetFlag = true;
     this.#visualOutputValid = false;
     this.#visualError = undefined;
     this.#sourceRevision++;
-    this.clearPending();
-    this.#state = this.#enabled
+    this.#clearPending();
+    this.#state = this.#sim.enabled
       ? {
           status: 'initializing',
-          generation: this.#generation,
+          generation: this.#sim.generation,
           allocation: 'initial-1x1',
           requestedSize: this.recipe.asset.oceanPatchConfig.fftResolution,
         }
       : { status: 'disabled' };
-    this.event('reset', 1);
+    this.#event('reset', 1);
   }
+
   requestStageCapture(): void {
     if (this.#state.status === 'retired') return;
     this.#captureRequest++;
-    this.#readbacks = [];
-    this.#readbackError = undefined;
-    this.#pending = undefined;
+    this.#sim.clearReadbacks();
   }
+
   configureQueryFeedback(binding: WaterResidualQueryBinding | undefined): void {
     if (this.#state.status === 'retired') return;
     if (canonicalJson(binding) === canonicalJson(this.#queryBinding)) return;
     this.#queryBinding = binding && Object.freeze({ ...binding });
     this.#queryLifecycle++;
     this.#queryRegion = undefined;
-    this.clearQueryRequestAccumulation();
+    this.#clearQueryRequestAccumulation();
     this.#queryReceivers = [];
     this.#queryField = undefined;
     this.#queryError = undefined;
-    this.#pending = undefined;
+    this.#sim.pending = undefined;
   }
+
   invalidateQueryBody(guid: string, generation: number | undefined): void {
     if (this.#queryBinding?.bodyGuid !== guid || this.#queryBinding.bodyGeneration === generation)
       return;
     this.#queryLifecycle++;
     this.#queryField = undefined;
     this.#queryRegion = undefined;
-    this.clearQueryRequestAccumulation();
-    this.#pending = undefined;
+    this.#clearQueryRequestAccumulation();
+    this.#sim.pending = undefined;
     this.#queryError = residualQueryFailure('body-generation');
   }
+
   queryLifecycleIdentity(guid: string): string | undefined {
     if (this.#queryBinding?.bodyGuid !== guid) return;
     return canonicalJson([
       this.recipe.guid,
       this.recipe.contentVersion,
-      this.#generation,
+      this.#sim.generation,
       this.#sourceRevision,
       this.#queryLifecycle,
       this.#paused,
-      this.#enabled,
+      this.#sim.enabled,
       this.#queryBinding,
     ]);
   }
-  private queryDomain(): WaterResidualQueryDomain | undefined {
+
+  #queryDomain(): WaterResidualQueryDomain | undefined {
     const config = this.recipe.asset.oceanPatchConfig;
     if (config.algorithm !== 'mode-projected-gravity/1') return;
     return {
@@ -506,6 +501,7 @@ export class WaterOceanPatch {
       yawRadians: 0,
     };
   }
+
   /**
    * Runtime supplies resolved pontoon positions; the tile contains exact original source cells.
    * Request positions are consumed by value during this call; callers may mutate their arrays after return.
@@ -522,17 +518,18 @@ export class WaterOceanPatch {
     if (config.algorithm !== 'mode-projected-gravity/1' || positions.length === 0) return;
     const n = config.fftResolution,
       size = Math.min(n, 128),
-      spacing = config.domainLengthM / n;
-    let insideCount = 0;
-    let minX = Infinity,
+      spacing = config.domainLengthM / n,
+      half = config.domainLengthM / 2;
+    let insideCount = 0,
+      minX = Infinity,
       maxX = -Infinity,
       minZ = Infinity,
       maxZ = -Infinity;
     for (const position of positions) {
       if (
         !position.every(Number.isFinite) ||
-        !(Math.abs(position[0] - config.centerXZ[0]) <= config.domainLengthM / 2) ||
-        !(Math.abs(position[2] - config.centerXZ[1]) <= config.domainLengthM / 2)
+        !(Math.abs(position[0] - config.centerXZ[0]) <= half) ||
+        !(Math.abs(position[2] - config.centerXZ[1]) <= half)
       )
         continue;
       insideCount += 1;
@@ -542,56 +539,37 @@ export class WaterOceanPatch {
       maxZ = Math.max(maxZ, position[2]);
     }
     if (insideCount === 0) return;
-    if (
-      receiver &&
-      !this.#queryReceivers.some(
-        (row) => row.entity === receiver.entity && row.generation === receiver.generation,
-      )
-    ) {
-      if (this.#queryReceivers.length >= 32) {
-        this.#queryError = residualQueryFailure('receiver-limit');
-        return;
-      }
-      this.#queryReceivers.push(Object.freeze({ ...receiver }));
-    }
+    if (!this.#registerQueryReceiver(receiver)) return;
     if (this.#queryRequestCount + insideCount > 1024) {
       this.#queryError = residualQueryFailure('region-request-limit');
-      this.clearQueryRequestAccumulation();
+      this.#clearQueryRequestAccumulation();
       this.#queryRegion = undefined;
       return;
     }
     this.#queryRequestCount += insideCount;
-    if (this.#queryWorldBounds) {
-      this.#queryWorldBounds.minX = Math.min(this.#queryWorldBounds.minX, minX);
-      this.#queryWorldBounds.maxX = Math.max(this.#queryWorldBounds.maxX, maxX);
-      this.#queryWorldBounds.minZ = Math.min(this.#queryWorldBounds.minZ, minZ);
-      this.#queryWorldBounds.maxZ = Math.max(this.#queryWorldBounds.maxZ, maxZ);
-    } else {
-      this.#queryWorldBounds = { minX, maxX, minZ, maxZ };
-    }
-    const bounds = this.#queryWorldBounds;
-    const minXPixel = (bounds.minX - config.centerXZ[0]) / spacing + n / 2 - 0.5;
-    const maxXPixel = (bounds.maxX - config.centerXZ[0]) / spacing + n / 2 - 0.5;
-    const minZPixel = (bounds.minZ - config.centerXZ[1]) / spacing + n / 2 - 0.5;
-    const maxZPixel = (bounds.maxZ - config.centerXZ[1]) / spacing + n / 2 - 0.5;
-    const low = [Math.min(minXPixel, maxXPixel), Math.min(minZPixel, maxZPixel)];
-    const high = [Math.max(minXPixel, maxXPixel), Math.max(minZPixel, maxZPixel)];
+    const bounds = this.#mergeQueryBounds(minX, maxX, minZ, maxZ);
+    const toPixel = (value: number, center: number) => (value - center) / spacing + n / 2 - 0.5;
+    const lowX = toPixel(bounds.minX, config.centerXZ[0]),
+      highX = toPixel(bounds.maxX, config.centerXZ[0]);
+    const lowZ = toPixel(bounds.minZ, config.centerXZ[1]),
+      highZ = toPixel(bounds.maxZ, config.centerXZ[1]);
     const padding = Math.ceil(2 / spacing) + 2;
     if (
-      low.some(
-        (value, axis) => !Number.isFinite(value) || Number(high[axis]) - value + padding * 2 > size,
-      )
+      !Number.isFinite(lowX) ||
+      !Number.isFinite(lowZ) ||
+      highX - lowX + padding * 2 > size ||
+      highZ - lowZ + padding * 2 > size
     ) {
       this.#queryError = residualQueryFailure('region-limit', { maximumCellsPerAxis: size });
-      this.clearQueryRequestAccumulation();
+      this.#clearQueryRequestAccumulation();
       this.#queryRegion = undefined;
       return;
     }
     const wrap = (value: number) => ((value % n) + n) % n;
     this.#queryRegion = {
       offset: [
-        wrap(Math.floor((Number(low[0]) + Number(high[0]) - size) / 2)),
-        wrap(Math.floor((Number(low[1]) + Number(high[1]) - size) / 2)),
+        wrap(Math.floor((lowX + highX - size) / 2)),
+        wrap(Math.floor((lowZ + highZ - size) / 2)),
       ],
       size: [size, size],
     };
@@ -601,6 +579,33 @@ export class WaterOceanPatch {
     )
       this.#queryError = undefined;
   }
+
+  #registerQueryReceiver(receiver: WaterResidualQueryReceiver | undefined): boolean {
+    if (
+      !receiver ||
+      this.#queryReceivers.some(
+        (row) => row.entity === receiver.entity && row.generation === receiver.generation,
+      )
+    )
+      return true;
+    if (this.#queryReceivers.length >= 32) {
+      this.#queryError = residualQueryFailure('receiver-limit');
+      return false;
+    }
+    this.#queryReceivers.push(Object.freeze({ ...receiver }));
+    return true;
+  }
+
+  #mergeQueryBounds(minX: number, maxX: number, minZ: number, maxZ: number) {
+    if (this.#queryWorldBounds) {
+      this.#queryWorldBounds.minX = Math.min(this.#queryWorldBounds.minX, minX);
+      this.#queryWorldBounds.maxX = Math.max(this.#queryWorldBounds.maxX, maxX);
+      this.#queryWorldBounds.minZ = Math.min(this.#queryWorldBounds.minZ, minZ);
+      this.#queryWorldBounds.maxZ = Math.max(this.#queryWorldBounds.maxZ, maxZ);
+    } else this.#queryWorldBounds = { minX, maxX, minZ, maxZ };
+    return this.#queryWorldBounds;
+  }
+
   /** Runtime's current enabled native participants own receiver lifetime, independently of render cadence. */
   retainQueryReceivers(receivers: readonly WaterResidualQueryReceiver[]): void {
     this.#queryReceivers = this.#queryReceivers.filter((row) =>
@@ -609,12 +614,13 @@ export class WaterOceanPatch {
       ),
     );
   }
+
   applyQueryResidual(
     result: WaterQueryResult,
     input: WaterQueryInput,
   ): Result<WaterQueryResult, WaterError> {
     if (result.bodyGuid !== this.#queryBinding?.bodyGuid) return ok(result);
-    const domain = this.queryDomain();
+    const domain = this.#queryDomain();
     if (domain === undefined) return ok(result);
     return composeWaterQueryResidual(
       result,
@@ -623,71 +629,46 @@ export class WaterOceanPatch {
         ? {
             binding: this.#queryBinding,
             domain,
-            ...(['ready', 'paused', 'stale'].includes(this.#state.status) && this.#queryField
+            ...(ACTIVE_QUERY_STATUSES.has(this.#state.status) && this.#queryField
               ? { field: this.#queryField }
               : {}),
           }
         : undefined,
     );
   }
+
   /** One detached bounded field per worker task, shared by its pontoon queries. */
   queryFeedbackSnapshot(guid: string): WaterResidualQuerySource | undefined {
     if (this.#queryBinding?.bodyGuid !== guid) return;
-    const domain = this.queryDomain();
+    const domain = this.#queryDomain();
     if (domain === undefined) return;
     return {
       binding: this.#queryBinding,
       domain,
-      ...(['ready', 'paused', 'stale'].includes(this.#state.status) && this.#queryField
-        ? {
-            field: { ...this.#queryField, heightsM: Array.from(this.#queryField.heightsM) },
-          }
+      ...(ACTIVE_QUERY_STATUSES.has(this.#state.status) && this.#queryField
+        ? { field: { ...this.#queryField, heightsM: Array.from(this.#queryField.heightsM) } }
         : {}),
     };
   }
+
   acceptQueryReadback(
     frame: WaterOceanPatchFrame,
-    readback:
-      | Readonly<{
-          width: number;
-          height: number;
-          bytesPerRow: number;
-          bytes: Uint8Array;
-          completion: WaterAdvancedCompletion;
-        }>
-      | undefined,
+    readback: QueryReadbackInput | undefined,
   ): Result<void, WaterError> {
     const issued = this.#issued.get(frame),
       query = frame.queryFeedback;
     if (!this.#queryReservations.has(frame)) return err(residualQueryFailure('unissued-readback'));
     this.#queryReservations.delete(frame);
     this.#queryInFlight.delete(frame.sequence);
-    if (!issued) return err(residualQueryFailure('retired-readback'));
     if (
-      !query ||
       !issued?.completion ||
-      frame.generation !== this.#generation ||
+      !query ||
+      frame.generation !== this.#sim.generation ||
       query.lifecycleRevision !== this.#queryLifecycle ||
       canonicalJson(query.binding) !== canonicalJson(this.#queryBinding)
     )
       return err(residualQueryFailure('retired-readback'));
-    const admitsReadbackLayout = (): boolean =>
-      !(
-        frame.nativeSourceStep === undefined ||
-        frame.nativeSourceTimeSeconds === undefined ||
-        !readback ||
-        readback.width !== query.size[0] ||
-        readback.height !== query.size[1] * (1 + (query.receivers?.length ?? 0)) ||
-        readback.bytesPerRow < readback.width * 4 ||
-        readback.bytes.byteLength < readback.height * readback.bytesPerRow ||
-        canonicalJson(readback.completion) !== canonicalJson(issued.completion)
-      );
-    if (
-      !admitsReadbackLayout() ||
-      !readback ||
-      frame.nativeSourceStep === undefined ||
-      frame.nativeSourceTimeSeconds === undefined
-    ) {
+    if (!this.#validQueryReadbackLayout(frame, query, issued, readback) || !readback) {
       this.#queryError = residualQueryFailure('readback-unavailable');
       return err(this.#queryError);
     }
@@ -717,8 +698,8 @@ export class WaterOceanPatch {
       patchGeneration: frame.generation,
       deviceGeneration: readback.completion.deviceGeneration,
       sourceSequence: frame.sequence,
-      sourcePhysicsStep: frame.nativeSourceStep,
-      timeSeconds: frame.nativeSourceTimeSeconds,
+      sourcePhysicsStep: frame.nativeSourceStep as number,
+      timeSeconds: frame.nativeSourceTimeSeconds as number,
       simulationTimeSeconds: frame.timeSeconds,
       completedFrame: readback.completion.frameId,
       resolution: config.fftResolution,
@@ -734,128 +715,142 @@ export class WaterOceanPatch {
     this.#queryError = undefined;
     return ok(undefined);
   }
+
+  #validQueryReadbackLayout(
+    frame: WaterOceanPatchFrame,
+    query: NonNullable<WaterOceanPatchFrame['queryFeedback']>,
+    issued: IssuedFrameRecord,
+    readback: QueryReadbackInput | undefined,
+  ): boolean {
+    return Boolean(
+      frame.nativeSourceStep !== undefined &&
+        frame.nativeSourceTimeSeconds !== undefined &&
+        readback &&
+        readback.width === query.size[0] &&
+        readback.height === query.size[1] * (1 + (query.receivers?.length ?? 0)) &&
+        readback.bytesPerRow >= readback.width * 4 &&
+        readback.bytes.byteLength >= readback.height * readback.bytesPerRow &&
+        canonicalJson(readback.completion) === canonicalJson(issued.completion),
+    );
+  }
+
   unavailableReadbacks(
     frame: WaterOceanPatchFrame,
     cause?: unknown,
   ): Result<void, WaterAdvancedError> {
     const issued = this.#issued.get(frame);
     if (
-      frame.generation !== this.#generation ||
+      frame.generation !== this.#sim.generation ||
       !issued?.submitted ||
       !issued.captureStages ||
       frame.captureRequest !== this.#captureRequest
     )
       return ok(undefined);
     delete issued.stageCompletion;
-    const error = this.failure(
-      'water-advanced-readback-unavailable',
-      'completed feature-texture observations delivered to the World owner',
-      cause,
+    return err(
+      this.#sim.markReadbacksUnavailable(
+        'completed feature-texture observations delivered to the World owner',
+        cause,
+      ),
     );
-    this.#readbackError = error;
-    return err(error);
   }
+
   frame(): WaterOceanPatchFrame | undefined {
     if (
-      !this.#enabled ||
+      !this.#sim.enabled ||
       this.#deltaSeconds === undefined ||
-      ['retired', 'unavailable', 'unsupported'].includes(this.#state.status)
+      INACTIVE_FRAME_STATUSES.has(this.#state.status)
     )
       return undefined;
     const native = this.recipe.asset.oceanPatchConfig.algorithm === 'mode-projected-gravity/1';
     if (native && this.#nativeSourceTimeSeconds === undefined) return undefined;
-    const deltaSeconds = this.#deltaSeconds;
-    const issuing = !this.#pending;
+    const issuing = !this.#sim.pending;
     if (issuing && this.#queryBinding && this.#queryRegion && this.#queryInFlight.size >= 3)
       this.#querySkipped++;
-    const createPendingFrame = (): WaterOceanPatchFrame => {
-      return Object.freeze({
-        recipe: this.recipe,
-        generation: this.#generation,
-        sequence: ++this.#sequence,
-        timeSeconds:
-          native && !this.#paused
-            ? (this.#nativeSourceTimeSeconds ?? this.#timeSeconds)
-            : this.#timeSeconds + (this.#paused || this.#reset ? 0 : deltaSeconds),
-        paused: this.#paused,
-        reset: this.#reset,
-        reseedSource: this.#sourceRevision !== this.#submittedSourceRevision,
-        sourceRevision: this.#sourceRevision,
-        noiseRevision: this.#noiseRevision,
-        ...(this.recipe.asset.configurationVersion === 2
-          ? {
-              visualNormalDetailFft: Object.freeze({
-                revision: this.#visualRevision,
-                noiseRevision: this.#visualNoiseRevision,
-                reset: !this.#visualOutputValid,
-              }),
-            }
-          : {}),
-        queryReceivers: Object.freeze([...this.#queryReceivers]),
-        ...(this.#nativeSourceStep === undefined
-          ? {}
-          : { nativeSourceStep: this.#nativeSourceStep }),
-        ...(this.#nativeSourceTimeSeconds === undefined
-          ? {}
-          : { nativeSourceTimeSeconds: this.#nativeSourceTimeSeconds }),
-        captureStages: this.#captureRequest !== this.#submittedCaptureRequest,
-        captureRequest:
-          this.#captureRequest !== this.#submittedCaptureRequest ? this.#captureRequest : null,
-        waveImpulses: Object.freeze(
-          this.#paused ||
-            (this.#state.status === 'initializing' && this.#state.allocation === 'initial-1x1')
-            ? []
-            : this.#waveImpulses.filter(
-                (impulse) =>
-                  impulse.timeSeconds <=
-                  (native
-                    ? (this.#nativeSourceTimeSeconds ?? this.#timeSeconds)
-                    : this.#timeSeconds),
-              ),
-        ),
-        ...(this.#queryBinding &&
-        this.#nativeSourceStep !== undefined &&
-        this.#queryRegion &&
-        this.#queryInFlight.size < 3
-          ? {
-              queryFeedback: {
-                ...this.#queryRegion,
-                binding: this.#queryBinding,
-                lifecycleRevision: this.#queryLifecycle,
-                receivers: Object.freeze([...this.#queryReceivers]),
-              },
-            }
-          : {}),
-      });
-    };
-    this.#pending ??= createPendingFrame();
-    if (!this.#issued.has(this.#pending))
-      this.#issued.set(this.#pending, {
+    if (issuing) {
+      const pending = this.#buildPendingFrame(native, this.#deltaSeconds);
+      this.#sim.pending = pending;
+      this.#issued.set(pending, {
         submitted: false,
         captureStages: false,
-        reset: this.#pending.reset,
+        reset: pending.reset,
         references: 0,
       });
-    if (this.#pending.queryFeedback && !this.#queryReservations.has(this.#pending)) {
-      this.#queryInFlight.add(this.#pending.sequence);
-      this.#queryReservations.set(this.#pending, { submitted: false });
+      if (pending.queryFeedback) {
+        this.#queryInFlight.add(pending.sequence);
+        this.#queryReservations.set(pending, { submitted: false });
+      }
+      this.#clearQueryRequestAccumulation();
     }
-    if (issuing) this.clearQueryRequestAccumulation();
-    return this.#pending;
+    return this.#sim.pending;
   }
+
+  #buildPendingFrame(native: boolean, deltaSeconds: number): WaterOceanPatchFrame {
+    const captureStages = this.#captureRequest !== this.#submittedCaptureRequest;
+    const cutoff = native
+      ? (this.#nativeSourceTimeSeconds ?? this.#timeSeconds)
+      : this.#timeSeconds;
+    return Object.freeze({
+      recipe: this.recipe,
+      generation: this.#sim.generation,
+      sequence: this.#sim.nextSequence(),
+      timeSeconds:
+        native && !this.#paused
+          ? (this.#nativeSourceTimeSeconds ?? this.#timeSeconds)
+          : this.#timeSeconds + (this.#paused || this.#sim.resetFlag ? 0 : deltaSeconds),
+      paused: this.#paused,
+      reset: this.#sim.resetFlag,
+      reseedSource: this.#sourceRevision !== this.#submittedSourceRevision,
+      sourceRevision: this.#sourceRevision,
+      noiseRevision: this.#noiseRevision,
+      ...(this.recipe.asset.configurationVersion === 2
+        ? {
+            visualNormalDetailFft: Object.freeze({
+              revision: this.#visualRevision,
+              noiseRevision: this.#visualNoiseRevision,
+              reset: !this.#visualOutputValid,
+            }),
+          }
+        : {}),
+      queryReceivers: Object.freeze([...this.#queryReceivers]),
+      ...(this.#nativeSourceStep === undefined ? {} : { nativeSourceStep: this.#nativeSourceStep }),
+      ...(this.#nativeSourceTimeSeconds === undefined
+        ? {}
+        : { nativeSourceTimeSeconds: this.#nativeSourceTimeSeconds }),
+      captureStages,
+      captureRequest: captureStages ? this.#captureRequest : null,
+      waveImpulses: Object.freeze(
+        this.#paused ||
+          (this.#state.status === 'initializing' && this.#state.allocation === 'initial-1x1')
+          ? []
+          : this.#waveImpulses.filter((impulse) => impulse.timeSeconds <= cutoff),
+      ),
+      ...(this.#queryBinding &&
+      this.#nativeSourceStep !== undefined &&
+      this.#queryRegion &&
+      this.#queryInFlight.size < 3
+        ? {
+            queryFeedback: {
+              ...this.#queryRegion,
+              binding: this.#queryBinding,
+              lifecycleRevision: this.#queryLifecycle,
+              receivers: Object.freeze([...this.#queryReceivers]),
+            },
+          }
+        : {}),
+    });
+  }
+
   submitted(
     frame: WaterOceanPatchFrame,
-    applied: Readonly<{
-      reset: boolean;
-      captureStages: boolean;
-    }> = frame,
+    applied: Readonly<{ reset: boolean; captureStages: boolean }> = frame,
   ): Result<void, WaterAdvancedError> {
     const issued = this.#issued.get(frame);
     if (
-      frame.generation !== this.#generation ||
+      frame.generation !== this.#sim.generation ||
       !issued ||
       issued.submitted ||
-      frame.sequence <= this.#submittedSequence ||
+      frame.sequence <= this.#sim.submittedSequence ||
       (applied.captureStages && !frame.captureStages)
     )
       return err(
@@ -864,9 +859,9 @@ export class WaterOceanPatch {
           'an issued unacknowledged World OceanPatch frame in submission order',
         ),
       );
-    this.#submittedSequence = frame.sequence;
+    this.#sim.submittedSequence = frame.sequence;
     this.#timeSeconds = frame.timeSeconds;
-    this.#reset = false;
+    this.#sim.resetFlag = false;
     this.#submittedSourceRevision = frame.sourceRevision;
     if (applied.captureStages && frame.captureRequest !== null)
       this.#submittedCaptureRequest = frame.captureRequest;
@@ -879,9 +874,10 @@ export class WaterOceanPatch {
       const consumed = new Set(frame.waveImpulses.map((impulse) => impulse.sequence));
       this.#waveImpulses = this.#waveImpulses.filter((impulse) => !consumed.has(impulse.sequence));
     }
-    if (this.#pending === frame) this.#pending = undefined;
+    if (this.#sim.pending === frame) this.#sim.pending = undefined;
     return ok(undefined);
   }
+
   visualNormalDetailFftSubmitted(
     frame: WaterOceanPatchFrame,
     size: number,
@@ -892,7 +888,7 @@ export class WaterOceanPatch {
     const visual = frame.visualNormalDetailFft;
     if (
       !issued?.submitted ||
-      frame.generation !== this.#generation ||
+      frame.generation !== this.#sim.generation ||
       !visual ||
       visual.revision !== this.#visualRevision ||
       visual.noiseRevision !== this.#visualNoiseRevision ||
@@ -900,8 +896,7 @@ export class WaterOceanPatch {
       config.algorithm !== 'mode-projected-gravity/1' ||
       !('visualNormalDetailFft' in config) ||
       size !== config.visualNormalDetailFft.fftResolution ||
-      !Number.isSafeInteger(deviceGeneration) ||
-      deviceGeneration < 0
+      !nonnegInt(deviceGeneration)
     )
       return err(
         this.failure(
@@ -916,14 +911,17 @@ export class WaterOceanPatch {
     });
     return ok(undefined);
   }
+
   retain(frame: WaterOceanPatchFrame): void {
     const issued = this.#issued.get(frame);
     if (issued) issued.references++;
   }
+
   submittedQueryReadback(frame: WaterOceanPatchFrame): void {
     const reservation = this.#queryReservations.get(frame);
     if (reservation) reservation.submitted = true;
   }
+
   discarded(frame: WaterOceanPatchFrame): void {
     const issued = this.#issued.get(frame);
     if (issued && --issued.references > 0) return;
@@ -933,23 +931,25 @@ export class WaterOceanPatch {
       this.#queryReservations.delete(frame);
       this.#queryInFlight.delete(frame.sequence);
     }
-    if (this.#pending === frame) this.#pending = undefined;
+    if (this.#sim.pending === frame) this.#sim.pending = undefined;
   }
+
   allocated(size: number, deviceGeneration: number): void {
     if (this.#state.status === 'retired') return;
     if (size === 1) {
-      this.event('created-1x1', 1, deviceGeneration);
+      this.#event('created-1x1', 1, deviceGeneration);
       this.#state = {
         status: 'initializing',
-        generation: this.#generation,
+        generation: this.#sim.generation,
         allocation: 'resolution-requested',
         requestedSize: this.recipe.asset.oceanPatchConfig.fftResolution,
       };
     } else {
-      this.event('requested-resolution', size, deviceGeneration);
-      this.#state = { status: 'stale', generation: this.#generation, size, deviceGeneration };
+      this.#event('requested-resolution', size, deviceGeneration);
+      this.#state = { status: 'stale', generation: this.#sim.generation, size, deviceGeneration };
     }
   }
+
   completed(
     frame: WaterOceanPatchFrame,
     completion: WaterAdvancedCompletion,
@@ -958,11 +958,9 @@ export class WaterOceanPatch {
   ): Result<void, WaterAdvancedError> {
     const issued = this.#issued.get(frame);
     if (
-      frame.generation !== this.#generation ||
+      frame.generation !== this.#sim.generation ||
       !issued?.submitted ||
-      ![completion.frameId, completion.deviceGeneration, completion.graphGeneration].every(
-        (value) => Number.isSafeInteger(value) && value >= 0,
-      )
+      !isValidCompletion(completion)
     )
       return err(
         this.failure(
@@ -973,89 +971,75 @@ export class WaterOceanPatch {
     if (frame.queryFeedback) issued.completion = Object.freeze({ ...completion });
     if (issued.captureStages && frame.captureRequest === this.#captureRequest)
       issued.stageCompletion = Object.freeze({ ...completion });
-    if (frame.sequence <= this.#completedSequence) return ok(undefined);
-    this.#completedSequence = frame.sequence;
-    this.#completion = Object.freeze({ ...completion });
-    const acceptVisualNormalCompletion = (): void => {
-      const visualSubmission = issued.visualNormalDetailFft;
-      const visual = frame.visualNormalDetailFft;
-      const visualConfig =
-        frame.recipe.asset.configurationVersion === 2 &&
-        frame.recipe.asset.oceanPatchConfig.algorithm === 'mode-projected-gravity/1' &&
-        'visualNormalDetailFft' in frame.recipe.asset.oceanPatchConfig
-          ? frame.recipe.asset.oceanPatchConfig.visualNormalDetailFft
-          : undefined;
-      if (
-        visualSubmission &&
-        visualConfig &&
-        visual &&
-        visualSubmission.revision === this.#visualRevision &&
-        visual.revision === this.#visualRevision &&
-        visual.noiseRevision === this.#visualNoiseRevision &&
-        visualSubmission.size === visualConfig.fftResolution &&
-        visualSubmission.deviceGeneration === completion.deviceGeneration
-      ) {
-        this.#visualOutputValid = true;
-        this.#visualOutput = Object.freeze({
-          generation: frame.generation,
-          revision: visual.revision,
-          noiseRevision: visual.noiseRevision,
-          size: visualSubmission.size,
-          completion: Object.freeze({ ...completion }),
-        });
-      }
-    };
-    acceptVisualNormalCompletion();
+    if (!this.#sim.recordCompletion(frame.sequence, completion)) return ok(undefined);
+    this.#acceptVisualNormalCompletion(frame, issued, completion);
     if (!allocation && !issued.reset && size > 1) {
       const first = this.#state.status !== 'ready' && this.#state.status !== 'paused';
       this.#state = {
         status: this.#paused ? 'paused' : 'ready',
-        generation: this.#generation,
+        generation: this.#sim.generation,
         size,
         deviceGeneration: completion.deviceGeneration,
         completedFrame: completion.frameId,
       };
-      if (first) this.event('ready', size, completion.deviceGeneration);
+      if (first) this.#event('ready', size, completion.deviceGeneration);
     }
     return ok(undefined);
   }
+
+  #acceptVisualNormalCompletion(
+    frame: WaterOceanPatchFrame,
+    issued: IssuedFrameRecord,
+    completion: WaterAdvancedCompletion,
+  ): void {
+    const visualSubmission = issued.visualNormalDetailFft;
+    const visual = frame.visualNormalDetailFft;
+    const config = frame.recipe.asset.oceanPatchConfig;
+    const visualConfig =
+      frame.recipe.asset.configurationVersion === 2 &&
+      config.algorithm === 'mode-projected-gravity/1' &&
+      'visualNormalDetailFft' in config
+        ? config.visualNormalDetailFft
+        : undefined;
+    if (
+      visualSubmission &&
+      visualConfig &&
+      visual &&
+      visualSubmission.revision === this.#visualRevision &&
+      visual.revision === this.#visualRevision &&
+      visual.noiseRevision === this.#visualNoiseRevision &&
+      visualSubmission.size === visualConfig.fftResolution &&
+      visualSubmission.deviceGeneration === completion.deviceGeneration
+    ) {
+      this.#visualOutputValid = true;
+      this.#visualOutput = Object.freeze({
+        generation: frame.generation,
+        revision: visual.revision,
+        noiseRevision: visual.noiseRevision,
+        size: visualSubmission.size,
+        completion: Object.freeze({ ...completion }),
+      });
+    }
+  }
+
   acceptReadbacks(
     frame: WaterOceanPatchFrame,
     readbacks: readonly WaterAdvancedTextureReadback[],
   ): Result<void, WaterAdvancedError> {
     const issued = this.#issued.get(frame);
-    if (frame.generation !== this.#generation || !issued?.submitted)
+    if (frame.generation !== this.#sim.generation || !issued?.submitted)
       return err(
         this.failure(
           'water-advanced-stale-generation',
           'readbacks for an issued submitted World OceanPatch frame',
         ),
       );
-    if (!issued?.captureStages || frame.captureRequest !== this.#captureRequest)
+    if (!issued.captureStages || frame.captureRequest !== this.#captureRequest)
       return ok(undefined);
-    const completion = issued.stageCompletion;
-    if (
-      frame.generation !== this.#generation ||
-      !completion ||
-      readbacks.some(
-        (row) =>
-          row.completion.frameId !== completion.frameId ||
-          row.completion.deviceGeneration !== completion.deviceGeneration ||
-          row.completion.graphGeneration !== completion.graphGeneration,
-      )
-    )
-      return err(
-        this.failure(
-          'water-advanced-stale-generation',
-          'readbacks paired with the exact World OceanPatch completion',
-        ),
-      );
-    delete issued.stageCompletion;
-    if (readbacks.length === 0)
-      return this.unavailableReadbacks(frame, { reason: 'no-feature-texture-observations' });
-    this.#readbackError = undefined;
-    this.#readbacks = structuredClone(
-      readbacks.map((row) => ({
+    const accepted = this.#sim.acceptStageReadbacks(
+      readbacks,
+      issued.stageCompletion,
+      (row) => ({
         ...row,
         sourceFrame: {
           generation: frame.generation,
@@ -1065,46 +1049,54 @@ export class WaterOceanPatch {
             ? {}
             : { nativeSourceStep: frame.nativeSourceStep }),
         },
-      })),
+      }),
+      'readbacks paired with the exact World OceanPatch completion',
+      'completed feature-texture observations delivered to the World owner',
+      () => delete issued.stageCompletion,
     );
-    return ok(undefined);
+    return accepted.ok ? ok(undefined) : accepted;
   }
+
   textureReadbacks(): readonly WaterOceanPatchTextureReadback[] {
-    return structuredClone(this.#readbacks);
+    return this.#sim.textureReadbacks();
   }
+
   fail(error: WaterAdvancedError): void {
     if (this.#state.status === 'retired') return;
     this.#visualOutputValid = false;
     this.#queryLifecycle++;
     this.#state = {
       status: error.code === 'water-advanced-unsupported' ? 'unsupported' : 'unavailable',
-      generation: this.#generation,
+      generation: this.#sim.generation,
       error,
     };
-    this.#pending = undefined;
+    this.#sim.pending = undefined;
     this.#issued = new WeakMap();
     this.#queryField = undefined;
   }
+
   deviceLost(): void {
     this.reset();
   }
+
   retire(): void {
     if (this.#state.status === 'retired') return;
-    this.#generation++;
-    this.#enabled = false;
+    this.#sim.generation++;
+    this.#sim.enabled = false;
     this.#visualOutputValid = false;
-    this.clearPending();
+    this.#clearPending();
     this.#queryBinding = undefined;
     this.#queryRegion = undefined;
-    this.clearQueryRequestAccumulation();
+    this.#clearQueryRequestAccumulation();
     this.#queryReceivers = [];
     this.#queryError = undefined;
     this.#nativeSourceOwner = undefined;
     this.#nativeSourceTimeSeconds = undefined;
     this.#nativeSourceStep = undefined;
     this.#state = { status: 'retired' };
-    this.event('retired', 0);
+    this.#event('retired', 0);
   }
+
   /** @internal Lightweight current facts for exact profiler pass-name admission. */
   _queryProfileState(): WaterOceanPatchQueryProfileState {
     const config = this.recipe.asset.oceanPatchConfig;
@@ -1121,24 +1113,25 @@ export class WaterOceanPatch {
     return Object.freeze({
       recipeGuid: this.recipe.guid,
       recipeVersion: this.recipe.contentVersion,
-      generation: this.#generation,
+      generation: this.#sim.generation,
       algorithm: config.algorithm,
       resolution: config.fftResolution,
       size,
-      enabled: this.#enabled,
+      enabled: this.#sim.enabled,
       ...(this.#queryBinding ? { binding: this.#queryBinding } : {}),
       receivers: Object.freeze(
         this.#queryReceivers.map((receiver) => Object.freeze({ ...receiver })),
       ),
     });
   }
+
   inspect(): WaterOceanPatchInspection {
     const accepted =
       this.#queryField && (({ heightsM: _heights, ...metadata }) => metadata)(this.#queryField);
     return Object.freeze({
       recipeGuid: this.recipe.guid,
       recipeVersion: this.recipe.contentVersion,
-      generation: this.#generation,
+      generation: this.#sim.generation,
       state: this.#state,
       timeSeconds: this.#timeSeconds,
       noiseRevision: this.#noiseRevision,
@@ -1153,12 +1146,12 @@ export class WaterOceanPatch {
             }),
           }
         : {}),
-      submittedSequence: this.#submittedSequence,
-      completedSequence: this.#completedSequence,
+      submittedSequence: this.#sim.submittedSequence,
+      completedSequence: this.#sim.completedSequence,
       pendingWaveImpulses: this.#waveImpulses.length,
       events: Object.freeze([...this.#events]),
-      ...(this.#completion ? { completion: this.#completion } : {}),
-      ...(this.#readbackError ? { readbackError: this.#readbackError } : {}),
+      ...(this.#sim.completion ? { completion: this.#sim.completion } : {}),
+      ...(this.#sim.readbackError ? { readbackError: this.#sim.readbackError } : {}),
       queryFeedback: {
         ...(this.#queryBinding ? { binding: this.#queryBinding } : {}),
         inFlight: this.#queryInFlight.size,
@@ -1175,23 +1168,23 @@ export class WaterOceanPatch {
       },
     });
   }
-  private clearQueryRequestAccumulation(): void {
+
+  #clearQueryRequestAccumulation(): void {
     this.#queryRequestCount = 0;
     this.#queryWorldBounds = undefined;
   }
-  private clearPending(): void {
+
+  #clearPending(): void {
     this.#waveImpulses = [];
     this.#queryLifecycle++;
-    this.#pending = undefined;
     this.#submittedCaptureRequest = this.#captureRequest;
     this.#issued = new WeakMap();
-    this.#readbacks = [];
-    this.#completion = undefined;
-    this.#readbackError = undefined;
+    this.#sim.resetCycle();
     this.#queryField = undefined;
   }
-  private abandonUnretainedPending(): void {
-    const frame = this.#pending;
+
+  #abandonUnretainedPending(): void {
+    const frame = this.#sim.pending;
     if (!frame) return;
     const issued = this.#issued.get(frame);
     if (issued && !issued.submitted && issued.references === 0) {
@@ -1202,9 +1195,10 @@ export class WaterOceanPatch {
         this.#queryInFlight.delete(frame.sequence);
       }
     }
-    this.#pending = undefined;
+    this.#sim.pending = undefined;
   }
-  private event(
+
+  #event(
     event: WaterOceanPatchInspection['events'][number]['event'],
     size: number,
     deviceGeneration?: number,
@@ -1212,7 +1206,7 @@ export class WaterOceanPatch {
     this.#events.push(
       Object.freeze({
         event,
-        generation: this.#generation,
+        generation: this.#sim.generation,
         size,
         ...(deviceGeneration === undefined ? {} : { deviceGeneration }),
       }),

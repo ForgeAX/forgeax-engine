@@ -1,8 +1,8 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
+import { WorkQueue } from '../../distance-queue';
 import type { ModelingError } from '../../errors';
-import { brepError } from '../types';
+import { brepFail } from '../types';
 import { cross3, dist3, dot3, len3, type P3, sub3 } from '../vec';
-import { MinHeap } from './heap';
 import { obbDistance, obbSize } from './obb';
 import type { Foot, Piece, Stationarity } from './pieces';
 
@@ -29,6 +29,7 @@ export interface PairResult {
 }
 
 interface Pair {
+  readonly priority: number;
   readonly a: Piece;
   readonly b: Piece;
   readonly lb: number;
@@ -82,9 +83,7 @@ export function searchPairs(
   options: SearchOptions = {},
 ): Result<PairResult, ModelingError> {
   if (setA.length === 0 || setB.length === 0)
-    return err(
-      brepError('brep-bad-argument', 'non-empty piece sets', { reason: 'distance-empty' }),
-    );
+    return brepFail('brep-bad-argument', 'non-empty piece sets', { reason: 'distance-empty' });
   const scale = Math.max(scaleOf(setA), scaleOf(setB), 1e-300);
   const tol = options.tol ?? 1e-9 * scale;
   const maxError = options.maxError ?? 1e-5 * scale;
@@ -101,7 +100,7 @@ export function searchPairs(
     }
   };
   let lowest = Infinity;
-  const heap = new MinHeap<Pair>();
+  const heap = new WorkQueue<Pair>((left, right) => left.priority < right.priority);
   const push = (a: Piece, b: Piece): void => {
     const lb = obbDistance(a.bound, b.bound);
     if (lb >= ub - tol) {
@@ -113,7 +112,7 @@ export function searchPairs(
     if (a.valid && b.valid) offer(a.point, b.point, a.foot(), b.foot());
     const spread =
       a.valid && b.valid ? Math.max(0, centres - lb) : 2 * (obbSize(a.bound) + obbSize(b.bound));
-    heap.push(lb + 0.1 * spread, { a, b, lb, polished: false });
+    heap.push({ a, b, lb, polished: false, priority: lb + 0.1 * spread });
   };
   for (const a of setA) for (const b of setB) push(a, b);
 
@@ -180,19 +179,17 @@ export function searchPairs(
     if (rest.lb < lowest) lowest = rest.lb;
   }
   if (!best)
-    return err(
-      brepError('brep-tol-exceeded', 'a pair of valid points', { reason: 'distance-no-candidate' }),
-    );
+    return brepFail('brep-tol-exceeded', 'a pair of valid points', {
+      reason: 'distance-no-candidate',
+    });
   const gap = Math.max(0, ub - Math.min(lowest, ub));
   if (gap > maxError && ub > stopBelow)
-    return err(
-      brepError('brep-tol-exceeded', `a distance gap of at most ${maxError}`, {
-        reason: 'distance-budget',
-        upper: ub,
-        gap,
-        expansions,
-      }),
-    );
+    return brepFail('brep-tol-exceeded', `a distance gap of at most ${maxError}`, {
+      reason: 'distance-budget',
+      upper: ub,
+      gap,
+      expansions,
+    });
   return ok({
     distance: ub,
     errorBound: gap,

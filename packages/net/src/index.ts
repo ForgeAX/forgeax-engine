@@ -10,34 +10,27 @@ export {
   EndpointError,
   isEndpointError,
 } from './endpoint/errors';
-export type { MemoryFaultController } from './endpoint/memory';
 // Memory endpoint (requirements AC-03)
-export {
-  createMemoryEndpointConnector,
-  createMemoryEndpointPair,
-  createMemoryEndpointPairWithController,
-} from './endpoint/memory';
+export * from './endpoint/memory';
 export type { ReplicationVisibility } from './replication/authority';
 export { AuthorityCoordinator, createAuthorityCoordinator } from './replication/authority';
 export { decodeReplicationPacket, encodeReplicationPacket } from './replication/codec';
 export * from './replication/constants';
-export {
-  NetError,
-  type NetErrorCode,
-  type NetErrorDetail,
-  type NetErrorDetailByCode,
-  type NetErrorDetailFor,
-} from './replication/errors';
-export { validateHandshake } from './replication/handshake';
+export * from './replication/errors';
 export type {
   DefineReplicationOptions,
   ReplicationLimits,
   ReplicationProfile,
 } from './replication/profile';
-export { DEFAULT_REPLICATION_LIMITS, defineReplication } from './replication/profile';
+export {
+  DEFAULT_REPLICATION_LIMITS,
+  defineReplication,
+  validateHandshake,
+} from './replication/profile';
 export type * from './replication/protocol';
 export * from './replication/replica';
 export type {
+  NetPluginConfig,
   NetSessionConfig,
   PeerSnapshot,
   RawMessage,
@@ -45,24 +38,5 @@ export type {
   SessionSnapshot,
 } from './session/net-session';
 // Session (requirements AC-04)
-export { NetSession } from './session/net-session';
-export type {
-  NetRecoveryOutcome,
-  NetRecoveryPolicy,
-  NetRecoverySnapshot,
-  NetSessionFailure,
-  NetSessionState,
-  NetSessionStateKind,
-  SessionId,
-} from './session/recovery';
-export {
-  createSessionId,
-  DEFAULT_NET_RECOVERY_POLICY,
-  isLegalNetSessionTransition,
-  isTerminalNetSessionState,
-  resolveNetRecoveryPolicy,
-  transitionNetSessionState,
-  validateNetRecoveryPolicy,
-} from './session/recovery';
-export type { NetPluginConfig } from './session/session-plugin';
-export { NetSessionResource, netPlugin } from './session/session-plugin';
+export { NetSession, NetSessionResource, netPlugin } from './session/net-session';
+export * from './session/recovery';

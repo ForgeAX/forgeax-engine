@@ -5,7 +5,7 @@ import { resourcePreviewArgsSchema } from '../domains/subject.js';
 import { inspectTextureSubject } from '../domains/texture.js';
 import { inspectVfxSubject } from '../domains/vfx.js';
 import { validateCanonicalKitReceipt } from '../kit/receipt.js';
-import { CANONICAL_KIT_RECEIPT } from '../kit/receipt.test-fixtures.js';
+import { CANONICAL_KIT_RECEIPT } from './receipt.test-fixtures.js';
 
 describe('native preview object admission', () => {
   it('rejects an array carrying request fields', () => {

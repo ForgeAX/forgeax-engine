@@ -1051,6 +1051,7 @@ version = "0.0.0"
 dependencies = [
  "forgeax-render-kernel-core",
  "pollster",
+ "serde",
  "vello_common",
  "vello_gpu",
  "wgpu",

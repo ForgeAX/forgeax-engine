@@ -1,3 +1,4 @@
+import { World } from '@forgeax/engine-ecs';
 import { describe, expect, it, vi } from 'vitest';
 import type { ReflectionProbeFact } from '../../reflection/projection';
 import { RenderReflectionProbe, renderProbesOf } from '../render-probes';
@@ -31,7 +32,7 @@ function fixture() {
     for (const spy of Object.values(spies)) spy.mockClear();
   };
   const rows = () => [...world.query({ read: [RenderReflectionProbe] }).unwrap()].length;
-  return { frame, spies, reset, rows };
+  return { world, frame, spies, reset, rows };
 }
 
 describe('RenderProbes', () => {
@@ -80,4 +81,24 @@ describe('RenderProbes', () => {
     expect(frame([]).facts).toEqual([]);
     expect(rows()).toBe(0);
   });
+});
+
+it('retries a partially published roster and releases the rejected probe allocation', () => {
+  const { world, frame, spies } = fixture();
+  const source = [probe(1), probe(2)];
+  const actual = World.prototype.spawn.bind(world);
+  const handles = vi.spyOn(world, 'allocUniqueRef');
+  const gone = actual().unwrap();
+  world.despawn(gone).unwrap();
+  const rejected = world.get(gone, RenderReflectionProbe);
+  if (rejected.ok) throw new Error('Expected a retired probe');
+  spies.spawn.mockImplementationOnce(actual).mockReturnValueOnce(rejected);
+  expect(() => frame(source)).toThrow();
+  const allocation = handles.mock.results.at(-1);
+  expect(allocation?.type).toBe('return');
+  if (allocation?.type !== 'return') throw new Error('Missing rejected probe handle');
+  expect(world.resolveUniqueRef(allocation.value).ok).toBe(false);
+  const accepted = frame(source);
+  expect(accepted.facts.map((p) => p.entityKey)).toEqual([1, 2]);
+  expect(spies.spawn).toHaveBeenCalledTimes(3);
 });

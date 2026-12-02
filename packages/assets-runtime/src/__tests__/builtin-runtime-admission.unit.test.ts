@@ -1,14 +1,14 @@
 import { equirectContribution } from '@forgeax/engine-image';
 import { type Asset, type AssetDecoderContribution, ok } from '@forgeax/engine-types';
 import { expect, test } from 'vitest';
-import { navigationMeshContribution } from '../../../navigation/src/asset-decoder';
+import { navigationMeshContribution } from '../../../navigation/src/navmesh';
 import {
   renderPipelineContribution,
   samplerContribution,
 } from '../../../render/src/assets/asset-decoders';
 import { defineAssetKind } from '../asset-kind';
 import { AssetRegistry } from '../asset-registry';
-import { pluginAssetDecoder } from '../loaders/plugin';
+import { pluginAssetDecoder } from '../loaders/contributions';
 
 const cases: readonly {
   contribution: AssetDecoderContribution<Asset>;

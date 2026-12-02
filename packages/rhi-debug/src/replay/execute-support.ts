@@ -175,6 +175,28 @@ export function passCall<K extends 'render-pass' | 'compute-pass' | 'pass'>(
   );
 }
 
+export function voidPassCall<K extends 'render-pass' | 'compute-pass' | 'pass'>(
+  context: ReplayExecutionContext,
+  event: RhiCallEvent,
+  eventIndex: number,
+  kind: K,
+  call: (pass: ReplayResourceValues[K extends 'pass' ? 'render-pass' | 'compute-pass' : K]) => void,
+): Result<void, RhiDebugError> {
+  return passCall(context, event, eventIndex, kind, (pass) => {
+    call(pass);
+    return ok(undefined);
+  });
+}
+
+export function checkResult(
+  result: Result<unknown, unknown>,
+  eventIndex: number,
+  event: RhiCallEvent,
+  stage: 'lookup' | 'create' | 'write' | 'encode' | 'finish' | 'submit',
+): Result<void, RhiDebugError> {
+  return result.ok ? ok(undefined) : eventFailure(eventIndex, event, stage, result.error);
+}
+
 export function missingResource(
   eventIndex: number,
   event: RhiCallEvent,

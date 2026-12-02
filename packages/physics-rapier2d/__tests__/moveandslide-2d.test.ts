@@ -554,6 +554,28 @@ describe('moveAndSlide 2D (AC-12)', () => {
       expect(t.y).toBeCloseTo(2, 1);
     });
 
+    it('uses an edited character offset on the next move and retires it on despawn', async () => {
+      const rapier = await loadRapier2D();
+      if ('code' in rapier) throw new Error(rapier.code);
+      const world = prepareWorld();
+      const pw = createRapier2DPhysicsWorld(rapier);
+      world.insertResource(PhysicsWorld2DResource, pw);
+      registerPhysicsSystems2D(world);
+      const char = spawnCharacter(world, [0, 1], { offset: 0.02 });
+      world.update(1 / 60).unwrap();
+      const delta = Float32Array.of(0, 0) as never;
+      pw.moveAndSlide(char, delta);
+      expect(pw.kccCache.get(char)?.offset()).toBeCloseTo(0.02);
+      world.set(char as never, CharacterController, { offset: 0.25 }).unwrap();
+      pw.moveAndSlide(char, delta);
+      expect(pw.kccCache.get(char)?.offset()).toBe(0.25);
+      expect(pw.getKinematicControllerStates()).toEqual([{ entity: char, offset: 0.25 }]);
+      world.despawn(char as never);
+      world.update(1 / 60).unwrap();
+      expect(pw.getKinematicControllerStates()).toEqual([]);
+      pw.dispose();
+    });
+
     it('AC-12m despawning a character clears its cached KCC on the next tick', async () => {
       const RAPIER = await loadOrNull();
       if (!RAPIER) return;

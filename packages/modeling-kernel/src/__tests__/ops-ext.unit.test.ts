@@ -312,6 +312,11 @@ describe('@forgeax/modeling-kernel ops-ext atlas, bake, and modeling operators',
     ).toBe(true);
     expect(rustExtSmooth(work, liveVerts(work), 0.4, -0.42, 1).ok).toBe(true);
     expect(rustExtUvPlanSeams(work, liveFaces(work), 45, true).ok).toBe(true);
+    expect(rustExtUvLightmap(work, 64, 2, 'uv1')).toMatchObject({
+      ok: false,
+      error: { code: 'kernel-precondition' },
+    });
+    expect(work.unwrapUv(liveFaces(work), { seams: 'marked', channel: 'uv0' }).ok).toBe(true);
     expect(rustExtUvLightmap(work, 64, 2, 'uv1').ok).toBe(true);
     expect(rustExtUvOverlaps(work, liveFaces(work), 'uv1').unwrap().length).toBe(0);
 

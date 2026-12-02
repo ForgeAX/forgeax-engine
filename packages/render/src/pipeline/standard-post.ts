@@ -5,8 +5,15 @@ import type {
   GraphTextureView,
 } from '@forgeax/engine-render-graph';
 import { RenderGraphError } from '@forgeax/engine-render-graph';
+import type { RhiCaps } from '@forgeax/engine-rhi';
 import { err, mipDimension, ok, type Result, textureFormatBlock } from '@forgeax/engine-types';
 import { BLOOM_QUALITY_HIGH, BLOOM_QUALITY_LOW, isTemporalAntialias } from '../components/camera';
+import {
+  type ComputeState,
+  computePipelineError,
+  createComputeStateForModule,
+  GraphPassBindings,
+} from '../compute-graph-state';
 import { addTypedDebugOverlayPass } from '../debug-draw-glue';
 import type { GraphAtmosphere } from '../environment/luts';
 import { RenderFeatureCapabilityMissingError, SceneDataUnavailableError } from '../errors/render';
@@ -27,6 +34,8 @@ import {
   LENS_FLARE_COMBINED,
   LENS_FLARE_PREFILTER,
 } from '../features/lens-flare-graph';
+import { LIGHT_SHAFTS_POST_PROCESS_ID } from '../features/light-shafts';
+import { addLightShaftPasses } from '../features/light-shafts-graph';
 import { MOTION_BLUR_FEATURE_IDENTITY } from '../features/motion-blur/motion-blur-execution';
 import { addNativeMotionBlur } from '../features/motion-blur/scene-velocity-motion-blur';
 import { addDistanceOutlinePasses } from '../features/outline/distance-graph';
@@ -36,6 +45,7 @@ import { addSmaaBlend, addSmaaWeights } from '../features/smaa/graph';
 import { isSmaaPostProcess } from '../features/smaa/shaders';
 import { POST_PROCESS_OUTPUT_DEPTH } from '../features/targets';
 import { GPU_TEXTURE_USAGE_COPY_SRC } from '../gpu-texture-usage';
+import { registerScenePipelinePreparation } from '../record/scene-pipeline-preparation';
 import type {
   OutputDither,
   RenderPipelineBuildContext,
@@ -50,6 +60,7 @@ import {
   resolveOutputDither,
 } from '../render-pipeline';
 import { SSR_SCENE_COLOR_HISTORY_PROGRAM } from '../ssr/scene-color-input';
+import { COLOR_PASS_SELECTOR, FORWARD_PASS_SELECTOR } from '../systems/pass-selector';
 import type { SceneVelocityInputs } from '../temporal/default-gbuffer-velocity';
 import { SCENE_DATA_TEMPORAL_V1_SCHEMA } from '../temporal/scene-data';
 import { bindStandardSceneDataTarget } from '../temporal/standard-scene-data';
@@ -62,15 +73,13 @@ import {
   addTypedFrameObservationPass,
   addTypedFullscreenPass,
   addTypedOutputTransformPass,
+  addTypedScenePass,
   addTypedTemporalResolvePass,
   type TemporalSecondaryReactivity,
   TYPED_BLOOM_PASS_NAMES,
   type TypedTemporalResolveTargets,
 } from '../typed-render-graph-primitives';
-import { addBloomDownsampleChain } from './bloom-downsample';
-import { type BloomFilterFormat, bloomFilterFormat } from './bloom-filter-format';
-import { addBloomPrefilter } from './bloom-prefilter';
-import { addHdrOutputEffects } from './hdr-output-effects';
+import { addWaterFluidGraph } from '../water/fluid-graph';
 import { addPostSceneColorHalf, declarePostSceneColorHalf } from './post-scene-color';
 import {
   renderExtentSize,
@@ -78,6 +87,7 @@ import {
   renderInternalSize,
   temporalAnalysisCapacity,
 } from './render-extent';
+import { addSingleLayerMediumRawDepthProducer } from './single-layer-medium-passes';
 import type { WaterInfoGraphTargets } from './standard-build-context';
 import {
   addAutoExposureExposurePass,
@@ -94,7 +104,73 @@ import { addStandardColorLutPass } from './standard-output/lut-gpu';
 import { addNativeOutputParameters, addNativeOutputPass } from './standard-output/native-gpu';
 import { addStandardToneLutPass } from './standard-output/tone-lut';
 import type { StandardOutputPlan } from './standard-output/types';
-import { addStandardPostProcessDepth } from './standard-post-depth';
+
+export type BloomFilterFormat = 'rgba16float' | 'rg11b10ufloat';
+
+export function bloomFilterFormat(
+  capabilities: Partial<Pick<RhiCaps, 'rg11b10ufloatRenderable'>> | undefined,
+): BloomFilterFormat {
+  return capabilities?.rg11b10ufloatRenderable === true ? 'rg11b10ufloat' : 'rgba16float';
+}
+
+function addOutputEffectChain(
+  context: RenderPipelineBuildContext<RenderPipelineFrame>,
+  input: RenderPipelineTarget,
+  effects: readonly string[],
+  prefix: string,
+  descriptor: GraphTextureDescriptor,
+) {
+  let color = input;
+  for (const [index, shader] of effects.entries()) {
+    const name = `${prefix}-${index}`;
+    const output = createRenderPipelineTarget(context.graph, `${name}-color`, descriptor);
+    if (!output.ok) return output;
+    const pass = addTypedFullscreenPass(context.graph, {
+      name,
+      shader,
+      input: color,
+      outputs: [output.value],
+    });
+    if (!pass.ok) return pass;
+    color = output.value;
+  }
+  return ok(color);
+}
+
+/** In-order, color-only HDR effects between the scene/Bloom and output encoding. */
+export function addHdrOutputEffects(
+  context: RenderPipelineBuildContext<RenderPipelineFrame>,
+  topology: RenderPipelineTopology,
+  input: RenderPipelineTarget,
+) {
+  return addOutputEffectChain(
+    context,
+    input,
+    topology.hdrOutputEffects ?? [],
+    'hdr-output-effect',
+    {
+      format: 'rgba16float',
+      size:
+        topology.extent === undefined ? 'surface' : renderExtentSize(topology.extent, 'internal'),
+      domain: 'linear-hdr',
+    },
+  );
+}
+
+/** In-order, color-only effects on the display-encoded image, after output encoding. */
+export function addEncodedOutputEffects(
+  context: RenderPipelineBuildContext<RenderPipelineFrame>,
+  topology: RenderPipelineTopology,
+  input: RenderPipelineTarget,
+) {
+  return addOutputEffectChain(
+    context,
+    input,
+    encodedPostEffects(topology, topology.preTemporalEffects ?? []),
+    'encoded-output-effect',
+    { format: topology.surface.storageFormat, size: 'surface', domain: 'display-encoded' },
+  );
+}
 
 export interface StandardPostSurface {
   readonly display?: RenderPipelineTarget;
@@ -130,36 +206,6 @@ function deriveStandardBloomLevels(
   return levels;
 }
 
-interface StandardBloomTargetSpecs {
-  readonly horizontal: readonly (GraphTextureDescriptor & { readonly label: string })[];
-  readonly vertical: readonly (GraphTextureDescriptor & { readonly label: string })[];
-  readonly levels: readonly StandardBloomLevelDimensions[];
-}
-
-function standardBloomTargetSpecs(
-  outputWidth: number,
-  outputHeight: number,
-  levelCount: number,
-  filterFormat: BloomFilterFormat,
-): StandardBloomTargetSpecs {
-  const levels = deriveStandardBloomLevels(outputWidth, outputHeight, levelCount);
-  return {
-    horizontal: levels.map((size, level) => ({
-      label: `${STANDARD_BLOOM_TARGET_SPEC.horizontalPrefix}${level}`,
-      format: filterFormat,
-      size,
-      domain: 'linear-hdr' as const,
-    })),
-    vertical: levels.map((size, level) => ({
-      label: `${STANDARD_BLOOM_TARGET_SPEC.verticalPrefix}${level}`,
-      format: filterFormat,
-      size,
-      domain: 'linear-hdr' as const,
-    })),
-    levels,
-  };
-}
-
 interface StandardBloomGraphInspection {
   readonly status: 'empty' | 'valid' | 'invalid';
   readonly targetCount: number;
@@ -171,19 +217,8 @@ interface StandardBloomGraphInspection {
   readonly verticalPassCount: number;
 }
 
-const emptyBloomGraphInspection = (): StandardBloomGraphInspection => ({
-  status: 'empty',
-  targetCount: 0,
-  targetBytes: 0,
-  passCount: 0,
-  levelCount: 0,
-  levelDimensions: [],
-  horizontalPassCount: 0,
-  verticalPassCount: 0,
-});
-
-const invalidBloomGraphInspection = (): StandardBloomGraphInspection => ({
-  status: 'invalid',
+const inactiveBloomGraph = (status: 'empty' | 'invalid'): StandardBloomGraphInspection => ({
+  status,
   targetCount: 0,
   targetBytes: 0,
   passCount: 0,
@@ -258,23 +293,33 @@ function resourceSize(
   ) {
     return undefined;
   }
-  return { width: descriptor.width, height: descriptor.height };
+  return descriptor;
 }
 
-function hasPassAccesses(
-  pass: CompiledRenderGraphInfo['passes'][number] | undefined,
-  accesses: readonly { readonly resource: string; readonly usage: string }[],
-  kind: 'raster' | 'compute' = 'raster',
+type BloomPass = CompiledRenderGraphInfo['passes'][number];
+
+function matchesAccess(
+  access: BloomPass['accesses'][number] | undefined,
+  resource: string,
+  usage: BloomPass['accesses'][number]['usage'],
 ): boolean {
+  return access?.resource === resource && access.usage === usage;
+}
+
+/** Raster filters sample their source and optional coarser level before writing one target. */
+function matchesBloomFilter(
+  pass: BloomPass | undefined,
+  source: string,
+  target: string,
+  coarser?: string,
+): boolean {
+  if (pass?.kind !== 'raster') return false;
+  const { accesses } = pass;
   return (
-    pass !== undefined &&
-    pass.kind === kind &&
-    pass.accesses.length === accesses.length &&
-    accesses.every(
-      (access, index) =>
-        pass.accesses[index]?.resource === access.resource &&
-        pass.accesses[index]?.usage === access.usage,
-    )
+    accesses.length === (coarser === undefined ? 2 : 3) &&
+    matchesAccess(accesses[0], source, 'sampled-read') &&
+    (coarser === undefined || matchesAccess(accesses[1], coarser, 'sampled-read')) &&
+    matchesAccess(accesses[accesses.length - 1], target, 'color-attachment')
   );
 }
 
@@ -283,20 +328,18 @@ function bloomOutputSize(
   compositedResource: CompiledRenderGraphInfo['resources'][number] | undefined,
   outputPass: CompiledRenderGraphInfo['passes'][number] | undefined,
 ): StandardBloomLevelDimensions | undefined {
-  const gradeOutput = graph.resources.find(
-    (resource) =>
-      resource.label ===
-      outputPass?.accesses.find((access) => access.usage === 'color-attachment')?.resource,
-  )?.descriptor;
-  return compositedResource === undefined
-    ? gradeOutput?.kind === 'texture' &&
-      gradeOutput.sampleCount === 1 &&
-      (gradeOutput.domain === 'display-encoded' ||
-        gradeOutput.domain === 'linear-ldr' ||
-        gradeOutput.domain === 'linear-hdr')
-      ? { width: gradeOutput.width, height: gradeOutput.height }
-      : undefined
-    : resourceSize(compositedResource);
+  if (compositedResource !== undefined) return resourceSize(compositedResource);
+  const label = outputPass?.accesses.find(
+    (access) => access.usage === 'color-attachment',
+  )?.resource;
+  const gradeOutput = graph.resources.find((resource) => resource.label === label)?.descriptor;
+  return gradeOutput?.kind === 'texture' &&
+    gradeOutput.sampleCount === 1 &&
+    (gradeOutput.domain === 'display-encoded' ||
+      gradeOutput.domain === 'linear-ldr' ||
+      gradeOutput.domain === 'linear-hdr')
+    ? gradeOutput
+    : undefined;
 }
 
 function inspectBloomGraphOutput(
@@ -331,11 +374,7 @@ function inspectBloomGraphOutput(
     sampled?.[1]?.resource !== (glare === undefined ? 'bloom-vertical-0' : LENS_FLARE_COMBINED) ||
     (composited === undefined
       ? (sampled?.length ?? 0) > 3
-      : !hasPassAccesses(terminal, [
-          { resource: scene, usage: 'sampled-read' },
-          { resource: 'bloom-vertical-0', usage: 'sampled-read' },
-          { resource: composited.label, usage: 'color-attachment' },
-        ]))
+      : !matchesBloomFilter(terminal, scene, composited.label, 'bloom-vertical-0'))
   )
     return undefined;
 
@@ -346,7 +385,7 @@ function inspectBloomGraphOutput(
 export function inspectStandardBloomGraph(
   graph: CompiledRenderGraphInfo | undefined,
 ): StandardBloomGraphInspection {
-  if (graph === undefined) return emptyBloomGraphInspection();
+  if (graph === undefined) return inactiveBloomGraph('empty');
   const targets = graph.resources.filter(
     ({ label }) =>
       label === STANDARD_BLOOM_TARGET_SPEC.composited.label ||
@@ -356,15 +395,15 @@ export function inspectStandardBloomGraph(
       label.startsWith(STANDARD_BLOOM_TARGET_SPEC.verticalPrefix),
   );
   const passes = graph.passes.filter(({ name }) => name.startsWith('bloom-'));
-  if (targets.length === 0 && passes.length === 0) return emptyBloomGraphInspection();
+  if (targets.length === 0 && passes.length === 0) return inactiveBloomGraph('empty');
   const find = (name: string) => passes.find((pass) => pass.name === name);
   const pyramid = compiledBloomPyramid(targets);
-  if (pyramid === undefined) return invalidBloomGraphInspection();
+  if (pyramid === undefined) return inactiveBloomGraph('invalid');
   const { levelCount, filterFormat } = pyramid;
   const composited = targets.find(({ label }) => label === 'bloom-composited');
   const glare = graph.passes.find(({ name }) => name === LENS_FLARE_COMBINED);
   const output = inspectBloomGraphOutput(graph, composited, glare);
-  if (output === undefined) return invalidBloomGraphInspection();
+  if (output === undefined) return inactiveBloomGraph('invalid');
   const { extent, bloomScene } = output;
 
   const levelDimensions = deriveStandardBloomLevels(extent.width, extent.height, levelCount);
@@ -376,7 +415,9 @@ export function inspectStandardBloomGraph(
     size: StandardBloomLevelDimensions,
     format?: BloomFilterFormat,
   ) => {
-    const texture = graph.resources.find(({ label }) => label === name);
+    const texture =
+      targets.find(({ label }) => label === name) ??
+      graph.resources.find(({ label }) => label === name);
     if (!texture) return false;
     const actual = resourceSize(texture, format);
     return actual?.width === size.width && actual?.height === size.height;
@@ -390,11 +431,11 @@ export function inspectStandardBloomGraph(
       !matchesSize(sharedSeed, halfSize) ||
       (glare !== undefined &&
         (!matchesSize(LENS_FLARE_COMBINED, halfSize) ||
-          !hasPassAccesses(glare, [
-            { resource: LENS_FLARE_BOKEH, usage: 'sampled-read' },
-            { resource: LENS_FLARE_COMBINED, usage: 'color-attachment' },
-            { resource: 'bloom-vertical-0', usage: 'sampled-read' },
-          ]) ||
+          glare.kind !== 'raster' ||
+          glare.accesses.length !== 3 ||
+          !matchesAccess(glare.accesses[0], LENS_FLARE_BOKEH, 'sampled-read') ||
+          !matchesAccess(glare.accesses[1], LENS_FLARE_COMBINED, 'color-attachment') ||
+          !matchesAccess(glare.accesses[2], 'bloom-vertical-0', 'sampled-read') ||
           graph.passes.find(({ name }) => name === LENS_FLARE_PREFILTER)?.accesses[0]?.resource !==
             sharedSeed)) ||
       !graph.passes.some(
@@ -412,10 +453,7 @@ export function inspectStandardBloomGraph(
       (prefilter !== undefined &&
         (firstSource !== 'bloom-prefilter' ||
           !matchesSize(firstSource, halfSize) ||
-          !hasPassAccesses(prefilter, [
-            { resource: sharedSeed, usage: 'sampled-read' },
-            { resource: firstSource, usage: 'color-attachment' },
-          ])))
+          !matchesBloomFilter(prefilter, sharedSeed, firstSource)))
     )
       return false;
     return true;
@@ -427,63 +465,48 @@ export function inspectStandardBloomGraph(
     sharedSeed === undefined ||
     !seedMatches(halfSize, firstSource, sharedSeed)
   )
-    return invalidBloomGraphInspection();
+    return inactiveBloomGraph('invalid');
 
   const reducer = find('bloom-downsample');
   const levelsMatch = (firstSource: string) => {
     if (
       reducer !== undefined &&
-      !hasPassAccesses(
-        reducer,
-        [
-          { resource: firstSource, usage: 'sampled-read' },
-          ...levelDimensions.slice(1).map((_, index) => ({
-            resource: `bloom-downsample-${index + 1}`,
-            usage: 'storage-write',
-          })),
-        ],
-        'compute',
-      )
+      (reducer.kind !== 'compute' ||
+        reducer.accesses.length !== levelCount ||
+        !matchesAccess(reducer.accesses[0], firstSource, 'sampled-read') ||
+        !reducer.accesses.every(
+          (access, index) =>
+            index === 0 || matchesAccess(access, `bloom-downsample-${index}`, 'storage-write'),
+        ))
     )
       return false;
-    const pair = (input: string, output: string) => [
-      { resource: input, usage: 'sampled-read' },
-      { resource: output, usage: 'color-attachment' },
-    ];
     for (const [level, size] of levelDimensions.entries()) {
       const source = level === 0 ? firstSource : `bloom-downsample-${level}`;
       const horizontal = `bloom-horizontal-${level}`;
       const vertical = `bloom-vertical-${level}`;
-      const coarser =
-        level + 1 < levelCount
-          ? [{ resource: `bloom-vertical-${level + 1}`, usage: 'sampled-read' }]
-          : [];
+      const coarser = level + 1 < levelCount ? `bloom-vertical-${level + 1}` : undefined;
       const prior = level === 1 ? firstSource : `bloom-downsample-${level - 1}`;
       if (
         !matchesSize(horizontal, size, filterFormat) ||
         !matchesSize(vertical, size, filterFormat) ||
         (level > 0 &&
           (!matchesSize(source, size) ||
-            (reducer === undefined && !hasPassAccesses(find(source), pair(prior, source))))) ||
-        !hasPassAccesses(find(horizontal), pair(source, horizontal)) ||
-        !hasPassAccesses(find(vertical), [
-          { resource: horizontal, usage: 'sampled-read' },
-          ...coarser,
-          { resource: vertical, usage: 'color-attachment' },
-        ])
+            (reducer === undefined && !matchesBloomFilter(find(source), prior, source)))) ||
+        !matchesBloomFilter(find(horizontal), source, horizontal) ||
+        !matchesBloomFilter(find(vertical), horizontal, vertical, coarser)
       )
         return false;
     }
     return true;
   };
-  if (!levelsMatch(firstSource)) return invalidBloomGraphInspection();
+  if (!levelsMatch(firstSource)) return inactiveBloomGraph('invalid');
   const count =
     3 * levelCount - 1 + Number(prefilter !== undefined) + Number(composited !== undefined);
   if (
     passes.length !== count - (reducer === undefined ? 0 : levelCount - 2) ||
     targets.length !== count
   )
-    return invalidBloomGraphInspection();
+    return inactiveBloomGraph('invalid');
   return {
     status: 'valid',
     targetCount: targets.length,
@@ -495,6 +518,21 @@ export function inspectStandardBloomGraph(
     verticalPassCount: levelCount,
   };
 }
+
+const observingDomain = (
+  context: RenderPipelineBuildContext<RenderPipelineFrame>,
+  domain: 'linear-ldr' | 'final-display',
+) => context.observationCaptureDomains?.includes(domain) === true;
+
+const missingOutputResource = (expected: string, hint: string, resourceLabel?: string) =>
+  err(
+    new RenderGraphError({
+      code: 'resource-resolution-failed',
+      expected,
+      hint,
+      ...(resourceLabel === undefined ? {} : { detail: { resourceLabel } }),
+    }),
+  );
 
 function target(
   context: RenderPipelineBuildContext<RenderPipelineFrame>,
@@ -541,33 +579,15 @@ export function contributeStandardSceneFeatures(
   return context.contributeFeatures({
     targets: [
       {
+        ...color,
         name: 'linear-hdr',
         kind: 'scene-color',
-        texture: color.texture,
-        view: color.view,
         ...(colorResolve === undefined ? {} : { resolveTarget: colorResolve }),
-        format: color.format,
-        sampleCount: color.sampleCount,
       },
-      {
-        kind: 'scene-depth',
-        texture: depth.texture,
-        view: depth.view,
-        format: depth.format,
-        sampleCount: depth.sampleCount,
-      },
+      { ...depth, kind: 'scene-depth' },
       ...(temporal === undefined
         ? []
-        : [
-            {
-              name: 'temporal-reactivity',
-              kind: 'scene-color' as const,
-              texture: temporal.texture,
-              view: temporal.view,
-              format: temporal.format,
-              sampleCount: temporal.sampleCount,
-            },
-          ]),
+        : [{ ...temporal, name: 'temporal-reactivity', kind: 'scene-color' as const }]),
     ],
     semanticTargets,
     namedTargets: {},
@@ -575,7 +595,7 @@ export function contributeStandardSceneFeatures(
     placement,
     exclude: [BARREL_DISTORTION_FEATURE_IDENTITY, EDITOR_ASSISTANCE_FEATURE_IDENTITY],
     passNames: [],
-    atmosphere: atmosphere,
+    atmosphere,
   });
 }
 
@@ -698,6 +718,7 @@ function standardOutputFeatures(
     meter: autoExposure,
     bloom: (stages & stage.bloom) !== 0,
     dof: (stages & stage.depthOfField) !== 0,
+    lightShafts: (stages & stage.lightShafts) !== 0,
     chromaticAberration: (stages & stage.chromaticAberration) !== 0,
     lensFlare: (stages & stage.lensFlare) !== 0,
     exposure: autoExposure,
@@ -792,7 +813,8 @@ function lensCapabilityFailure(
       features.barrelDistortion ||
       features.lensEffects ||
       features.chromaticAberration ||
-      features.lensFlare
+      features.lensFlare ||
+      features.lightShafts
     )
   )
     return undefined;
@@ -804,7 +826,9 @@ function lensCapabilityFailure(
         ? LENS_EFFECTS_POST_PROCESS_ID
         : features.chromaticAberration
           ? CHROMATIC_ABERRATION_POST_PROCESS_ID
-          : LENS_FLARE_POST_PROCESS_ID,
+          : features.lensFlare
+            ? LENS_FLARE_POST_PROCESS_ID
+            : LIGHT_SHAFTS_POST_PROCESS_ID,
     0,
     'rgba16floatRenderable',
   );
@@ -821,7 +845,7 @@ function addClearOnlyPresent(
 ): Result<void, RenderPipelineBuildError> {
   const overlay = addTypedDebugOverlayPass(context.graph, scene);
   if (!overlay.ok) return overlay;
-  if (context.observationCaptureDomains?.includes('final-display') === true) {
+  if (observingDomain(context, 'final-display')) {
     const captured = addObservationCapturePass(context.graph, scene, 'final-display');
     if (!captured.ok) return captured;
   }
@@ -836,34 +860,18 @@ function isUnorm8DisplayTarget(output: RenderPipelineTarget): boolean {
   return output.format === 'rgba8unorm' || output.format === 'bgra8unorm';
 }
 
-/** Preserve the encoded color format at the first effect's sampling boundary. */
-function declareEncodedPostInput(
+const encodedDisplayTarget = (
   context: RenderPipelineBuildContext<RenderPipelineFrame>,
-  route: StandardPostRoute,
-  output: RenderPipelineTarget,
-): Result<RenderPipelineTarget | undefined, RenderGraphError> {
-  if (route.postEffects.length === 0) return ok(undefined);
-  return target(context, 'standard-post-effects-input', {
-    format: output.format as GPUTextureFormat,
+  label: string,
+  format: GraphTextureDescriptor['format'],
+  copySrc = false,
+) =>
+  target(context, label, {
+    format,
     size: 'surface',
+    ...(copySrc ? { usage: GPU_TEXTURE_USAGE_COPY_SRC } : {}),
     domain: 'display-encoded',
   });
-}
-
-/** A raw-only surface cannot be copied, so final-display observation needs its own target. */
-function declareObservedOutput(
-  context: RenderPipelineBuildContext<RenderPipelineFrame>,
-  topology: RenderPipelineTopology,
-  route: StandardPostRoute,
-): Result<RenderPipelineTarget | undefined, RenderGraphError> {
-  if (!route.rawOnly || context.observationCaptureDomains?.includes('final-display') !== true)
-    return ok(undefined);
-  return target(context, 'standard-observed-output', {
-    format: topology.surface.storageFormat,
-    size: 'surface',
-    domain: 'display-encoded',
-  });
-}
 
 /** The final color writer feeds the view endpoint unless a consumer owns another boundary. */
 function declareStandardColorOutput(
@@ -872,7 +880,10 @@ function declareStandardColorOutput(
   route: StandardPostRoute,
   surface: StandardPostSurface,
 ) {
-  const observed = declareObservedOutput(context, topology, route);
+  const observed =
+    route.rawOnly && observingDomain(context, 'final-display')
+      ? encodedDisplayTarget(context, 'standard-observed-output', topology.surface.storageFormat)
+      : ok(undefined);
   if (!observed.ok) return observed;
   const endpoint = observed.value ?? surface.storage;
   const requirements = context.afterTonemapOutput;
@@ -884,14 +895,17 @@ function declareStandardColorOutput(
       : requirements !== null);
   const current =
     afterTonemap && requirements?.needsIntermediate !== false
-      ? target(context, 'standard-current-output', {
-          format: 'rgba16float',
-          size: 'surface',
-          domain: 'display-encoded',
-        })
+      ? encodedDisplayTarget(context, 'standard-current-output', 'rgba16float')
       : ok(endpoint);
   if (!current.ok) return current;
-  const effectsInput = declareEncodedPostInput(context, route, current.value);
+  const effectsInput =
+    route.postEffects.length === 0
+      ? ok(undefined)
+      : encodedDisplayTarget(
+          context,
+          'standard-post-effects-input',
+          current.value.format as GPUTextureFormat,
+        );
   if (!effectsInput.ok) return effectsInput;
   return ok({
     endpoint,
@@ -982,16 +996,12 @@ function requireAutoExposure(
   route: StandardPostRoute,
 ): Result<StandardAutoExposure | undefined, RenderGraphError> {
   const autoExposure = context.standardOutput?.autoExposure;
-  if (route.features.exposure && autoExposure === undefined) {
-    return err(
-      new RenderGraphError({
-        code: 'resource-resolution-failed',
-        expected: 'a prepared same-frame auto-exposure producer projection',
-        hint: 'prepare device-scoped auto-exposure resources before compiling Standard output',
-        detail: { resourceLabel: 'standard-auto-exposure' },
-      }),
+  if (route.features.exposure && autoExposure === undefined)
+    return missingOutputResource(
+      'a prepared same-frame auto-exposure producer projection',
+      'prepare device-scoped auto-exposure resources before compiling Standard output',
+      'standard-auto-exposure',
     );
-  }
   return ok(autoExposure);
 }
 
@@ -1054,6 +1064,7 @@ function addStandardTemporalResolve(
           },
           usesTsrCompute(topology.lane),
           writeHalf,
+          context.standardOutput?.autoExposure?.state,
         )
       : previousFlicker !== undefined && currentFlicker !== undefined
         ? addTypedTemporalResolvePass(context.graph, {
@@ -1089,20 +1100,8 @@ function standardFeatureTargets(
   depth: RenderPipelineTarget,
 ): StandardFeatureTargets {
   return [
-    {
-      kind: 'scene-color' as const,
-      texture: scene.texture,
-      view: scene.view,
-      format: scene.format,
-      sampleCount: scene.sampleCount,
-    },
-    {
-      kind: 'scene-depth' as const,
-      texture: depth.texture,
-      view: depth.view,
-      format: depth.format,
-      sampleCount: depth.sampleCount,
-    },
+    { ...scene, kind: 'scene-color' },
+    { ...depth, kind: 'scene-depth' },
   ];
 }
 
@@ -1111,6 +1110,30 @@ function standardFeatureTargets(
  * The projection runs after TAA so Motion Blur consumes the resolved color,
  * then both paths feed the same linear float target into Bloom/Output.
  */
+function contributeStandardSceneFeatureSet(
+  context: RenderPipelineBuildContext<RenderPipelineFrame>,
+  topology: RenderPipelineTopology,
+  featureTargets: StandardFeatureTargets,
+  semanticSource: RenderPipelineTarget | undefined,
+  namedTargets: Record<string, RenderPipelineTarget>,
+  extraExclude: readonly string[] = [],
+) {
+  return context.contributeFeatures({
+    targets: featureTargets,
+    semanticTargets:
+      semanticSource === undefined
+        ? []
+        : [bindStandardSceneDataTarget(semanticSource, topology, SCENE_DATA_TEMPORAL_V1_SCHEMA)],
+    namedTargets,
+    standardSurfaceAccesses: [],
+    exclude: [
+      BARREL_DISTORTION_FEATURE_IDENTITY,
+      EDITOR_ASSISTANCE_FEATURE_IDENTITY,
+      ...extraExclude,
+    ],
+  });
+}
+
 function addSceneFeatureStages(
   context: RenderPipelineBuildContext<RenderPipelineFrame>,
   topology: RenderPipelineTopology,
@@ -1122,31 +1145,26 @@ function addSceneFeatureStages(
   sceneVelocity: SceneVelocityInputs | undefined,
 ): Result<RenderPipelineTarget, RenderPipelineBuildError> {
   if (route.clearOnly) return ok(postInput);
-  if (route.motionBlur) {
-    return addMotionBlurStage(
+  if (!route.motionBlur) {
+    const features = contributeStandardSceneFeatureSet(
       context,
       topology,
-      route,
       featureTargets,
-      postInput,
-      postTemporal,
-      sceneTemporal,
-      route.features.temporal && topology.opaque.lane === 'forward' ? undefined : sceneVelocity,
+      sceneVelocity !== undefined ? undefined : sceneTemporal,
+      {},
     );
+    return features.ok ? ok(postInput) : features;
   }
-  const boundTemporal =
-    sceneTemporal === undefined || sceneVelocity !== undefined
-      ? undefined
-      : bindStandardSceneDataTarget(sceneTemporal, topology, SCENE_DATA_TEMPORAL_V1_SCHEMA);
-  const features = context.contributeFeatures({
-    targets: featureTargets,
-    semanticTargets: boundTemporal === undefined ? [] : [boundTemporal],
-    namedTargets: {},
-    standardSurfaceAccesses: [],
-    exclude: [BARREL_DISTORTION_FEATURE_IDENTITY, EDITOR_ASSISTANCE_FEATURE_IDENTITY],
-  });
-  if (!features.ok) return features;
-  return ok(postInput);
+  return addMotionBlurStage(
+    context,
+    topology,
+    route,
+    featureTargets,
+    postInput,
+    postTemporal,
+    sceneTemporal,
+    route.features.temporal && topology.opaque.lane === 'forward' ? undefined : sceneVelocity,
+  );
 }
 
 function addMotionBlurStage(
@@ -1157,48 +1175,37 @@ function addMotionBlurStage(
   postInput: RenderPipelineTarget,
   postTemporal: RenderPipelineTarget | undefined,
   sceneTemporal: RenderPipelineTarget | undefined,
-  sceneVelocity: SceneVelocityInputs | undefined,
+  velocity: SceneVelocityInputs | undefined,
 ): Result<RenderPipelineTarget, RenderPipelineBuildError> {
-  if (postTemporal === undefined && (sceneTemporal === undefined || sceneVelocity === undefined)) {
+  if (postTemporal === undefined && (sceneTemporal === undefined || velocity === undefined))
     return err(
       new Error('Motion Blur requires the Standard scene-data producer') as RenderGraphError,
     );
-  }
   const blurred = target(context, 'motion-blurred-color', {
     format: 'rgba16float',
     size: 'surface',
     domain: route.hdr ? 'linear-hdr' : 'linear-ldr',
   });
   if (!blurred.ok) return blurred;
-  const features = context.contributeFeatures({
-    targets: featureTargets,
-    semanticTargets:
-      sceneVelocity === undefined && postTemporal !== undefined
-        ? [bindStandardSceneDataTarget(postTemporal, topology, SCENE_DATA_TEMPORAL_V1_SCHEMA)]
-        : [],
-    namedTargets: {
-      'motion-input': postInput,
-      'motion-output': blurred.value,
-    },
-    standardSurfaceAccesses: [],
-    exclude: [
-      BARREL_DISTORTION_FEATURE_IDENTITY,
-      EDITOR_ASSISTANCE_FEATURE_IDENTITY,
-      ...(sceneVelocity === undefined ? [] : [MOTION_BLUR_FEATURE_IDENTITY]),
-    ],
-  });
+  const features = contributeStandardSceneFeatureSet(
+    context,
+    topology,
+    featureTargets,
+    velocity === undefined ? postTemporal : undefined,
+    { 'motion-input': postInput, 'motion-output': blurred.value },
+    velocity === undefined ? [] : [MOTION_BLUR_FEATURE_IDENTITY],
+  );
   if (!features.ok) return features;
-
-  const temporal = sceneVelocity === undefined ? postTemporal : sceneTemporal;
+  const temporal = velocity === undefined ? postTemporal : sceneTemporal;
   if (
     temporal !== undefined &&
-    (sceneVelocity !== undefined || context.hasFeature?.(MOTION_BLUR_FEATURE_IDENTITY) !== true)
+    (velocity !== undefined || context.hasFeature?.(MOTION_BLUR_FEATURE_IDENTITY) !== true)
   ) {
     const native = addNativeMotionBlur(
       context.graph,
       postInput,
       temporal,
-      sceneVelocity,
+      velocity,
       blurred.value,
       topology.surface.width,
       topology.surface.height,
@@ -1241,7 +1248,14 @@ function addHdrLensStages(
   halfScene?: RenderPipelineTarget,
 ): Result<PortableHdrInput, RenderPipelineBuildError> {
   const fringed = route.features.chromaticAberration
-    ? addChromaticAberrationStage(context, input)
+    ? addFullscreenTargetStage(
+        context,
+        'standard-chromatic-aberration',
+        'chromatic-aberration',
+        CHROMATIC_ABERRATION_POST_PROCESS_ID,
+        input,
+        input.domain === 'linear-ldr' ? 'linear-ldr' : 'linear-hdr',
+      )
     : ok(input);
   if (!fringed.ok) return fringed;
   if (route.hdr && route.features.lensFlare) {
@@ -1286,25 +1300,28 @@ function addLensFlareContribution(
   return addLensFlarePasses(context.graph, seed.value, extent, filtered.value);
 }
 
-function addChromaticAberrationStage(
+function addFullscreenTargetStage(
   context: RenderPipelineBuildContext<RenderPipelineFrame>,
-  postInput: RenderPipelineTarget,
+  targetLabel: string,
+  passName: string,
+  shader: string,
+  input: RenderPipelineTarget,
+  domain: 'linear-hdr' | 'linear-ldr' = 'linear-ldr',
 ): Result<RenderPipelineTarget, RenderPipelineBuildError> {
-  const fringed = target(context, 'standard-chromatic-aberration', {
+  const out = target(context, targetLabel, {
     lifetime: 'pass-local',
     format: 'rgba16float',
     size: 'surface',
-    domain: postInput.domain ?? 'linear-hdr',
+    domain,
   });
-  if (!fringed.ok) return fringed;
+  if (!out.ok) return out;
   const pass = addTypedFullscreenPass(context.graph, {
-    name: 'chromatic-aberration',
-    shader: CHROMATIC_ABERRATION_POST_PROCESS_ID,
-    input: postInput,
-    outputs: [fringed.value],
+    name: passName,
+    shader,
+    input,
+    outputs: [out.value],
   });
-  if (!pass.ok) return pass;
-  return ok(fringed.value);
+  return pass.ok ? ok(out.value) : pass;
 }
 
 export function addStandardBloom(
@@ -1334,12 +1351,12 @@ function addStandardBloomFilters(
   composited?: RenderPipelineTarget,
 ): Result<RenderPipelineTarget, RenderPipelineBuildError> {
   const extent = postOutputExtent(topology);
-  const bloomSpecs = standardBloomTargetSpecs(
+  const levels = deriveStandardBloomLevels(
     extent.width,
     extent.height,
     topology.camera.bloomQuality ?? BLOOM_QUALITY_HIGH,
-    bloomFilterFormat(context.capabilities),
   );
+  const format = bloomFilterFormat(context.capabilities);
   const seed =
     halfScene === undefined
       ? addPostSceneColorHalf(context.graph, extent, scene, 'post-scene-color-half-bloom')
@@ -1347,19 +1364,35 @@ function addStandardBloomFilters(
   if (!seed.ok) return seed;
   const prefiltered =
     topology.camera.bloomPrefilter === true
-      ? addBloomPrefilter(context.graph, extent, seed.value)
+      ? addPostSceneColorHalf(
+          context.graph,
+          extent,
+          seed.value,
+          'bloom-prefilter',
+          'bloom-threshold',
+        )
       : seed;
   if (!prefiltered.ok) return prefiltered;
   const sources = addBloomDownsampleChain(
     context.graph,
     prefiltered.value,
-    bloomSpecs.levels,
+    levels,
     topology.lane.compute && topology.lane.storageTexture === true,
   );
   if (!sources.ok) return sources;
-  const horizontal = declareBloomLevels(context, bloomSpecs.horizontal);
+  const horizontal = declareBloomLevels(
+    context,
+    levels,
+    format,
+    STANDARD_BLOOM_TARGET_SPEC.horizontalPrefix,
+  );
   if (!horizontal.ok) return horizontal;
-  const vertical = declareBloomLevels(context, bloomSpecs.vertical);
+  const vertical = declareBloomLevels(
+    context,
+    levels,
+    format,
+    STANDARD_BLOOM_TARGET_SPEC.verticalPrefix,
+  );
   if (!vertical.ok) return vertical;
   return addTypedBloomPasses(context.graph, {
     scene,
@@ -1372,11 +1405,15 @@ function addStandardBloomFilters(
 
 function declareBloomLevels(
   context: RenderPipelineBuildContext<RenderPipelineFrame>,
-  specs: ReturnType<typeof standardBloomTargetSpecs>['horizontal'],
+  dimensions: readonly StandardBloomLevelDimensions[],
+  format: BloomFilterFormat,
+  prefix: string,
 ): Result<RenderPipelineTarget[], RenderGraphError> {
   const levels: RenderPipelineTarget[] = [];
-  for (const spec of specs) {
-    const level = target(context, spec.label, spec);
+  for (const size of dimensions) {
+    const label = prefix + levels.length;
+    const descriptor = { label, format, size, domain: 'linear-hdr' as const };
+    const level = target(context, label, descriptor);
     if (!level.ok) return level;
     levels.push(level.value);
   }
@@ -1413,9 +1450,21 @@ function addExposureWhiteBalance(
   return ok({ color: exposureOutput.value });
 }
 
+const linearLdrTarget = (
+  context: RenderPipelineBuildContext<RenderPipelineFrame>,
+  label: string,
+  passLocal = true,
+) =>
+  target(context, label, {
+    ...(passLocal ? { lifetime: 'pass-local' as const } : {}),
+    format: 'rgba16float',
+    size: 'surface',
+    domain: 'linear-ldr',
+  });
+
 function addEditorAssistanceStages(
   context: RenderPipelineBuildContext<RenderPipelineFrame>,
-  route: StandardPostRoute,
+  route: Pick<StandardPostRoute, 'editorAssistance' | 'editorOutline'>,
   depth: RenderPipelineTarget,
   internalSize: GraphTextureDescriptor['size'],
   featureTargets: StandardFeatureTargets,
@@ -1434,11 +1483,7 @@ function addEditorAssistanceStages(
     postInput = outlined.value;
   }
   if (editorReady) {
-    const output = target(context, 'standard-editor-assistance', {
-      format: 'rgba16float',
-      size: 'surface',
-      domain: 'linear-ldr',
-    });
+    const output = linearLdrTarget(context, 'standard-editor-assistance', false);
     if (!output.ok) return output;
     const assistance = context.contributeFeatures({
       targets: featureTargets,
@@ -1584,14 +1629,9 @@ function addToneStage(
   postInput: RenderPipelineTarget,
   glare?: RenderPipelineTarget,
 ): Result<RenderPipelineTarget, RenderPipelineBuildError> {
-  const observesLinearLdr = context.observationCaptureDomains?.includes('linear-ldr') === true;
+  const observesLinearLdr = observingDomain(context, 'linear-ldr');
   if (route.fusedToneLut || !(route.splitOutput || observesLinearLdr)) return ok(postInput);
-  const toneOutput = target(context, 'standard-tone-output', {
-    lifetime: 'pass-local',
-    format: 'rgba16float',
-    size: 'surface',
-    domain: 'linear-ldr',
-  });
+  const toneOutput = linearLdrTarget(context, 'standard-tone-output');
   if (!toneOutput.ok) return toneOutput;
   const transformed = addTypedOutputTransformPass(context.graph, postInput, toneOutput.value, {
     dither: false,
@@ -1602,8 +1642,7 @@ function addToneStage(
   if (!transformed.ok) return transformed;
   if (route.splitOutput) return ok(toneOutput.value);
   const captured = addObservationCapturePass(context.graph, toneOutput.value, 'linear-ldr');
-  if (!captured.ok) return captured;
-  return ok(postInput);
+  return captured.ok ? ok(postInput) : captured;
 }
 
 function addColorLutStage(
@@ -1614,16 +1653,12 @@ function addColorLutStage(
   glare?: RenderPipelineTarget,
 ): Result<RenderPipelineTarget, RenderPipelineBuildError> {
   const colorLut = context.standardOutput?.colorLut;
-  if (colorLut === undefined) {
-    return err(
-      new RenderGraphError({
-        code: 'resource-resolution-failed',
-        expected: 'a prepared resident Standard color LUT projection',
-        hint: 'resolve and admit the TextureAsset LUT before compiling Standard output',
-        detail: { resourceLabel: 'standard-color-lut' },
-      }),
+  if (colorLut === undefined)
+    return missingOutputResource(
+      'a prepared resident Standard color LUT projection',
+      'resolve and admit the TextureAsset LUT before compiling Standard output',
+      'standard-color-lut',
     );
-  }
   if (route.fusedToneLut) {
     const fused = addStandardToneLutPass(
       context.graph,
@@ -1633,19 +1668,12 @@ function addColorLutStage(
       route.outputDither,
       glare,
     );
-    if (!fused.ok) return fused;
-    return ok(finalPresent);
+    return fused.ok ? ok(finalPresent) : fused;
   }
-  const lutOutput = target(context, 'standard-color-lut', {
-    lifetime: 'pass-local',
-    format: 'rgba16float',
-    size: 'surface',
-    domain: 'linear-ldr',
-  });
+  const lutOutput = linearLdrTarget(context, 'standard-color-lut');
   if (!lutOutput.ok) return lutOutput;
   const lutPass = addStandardColorLutPass(context.graph, postInput, lutOutput.value, colorLut);
-  if (!lutPass.ok) return lutPass;
-  return ok(lutOutput.value);
+  return lutPass.ok ? ok(lutOutput.value) : lutPass;
 }
 
 function addBarrelDistortionStage(
@@ -1653,14 +1681,9 @@ function addBarrelDistortionStage(
   featureTargets: StandardFeatureTargets,
   postInput: RenderPipelineTarget,
 ): Result<RenderPipelineTarget, RenderPipelineBuildError> {
-  const barrelOutput = target(context, 'standard-barrel-distortion', {
-    lifetime: 'pass-local',
-    format: 'rgba16float',
-    size: 'surface',
-    domain: 'linear-ldr',
-  });
-  if (!barrelOutput.ok) return barrelOutput;
   if (context.hasFeature?.(BARREL_DISTORTION_FEATURE_IDENTITY) === true) {
+    const barrelOutput = linearLdrTarget(context, 'standard-barrel-distortion');
+    if (!barrelOutput.ok) return barrelOutput;
     const barrel = context.contributeFeatures({
       targets: featureTargets,
       semanticTargets: [],
@@ -1670,27 +1693,20 @@ function addBarrelDistortionStage(
     });
     return barrel.ok ? ok(barrelOutput.value) : barrel;
   }
-  const barrel = addTypedFullscreenPass(context.graph, {
-    name: 'barrel-distortion',
-    shader: BARREL_DISTORTION_POST_PROCESS_ID,
-    input: postInput,
-    outputs: [barrelOutput.value],
-  });
-  return barrel.ok ? ok(barrelOutput.value) : barrel;
+  return addFullscreenTargetStage(
+    context,
+    'standard-barrel-distortion',
+    'barrel-distortion',
+    BARREL_DISTORTION_POST_PROCESS_ID,
+    postInput,
+  );
 }
 
-function declareEncodedFxaaInput(
+const declareEncodedFxaaInput = (
   context: RenderPipelineBuildContext<RenderPipelineFrame>,
   name: 'standard-grade-output' | 'standard-output-color',
   compact: boolean,
-): Result<RenderPipelineTarget, RenderGraphError> {
-  return target(context, name, {
-    format: compact ? 'rgba8unorm' : 'rgba16float',
-    size: 'surface',
-    usage: GPU_TEXTURE_USAGE_COPY_SRC,
-    domain: 'display-encoded',
-  });
-}
+) => encodedDisplayTarget(context, name, compact ? 'rgba8unorm' : 'rgba16float', true);
 
 const FXAA_NO_DITHER_PARAMS = new Uint8Array(16);
 
@@ -1707,11 +1723,7 @@ function addFxaaStage(
 ): Result<RenderPipelineTarget, RenderPipelineBuildError> {
   const compact = !route.splitOutput && isUnorm8DisplayTarget(encodedOutput);
   const output = route.splitOutput
-    ? target(context, 'standard-fxaa-output', {
-        format: 'rgba16float',
-        size: 'surface',
-        domain: 'linear-ldr',
-      })
+    ? linearLdrTarget(context, 'standard-fxaa-output', false)
     : declareEncodedFxaaInput(context, 'standard-output-color', compact);
   if (!output.ok) return output;
   if (!route.splitOutput) {
@@ -1727,14 +1739,9 @@ function addFxaaStage(
     shader: 'fxaa',
     input: route.splitOutput ? postInput : output.value,
     outputs: [route.splitOutput ? output.value : encodedOutput],
-    ...(route.splitOutput || compact
-      ? {
-          paramsTransform: () => FXAA_NO_DITHER_PARAMS,
-        }
-      : {}),
+    ...(route.splitOutput || compact ? { paramsTransform: () => FXAA_NO_DITHER_PARAMS } : {}),
   });
-  if (!aa.ok) return aa;
-  return ok(route.splitOutput ? output.value : postInput);
+  return aa.ok ? ok(route.splitOutput ? output.value : postInput) : aa;
 }
 
 /** Without FXAA the combined route encodes once, unless split encoding runs later. */
@@ -1753,29 +1760,7 @@ function addCombinedOutputTransform(
         : route.outputDither,
     glare,
   });
-  if (!transformed.ok) return transformed;
-  return ok(postInput);
-}
-
-function addLensEffectsStage(
-  context: RenderPipelineBuildContext<RenderPipelineFrame>,
-  postInput: RenderPipelineTarget,
-): Result<RenderPipelineTarget, RenderPipelineBuildError> {
-  const lensOutput = target(context, 'standard-lens-effects', {
-    lifetime: 'pass-local',
-    format: 'rgba16float',
-    size: 'surface',
-    domain: 'linear-ldr',
-  });
-  if (!lensOutput.ok) return lensOutput;
-  const lens = addTypedFullscreenPass(context.graph, {
-    name: 'lens-effects',
-    shader: LENS_EFFECTS_POST_PROCESS_ID,
-    input: postInput,
-    outputs: [lensOutput.value],
-  });
-  if (!lens.ok) return lens;
-  return ok(lensOutput.value);
+  return transformed.ok ? ok(postInput) : transformed;
 }
 
 /** FXAA or the combined output transform, then lens effects and split output encoding. */
@@ -1795,7 +1780,13 @@ function addOutputEncodingStages(
     postInput = transformed.value;
   }
   if (route.features.lensEffects) {
-    const lens = addLensEffectsStage(context, postInput);
+    const lens = addFullscreenTargetStage(
+      context,
+      'standard-lens-effects',
+      'lens-effects',
+      LENS_EFFECTS_POST_PROCESS_ID,
+      postInput,
+    );
     if (!lens.ok) return lens;
     postInput = lens.value;
   }
@@ -1827,7 +1818,7 @@ function addStandardPresentStages(
     const overlay = addTypedDebugOverlayPass(context.graph, surface.display ?? surface.storage);
     if (!overlay.ok) return overlay;
   }
-  if (context.observationCaptureDomains?.includes('final-display') === true) {
+  if (observingDomain(context, 'final-display')) {
     const captured = addObservationCapturePass(context.graph, finalPresent, 'final-display');
     if (!captured.ok) return captured;
   }
@@ -1856,13 +1847,7 @@ function declareNativeGradeTargets(
     ? declareEncodedFxaaInput(context, 'standard-grade-output', compact)
     : ok(finalPresent);
   if (!encoded.ok) return encoded;
-  const grade = linearSeam
-    ? target(context, 'standard-grade-linear', {
-        format: 'rgba16float',
-        size: 'surface',
-        domain: 'linear-ldr',
-      })
-    : encoded;
+  const grade = linearSeam ? linearLdrTarget(context, 'standard-grade-linear', false) : encoded;
   return grade.ok ? ok({ grade: grade.value, encoded: encoded.value, compact }) : grade;
 }
 
@@ -1888,16 +1873,13 @@ function addNativeStandardOutput(
   if (!glare.ok) return glare;
   const lut = context.standardOutput?.colorLut;
   if (route.features.lut && lut === undefined)
-    return err(
-      new RenderGraphError({
-        code: 'resource-resolution-failed',
-        expected: 'the selected native Grade LUT has a prepared graph projection',
-        hint: 'prepare the selected Camera color LUT before compiling its output graph',
-      }),
+    return missingOutputResource(
+      'the selected native Grade LUT has a prepared graph projection',
+      'prepare the selected Camera color LUT before compiling its output graph',
     );
   const linearSeam = nativeGradeNeedsLinearImage(
     topology.camera,
-    context.observationCaptureDomains?.includes('linear-ldr') === true,
+    observingDomain(context, 'linear-ldr'),
   );
   const outputs = declareNativeGradeTargets(context, route.features, finalPresent, linearSeam);
   if (!outputs.ok) return outputs;
@@ -1938,7 +1920,7 @@ function addNativeStandardOutput(
       waterInfoTargets,
     );
     if (!extended.ok) return extended;
-    const observeLinear = context.observationCaptureDomains?.includes('linear-ldr') === true;
+    const observeLinear = observingDomain(context, 'linear-ldr');
     const spatial = addSpatialOutputStages(
       context,
       route,
@@ -2060,7 +2042,17 @@ function addStandardPostTemporalInputs(
       )
     : preTemporal;
   if (!focused.ok) return focused;
-  let preMotionColor = focused.value;
+  const shafted =
+    route.hdr && route.features.lightShafts
+      ? addLightShaftPasses(
+          context.graph,
+          renderInternalCopySize(topology),
+          focused.value,
+          visibleDepth,
+        )
+      : focused;
+  if (!shafted.ok) return shafted;
+  let preMotionColor = shafted.value;
   let postTemporal = sceneVelocity === undefined ? sceneTemporal : undefined;
   const autoExposure = requireAutoExposure(context, route);
   if (!autoExposure.ok) return autoExposure;
@@ -2119,6 +2111,24 @@ function addStandardHdrOutputEffects(
       : addDistanceOutlinePasses(context.graph, input, depth, route.distanceOutlineFirstStep);
   if (!outlined.ok || route.clearOnly || topology.camera.postProcessing === false) return outlined;
   return addHdrOutputEffects(context, topology, outlined.value);
+}
+
+function reusableSsrHalfScene(
+  context: StandardPostContext,
+  topology: RenderPipelineTopology,
+  route: StandardPostRoute,
+  extent: { readonly width: number; readonly height: number },
+): RenderPipelineTarget | undefined {
+  const internal = renderInternalCopySize(topology);
+  const reuseHistory =
+    context.ssrSceneColorOutput !== undefined &&
+    !route.motionBlur &&
+    context.hasFeatureWork?.(undefined, 'post') === false &&
+    internal.width === extent.width &&
+    internal.height === extent.height &&
+    extent.width % 2 === 0 &&
+    extent.height % 2 === 0;
+  return reuseHistory ? context.ssrSceneColorOutput : undefined;
 }
 
 /**
@@ -2198,10 +2208,13 @@ export function addStandardPost(
     sceneVelocity,
   );
   if (!featured.ok) return featured;
+  // At even, matched extents the history's bilinear center is the same
+  // four-texel box as post-scene-color-half. Both must see the same writer.
+  const availableHalf = fusedHalf ?? reusableSsrHalfScene(context, topology, route, extent);
   const halfScene =
-    needsHalf && fusedHalf === undefined
+    needsHalf && availableHalf === undefined
       ? addPostSceneColorHalf(context.graph, extent, featured.value, 'post-scene-color-half')
-      : ok(fusedHalf);
+      : ok(availableHalf);
   if (!halfScene.ok) return halfScene;
   const metered = addExposureMeter(
     context,
@@ -2262,7 +2275,7 @@ export function addStandardPost(
         ...route,
         debugOverlayBeforePost: nativeGradeOverlaysLinearImage(
           topology.camera,
-          context.observationCaptureDomains?.includes('linear-ldr') === true,
+          observingDomain(context, 'linear-ldr'),
         ),
       });
     }
@@ -2293,8 +2306,7 @@ export function addStandardPost(
       featureTargets,
       lensed.value.color,
       ldr.value,
-      route.features.lensEffects ||
-        context.observationCaptureDomains?.includes('linear-ldr') === true,
+      route.features.lensEffects || observingDomain(context, 'linear-ldr'),
     );
     if (!spatial.ok) return spatial;
     const encoded = addOutputEncodingStages(
@@ -2310,53 +2322,6 @@ export function addStandardPost(
   return addSelectedColorOutput();
 }
 
-function applyDebugOutputEditorAssistance(
-  context: RenderPipelineBuildContext<RenderPipelineFrame>,
-  topology: RenderPipelineTopology,
-  postInput: RenderPipelineTarget,
-  depth: RenderPipelineTarget,
-  featureTargets: StandardFeatureTargets,
-  internalSize: ReturnType<typeof renderInternalSize>,
-): Result<RenderPipelineTarget, RenderPipelineBuildError> {
-  if (topology.camera.editorAssistance !== true) return ok(postInput);
-  if (context.hasFeatureRasterWork?.(EDITOR_ASSISTANCE_FEATURE_IDENTITY) !== true) {
-    return ok(postInput);
-  }
-  let current = postInput;
-  if (topology.camera.editorOutline === true) {
-    const outlined = addOutlinePasses(context.graph, current, depth, internalSize, {
-      prefix: 'editor-outline',
-      programPrefix: 'forgeax.editor-outline',
-      selection: (frame) => frame.editorAssistance?.source.outline,
-    });
-    if (!outlined.ok) return outlined;
-    current = outlined.value;
-  }
-  const output = target(context, 'standard-editor-assistance', {
-    format: 'rgba16float',
-    size: 'surface',
-    domain: 'linear-ldr',
-  });
-  if (!output.ok) return output;
-  const assistance = context.contributeFeatures({
-    targets: featureTargets,
-    semanticTargets: [],
-    namedTargets: {
-      'editor-input': current,
-      'editor-output': output.value,
-      'editor-depth': depth,
-    },
-    standardSurfaceAccesses: [],
-    include: [EDITOR_ASSISTANCE_FEATURE_IDENTITY],
-  });
-  return assistance.ok ? ok(output.value) : assistance;
-}
-
-/**
- * Minimal post-output stage for viewport debug visualization: preserves
- * EditorAssistance (selection outlines & gizmos), DebugOverlay, exact linear->sRGB
- * encoding (no tonemap, exposure, bloom, or dither), and `final-display` observation.
- */
 export function addStandardDebugOutputPost(
   context: RenderPipelineBuildContext<RenderPipelineFrame>,
   topology: RenderPipelineTopology,
@@ -2365,17 +2330,17 @@ export function addStandardDebugOutputPost(
   surface: StandardPostSurface,
 ): Result<void, RenderPipelineBuildError> {
   const internalSize = renderInternalSize(topology);
-  const featureTargets: StandardFeatureTargets = [
-    { ...color, kind: 'scene-color' },
-    { ...depth, kind: 'scene-depth' },
-  ];
-  const assisted = applyDebugOutputEditorAssistance(
+  const featureTargets = standardFeatureTargets(color, depth);
+  const assisted = addEditorAssistanceStages(
     context,
-    topology,
-    color,
+    {
+      editorAssistance: topology.camera.editorAssistance === true,
+      editorOutline: topology.camera.editorOutline === true,
+    },
     depth,
-    featureTargets,
     internalSize,
+    featureTargets,
+    color,
   );
   if (!assisted.ok) return assisted;
   const postInput = assisted.value;
@@ -2384,15 +2349,14 @@ export function addStandardDebugOutputPost(
     const overlay = addTypedDebugOverlayPass(context.graph, postInput);
     if (!overlay.ok) return overlay;
   }
-  const observeFinal = context.observationCaptureDomains?.includes('final-display') === true;
   const observedTarget =
-    rawOnly && observeFinal
-      ? target(context, 'standard-debug-observed', {
-          format: topology.surface.storageFormat,
-          size: 'surface',
-          usage: GPU_TEXTURE_USAGE_COPY_SRC,
-          domain: 'display-encoded',
-        })
+    rawOnly && observingDomain(context, 'final-display')
+      ? encodedDisplayTarget(
+          context,
+          'standard-debug-observed',
+          topology.surface.storageFormat,
+          true,
+        )
       : ok(undefined);
   if (!observedTarget.ok) return observedTarget;
   const encodedOutput = observedTarget.value ?? surface.storage;
@@ -2402,25 +2366,258 @@ export function addStandardDebugOutputPost(
     fragmentEntryPoint: 'fs_encode_only',
   });
   if (!encoded.ok) return encoded;
-  if (!rawOnly) {
-    const overlay = addTypedDebugOverlayPass(context.graph, surface.display ?? surface.storage);
-    if (!overlay.ok) return overlay;
+  return addStandardPresentStages(
+    context,
+    { rawOnly, debugOverlayBeforePost: false } as StandardPostRoute,
+    surface,
+    encodedOutput,
+    observedTarget.value,
+  );
+}
+
+const BLOOM_DOWNSAMPLE_TILE_SIZE = 8;
+
+function bloomDownsampleSource(levelCount: number) {
+  const levels = Array.from({ length: levelCount }, (_, i) => i + 1);
+  return /* wgsl */ `
+@group(0) @binding(0) var scene: texture_2d<f32>;
+${levels.map((level) => `@group(0) @binding(${level}) var level${level}: texture_storage_2d<rgba16float, write>;`).join('\n')}
+var<workgroup> tile: array<vec4<f32>, 64>;
+
+fn bloomMipPrecision(value: vec4<f32>) -> vec4<f32> {
+  const stepsPerUnit = 16777216.0;
+  let subnormal = round(value * stepsPerUnit) / stepsPerUnit;
+  return select(quantizeToF16(value), subnormal, abs(value) < vec4<f32>(1.0 / 16384.0));
+}
+
+@compute @workgroup_size(8, 8)
+fn reduce_bloom(
+  @builtin(global_invocation_id) id: vec3<u32>,
+  @builtin(local_invocation_id) local: vec3<u32>,
+  @builtin(local_invocation_index) lane: u32,
+) {
+  if (all(id.xy < textureDimensions(level1))) {
+    let p = vec2<i32>(id.xy * 2u);
+    let edge = vec2<i32>(textureDimensions(scene)) - 1;
+    let color = (textureLoad(scene, p, 0) +
+      textureLoad(scene, min(p + vec2<i32>(1, 0), edge), 0) +
+      textureLoad(scene, min(p + vec2<i32>(0, 1), edge), 0) +
+      textureLoad(scene, min(p + 1, edge), 0)) * 0.25;
+    tile[lane] = bloomMipPrecision(color);
+    textureStore(level1, vec2<i32>(id.xy), color);
   }
-  if (observeFinal) {
-    const captured = addObservationCapturePass(context.graph, encodedOutput, 'final-display');
-    if (!captured.ok) return captured;
+  ${levels
+    .slice(1)
+    .map((level) => {
+      const size = 2 ** (level - 1);
+      const priorSize = size >> 1;
+      return /* wgsl */ `
+  workgroupBarrier();
+  if (all(local.xy % ${size}u == vec2<u32>(0u))) {
+    let pixel = id.xy / ${size}u;
+    if (all(pixel < textureDimensions(level${level}))) {
+      let prior = textureDimensions(level${level - 1});
+      let x = select(0u, ${priorSize}u, pixel.x * 2u + 1u < prior.x);
+      let y = select(0u, ${BLOOM_DOWNSAMPLE_TILE_SIZE * priorSize}u, pixel.y * 2u + 1u < prior.y);
+      let color = (tile[lane] + tile[lane + x] + tile[lane + y] + tile[lane + x + y]) * 0.25;
+      ${level === levelCount ? '' : 'tile[lane] = bloomMipPrecision(color);'}
+      textureStore(level${level}, vec2<i32>(pixel), color);
+    }
+  }`;
+    })
+    .join('\n')}
+}
+`;
+}
+
+function addBloomDownsampleChain(
+  graph: RenderPipelineBuildContext<RenderPipelineFrame>['graph'],
+  seed: RenderPipelineTarget,
+  levels: readonly StandardBloomLevelDimensions[],
+  compute: boolean,
+) {
+  const sources = [seed];
+  for (const [index, extent] of levels.slice(0, -1).entries()) {
+    const label = `bloom-downsample-${index + 1}`;
+    const prior = sources.at(-1) ?? seed;
+    const reduced = compute
+      ? declarePostSceneColorHalf(graph, extent, label)
+      : addPostSceneColorHalf(graph, extent, prior, label);
+    if (!reduced.ok) return reduced;
+    sources.push(reduced.value);
   }
-  if (observedTarget.value !== undefined) {
-    const presented = addTypedOutputTransformPass(
-      context.graph,
-      observedTarget.value,
-      surface.storage,
-      {
-        name: 'standard-observed-present',
-        fragmentEntryPoint: 'fs_present',
+  const quarter = levels[1];
+  if (compute && quarter !== undefined) {
+    const name = 'bloom-downsample';
+    const outputs = sources.slice(1);
+    const source = bloomDownsampleSource(outputs.length);
+    const bindings = new GraphPassBindings([
+      { binding: 0, view: seed.view, sampleType: 'unfilterable-float' },
+      ...outputs.map((target, slot) => ({
+        binding: slot + 1,
+        view: target.view,
+        storageFormat: 'rgba16float' as const,
+      })),
+    ]);
+    let state: ComputeState | undefined;
+    const program = (frame: RenderPipelineFrame) => {
+      if (state !== undefined) return state;
+      const { runtime } = frame;
+      const factory = runtime.immediateShaderModuleFactory ?? runtime.shaderModuleFactory;
+      if (factory === undefined) throw computePipelineError(name);
+      const module = factory.createShaderModule({ code: source, label: name }).unwrap();
+      state = createComputeStateForModule(
+        runtime.device,
+        module,
+        name,
+        bindings.layout(4),
+        'reduce_bloom',
+      );
+      return state;
+    };
+    registerScenePipelinePreparation(
+      graph,
+      (frame) => {
+        program(frame);
+        return false;
       },
+      'utility',
     );
-    if (!presented.ok) return presented;
+    const pass = graph.addComputePass(name, {
+      accesses: bindings.accesses(),
+      encodeDirect(encoder, frame, resources) {
+        const s = program(frame);
+        encoder.setPipeline(s.pipeline);
+        encoder.setBindGroup(0, bindings.bind(frame, resources, s));
+        encoder.dispatchWorkgroups(
+          Math.ceil(quarter.width / BLOOM_DOWNSAMPLE_TILE_SIZE),
+          Math.ceil(quarter.height / BLOOM_DOWNSAMPLE_TILE_SIZE),
+          1,
+        );
+      },
+    });
+    if (!pass.ok) return pass;
   }
-  return ok(undefined);
+  return ok(sources);
+}
+
+function hasOutputDepthLattice(
+  topology: RenderPipelineTopology,
+  visibleDepth: RenderPipelineTarget,
+  temporal: boolean,
+): boolean {
+  if (temporal || visibleDepth.sampleCount !== 1) return false;
+  const internal = renderInternalSize(topology);
+  return (
+    internal === 'surface' ||
+    (internal.width === topology.surface.width && internal.height === topology.surface.height)
+  );
+}
+
+/** Real output-domain coverage; TAA's dilated motion/depth is not display geometry. */
+function addStandardPostProcessDepth(
+  context: RenderPipelineBuildContext<RenderPipelineFrame>,
+  topology: RenderPipelineTopology,
+  scene: RenderPipelineTarget,
+  input: {
+    readonly requested: boolean;
+    readonly temporal: boolean;
+    readonly visibleDepth: RenderPipelineTarget;
+    readonly gpuDriven?: RenderPipelineGpuDrivenProjection | undefined;
+    readonly waterInfoTargets?: WaterInfoGraphTargets | undefined;
+    readonly waterFoamSimulation?: GraphTextureView | undefined;
+  },
+): Result<RenderPipelineTarget | undefined, RenderGraphError> {
+  if (!input.requested || hasOutputDepthLattice(topology, input.visibleDepth, input.temporal))
+    return ok(undefined);
+  const { gpuDriven, waterInfoTargets, waterFoamSimulation } = input;
+  const { graph } = context;
+  const depth = createRenderPipelineTarget(graph, 'standard-post-process-depth', {
+    format: 'depth32float-stencil8',
+    size: 'surface',
+    sampleCount: 1,
+  });
+  if (!depth.ok) return depth;
+  const coverage = createRenderPipelineTarget(graph, 'standard-post-process-coverage', {
+    format: 'rgba16float',
+    size: 'surface',
+    sampleCount: 1,
+  });
+  if (!coverage.ok) return coverage;
+  const opaque = addTypedScenePass(graph, {
+    name: 'standard-post-process-coverage',
+    color: coverage.value,
+    depth: depth.value,
+    selector: COLOR_PASS_SELECTOR,
+    recordMode: 'opaque',
+    passKind: 'temporal',
+    coverageOnly: true,
+    rasterProjection: 'unjittered',
+    ...(gpuDriven === undefined ? {} : { gpuDriven, gpuDrivenFilter: 'opaque' as const }),
+    ...(waterInfoTargets === undefined ? {} : { waterInfoTargets }),
+  });
+  if (!opaque.ok) return opaque;
+  if (topology.water !== true && topology.singleLayerMedium !== true) return ok(depth.value);
+  return addPostProcessSurfaceCoverage(
+    context,
+    topology,
+    scene,
+    depth.value,
+    coverage.value,
+    waterInfoTargets,
+    waterFoamSimulation,
+  );
+}
+
+function addPostProcessSurfaceCoverage(
+  context: RenderPipelineBuildContext<RenderPipelineFrame>,
+  topology: RenderPipelineTopology,
+  scene: RenderPipelineTarget,
+  depth: RenderPipelineTarget,
+  coverage: RenderPipelineTarget,
+  waterInfoTargets: WaterInfoGraphTargets | undefined,
+  waterFoamSimulation: GraphTextureView | undefined,
+): Result<RenderPipelineTarget, RenderGraphError> {
+  const { graph } = context;
+  const rawDepth = addSingleLayerMediumRawDepthProducer({
+    graph,
+    label: 'standard-post-process-opaque-depth',
+    sourceColor: scene,
+    sourceDepth: depth,
+    size: 'surface',
+  });
+  if (!rawDepth.ok) return rawDepth;
+  const fluid = topology.water === true ? addWaterFluidGraph(context) : undefined;
+  if (fluid !== undefined && !fluid.ok) return fluid;
+  for (const recordMode of [
+    ...(topology.singleLayerMedium === true ? ['single-layer-medium-nearest-layer' as const] : []),
+    ...(topology.water === true ? ['water-velocity' as const] : []),
+  ]) {
+    const surface = addTypedScenePass(graph, {
+      name: `standard-post-process-${recordMode}`,
+      color: coverage,
+      depth,
+      selector: FORWARD_PASS_SELECTOR,
+      recordMode,
+      passKind: 'forward',
+      ...(recordMode === 'water-velocity'
+        ? {
+            coverageOnly: true,
+            surfaceFoamSimulation: waterFoamSimulation,
+            ...(fluid?.ok === true ? { surfaceFluidSimulation: fluid.value } : {}),
+          }
+        : {}),
+      rasterProjection: 'unjittered',
+      transmissionBackdrop: scene.view,
+      surfacePair: {
+        opaqueColor: scene.view,
+        rawDepth: { status: 'available', view: rawDepth.value.view },
+      },
+      ...(waterInfoTargets === undefined ? {} : { waterInfoTargets }),
+      colorLoadOp: 'load',
+      depthLoadOp: 'load',
+    });
+    if (!surface.ok) return surface;
+  }
+  return ok(depth);
 }

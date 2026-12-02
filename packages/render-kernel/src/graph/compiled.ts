@@ -404,7 +404,14 @@ export class CompiledKernelGraph<Frame> {
       const resolveHandle =
         a.resolveTarget === undefined ? undefined : unwrapTextureHandle(a.resolveTarget);
       const mipLevel = a.target.kind === 'graph-texture-view' ? a.target.baseMipLevel : 0;
-      const arrayLayer = a.target.kind === 'graph-texture-view' ? a.target.baseArrayLayer : 0;
+      const arrayLayer =
+        a.arrayLayer !== undefined
+          ? typeof a.arrayLayer === 'function'
+            ? a.arrayLayer(frame)
+            : a.arrayLayer
+          : a.target.kind === 'graph-texture-view'
+            ? a.target.baseArrayLayer
+            : 0;
       this.colorDescScratch.push({
         texture: this.texHandles[texHandle.id] as TextureOrTempId,
         ...(resolveHandle === undefined

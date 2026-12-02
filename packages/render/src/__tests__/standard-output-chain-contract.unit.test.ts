@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createStandardOutputPlan } from '../pipeline/standard-output/graph';
+import { createStandardOutputPlan } from './helpers/standard-output-graph';
 
 const fullRequest = {
   temporal: true,

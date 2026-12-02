@@ -27,7 +27,7 @@ import { WebSocket } from 'ws';
 import { backendStateDirectory, processAlive, watchBackendLifetime } from './backend-lifetime.js';
 import { logBackendStartup, traceBackendStartup } from './backend-startup.js';
 import { backendHeapEnv } from './child-process.js';
-import { isValidStartupTimeoutMs } from './project.js';
+import { isValidStartupTimeoutMs } from './startup-budget.js';
 import { failCommand } from './types.js';
 
 export { backendHeapEnv } from './child-process.js';
@@ -43,9 +43,8 @@ export function resolveBackendStartupTimeoutMs(
   timeoutMs: number | null | undefined,
 ): number | null {
   const resolved = timeoutMs === undefined ? DEFAULT_BACKEND_STARTUP_TIMEOUT_MS : timeoutMs;
-  if (!isValidStartupTimeoutMs(resolved)) {
+  if (!isValidStartupTimeoutMs(resolved))
     throw new TypeError('startupTimeoutMs must be a positive timer-safe integer or null.');
-  }
   return resolved;
 }
 
@@ -168,9 +167,8 @@ async function request(
     state.phase !== 'ready' ||
     !state.endpoint ||
     !state.token
-  ) {
+  )
     throw new Error('Engine backend is not ready. Run forgeax backend start first.');
-  }
   const url = new URL(state.endpoint);
   url.searchParams.set('token', state.token);
   const socket = new WebSocket(url.href, { handshakeTimeout: 5000 });

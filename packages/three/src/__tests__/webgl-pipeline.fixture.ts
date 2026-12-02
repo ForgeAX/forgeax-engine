@@ -801,7 +801,9 @@ export async function verifyWebGLEnvironmentFromScene(shared: Shared) {
   );
   room.add(walls);
   const pmrem = new THREE.PMREMGenerator(renderer);
-  expect(() => pmrem.fromScene(room, 0.04)).toThrow(/sigma/);
+  expect(() => pmrem.fromScene(room, -0.04)).toThrow(/sigma/);
+  const blurred = pmrem.fromScene(room, 0.04, 0.1, 100, { size: 64 });
+  blurred.dispose();
   const environment = pmrem.fromScene(room, 0, 0.1, 100, { size: 64 });
   scene.environment = environment.texture;
   pmrem.dispose();

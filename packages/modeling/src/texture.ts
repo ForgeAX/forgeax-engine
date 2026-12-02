@@ -1,7 +1,7 @@
-import { type EquirectAsset, err, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
+import { type EquirectAsset, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
 import type { Region2 } from './compute/region-ts';
 import { hypot3 } from './dmath';
-import { type ModelingError, modelingError } from './errors';
+import { invalidArgument, type ModelingError } from './errors';
 import type { Point2 } from './primitives';
 import { type RegionInput, toRegion } from './region2d';
 
@@ -28,11 +28,9 @@ export interface TextureOptions {
 
 function requireSize(name: string, value: number): Result<number, ModelingError> {
   if (!Number.isInteger(value) || value < 1 || value > 4096) {
-    return err(
-      modelingError('model-invalid-argument', `${name} is an integer in [1, 4096]`, {
-        [name]: value,
-      }),
-    );
+    return invalidArgument(`${name} is an integer in [1, 4096]`, {
+      [name]: value,
+    });
   }
   return ok(value);
 }
@@ -743,22 +741,17 @@ function level0(texture: TextureAsset, name: string): Result<Uint8Array, Modelin
     (texture.format !== 'rgba8unorm' && texture.format !== 'rgba8unorm-srgb') ||
     texture.data.length < width * height * 4
   ) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        `${name} is an unencoded 2d rgba8unorm(-srgb) texture with its level 0 texels`,
-        { format: texture.format, encoding: texture.encoding, input: name },
-      ),
+    return invalidArgument(
+      `${name} is an unencoded 2d rgba8unorm(-srgb) texture with its level 0 texels`,
+      { format: texture.format, encoding: texture.encoding, input: name },
     );
   }
   if (width % 4 !== 0 || height % 4 !== 0) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        `${name} has a size divisible by 4 (block-compressed level 0)`,
-        { width, height, input: name },
-      ),
-    );
+    return invalidArgument(`${name} has a size divisible by 4 (block-compressed level 0)`, {
+      width,
+      height,
+      input: name,
+    });
   }
   return ok(texture.data.subarray(0, width * height * 4));
 }
@@ -810,20 +803,16 @@ export function mipChain(
   const bytes = level0(texture, layout);
   if (!bytes.ok) return bytes;
   if (options.roughnessFromNormal !== undefined && layout !== 'ormh') {
-    return err(
-      modelingError('model-invalid-argument', 'roughnessFromNormal belongs to an ormh layout', {
-        layout,
-      }),
-    );
+    return invalidArgument('roughnessFromNormal belongs to an ormh layout', {
+      layout,
+    });
   }
   const cutoff = options.alphaCutoff ?? 0.5;
   if (options.alphaCutoff !== undefined && (layout !== 'mask' || !(cutoff > 0 && cutoff < 1))) {
-    return err(
-      modelingError('model-invalid-argument', 'alphaCutoff is in (0, 1) on a mask layout', {
-        layout,
-        alphaCutoff: options.alphaCutoff,
-      }),
-    );
+    return invalidArgument('alphaCutoff is in (0, 1) on a mask layout', {
+      layout,
+      alphaCutoff: options.alphaCutoff,
+    });
   }
   const { width, height } = texture.shape.extent;
   const sizes = mipSizes(width, height, true);
@@ -833,12 +822,10 @@ export function mipChain(
   if (options.roughnessFromNormal !== undefined) {
     const n = options.roughnessFromNormal.shape.extent;
     if (n.width !== width || n.height !== height) {
-      return err(
-        modelingError('model-invalid-argument', 'roughnessFromNormal has the ormh size', {
-          ormh: [width, height],
-          normal: [n.width, n.height],
-        }),
-      );
+      return invalidArgument('roughnessFromNormal has the ormh size', {
+        ormh: [width, height],
+        normal: [n.width, n.height],
+      });
     }
     const normalBytes = level0(options.roughnessFromNormal, 'roughnessFromNormal');
     if (!normalBytes.ok) return normalBytes;

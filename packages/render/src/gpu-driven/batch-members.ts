@@ -355,6 +355,20 @@ export class MemberCandidates extends FrameListBase<GpuDrivenCandidate> {
         this.#members,
       );
     }
+    const replacePage = (next: MemberPage, weight: number, countDelta: number) =>
+      MemberCandidates.#from(
+        at === 0
+          ? place(remove(root, 0, node.key), next, weight)
+          : put(root, next, 0, node.key, weight, MEMBER_KIND),
+        this.#members + countDelta,
+      );
+    const insertIntoPage = () => {
+      const next = new Float64Array(page.length + STRIDE);
+      copy(next, 0, page, 0, at);
+      copy(next, at, source, base, base + STRIDE);
+      copy(next, at + STRIDE, page, at, page.length);
+      return next;
+    };
     const members = this.#members + 1;
     const full = page.length === PAGE_MAX * STRIDE;
     if (full && at === page.length && successor(root, node.key) === undefined) {
@@ -363,12 +377,9 @@ export class MemberCandidates extends FrameListBase<GpuDrivenCandidate> {
       copy(tail, 0, source, base, base + STRIDE);
       return MemberCandidates.#from(place(root, tail, count), members);
     }
+    const next = insertIntoPage();
     if (full) {
       // Split around the insertion: each half is one new page.
-      const next = new Float64Array(page.length + STRIDE);
-      copy(next, 0, page, 0, at);
-      copy(next, at, source, base, base + STRIDE);
-      copy(next, at + STRIDE, page, at, page.length);
       const half = (PAGE_MAX / 2) * STRIDE;
       const left = next.slice(0, half);
       const right = next.slice(half);
@@ -378,18 +389,8 @@ export class MemberCandidates extends FrameListBase<GpuDrivenCandidate> {
         members,
       );
     }
-    const next = new Float64Array(page.length + STRIDE);
-    copy(next, 0, page, 0, at);
-    copy(next, at, source, base, base + STRIDE);
-    copy(next, at + STRIDE, page, at, page.length);
-    const weight = node.weight + count;
     // A smaller first slot re-keys the first page.
-    return MemberCandidates.#from(
-      at === 0
-        ? place(remove(root, 0, node.key), next, weight)
-        : put(root, next, 0, node.key, weight, MEMBER_KIND),
-      members,
-    );
+    return replacePage(next, node.weight + count, 1);
   }
   without(slot: number): MemberCandidates {
     const root = this.#root;

@@ -15,7 +15,7 @@ import {
 } from '@forgeax/engine-types';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
-import type { CompileResult } from '../compile.js';
+import { type CompileResult, compileShader } from '../compile.js';
 import {
   generateMaterialDynamicInputAccessor,
   materialDynamicInputModuleId,
@@ -33,7 +33,7 @@ import {
   validateSurfaceDependency,
   validateSurfaceSource,
 } from './surface-contract.js';
-import type { MaterialVariantContext } from './variant-context.js';
+import { lowerMaterialVariantContext, type MaterialVariantContext } from './variant-context.js';
 import { tokenizeWgsl, type WgslToken } from './wgsl-tokens.js';
 
 // Source identity uses the same UTF-8 digest in tool and browser consumers.
@@ -57,13 +57,9 @@ export interface MaterialComposedSource {
   readonly vertexInputs: readonly Readonly<Record<string, unknown>>[];
 }
 
-export interface ComposedMaterial {
+export interface ComposedMaterial extends MaterialComposedSource {
   readonly material: string;
   readonly pass: string;
-  readonly wgsl: string;
-  readonly bindings: readonly unknown[];
-  readonly deps: readonly string[];
-  readonly vertexInputs: readonly Readonly<Record<string, unknown>>[];
 }
 
 export type MaterialComposeCompiler = (
@@ -168,10 +164,12 @@ interface ImportDirective {
   readonly symbols: readonly { readonly imported: string; readonly local: string }[];
 }
 
-function importedModules(source: string): readonly string[] {
-  return [...source.matchAll(IMPORT_RE)]
-    .map((match) => match[1]?.replace(/::$/, '').split('::{')[0])
-    .filter((module): module is string => module !== undefined);
+export function importedModules(source: string, modules: string[] = []): string[] {
+  for (const match of source.matchAll(IMPORT_RE)) {
+    const module = match[1];
+    if (module !== undefined) modules.push(module.replace(/::$/, ''));
+  }
+  return modules;
 }
 
 function importDirectives(source: string): readonly ImportDirective[] {
@@ -546,11 +544,7 @@ function removeCanonicalImports(
   return { source: result, aliases };
 }
 
-export const SURFACE_INPUT_FIELDS = [
-  ['positionOS', 'vec3<f32>'],
-  ['positionWS', 'vec3<f32>'],
-  ['geometricNormalWS', 'vec3<f32>'],
-  ['vertexNormalWS', 'vec3<f32>'],
+const SURFACE_VERTEX_FIELDS = [
   ['tangentWS', 'vec4<f32>'],
   ['viewDirectionWS', 'vec3<f32>'],
   ['uv0', 'vec2<f32>'],
@@ -563,6 +557,14 @@ export const SURFACE_INPUT_FIELDS = [
   ['uv7', 'vec2<f32>'],
   ['vertexColor', 'vec4<f32>'],
   ['frontFacing', 'bool'],
+] as const;
+
+export const SURFACE_INPUT_FIELDS = [
+  ['positionOS', 'vec3<f32>'],
+  ['positionWS', 'vec3<f32>'],
+  ['geometricNormalWS', 'vec3<f32>'],
+  ['vertexNormalWS', 'vec3<f32>'],
+  ...SURFACE_VERTEX_FIELDS,
   ['uvFootprint0', 'vec4<f32>'],
   ['uvFootprint1', 'vec4<f32>'],
   ['objectToWorld', 'mat3x3<f32>'],
@@ -586,31 +588,24 @@ const MEDIUM_SURFACE_INPUT_FIELDS = [
   ['positionOS', 'vec3<f32>'],
   ['positionWS', 'vec3<f32>'],
   ['geometricNormalWS', 'vec3<f32>'],
-  ['tangentWS', 'vec4<f32>'],
-  ['viewDirectionWS', 'vec3<f32>'],
-  ['uv0', 'vec2<f32>'],
-  ['uv1', 'vec2<f32>'],
-  ['uv2', 'vec2<f32>'],
-  ['uv3', 'vec2<f32>'],
-  ['uv4', 'vec2<f32>'],
-  ['uv5', 'vec2<f32>'],
-  ['uv6', 'vec2<f32>'],
-  ['uv7', 'vec2<f32>'],
-  ['vertexColor', 'vec4<f32>'],
-  ['frontFacing', 'bool'],
+  ...SURFACE_VERTEX_FIELDS,
   ['frameTime', 'f32'],
   ['instanceIndex', 'u32'],
   ['eventRangeStart', 'u32'],
   ['eventRangeCount', 'u32'],
 ] as const;
 
-const MEDIUM_SURFACE_DATA_FIELDS = [
+const MEDIUM_OPTICS_FIELDS = [
   ['normalWS', 'vec3<f32>'],
   ['roughness', 'f32'],
   ['coverage', 'f32'],
   ['foam', 'f32'],
   ['absorption', 'vec3<f32>'],
   ['scattering', 'vec3<f32>'],
+] as const;
+
+const MEDIUM_SURFACE_DATA_FIELDS = [
+  ...MEDIUM_OPTICS_FIELDS,
   ['ior', 'f32'],
   ['phaseG', 'f32'],
   ['maxDistanceMeters', 'f32'],
@@ -648,12 +643,7 @@ const WATER_SURFACE_INPUT_FIELDS = [
   ['wavePhaseXZ', 'vec2<f32>'],
 ] as const;
 const WATER_SURFACE_DATA_FIELDS = [
-  ['normalWS', 'vec3<f32>'],
-  ['roughness', 'f32'],
-  ['coverage', 'f32'],
-  ['foam', 'f32'],
-  ['absorption', 'vec3<f32>'],
-  ['scattering', 'vec3<f32>'],
+  ...MEDIUM_OPTICS_FIELDS,
   ['physicalIor', 'f32'],
   ['phaseG', 'f32'],
   ['maxDistanceMeters', 'f32'],
@@ -664,6 +654,34 @@ const WATER_SURFACE_DATA_FIELDS = [
   ['opacity', 'f32'],
   ['emissive', 'vec3<f32>'],
 ] as const;
+
+function surfaceAbiModuleFor(request: SurfaceCompositionRequest): string {
+  return request.surfaceModel === 'single-layer-water'
+    ? SINGLE_LAYER_WATER_SURFACE_MODULE
+    : request.surfaceModel === 'single-layer-medium'
+      ? request.surfaceAbiVersion === 2
+        ? 'forgeax_material::single_layer_medium_surface_v2'
+        : SINGLE_LAYER_MEDIUM_SURFACE_MODULE
+      : 'forgeax_material::surface_v1';
+}
+
+function surfaceAbiMismatch(
+  request: SurfaceCompositionRequest,
+  source: string,
+  expected: string,
+  actual: string,
+): MaterialError {
+  return createMaterialError('material-surface-abi-mismatch', {
+    code: 'material-surface-abi-mismatch',
+    material: request.material,
+    pass: request.pass,
+    source,
+    slot: 'surface',
+    expected,
+    actual,
+    action: 'repair-surface-export',
+  });
+}
 
 function validateSurfaceAbi(
   request: SurfaceCompositionRequest,
@@ -707,20 +725,16 @@ function validateSurfaceAbi(
 
   if (actual !== undefined) {
     return err(
-      createMaterialError('material-surface-abi-mismatch', {
-        code: 'material-surface-abi-mismatch',
-        material: request.material,
-        pass: request.pass,
-        source: source.path,
-        slot: 'surface',
-        expected: water
+      surfaceAbiMismatch(
+        request,
+        source.path,
+        water
           ? 'single_layer_water_surface_v1 canonical SingleLayerWaterSurfaceInput/SingleLayerWaterSurfaceData field order'
           : medium
             ? 'single_layer_medium_surface_v1 canonical SingleLayerMediumSurfaceInput/SingleLayerMediumSurfaceData field order'
             : 'surface_v1 canonical SurfaceInput/SurfaceData field order',
         actual,
-        action: 'repair-surface-export',
-      }),
+      ),
     );
   }
   return ok(true);
@@ -998,21 +1012,17 @@ export function hasAuthoredMaterialInterface(source: string): boolean {
   );
 }
 
-function closureDigest(imports: Readonly<Record<string, string>>): string {
-  const preimage = [...Object.entries(imports)]
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([module, source]) => `${module}\n${source}`)
-    .join('\n');
-  return `sha256:${digestUtf8(preimage)}`;
-}
-
 /**
  * Hash a material's resolved source closure with the same canonical ordering
  * used by Surface composition. Pack receipts use this helper so the digest
  * is owned by the compiler closure rather than by a second cooker algorithm.
  */
-export function digestMaterialSourceClosure(sources: Readonly<Record<string, string>>): string {
-  return closureDigest(sources);
+export function digestMaterialSourceClosure(imports: Readonly<Record<string, string>>): string {
+  const preimage = Object.entries(imports)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([module, source]) => `${module}\n${source}`)
+    .join('\n');
+  return `sha256:${digestUtf8(preimage)}`;
 }
 
 /**
@@ -1023,6 +1033,14 @@ export function digestMaterialSourceClosure(sources: Readonly<Record<string, str
 export function prepareStandardSource(
   request: StandardSourcePreparationRequest,
 ): Result<PreparedStandardSource, MaterialError> {
+  const lowered = lowerStandardSource(request);
+  if (!lowered.ok) return lowered;
+  const { source, imports, closureSources } = lowered.value;
+  return ok({ source, imports, ...sourceClosureReceipt(closureSources) });
+}
+
+/** Build the device program without publishing a Pack source receipt. */
+export function lowerStandardSource(request: StandardSourcePreparationRequest) {
   const catalog = buildMaterialSourceCatalog({
     engine: [
       { path: request.templatePath, source: request.templateSource },
@@ -1031,7 +1049,7 @@ export function prepareStandardSource(
     project: [],
   });
   if (!catalog.ok) return err(catalog.error);
-  const composed = composeSurfaceSource({
+  return lowerSurfaceSource({
     material: request.material,
     pass: request.pass ?? 'Forward',
     templateModule: request.templateModule,
@@ -1043,13 +1061,6 @@ export function prepareStandardSource(
     ...(request.generatedParameters === undefined
       ? {}
       : { generatedParameters: request.generatedParameters }),
-  });
-  if (!composed.ok) return composed;
-  return ok({
-    source: composed.value.source,
-    imports: composed.value.imports,
-    sourceClosure: composed.value.sourceClosure,
-    sourceClosureDigest: composed.value.sourceClosureDigest,
   });
 }
 
@@ -1066,6 +1077,7 @@ function inlineDependencyInSurface(
     !surfaceDependency &&
     record.provenance === 'engine' &&
     (record.moduleId === 'forgeax_material::standard_physical_inputs' ||
+      record.moduleId === 'forgeax_material::standard_raster_surface' ||
       record.moduleId === 'forgeax_material::standard_surface_maps' ||
       record.moduleId === 'forgeax_material::surface_sampling' ||
       record.moduleId === 'forgeax_material::displacement');
@@ -1080,109 +1092,132 @@ function surfaceHookDefines(contract: SurfaceContract): string {
   return `${vertex}${finish}`;
 }
 
-export function composeSurfaceSource(
+function validateDeformationImports(
   request: SurfaceCompositionRequest,
-): Result<SurfaceComposition, MaterialError> {
-  const template = request.sources.get(request.templateModule);
-  if (!template.ok) return err(template.error);
+  root: string,
+): MaterialError | undefined {
+  const pending = [root];
+  const checked = new Set<string>();
+  while (pending.length > 0) {
+    const module = pending.pop();
+    if (module === undefined) continue;
+    if (
+      checked.has(module) ||
+      module === 'forgeax_material::water_deformation_v1' ||
+      module === 'forgeax_material::parameters'
+    )
+      continue;
+    checked.add(module);
+    const record = request.sources.get(module);
+    if (!record.ok) return record.error;
+    // These Engine readers own the only resource declarations exposed to WPO.
+    if (record.value.provenance === 'engine' && module === 'forgeax_material::water_waves')
+      continue;
+    const validated = validateSurfaceDependency({
+      material: request.material,
+      pass: request.pass,
+      source: record.value.source,
+      sourcePath: record.value.path,
+    });
+    if (!validated.ok) return validated.error;
+    pending.push(...importedModules(record.value.source));
+  }
+  return undefined;
+}
+
+function resolveTemplateSource(
+  request: SurfaceCompositionRequest,
+  template: MaterialSourceRecord,
+): string | MaterialError {
   let templateSource =
     request.surfaceAbiVersion === 2
       ? '#define SURFACE_MEDIUM_V2\n' +
-        template.value.source.replaceAll(
+        template.source.replaceAll(
           'forgeax_material::single_layer_medium_surface_v1',
           'forgeax_material::single_layer_medium_surface_v2',
         )
-      : template.value.source;
+      : template.source;
   templateSource = templateSource.replace(
     /^\s*#pragma\s+material_slot\s+deformation[^\n]*\n?/gm,
     '',
   );
-  if (request.sceneDepth === 'before-pass' && template.value.provenance === 'engine')
+  if (request.sceneDepth === 'before-pass' && template.provenance === 'engine')
     templateSource += '\n#import forgeax_material::scene_depth::{sceneDepth}\n';
   const deformation = request.deformation;
   if (deformation !== undefined) {
-    const validateDeformationRoot = () => {
-      if (
-        !template.value.slots.includes('deformation') ||
-        !templateSource.includes('forgeax_material::slot::deformation')
-      )
-        return err(
-          createMaterialError('material-surface-abi-mismatch', {
-            code: 'material-surface-abi-mismatch',
-            material: request.material,
-            pass: request.pass,
-            source: template.value.path,
-            slot: 'surface',
-            expected: 'a template with the root deformation slot',
-            actual: 'the selected template does not consume deformation',
-            action: 'repair-surface-export',
-          }),
-        );
-      const deformationSource = request.sources.get(deformation.module);
-      if (!deformationSource.ok) return err(deformationSource.error);
-      const source = stripWgslComments(deformationSource.value.source);
-      if (
-        !isMaterialDeformationDeclaration(deformation) ||
-        !/\bfn\s+deform_water_vertex\s*\(\s*input\s*:\s*WaterDeformationInput\s*\)\s*->\s*WaterDeformationOutput\s*\{/u.test(
-          source,
-        ) ||
-        /@(vertex|fragment|compute|group|binding)\b/u.test(source)
-      )
-        return err(
-          createMaterialError('material-surface-abi-mismatch', {
-            code: 'material-surface-abi-mismatch',
-            material: request.material,
-            pass: request.pass,
-            source: deformationSource.value.path,
-            slot: 'surface',
-            expected:
-              'water-deformation/1 root fn deform_water_vertex(input: WaterDeformationInput) -> WaterDeformationOutput without stage or resource declarations',
-            actual: 'incompatible root deformation declaration or export',
-            action: 'repair-surface-export',
-          }),
-        );
+    if (
+      !template.slots.includes('deformation') ||
+      !templateSource.includes('forgeax_material::slot::deformation')
+    )
+      return surfaceAbiMismatch(
+        request,
+        template.path,
+        'a template with the root deformation slot',
+        'the selected template does not consume deformation',
+      );
+    const deformationSource = request.sources.get(deformation.module);
+    if (!deformationSource.ok) return deformationSource.error;
+    const source = stripWgslComments(deformationSource.value.source);
+    if (
+      !isMaterialDeformationDeclaration(deformation) ||
+      !/\bfn\s+deform_water_vertex\s*\(\s*input\s*:\s*WaterDeformationInput\s*\)\s*->\s*WaterDeformationOutput\s*\{/u.test(
+        source,
+      ) ||
+      /@(vertex|fragment|compute|group|binding)\b/u.test(source)
+    )
+      return surfaceAbiMismatch(
+        request,
+        deformationSource.value.path,
+        'water-deformation/1 root fn deform_water_vertex(input: WaterDeformationInput) -> WaterDeformationOutput without stage or resource declarations',
+        'incompatible root deformation declaration or export',
+      );
 
-      return undefined;
-    };
-    const validateDeformationRootFailure = validateDeformationRoot();
-    if (validateDeformationRootFailure !== undefined) return validateDeformationRootFailure;
-
-    const validateDeformationClosure = () => {
-      const pending = [deformation.module];
-      const checked = new Set<string>();
-      while (pending.length > 0) {
-        const module = pending.pop();
-        if (module === undefined) continue;
-        if (
-          checked.has(module) ||
-          module === 'forgeax_material::water_deformation_v1' ||
-          module === 'forgeax_material::parameters'
-        )
-          continue;
-        checked.add(module);
-        const record = request.sources.get(module);
-        if (!record.ok) return err(record.error);
-        // These Engine readers own the only resource declarations exposed to WPO.
-        if (record.value.provenance === 'engine' && module === 'forgeax_material::water_waves')
-          continue;
-        const validated = validateSurfaceDependency({
-          material: request.material,
-          pass: request.pass,
-          source: record.value.source,
-          sourcePath: record.value.path,
-        });
-        if (!validated.ok) return err(validated.error);
-        pending.push(...importedModules(record.value.source));
-      }
-      return undefined;
-    };
-    const deformationClosureFailure = validateDeformationClosure();
-    if (deformationClosureFailure !== undefined) return deformationClosureFailure;
+    const invalid = validateDeformationImports(request, deformation.module);
+    if (invalid) return invalid;
     templateSource = templateSource.replaceAll(
       'forgeax_material::slot::deformation',
       deformation.module,
     );
   }
+  return templateSource;
+}
+
+export function composeSurfaceSource(
+  request: SurfaceCompositionRequest,
+): Result<SurfaceComposition, MaterialError> {
+  const lowered = lowerSurfaceSource(request);
+  if (!lowered.ok) return lowered;
+  const { closureSources, stages, readsVertexColor, ...composition } = lowered.value;
+  return ok({ ...composition, ...sourceClosureReceipt(closureSources), stages, readsVertexColor });
+}
+
+function sourceClosureReceipt(closureSources: Readonly<Record<string, string>>) {
+  return {
+    sourceClosure: Object.keys(closureSources).sort(),
+    sourceClosureDigest: digestMaterialSourceClosure(closureSources),
+  };
+}
+
+type LoweredSurface = Omit<SurfaceComposition, 'sourceClosure' | 'sourceClosureDigest'> & {
+  readonly closureSources: Readonly<Record<string, string>>;
+};
+
+export function lowerSurfaceSource(
+  request: SurfaceCompositionRequest,
+): Result<LoweredSurface, MaterialError>;
+export function lowerSurfaceSource(
+  request: SurfaceCompositionRequest,
+  projection: 'module-ids',
+): Result<readonly string[], MaterialError>;
+export function lowerSurfaceSource(
+  request: SurfaceCompositionRequest,
+  projection?: 'module-ids',
+): Result<LoweredSurface | readonly string[], MaterialError> {
+  const template = request.sources.get(request.templateModule);
+  if (!template.ok) return err(template.error);
+  const resolved = resolveTemplateSource(request, template.value);
+  if (typeof resolved !== 'string') return err(resolved);
+  const deformation = request.deformation;
 
   let engineTemplateInputs = template.value.provenance === 'engine';
   const selected = request.sources.resolveSurfaceSlot(
@@ -1201,184 +1236,130 @@ export function composeSurfaceSource(
     ...(request.surfaceModel === undefined ? {} : { model: request.surfaceModel }),
   });
   if (!validated.ok) return err(validated.error);
-  templateSource = `${surfaceHookDefines(validated.value)}${templateSource}`;
+  const templateSource = `${surfaceHookDefines(validated.value)}${resolved}`;
 
-  const surfaceAbiModule =
-    request.surfaceModel === 'single-layer-water'
-      ? SINGLE_LAYER_WATER_SURFACE_MODULE
-      : request.surfaceModel === 'single-layer-medium'
-        ? request.surfaceAbiVersion === 2
-          ? 'forgeax_material::single_layer_medium_surface_v2'
-          : SINGLE_LAYER_MEDIUM_SURFACE_MODULE
-        : 'forgeax_material::surface_v1';
-
+  const surfaceAbiModule = surfaceAbiModuleFor(request);
   const surfaceAbi = request.sources.get(surfaceAbiModule);
   if (!surfaceAbi.ok) return err(surfaceAbi.error);
   const validAbi = validateSurfaceAbi(request, surfaceAbi.value);
   if (!validAbi.ok) return validAbi;
 
-  const prepareSurfaceInputSources = () => {
-    const generatedParameters =
-      request.generatedParameters ?? '#define_import_path forgeax_material::parameters\n';
-    const dynamicInputSource =
-      request.dynamicInput === undefined
-        ? ''
-        : generateMaterialDynamicInputAccessor(request.dynamicInput);
-    const dynamicInputModule =
-      request.dynamicInput === undefined
-        ? undefined
-        : materialDynamicInputModuleId(request.dynamicInput);
-    const parameterSource = hasAuthoredMaterialInterface(template.value.source)
+  const generatedParameters =
+    request.generatedParameters ?? '#define_import_path forgeax_material::parameters\n';
+  const dynamicInputSource =
+    request.dynamicInput === undefined
       ? ''
-      : generatedParameters;
+      : generateMaterialDynamicInputAccessor(request.dynamicInput);
+  const dynamicInputModule =
+    request.dynamicInput === undefined
+      ? undefined
+      : materialDynamicInputModuleId(request.dynamicInput);
+  const parameterSource = hasAuthoredMaterialInterface(template.value.source)
+    ? ''
+    : generatedParameters;
 
-    return { dynamicInputSource, dynamicInputModule, parameterSource };
-  };
-  const { dynamicInputSource, dynamicInputModule, parameterSource } = prepareSurfaceInputSources();
   const imports: Record<string, string> = {};
   let deformationAbi = deformation === undefined ? undefined : waterDeformationAbiSource();
   if (deformationAbi !== undefined)
     imports['forgeax_material::water_deformation_v1'] = deformationAbi;
-  const createClosureSources = () => {
-    const closureSources: Record<string, string> = {
-      [request.templateModule]: templateSource,
-      ...(parameterSource.length === 0 ? {} : { 'forgeax_material::parameters': parameterSource }),
-      [surfaceAbiModule]: surfaceAbi.value.source,
-      [selected.value.moduleId]: selected.value.source,
-      ...(dynamicInputModule === undefined ? {} : { [dynamicInputModule]: dynamicInputSource }),
-      ...(deformationAbi === undefined
-        ? {}
-        : { 'forgeax_material::water_deformation_v1': deformationAbi }),
-    };
-    return closureSources;
+  const closureSources: Record<string, string> = {
+    [request.templateModule]: templateSource,
+    ...(parameterSource.length === 0 ? {} : { 'forgeax_material::parameters': parameterSource }),
+    [surfaceAbiModule]: surfaceAbi.value.source,
+    [selected.value.moduleId]: selected.value.source,
+    ...(dynamicInputModule === undefined ? {} : { [dynamicInputModule]: dynamicInputSource }),
+    ...(deformationAbi === undefined
+      ? {}
+      : { 'forgeax_material::water_deformation_v1': deformationAbi }),
   };
-  const closureSources = createClosureSources();
-  const templateQueue = [
-    ...importedModules(templateSource).map((module) => ({
-      module,
-      surfaceDependency: false,
-      // The template and selected Surface are inlined into the entry. Their
-      // direct parameter imports are removed by inlineSurfaceImplementation;
-      // only modules that stay in the composable closure need the generated
-      // parameter provider registered below.
-      composable: false,
-    })),
-  ];
-  const surfaceQueue = [
-    ...importedModules(selected.value.source).map((module) => ({
-      module,
-      surfaceDependency: true,
-      composable: false,
-    })),
-  ];
   const visited = new Set<string>();
-  const templateEngineDependencies = new Set<string>();
-  const validatedSurfaceDependencies = new Set<string>();
+  // Template-owned engine modules are trusted before surface imports are visited.
+  const trustedImports = new Set<string>();
   let readsVertexColor = surfaceSourceReadsVertexColor(selected.value.source);
   let useParameterModuleImport = false;
   const inlineSurfaceHelpers: Array<{ readonly moduleId: string; readonly source: string }> = [];
-  // Derive the complete template-owned Engine closure before admitting any
-  // Surface reuse, independent of import depth or the Surface's import order.
-  const collectSurfaceClosure = () => {
-    for (const queue of [templateQueue, surfaceQueue]) {
-      while (queue.length > 0) {
-        const next = queue.shift();
-        if (next === undefined) continue;
-        const module = next.module;
-        if (module === 'forgeax_material::slot::deformation' && deformation === undefined) continue;
-        if (module === 'forgeax_material::water_deformation_input' && deformation === undefined)
-          continue;
-        if (module === 'forgeax_material::water_deformation_v1') {
-          deformationAbi ??= waterDeformationAbiSource();
-          imports[module] = deformationAbi;
-          closureSources[module] = deformationAbi;
-          continue;
-        }
-        const skipInlinedModule = () => {
-          if (
-            module === request.templateModule ||
-            module === surfaceAbiModule ||
-            module === 'forgeax_material::surface_v1' ||
-            module === 'forgeax_material::slot::surface' ||
-            module === selected.value.moduleId ||
-            module === 'forgeax_material::parameters'
-          ) {
-            // Surface implementations are inlined into the root entry, so the
-            // generated parameter module is normally inlined as well.  A transitive
-            // helper, however, remains a naga_oil composable module and may import
-            // the parameter provider itself.  Keep that one provider in the closure
-            // so the helper resolves against the exact generated source used by the
-            // root (including the scene-index private provider).
-            if (
-              module === 'forgeax_material::parameters' &&
-              next.composable &&
-              parameterSource.length > 0
-            ) {
-              imports[module] = parameterSource;
-              useParameterModuleImport = true;
-            }
-            return true;
-          }
-          return false;
-        };
-        if (skipInlinedModule()) continue;
-        const collectDependency = () => {
-          const record = request.sources.get(module);
-          if (!record.ok) return err(record.error);
-          if (!next.surfaceDependency && record.value.provenance !== 'engine')
-            engineTemplateInputs = false;
-          if (!next.surfaceDependency && record.value.provenance === 'engine')
-            templateEngineDependencies.add(module);
-          const engineWaterReader =
-            module === 'forgeax_material::water_waves' && record.value.provenance === 'engine';
-          const needsSurfaceValidation =
-            next.surfaceDependency &&
-            !engineWaterReader &&
-            !templateEngineDependencies.has(module) &&
-            !validatedSurfaceDependencies.has(module);
-          if (visited.has(module) && !needsSurfaceValidation) return undefined;
-          if (needsSurfaceValidation && surfaceSourceReadsVertexColor(record.value.source)) {
-            readsVertexColor = true;
-          }
-          if (needsSurfaceValidation) {
-            const dependency = validateSurfaceDependency({
-              material: request.material,
-              pass: request.pass,
-              source: record.value.source,
-              sourcePath: record.value.path,
-            });
-            if (!dependency.ok) return err(dependency.error);
-            validatedSurfaceDependencies.add(module);
-          }
-          if (visited.has(module)) return undefined;
-          visited.add(module);
-          if (inlineDependencyInSurface(record.value, next.surfaceDependency, surfaceAbiModule)) {
-            // The lexical entry owns the selected material provider and mask.
-            // Keep Surface ABI helpers there too: naga_oil cannot write back
-            // the numbered UV fields on their composable arguments.
-            inlineSurfaceHelpers.push({ moduleId: module, source: record.value.source });
-          } else {
-            imports[module] = record.value.source;
-          }
-          closureSources[module] = record.value.source;
-          queue.push(
-            ...importedModules(record.value.source).map((child) => ({
-              module: child,
-              surfaceDependency: next.surfaceDependency,
-              composable: true,
-            })),
-          );
-          return undefined;
-        };
-        const dependencyFailure = collectDependency();
-        if (dependencyFailure !== undefined) return dependencyFailure;
-      }
+  const validateImport = (
+    record: MaterialSourceRecord,
+    surfaceDependency: boolean,
+  ): MaterialError | undefined => {
+    const { moduleId: module, provenance, source: body, path } = record;
+    if (!surfaceDependency) {
+      if (provenance === 'engine') trustedImports.add(module);
+      else engineTemplateInputs = false;
+    } else if (
+      !(module === 'forgeax_material::water_waves' && provenance === 'engine') &&
+      !trustedImports.has(module)
+    ) {
+      const dependency = validateSurfaceDependency({
+        material: request.material,
+        pass: request.pass,
+        source: body,
+        sourcePath: path,
+      });
+      if (!dependency.ok) return dependency.error;
+      trustedImports.add(module);
+      readsVertexColor ||= surfaceSourceReadsVertexColor(body);
     }
-
     return undefined;
   };
-  const collectSurfaceClosureFailure = collectSurfaceClosure();
-  if (collectSurfaceClosureFailure !== undefined) return collectSurfaceClosureFailure;
+  // Derive the complete template-owned Engine closure before admitting any
+  // Surface reuse, independent of import depth or the Surface's import order.
+  const collectImports = (source: string, surfaceDependency: boolean) => {
+    const queue = importedModules(source);
+    const directImports = queue.length;
+    for (let index = 0; index < queue.length; index++) {
+      const module = queue[index] as string;
+      if (
+        deformation === undefined &&
+        (module === 'forgeax_material::slot::deformation' ||
+          module === 'forgeax_material::water_deformation_input')
+      )
+        continue;
+      if (module === 'forgeax_material::water_deformation_v1') {
+        deformationAbi ??= waterDeformationAbiSource();
+        closureSources[module] = imports[module] = deformationAbi;
+        continue;
+      }
+      if (module === 'forgeax_material::parameters') {
+        // Direct imports are inlined. Composable helpers still need a provider.
+        if (index >= directImports && parameterSource.length > 0) {
+          imports[module] = parameterSource;
+          useParameterModuleImport = true;
+        }
+        continue;
+      }
+      if (
+        module === request.templateModule ||
+        module === surfaceAbiModule ||
+        module === 'forgeax_material::surface_v1' ||
+        module === 'forgeax_material::slot::surface' ||
+        module === selected.value.moduleId
+      )
+        continue;
+      const record = request.sources.get(module);
+      if (!record.ok) return record;
+      const body = record.value.source;
+      const invalid = validateImport(record.value, surfaceDependency);
+      if (invalid) return err(invalid);
+      if (visited.has(module)) continue;
+      visited.add(module);
+      if (inlineDependencyInSurface(record.value, surfaceDependency, surfaceAbiModule)) {
+        // naga_oil cannot write back numbered UV fields on composable arguments.
+        inlineSurfaceHelpers.push({ moduleId: module, source: body });
+      } else {
+        imports[module] = body;
+      }
+      closureSources[module] = body;
+      importedModules(body, queue);
+    }
+    return undefined;
+  };
+  const failure =
+    collectImports(templateSource, false) ?? collectImports(selected.value.source, true);
+  if (failure) return failure;
+
+  // Template publication consumes the validated modules without generating an entry program.
+  if (projection === 'module-ids') return ok(Object.keys(closureSources));
 
   const source = inlineSurfaceImplementation(
     templateSource,
@@ -1390,17 +1371,43 @@ export function composeSurfaceSource(
     surfaceAbiModule,
     dynamicInputSource,
   );
-  const sourceClosure = Object.keys(closureSources).sort();
   return ok({
     source,
     engineTemplateInputs,
     templateModule: request.templateModule,
     surfaceModule: selected.value.moduleId,
     imports,
-    sourceClosure,
-    sourceClosureDigest: closureDigest(closureSources),
+    closureSources,
     stages: ['slot-resolution', 'source-closure', 'surface-validation', 'parameter-generation'],
     readsVertexColor,
+  });
+}
+
+export async function composeMaterial(
+  request: MaterialComposeRequest,
+  compiler?: MaterialComposeCompiler,
+): Promise<Result<ComposedMaterial, unknown>> {
+  const compile =
+    compiler ??
+    (async (input) => {
+      const result = await compileShader(input.source, {
+        id: `${input.material}::${input.pass}`,
+        ...(input.imports === undefined ? {} : { imports: { ...input.imports } }),
+        ...(input.context === undefined
+          ? {}
+          : { defines: { ...lowerMaterialVariantContext(input.context) } }),
+      });
+      return result.ok ? result.value : (result as never);
+    });
+  const result = await compile(request);
+  if (!result || typeof result !== 'object') return err(result);
+  return ok({
+    material: request.material,
+    pass: request.pass,
+    wgsl: result.wgsl,
+    bindings: result.bindings,
+    deps: result.deps,
+    vertexInputs: 'manifestEntry' in result ? [] : result.vertexInputs,
   });
 }
 

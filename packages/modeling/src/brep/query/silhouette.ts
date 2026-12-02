@@ -1,9 +1,9 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { pushAll } from '../../arrays';
 import type { ModelingError } from '../../errors';
 import { curvePoint } from '../curves';
 import { surfaceInverse, surfaceNormal, surfacePoint } from '../surfaces';
-import { brepError, type Coedge, type Edge, type Shape, type Surface } from '../types';
+import { brepFail, type Coedge, type Edge, type Shape, type Surface } from '../types';
 import { dot3, len3, type P3, scale3, sub3 } from '../vec';
 import { contourFace, type FaceCurve } from './contour';
 import { type JoinedCurve, stitch } from './stitch';
@@ -49,11 +49,9 @@ export function silhouette(
 ): Result<Silhouette, ModelingError> {
   const vec = camera.kind === 'orthographic' ? camera.direction : camera.eye;
   if (!vec.every(Number.isFinite) || (camera.kind === 'orthographic' && !(len3(vec) > 1e-12)))
-    return err(
-      brepError('brep-bad-argument', 'a finite camera with a non-zero direction', {
-        reason: 'silhouette-camera',
-      }),
-    );
+    return brepFail('brep-bad-argument', 'a finite camera with a non-zero direction', {
+      reason: 'silhouette-camera',
+    });
   const res = options.resolution ?? 64;
   const samples = options.edgeSamples ?? 24;
   const curves: FaceCurve[] = [];

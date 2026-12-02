@@ -23,7 +23,7 @@ import {
   IRRADIANCE_FIELD_TEXELS,
   type IrradianceFieldPlan,
 } from './irradiance-field-plan';
-import { prepareComputePipeline } from './prepare-pipeline';
+import { prepareRayKernel } from './prepare-pipeline';
 import { type RayReferenceError, rayReferenceFailure } from './scene';
 import {
   packWorldFrameSource,
@@ -298,22 +298,7 @@ ${WORLD_CARD_RADIANCE_WGSL}
  * `probeSurface` is the near-surface frame (normal, lift to one SDF voxel) of an
  * open-space origin closer than one voxel; Ray Query has no such blind band. */
 const PROBE_ESCAPE_WGSL: Record<WorldTraversal, string> = {
-  'global-sdf': `fn probeEscape(p: vec3f) -> vec3f {
- let h=grid.originSpacing.w*0.5;let center=sampleGlobal(p);
- var gradient=vec3f(0);
- for(var a=0u;a<3u;a++){
-  var offset=vec3f(0);offset[a]=h;
-  let positive=sampleGlobal(p+offset);let negative=sampleGlobal(p-offset);
-  if(center.status!=1u||positive.status!=1u||negative.status!=1u){return vec3f(0);}
-  gradient[a]=positive.distance-negative.distance;
- }
- let g=length(gradient);
- return select(vec3f(0),gradient/g*max(-center.distance,0.0),g>1e-12);
-}
-fn probeVoxel() -> f32 { return grid.originSpacing.w; }
-fn probeSurface(p: vec3f) -> vec4f {
- let s=grid.originSpacing.w;let h=0.5*s;let center=sampleGlobal(p);
- if(center.status!=1u||center.distance<0.0||center.distance>=s){return vec4f(0);}
+  'global-sdf': `fn sampleGlobalGradient(p: vec3f, h: f32) -> vec4f {
  var gradient=vec3f(0);
  for(var a=0u;a<3u;a++){
   var offset=vec3f(0);offset[a]=h;
@@ -322,7 +307,20 @@ fn probeSurface(p: vec3f) -> vec4f {
   gradient[a]=positive.distance-negative.distance;
  }
  let g=length(gradient);
- return select(vec4f(0),vec4f(gradient/g,s-center.distance),g>1e-12);
+ return select(vec4f(0),vec4f(gradient/g,1.0),g>1e-12);
+}
+fn probeEscape(p: vec3f) -> vec3f {
+ let center=sampleGlobal(p);
+ if(center.status!=1u){return vec3f(0);}
+ let g=sampleGlobalGradient(p,grid.originSpacing.w*0.5);
+ return select(vec3f(0),g.xyz*max(-center.distance,0.0),g.w>0.0);
+}
+fn probeVoxel() -> f32 { return grid.originSpacing.w; }
+fn probeSurface(p: vec3f) -> vec4f {
+ let s=grid.originSpacing.w;let center=sampleGlobal(p);
+ if(center.status!=1u||center.distance<0.0||center.distance>=s){return vec4f(0);}
+ let g=sampleGlobalGradient(p,0.5*s);
+ return select(vec4f(0),vec4f(g.xyz,s-center.distance),g.w>0.0);
 }`,
   'ray-query':
     'fn probeEscape(p: vec3f) -> vec3f { return vec3f(0); }\nfn probeSurface(p: vec3f) -> vec4f { return vec4f(0); }\nfn probeVoxel() -> f32 { return 0.0; }',
@@ -545,23 +543,29 @@ fn hitSpotAttenuation(light: Light, pos: vec3f) -> f32 {
 fn worldReflectionHitRadiance(hit: Hit, projectionMargin: f32, ray: Ray, hitLight: bool) -> vec4f {
  let candidates=worldHitCandidates(hit);
  if(candidates.state.y!=0u||candidates.state.x==0u){return vec4f(0);}
- let lookup=lookupCardPoint(hit.position.xyz,hit.normal.xyz,candidates.ids.x,projectionMargin,hit.state.x,settings.x,settings.y);
+ let lookup=lookupCardTexels(hit.position.xyz,hit.normal.xyz,candidates.ids.x,projectionMargin,hit.state.x,settings.x,settings.y);
  if(lookup.state.x!=${CardLookupStatus.mapped}u){return vec4f(0,0,0,select(0.0,-1.0,settings.z!=0u));}
- var litVal=vec3f(0);var directVal=vec3f(0);var directOk=true;var nearest=0u;
- for(var t=0u;t<4u;t++){
-  if(lookup.texels[t]==0xffffffffu){continue;}
-  if(lookup.weights[t]>lookup.weights[nearest]){nearest=t;}
-  if(!(lookup.weights[t]>0.0)){continue;}
-  let lv=cardLit[lookup.texels[t]];
-  if(!(lv.w>0.0)){return vec4f(0,0,0,-1);}
-  litVal+=lv.xyz*lookup.weights[t];
-  if(hitLight){
-   let dv=cardDirect[lookup.texels[t]];
-   if(dv.w>0.0){directVal+=dv.xyz*lookup.weights[t];}else{directOk=false;}
-  }
+ var litVal=vec3f(0);var directVal=vec3f(0);var directOk=true;
+ var nearestTexel=lookup.texels.x;var nearestW=select(-1.0,lookup.weights.x,lookup.texels.x!=0xffffffffu);
+ if(lookup.texels.x!=0xffffffffu&&lookup.weights.x>0.0){
+  let lv=cardLit[lookup.texels.x];if(!(lv.w>0.0)){return vec4f(0,0,0,-1);}
+  litVal+=lv.xyz*lookup.weights.x;
+  if(hitLight){let dv=cardDirect[lookup.texels.x];if(dv.w>0.0){directVal+=dv.xyz*lookup.weights.x;}else{directOk=false;}}
  }
+${(['y', 'z', 'w'] as const)
+  .map(
+    (c) => ` if(lookup.texels.${c}!=0xffffffffu){
+  if(lookup.weights.${c}>nearestW){nearestTexel=lookup.texels.${c};nearestW=lookup.weights.${c};}
+  if(lookup.weights.${c}>0.0){
+   let lv=cardLit[lookup.texels.${c}];if(!(lv.w>0.0)){return vec4f(0,0,0,-1);}
+   litVal+=lv.xyz*lookup.weights.${c};
+   if(hitLight){let dv=cardDirect[lookup.texels.${c}];if(dv.w>0.0){directVal+=dv.xyz*lookup.weights.${c};}else{directOk=false;}}
+  }
+ }`,
+  )
+  .join('\n')}
  if(!hitLight||!directOk||frame.cards.w==0u){return vec4f(litVal,1.0);}
- let texel=lookup.texels[nearest];let width=textureDimensions(albedo).x;
+ let texel=nearestTexel;let width=textureDimensions(albedo).x;
  let pixel=vec2i(i32(texel%width),i32(texel/width));
  let authoredAlbedo=textureLoad(albedo,pixel,0);
  let authoredEmission=textureLoad(emission,pixel,0);
@@ -725,20 +729,16 @@ const OCT_LOBES = Array.from({ length: IRRADIANCE_FIELD_TEXELS }, (_, texel) => 
   const length = Math.hypot(...v);
   return `vec4f(${v.map((c) => (c / length).toFixed(7)).join(',')},${(1 / length ** 3).toFixed(7)})`;
 }).join(',');
-/** Threads per probe in `updateProbes` and `deriveProbes`. */
-const PROBE_THREADS = 8;
-/** Octahedral texels each `updateProbes` / `deriveProbes` thread owns. */
-const THREAD_TEXELS = IRRADIANCE_FIELD_TEXELS / PROBE_THREADS;
-const threadTexels = (line: (k: number) => string) =>
-  Array.from({ length: THREAD_TEXELS }, (_, k) => line(k)).join('\n');
+/** Threads per probe in `updateProbes` and `deriveProbes` (one lane per octahedral texel). */
+const PROBE_THREADS = IRRADIANCE_FIELD_TEXELS;
 
-/** One 8-thread workgroup integrates one probe: rays splat into the 8x8
- * signed angular level (the hysteresis authority) and the depth moments with the
- * same cos^16 kernel. The radiance reconstruction compensates the kernel's
- * first angular moment before the later cosine convolution. Each thread owns
- * 8 texels, so one ray load feeds 8
- * texels. Skipped and backface rays carry zero radiance, so the ray loop is
- * branch-free. `deriveProbes` re-derives the other two levels. */
+/** One 64-thread workgroup integrates one probe (one lane per 8x8 octahedral
+ * texel) with cooperative LDS ray caching and lane-sharded spherical moments
+ * (zero local-array register spills, bit-exact summation order). Rays splat
+ * into the 8x8 signed angular level (the hysteresis authority) and the depth
+ * moments with the same cos^16 kernel. Skipped and backface rays carry zero
+ * radiance, so the ray loop is branch-free. `deriveProbes` re-derives the
+ * other two levels from LDS. */
 export const IRRADIANCE_FIELD_UPDATE_WGSL = `
 @group(0) @binding(0) var<storage,read> probeRays: array<ProbeRay>;
 @group(0) @binding(1) var<storage,read_write> irradiance: array<vec4f>;
@@ -748,36 +748,38 @@ export const IRRADIANCE_FIELD_UPDATE_WGSL = `
 @group(0) @binding(5) var<uniform> frame: Frame;
 @group(0) @binding(6) var<storage,read> probeList: array<u32>;
 ${SHARED_WGSL}
+var<workgroup> previous: vec4u;
+var<workgroup> wgRayDir: array<vec4f,${PROBE_THREADS}>;
+var<workgroup> wgRayRad: array<vec4f,${PROBE_THREADS}>;
+var<workgroup> wgMom: array<vec4f,14>;
+var<workgroup> wgFlags: vec4u;
 // Centered spherical moments preserve a constant signal exactly. Only a full
 // spherical sample can supply the low-order reconstruction correction; partial
 // support keeps the original normalized angular splat.
-struct RadianceMoments {
- count: f32, sum: vec3f, directionSum: vec3f, diagonalSum: vec3f, crossSum: vec3f,
- first: array<vec3f,3>, second: array<vec3f,6>
-}
-fn addRadianceMoments(stats: ptr<function,RadianceMoments>, value: vec3f, direction: vec3f) {
- let diagonal=direction*direction;
- let off=vec3f(direction.x*direction.y,direction.y*direction.z,direction.z*direction.x);
- (*stats).count+=1.0;(*stats).sum+=value;(*stats).directionSum+=direction;
- (*stats).diagonalSum+=diagonal;(*stats).crossSum+=off;
- for(var axis=0u;axis<3u;axis++){
-  (*stats).first[axis]+=value*direction[axis];
-  (*stats).second[axis]+=value*diagonal[axis];
-  (*stats).second[axis+3u]+=value*off[axis];
+fn momentTerm(lane: u32, value: vec3f, direction: vec3f) -> vec3f {
+ switch(lane){
+  case 1u: { return value; }
+  case 2u: { return direction; }
+  case 3u: { return direction*direction; }
+  case 4u: { return vec3f(direction.x*direction.y,direction.y*direction.z,direction.z*direction.x); }
+  case 5u: { return value*direction.x; }
+  case 6u: { return value*direction.y; }
+  case 7u: { return value*direction.z; }
+  case 8u: { return value*(direction.x*direction.x); }
+  case 9u: { return value*(direction.y*direction.y); }
+  case 10u: { return value*(direction.z*direction.z); }
+  case 11u: { return value*(direction.x*direction.y); }
+  case 12u: { return value*(direction.y*direction.z); }
+  default: { return value*(direction.z*direction.x); }
  }
 }
-fn radianceMomentCorrection(stats: ptr<function,RadianceMoments>, direction: vec3f) -> vec3f {
- let count=(*stats).count;
+fn radianceMomentCorrection(direction: vec3f) -> vec3f {
+ let count=wgMom[0].x;
  if(count!=f32(frame.schedule.z)||!(count>0.0)){return vec3f(0);}
- let mean=(*stats).sum/count;let diagonal=direction*direction;
+ let mean=wgMom[1].xyz/count;let diagonal=direction*direction;
  let off=vec3f(direction.x*direction.y,direction.y*direction.z,direction.z*direction.x);
- var first=vec3f(0);var second=vec3f(0);
- for(var axis=0u;axis<3u;axis++){
-  first+=(*stats).first[axis]*direction[axis];
-  second+=(*stats).second[axis]*diagonal[axis]+2.0*(*stats).second[axis+3u]*off[axis];
- }
- first-=mean*dot((*stats).directionSum,direction);
- second-=mean*(dot((*stats).diagonalSum,diagonal)+2.0*dot((*stats).crossSum,off));
+ let first=wgMom[5].xyz*direction.x+wgMom[6].xyz*direction.y+wgMom[7].xyz*direction.z-mean*dot(wgMom[2].xyz,direction);
+ let second=wgMom[8].xyz*diagonal.x+wgMom[9].xyz*diagonal.y+wgMom[10].xyz*diagonal.z+2.0*(wgMom[11].xyz*off.x+wgMom[12].xyz*off.y+wgMom[13].xyz*off.z)-mean*(dot(wgMom[3].xyz,diagonal)+2.0*dot(wgMom[4].xyz,off));
  // The normalized cos^16 splat attenuates l=1 by 17/18 and l=2 by 16/19.
  // Restore the missing parts of 3<E[L*w]> and (15/2)<E[L*(n.w)^2]>.
  // This leaves the broad high-frequency noise filter and the DC gain intact.
@@ -789,7 +791,7 @@ fn octSurface(texel: u32) -> vec3f {
  if(n.z<0.0){n=vec3f((vec2f(1)-abs(n.yx))*select(vec2f(-1),vec2f(1),n.xy>=vec2f(0)),n.z);}
  return n;
 }
-fn storeTexel(probe: u32, texel: u32, radiance: vec3f, depth: vec2f, weight: f32, depthWeight: f32, stats: ptr<function,RadianceMoments>, direction: vec3f, isFirst: bool, h: f32, noUnlit: bool) {
+fn storeTexel(probe: u32, texel: u32, radiance: vec3f, depth: vec2f, weight: f32, depthWeight: f32, direction: vec3f, isFirst: bool, h: f32, noUnlit: bool) {
  let level0=probe*${IRRADIANCE_FIELD_PROBE_STRIDE}u+${IRRADIANCE_FIELD_TEXELS}u+texel;
  let index=probe*${IRRADIANCE_FIELD_TEXELS}u+texel;
  // A recycled block must not leak its previous radiance into the derivation.
@@ -799,7 +801,7 @@ fn storeTexel(probe: u32, texel: u32, radiance: vec3f, depth: vec2f, weight: f32
   // angular samples before cosine convolution breaks constant-shift invariance
   // and injects energy. Keep this intermediate linear; public cache queries
   // impose nonnegativity after angular, spatial and clipmap reconstruction.
-  let fresh=radiance/weight+radianceMomentCorrection(stats,direction);
+  let fresh=radiance/weight+radianceMomentCorrection(direction);
   let updated=vec4f(select(mix(fresh,stored.xyz,h),fresh,stored.w==0.0),1.0);
   // Missing Card radiance is not a black observation. Preserve a valid cache;
   // first/invalid texels retain the existing partial initialization policy.
@@ -810,7 +812,6 @@ fn storeTexel(probe: u32, texel: u32, radiance: vec3f, depth: vec2f, weight: f32
   moments[index]=select(mix(freshDepth,moments[index],h),freshDepth,isFirst);
  } else if(isFirst){moments[index]=vec2f(0);}
 }
-var<workgroup> previous: vec4u;
 @compute @workgroup_size(${PROBE_THREADS}) fn updateProbes(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lane: u32, @builtin(num_workgroups) groups: vec3u) {
  let slot=wid.x+wid.y*groups.x;
  if(slot>=frame.schedule.y){return;}
@@ -820,43 +821,69 @@ var<workgroup> previous: vec4u;
  let restart=restartProbePlacement(entry,old);
  let rays=frame.schedule.z;let depthClamp=probeField.bias.z*probeScale(probe);
  let far=farRadianceProbeField();
- var backfaces=0u;var traced=0u;var litCount=0u;var radianceStats: RadianceMoments;
-  // Relocation evidence: the closest backface beyond the origin and the Global
-  // SDF escape of a negative start.
-  var back=depthClamp;var backDirection=vec3f(0);var escape=vec3f(0);
-${threadTexels((k) => ` let direction${k}=normalize(octSurface(lane+${k * PROBE_THREADS}u));var radiance${k}=vec3f(0);var depth${k}=vec2f(0);var weight${k}=0.0;var depthWeight${k}=0.0;`)}
- for(var r=0u;r<rays;r++){
-  let ray=probeRays[slot*rays+r];let status=u32(ray.directionStatus.w);
-  traced+=u32(status!=${IrradianceFieldRayStatus.skip}u);
-  let isBack=status==${IrradianceFieldRayStatus.backface}u;
-  backfaces+=u32(isBack);
-  // Unlit hits (non-resident Cards) shape depth only; radiance keeps its history.
-  let lit=select(0.0,1.0,status<${IrradianceFieldRayStatus.backface}u);
-  litCount+=u32(lit);
-  if(lit>0.0&&!far){addRadianceMoments(&radianceStats,ray.radianceDistance.xyz,ray.directionStatus.xyz);}
-  // The normalized octahedral UV-to-solid-angle Jacobian is proportional to
-  // the cube of the decoded direction's L1 norm. Near rays are equal-angle.
-  var measure=1.0;
-  if(far){
-   let octL1=dot(abs(ray.directionStatus.xyz),vec3f(1.0));
-   measure=octL1*octL1*octL1;
+ var backfaces=0u;var traced=0u;var litCount=0u;var momCount=0.0;var momAcc=vec3f(0);
+ // Relocation evidence: the closest backface beyond the origin and the Global
+ // SDF escape of a negative start.
+ var back=depthClamp;var backDirection=vec3f(0);var escape=vec3f(0);
+ let direction=normalize(octSurface(lane));
+ var radiance=vec3f(0);var depth=vec2f(0);var weight=0.0;var depthWeight=0.0;
+ let rayBase=slot*rays;
+ for(var base=0u;base<rays;base+=${PROBE_THREADS}u){
+  let chunk=min(rays-base,${PROBE_THREADS}u);
+  if(lane<chunk){
+   let ray=probeRays[rayBase+base+lane];
+   wgRayDir[lane]=ray.directionStatus;
+   wgRayRad[lane]=ray.radianceDistance;
   }
-  let live=status<${IrradianceFieldRayStatus.backface}u||status==${IrradianceFieldRayStatus.unlit}u;
-  // DDGI backface depth moments: backfaces never inject radiance (lit == 0),
-  // but still record occluder distance so Chebyshev visibility blocks probes
-  // behind single-sided walls or below floors from leaking sky/void light.
-  let hasDepth=live||(isBack&&ray.radianceDistance.w>0.0);
-  let d=min(ray.radianceDistance.w,depthClamp);let moment=vec2f(d,d*d);
-  if(isBack&&d>0.0&&d<back){back=d;backDirection=ray.directionStatus.xyz;}
-  if(isBack&&d==0.0&&any(ray.radianceDistance.xyz!=vec3f(0))){escape=ray.radianceDistance.xyz;}
-${threadTexels((k) => `  {let c=select(0.0,max(dot(direction${k},ray.directionStatus.xyz),0.0),hasDepth);let c2=c*c;let c4=c2*c2;let c8=c4*c4;let w=c8*c8*measure;radiance${k}+=ray.radianceDistance.xyz*(w*lit);depth${k}+=moment*w;weight${k}+=w*lit;depthWeight${k}+=w;}`)}
+  workgroupBarrier();
+  for(var r=0u;r<chunk;r++){
+   let dirStatus=wgRayDir[r];let radDist=wgRayRad[r];
+   let status=u32(dirStatus.w);
+   let isBack=status==${IrradianceFieldRayStatus.backface}u;
+   // Unlit hits (non-resident Cards) shape depth only; radiance keeps its history.
+   let lit=select(0.0,1.0,status<${IrradianceFieldRayStatus.backface}u);
+   // The normalized octahedral UV-to-solid-angle Jacobian is proportional to
+   // the cube of the decoded direction's L1 norm. Near rays are equal-angle.
+   var measure=1.0;
+   if(far){
+    let octL1=dot(abs(dirStatus.xyz),vec3f(1.0));
+    measure=octL1*octL1*octL1;
+   }
+   let live=status<${IrradianceFieldRayStatus.backface}u||status==${IrradianceFieldRayStatus.unlit}u;
+   // DDGI backface depth moments: backfaces never inject radiance (lit == 0),
+   // but still record occluder distance so Chebyshev visibility blocks probes
+   // behind single-sided walls or below floors from leaking sky/void light.
+   let hasDepth=live||(isBack&&radDist.w>0.0);
+   let d=min(radDist.w,depthClamp);let moment=vec2f(d,d*d);
+   if(lane==0u){
+    traced+=u32(status!=${IrradianceFieldRayStatus.skip}u);
+    backfaces+=u32(isBack);
+    litCount+=u32(lit);
+    if(lit>0.0&&!far){momCount+=1.0;}
+    if(isBack&&d>0.0&&d<back){back=d;backDirection=dirStatus.xyz;}
+    if(isBack&&d==0.0&&any(radDist.xyz!=vec3f(0))){escape=radDist.xyz;}
+   }else if(!far&&lane<14u&&lit>0.0){
+    momAcc+=momentTerm(lane,radDist.xyz,dirStatus.xyz);
+   }
+   let c=select(0.0,max(dot(direction,dirStatus.xyz),0.0),hasDepth);
+   let c2=c*c;let c4=c2*c2;let c8=c4*c4;let w=c8*c8*measure;
+   radiance+=radDist.xyz*(w*lit);depth+=moment*w;weight+=w*lit;depthWeight+=w;
+  }
+  if(base+${PROBE_THREADS}u<rays){workgroupBarrier();}
  }
- // traced excludes skip; known radiance plus backfaces excludes unlit only.
- // Keep skip/backface policy unchanged while separating missing Card lighting.
- let noUnlit=litCount+backfaces==traced;
+ if(lane==0u){
+  wgMom[0]=vec4f(momCount,0.0,0.0,0.0);
+  // traced excludes skip; known radiance plus backfaces excludes unlit only.
+  // Keep skip/backface policy unchanged while separating missing Card lighting.
+  wgFlags=vec4u(u32(litCount+backfaces==traced),0u,0u,0u);
+ }else if(lane<14u){
+  wgMom[lane]=vec4f(momAcc,0.0);
+ }
+ workgroupBarrier();
+ let noUnlit=wgFlags.x!=0u;
  let isFirst=old.x==0u||restart;
  let h=select(frame.environment.w,min(frame.environment.w,0.5),(entry&PROBE_FAST)!=0u);
-${threadTexels((k) => ` storeTexel(probe,lane+${k * PROBE_THREADS}u,radiance${k},depth${k},weight${k},depthWeight${k},&radianceStats,direction${k},isFirst,h,noUnlit);`)}
+ storeTexel(probe,lane,radiance,depth,weight,depthWeight,direction,isFirst,h,noUnlit);
  if(lane==0u){
   let spacing=probeField.originSpacing.w*probeScale(probe);
   let clearance=${IRRADIANCE_FIELD_RELOCATION.clearance}*spacing;let limit=${IRRADIANCE_FIELD_RELOCATION.limit}*spacing;
@@ -887,12 +914,10 @@ ${threadTexels((k) => ` storeTexel(probe,lane+${k * PROBE_THREADS}u,radiance${k}
 
 /** Re-derives the irradiance level and the 4x4 radiance prefilter from the
  * filtered radiance level every update (SSOT), in the same pass as
- * `updateProbes`. Irradiance is the discrete cosine convolution of the 64
- * radiance texels weighted by solid angle, normalized by the summed weight
- * (E / pi). Each of the 8 threads owns one octahedral row, so one radiance
- * load feeds 8 texels; the prefilter averages 2x2 radiance texels. Radiance
- * validity only drops on a restart, so an empty support clears the derived
- * texel instead of keeping the previous clipmap cell's value. */
+ * `updateProbes`. One 64-thread workgroup cooperatively loads the 64 solid-angle
+ * weighted radiance texels into LDS once (9x fewer global loads), convolves
+ * all 64 irradiance texels in parallel, and derives the 16 4x4 prefilter texels
+ * directly from LDS. */
 export const IRRADIANCE_FIELD_DERIVE_WGSL = `
 @group(0) @binding(1) var<storage,read_write> irradiance: array<vec4f>;
 @group(0) @binding(4) var<uniform> probeField: Field;
@@ -900,30 +925,36 @@ export const IRRADIANCE_FIELD_DERIVE_WGSL = `
 @group(0) @binding(6) var<storage,read> probeList: array<u32>;
 ${SHARED_WGSL}
 const OCT_LOBE=array<vec4f,${IRRADIANCE_FIELD_TEXELS}>(${OCT_LOBES});
+var<workgroup> wgRad: array<vec4f,${IRRADIANCE_FIELD_TEXELS}>;
 @compute @workgroup_size(${PROBE_THREADS}) fn deriveProbes(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lane: u32, @builtin(num_workgroups) groups: vec3u) {
  let slot=wid.x+wid.y*groups.x;
  if(slot>=frame.schedule.y){return;}
  let probe=probeList[slot]&PROBE_INDEX;
  let block=probe*${IRRADIANCE_FIELD_PROBE_STRIDE}u;
  let level0=block+${IRRADIANCE_FIELD_TEXELS}u;
-${threadTexels((k) => ` let direction${k}=OCT_LOBE[lane*${THREAD_TEXELS}u+${k}u].xyz;var e${k}=vec3f(0);var ew${k}=0.0;`)}
+ let stored=irradiance[level0+lane];
+ let sa=select(0.0,OCT_LOBE[lane].w,stored.w>0.0);
+ wgRad[lane]=vec4f(stored.xyz*sa,sa);
+ workgroupBarrier();
+ let direction=OCT_LOBE[lane].xyz;
+ var e=vec3f(0);var ew=0.0;
  for(var j=0u;j<${IRRADIANCE_FIELD_TEXELS}u;j++){
-  let lobe=OCT_LOBE[j];let stored=irradiance[level0+j];
-  let solidAngle=select(0.0,lobe.w,stored.w>0.0);
-${threadTexels((k) => `  {let c=max(dot(direction${k},lobe.xyz),0.0)*solidAngle;e${k}+=stored.xyz*c;ew${k}+=c;}`)}
+  let rad=wgRad[j];
+  let c=max(dot(direction,OCT_LOBE[j].xyz),0.0);
+  e+=rad.xyz*c;ew+=rad.w*c;
  }
-${threadTexels((k) => ` if(ew${k}>0.0){irradiance[block+lane*${THREAD_TEXELS}u+${k}u]=vec4f(e${k}/ew${k},1.0);} else {irradiance[block+lane*${THREAD_TEXELS}u+${k}u]=vec4f(0);}`)}
- for(var i=0u;i<${IRRADIANCE_FIELD_MIP_TEXELS / PROBE_THREADS}u;i++){
-  let texel=lane*${IRRADIANCE_FIELD_MIP_TEXELS / PROBE_THREADS}u+i;
-  let m=vec2u(texel%${IRRADIANCE_FIELD_OCT / 2}u,texel/${IRRADIANCE_FIELD_OCT / 2}u)*2u;
-  var mip=vec3f(0);var weight=0.0;
-  for(var c=0u;c<4u;c++){
-   let source=(m.y+(c>>1u))*${IRRADIANCE_FIELD_OCT}u+m.x+(c&1u);
-   let stored=irradiance[level0+source];
-   let w=select(0.0,OCT_LOBE[source].w,stored.w>0.0);mip+=stored.xyz*w;weight+=w;
-  }
-  if(weight>0.0){irradiance[block+${IRRADIANCE_FIELD_TEXELS * 2}u+texel]=vec4f(mip/weight,1.0);}
-  else {irradiance[block+${IRRADIANCE_FIELD_TEXELS * 2}u+texel]=vec4f(0);}
+ if(ew>0.0){irradiance[block+lane]=vec4f(e/ew,1.0);} else {irradiance[block+lane]=vec4f(0);}
+ if(lane<${IRRADIANCE_FIELD_MIP_TEXELS}u){
+  let m=vec2u(lane%${IRRADIANCE_FIELD_OCT / 2}u,lane/${IRRADIANCE_FIELD_OCT / 2}u)*2u;
+  let s0=m.y*${IRRADIANCE_FIELD_OCT}u+m.x;
+  let s1=s0+1u;
+  let s2=s0+${IRRADIANCE_FIELD_OCT}u;
+  let s3=s2+1u;
+  let r0=wgRad[s0];let r1=wgRad[s1];let r2=wgRad[s2];let r3=wgRad[s3];
+  let mip=r0.xyz+r1.xyz+r2.xyz+r3.xyz;
+  let weight=r0.w+r1.w+r2.w+r3.w;
+  if(weight>0.0){irradiance[block+${IRRADIANCE_FIELD_TEXELS * 2}u+lane]=vec4f(mip/weight,1.0);}
+  else {irradiance[block+${IRRADIANCE_FIELD_TEXELS * 2}u+lane]=vec4f(0);}
  }
 }
 `;
@@ -984,12 +1015,14 @@ function layoutEntry(binding: number, kind: Binding) {
 
 export function createComputeLayout(
   device: RhiDevice,
-  bindings: readonly (readonly [number, Binding])[],
-  fixed: readonly BindGroupLayoutEntry[] = [],
+  bindings: readonly (readonly [number, Binding, name?: string])[],
+  fixed?: readonly BindGroupLayoutEntry[],
 ): Result<BindGroupLayout, RhiError> {
-  return device.createBindGroupLayout({
-    entries: [...bindings.map(([binding, kind]) => layoutEntry(binding, kind)), ...fixed],
-  });
+  const entries: BindGroupLayoutEntry[] = bindings.map(([binding, kind]) =>
+    layoutEntry(binding, kind),
+  );
+  if (fixed !== undefined) entries.push(...fixed);
+  return device.createBindGroupLayout({ entries });
 }
 
 /** Binding names of the TS-owned kernels; textures use the Card atlas plane names. */
@@ -1266,19 +1299,31 @@ export async function createIrradianceFieldKernel(
   traversal: WorldTraversal,
 ) {
   const roster = irradianceFieldKernelBindings(traversal, stage);
-  const layout = createComputeLayout(
-    device,
-    roster.map(([binding, kind]) => [binding, kind] as const),
-  );
+  const layout = createComputeLayout(device, roster);
   if (!layout.ok) return layout;
-  const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout.value] });
-  if (!pipelineLayout.ok) return pipelineLayout;
-  const pipeline = await prepareComputePipeline(device, {
-    label: `irradiance-field.${stage}`,
-    layout: pipelineLayout.value,
-    compute: { module, entryPoint: stage },
-  });
+  const pipeline = await prepareRayKernel(
+    device,
+    module,
+    layout.value,
+    `irradiance-field.${stage}`,
+    stage,
+  );
   if (!pipeline.ok) return pipeline;
+  const bind = (
+    pass: RhiComputePassEncoder,
+    resolve: (
+      name: IrradianceFieldKernelInput,
+    ) => TextureView | Tlas | { readonly buffer: Buffer; readonly size?: number },
+  ): Result<void, RhiError> => {
+    const group = device.createBindGroup({
+      layout: layout.value,
+      entries: roster.map(([binding, kind, name]) => kernelResource(binding, kind, resolve(name))),
+    });
+    if (!group.ok) return group;
+    pass.setPipeline(pipeline.value);
+    pass.setBindGroup(0, group.value);
+    return ok(undefined);
+  };
   return ok({
     /** The stage's roster, declared by the caller as graph accesses. */
     bindings: roster,
@@ -1292,15 +1337,8 @@ export async function createIrradianceFieldKernel(
     ): Result<void, RayReferenceError | RhiError> {
       if (!Number.isSafeInteger(work) || work < 1)
         return rayReferenceFailure(`irradiance field ${stage} requires positive work`);
-      const group = device.createBindGroup({
-        layout: layout.value,
-        entries: roster.map(([binding, kind, name]) =>
-          kernelResource(binding, kind, resolve(name)),
-        ),
-      });
-      if (!group.ok) return group;
-      pass.setPipeline(pipeline.value);
-      pass.setBindGroup(0, group.value);
+      const bound = bind(pass, resolve);
+      if (!bound.ok) return bound;
       if (stage === 'updateProbes' || stage === 'deriveProbes') {
         const max = device.limits.maxComputeWorkgroupsPerDimension;
         const x = Math.min(work, max);
@@ -1320,15 +1358,8 @@ export async function createIrradianceFieldKernel(
       indirectOffset: number,
       fallbackWork: number,
     ): Result<void, RayReferenceError | RhiError> {
-      const group = device.createBindGroup({
-        layout: layout.value,
-        entries: roster.map(([binding, kind, name]) =>
-          kernelResource(binding, kind, resolve(name)),
-        ),
-      });
-      if (!group.ok) return group;
-      pass.setPipeline(pipeline.value);
-      pass.setBindGroup(0, group.value);
+      const bound = bind(pass, resolve);
+      if (!bound.ok) return bound;
       if (device.caps.indirectDrawing) {
         pass.dispatchWorkgroupsIndirect(indirectBuffer, indirectOffset);
       } else {
@@ -1354,6 +1385,12 @@ export type IrradianceFieldViewStage =
   | 'copyRoughReflectionTiles'
   | 'accumulateFieldReflections'
   | 'filterFieldReflections';
+const VIEW_DEPTH_PREFIX: readonly (readonly [number, Binding])[] = [
+  [0, 'uniform'],
+  [6, 'depth'],
+  [7, 'uint'],
+  [8, 'uniform'],
+];
 const VIEW_STAGES: Record<IrradianceFieldViewStage, readonly (readonly [number, Binding])[]> = {
   lightCards: [
     [0, 'uniform'],
@@ -1367,34 +1404,12 @@ const VIEW_STAGES: Record<IrradianceFieldViewStage, readonly (readonly [number, 
     [4, 'read'],
     [5, 'storage'],
   ],
-  gatherField: [
-    [0, 'uniform'],
-    [6, 'depth'],
-    [7, 'uint'],
-    [8, 'uniform'],
-    [9, 'storage'],
-  ],
-  upsampleField: [
-    [0, 'uniform'],
-    [6, 'depth'],
-    [7, 'uint'],
-    [8, 'uniform'],
-    [10, 'read'],
-    [11, 'storage'],
-  ],
+  gatherField: [...VIEW_DEPTH_PREFIX, [9, 'storage']],
+  upsampleField: [...VIEW_DEPTH_PREFIX, [10, 'read'], [11, 'storage']],
   initReflectionIndirectArgs: [[23, 'storage']],
-  gatherRoughReflections: [
-    [0, 'uniform'],
-    [6, 'depth'],
-    [7, 'uint'],
-    [8, 'uniform'],
-    [21, 'storage'],
-  ],
+  gatherRoughReflections: [...VIEW_DEPTH_PREFIX, [21, 'storage']],
   generateFieldReflections: [
-    [0, 'uniform'],
-    [6, 'depth'],
-    [7, 'uint'],
-    [8, 'uniform'],
+    ...VIEW_DEPTH_PREFIX,
     [12, 'storage'],
     [13, 'storage'],
     [22, 'read'],
@@ -1407,10 +1422,7 @@ const VIEW_STAGES: Record<IrradianceFieldViewStage, readonly (readonly [number, 
     [25, 'storage'],
   ],
   resolveReflectionFallbacks: [
-    [0, 'uniform'],
-    [6, 'depth'],
-    [7, 'uint'],
-    [8, 'uniform'],
+    ...VIEW_DEPTH_PREFIX,
     [13, 'storage'],
     [20, 'read'],
     [22, 'read'],
@@ -1424,10 +1436,7 @@ const VIEW_STAGES: Record<IrradianceFieldViewStage, readonly (readonly [number, 
     [26, 'read'],
   ],
   accumulateFieldReflections: [
-    [0, 'uniform'],
-    [6, 'depth'],
-    [7, 'uint'],
-    [8, 'uniform'],
+    ...VIEW_DEPTH_PREFIX,
     [14, 'read'],
     [15, 'read'],
     [16, 'storage'],
@@ -1566,18 +1575,14 @@ async function createFieldViewKernels<Stage extends IrradianceFieldViewStage>(
     const program = fieldViewProgram(stage, mode, radiosity);
     const override = overrides?.[stage];
     const usesField = program.samplesField;
-    const pipelineLayout = device.createPipelineLayout({
-      bindGroupLayouts: usesField ? [layout.value, sampleLayout] : [layout.value],
-    });
-    if (!pipelineLayout.ok) return pipelineLayout;
-    const pipeline = await prepareComputePipeline(device, {
-      label: `irradiance-field.${stage}`,
-      layout: pipelineLayout.value,
-      compute: {
-        module: override?.module ?? module,
-        entryPoint: override?.entryPoint ?? program.entryPoint,
-      },
-    });
+    const pipeline = await prepareRayKernel(
+      device,
+      override?.module ?? module,
+      layout.value,
+      `irradiance-field.${stage}`,
+      override?.entryPoint ?? program.entryPoint,
+      usesField ? sampleLayout : undefined,
+    );
     if (!pipeline.ok) return pipeline;
     const bind = (
       pass: RhiComputePassEncoder,
@@ -1589,15 +1594,7 @@ async function createFieldViewKernels<Stage extends IrradianceFieldViewStage>(
         entries: roster.map(([binding, kind], i) => {
           const value = resources[i];
           if (value === undefined) throw new Error(`irradiance field ${stage} missing ${binding}`);
-          return kind === 'float' || kind === 'depth' || kind === 'uint'
-            ? { binding, resource: { kind: 'textureView' as const, value: value as TextureView } }
-            : {
-                binding,
-                resource: {
-                  kind: 'buffer' as const,
-                  value: value as { readonly buffer: Buffer; readonly size?: number },
-                },
-              };
+          return kernelResource(binding, kind, value);
         }),
       });
       if (!group.ok) return group;

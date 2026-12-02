@@ -37,7 +37,8 @@ describe('GPU-driven baseline characterization', () => {
     );
     expect(webgpuReady).toContain('const gpuDrivenModules = await buildGpuDrivenPbrReadyModules({');
     expect(webgpuReady).toContain('gpuDrivenPbrPrograms:');
-    expect(webgpuReady).toContain('gpuDrivenPbrPipelineLayout:');
+    expect(webgpuPbrReady).toContain('gpuDrivenPbrPipelineLayout:');
+    expect(webgpuReady).toContain('...geometryLayouts,');
     expect(rendererSystem).toContain('createGpuDrivenOwner(');
   });
 
@@ -72,9 +73,8 @@ describe('GPU-driven baseline characterization', () => {
     expect(frameGpuDriven).toContain(
       'ensureProbeBlendRecordBuffer(internals.device, frameState, scene?.probeBlend)',
     );
-    expect(frameGpuDriven).toContain(
-      '...(probeBlendRecordBuffer === undefined ? {} : { probeBlendRecordBuffer })',
-    );
+    const pickDefinedBlock = frameGpuDriven.slice(frameGpuDriven.indexOf('...pickDefined({'));
+    expect(pickDefinedBlock).toContain('probeBlendRecordBuffer,');
   });
 
   it('keeps CPU shadow caster enumeration on admitted drawing rows', () => {

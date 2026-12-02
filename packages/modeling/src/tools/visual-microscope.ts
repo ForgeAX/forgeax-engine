@@ -5,8 +5,8 @@
  * critical feature that cannot be scored fails the gate instead of being skipped.
  */
 import type { Issue } from '../report';
-import { environmentOf, type ToolEnvironment } from './environment';
 import { type ColorImage, deltaE2000, srgbToLab, ssim } from './image-metrics';
+import { environmentOf, type ToolEnvironment } from './report';
 import {
   type Aligned,
   alignToGrid,

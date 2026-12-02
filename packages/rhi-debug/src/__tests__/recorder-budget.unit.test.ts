@@ -3,9 +3,12 @@ import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
 import { describe, expect, it, vi } from 'vitest';
 import { wrap } from '../recorder';
 import { recorderDeviceIdentity, snapshotResourceBytes } from '../recorder/core';
-import { ResourceRegistry } from '../recorder/resource-registry';
-import { attachRecorder, type RecordableBackend } from '../recorder/session';
-import { snapshotFrame } from '../recorder/snapshot';
+import {
+  attachRecorder,
+  estimateSnapshotBytes,
+  type RecordableBackend,
+  snapshotFrame,
+} from '../recorder/session';
 
 function backend(): RecordableBackend {
   return {
@@ -69,11 +72,10 @@ describe('snapshot byte accounting', () => {
         usage: 4,
       })
       .unwrap();
-    const registry = new ResourceRegistry(recorder);
-    expect(registry.estimateSnapshotBytes()).toBe(1344);
+    expect(estimateSnapshotBytes(recorder)).toBe(1344);
     recorder.arm(1).unwrap();
     const readback = vi.spyOn(recorder, 'snapshotAllLiveResources');
-    const result = await snapshotFrame(recorder, registry, {
+    const result = await snapshotFrame(recorder, {
       byteBudget: 1343,
       snapshotTimeoutMs: 1000,
     });
@@ -106,7 +108,7 @@ describe('snapshot byte accounting', () => {
       .createTexture({ size: { width: 8, height: 8 }, format: 'depth24plus', usage: 16 })
       .unwrap();
     device.createBuffer({ size: 4096, usage: 9 }).unwrap();
-    expect(new ResourceRegistry(recorder).estimateSnapshotBytes()).toBe(80);
+    expect(estimateSnapshotBytes(recorder)).toBe(80);
   });
 });
 

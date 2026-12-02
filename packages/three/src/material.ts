@@ -11,13 +11,17 @@ import {
 import {
   AlwaysDepth,
   BackSide,
+  DataTexture,
+  DataUtils,
   DoubleSide,
   EqualDepth,
   FrontSide,
   GreaterDepth,
   GreaterEqualDepth,
+  HalfFloatType,
   LessDepth,
   LessEqualDepth,
+  LinearFilter,
   type LineBasicMaterial,
   Material,
   type MeshBasicMaterial,
@@ -30,15 +34,15 @@ import {
   NotEqualDepth,
   ObjectSpaceNormalMap,
   type PointsMaterial,
+  RGBAFormat,
   type ShaderMaterial,
   type SpriteMaterial,
   type Texture,
   VideoTexture,
 } from 'three/src/Three.Core.js';
 import { projectBlending } from './blending';
-import { defaultMatcap } from './default-matcap';
 import { invalid, migration, ThreeCompatibilityError, unsupported } from './errors';
-import { isShaderMaterial, shaderMaterialSamplers } from './glsl-material';
+import { isShaderMaterial, shaderMaterialSamplers, shaderMaterialState } from './glsl-material';
 import { hasCompileHook, hookedShader, stockSamplers } from './glsl-stock';
 import {
   isBasicMaterial,
@@ -71,6 +75,24 @@ import {
   threeSurfaceTextures,
 } from './node-surface';
 import { projectStencil } from './stencil';
+
+// r187's fallback is a linear ramp in matcap V. Keep its filtered texels shared by all materials.
+function createDefaultMatcap(): DataTexture {
+  const height = 128;
+  const texels = new Uint16Array(height * 4);
+  const alpha = DataUtils.toHalfFloat(1);
+  for (let y = 0; y < height; y++) {
+    const value = DataUtils.toHalfFloat(0.2 + (0.6 * (y + 0.5)) / height);
+    const offset = y * 4;
+    texels[offset] = texels[offset + 1] = texels[offset + 2] = value;
+    texels[offset + 3] = alpha;
+  }
+  const texture = new DataTexture(texels, 1, height, RGBAFormat, HalfFloatType);
+  texture.magFilter = texture.minFilter = LinearFilter;
+  texture.needsUpdate = true;
+  return texture;
+}
+const defaultMatcap = createDefaultMatcap();
 
 export type SupportedMaterial =
   | MeshBasicMaterial
@@ -232,8 +254,10 @@ export function validateMaterial(
       AlwaysDepth,
       LessDepth,
       LessEqualDepth,
+      LinearFilter,
       EqualDepth,
       GreaterEqualDepth,
+      HalfFloatType,
       GreaterDepth,
       NotEqualDepth,
     ].some((value) => value === source.depthFunc)
@@ -377,38 +401,13 @@ export function materialValues(
     metallic,
     material.version,
     material.type,
-    material.transparent,
     boundSurfaceRoot(material, 'alphaTestNode') ? 1 : material.alphaTest,
-    material.side,
     material.shadowSide,
     material.forceSinglePass,
-    material.premultipliedAlpha,
-    material.blending,
-    material.blendSrc,
-    material.blendDst,
-    material.blendEquation,
-    material.blendSrcAlpha,
-    material.blendDstAlpha,
-    material.blendEquationAlpha,
-    material.depthTest,
-    material.depthWrite,
-    material.depthFunc,
-    material.colorWrite,
     'fog' in material ? material.fog : undefined,
     material.vertexColors,
-    material.polygonOffset,
-    material.polygonOffsetFactor,
-    material.polygonOffsetUnits,
-    material.alphaToCoverage,
     material.alphaHash,
-    material.stencilWrite,
-    material.stencilFunc,
-    material.stencilFuncMask,
-    material.stencilWriteMask,
-    material.stencilRef,
-    material.stencilFail,
-    material.stencilZFail,
-    material.stencilZPass,
+    ...shaderMaterialState(material),
   ];
   for (const key in surface) {
     if (!Object.hasOwn(surface, key) || stockParameterNames.has(key)) continue;

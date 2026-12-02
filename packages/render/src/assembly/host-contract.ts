@@ -98,6 +98,7 @@ export interface RendererHostImplementation
   prepareRenderTargetEnvironment(
     target: Parameters<Renderer['prepareRenderTargetEnvironment']>[0],
     faces?: readonly FrameReceipt[],
+    blurSigma?: number,
   ): ReturnType<Renderer['prepareRenderTargetEnvironment']>;
   drawFrame(
     request: RenderFrameInput | PublishedRenderFrameInput,

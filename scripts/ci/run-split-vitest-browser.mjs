@@ -159,7 +159,10 @@ const iesBrowserFiles = [
   'packages/runtime/src/__tests__/ies-local-lights.browser.test.ts',
   'packages/runtime/src/__tests__/ies-local-lights-publication.browser.test.ts',
 ];
+const tsrFeedbackBrowserFile = 'packages/render/src/__tests__/tsr-feedback.browser.test.ts';
 const exclusiveRunnerBrowserFiles = new Set([
+  // Run 46301011092 exceeded the motion-sign case budget in the shared software GPU lane.
+  tsrFeedbackBrowserFile,
   // The paired CPU benchmark measures both real WebGL2 paths without a neighboring GPU group.
   'packages/engine/src/__tests__/wasm-wgpu-kernel.browser.test.ts',
   // Cold Surface expression compilation and replay need the runner to themselves.
@@ -258,7 +261,9 @@ const browserProcessIsolatedFiles = new Set([
   ...shadowQualityBrowserFiles,
   // The other 15 files in full run 46124716764 completed while TSR feedback
   // held its browser process to the 300 s deadline. Keep every GPU case.
-  'packages/render/src/__tests__/tsr-feedback.browser.test.ts',
+  tsrFeedbackBrowserFile,
+  // Run 46296331955 exhausted a shared child before the two TSR camera paths completed.
+  'packages/runtime/src/__tests__/tsr-renderer.browser.test.ts',
   // Run 40671760654 exhausted one 300 s process with all three native owners.
   // Preserve each complete journey and its existing deadline in its own process.
   'packages/runtime/src/__tests__/point-light-decay.browser.test.ts',

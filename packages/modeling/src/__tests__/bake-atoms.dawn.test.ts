@@ -1,5 +1,7 @@
+import { readFileSync } from 'node:fs';
 import type { TextureAsset } from '@forgeax/engine-types';
-import { expect, it } from 'vitest';
+import { initModelingKernelWasmSync, modelingKernelWasmUrl } from '@forgeax/modeling-kernel';
+import { beforeAll, expect, it } from 'vitest';
 import {
   type BakeMapKind,
   bakeCorrespondWithGpu,
@@ -12,6 +14,10 @@ import {
   model,
   sel,
 } from '../index';
+
+beforeAll(() => {
+  initModelingKernelWasmSync(readFileSync(modelingKernelWasmUrl()));
+});
 
 function makeHighLowScene(bevelSegments = 2, cylSegs = 24) {
   const detail = model();
@@ -123,6 +129,17 @@ it('dilateAtlasWithGpu matches CPU dilateAtlas and reports zero protected bleed'
         cpu.textures.baseColor?.data as Uint8Array,
       ),
     ).toBeLessThanOrEqual(1);
+    const untouched = (await dilateAtlasWithGpu({ ...opts, gutter: 0 }, device)).unwrap();
+    const reference = dilateAtlas({ ...opts, gutter: 0 }).unwrap();
+    expect(untouched.bleed).toEqual(reference.bleed);
+    for (const name of ['baseColor', 'materialId']) {
+      expect(
+        maxChannelDelta(
+          untouched.textures[name]?.data as Uint8Array,
+          reference.textures[name]?.data as Uint8Array,
+        ),
+      ).toBe(0);
+    }
   } finally {
     device.destroy();
   }
@@ -355,3 +372,32 @@ it('bakeCorrespondWithGpu + evaluateBakeMapsWithGpu matches bakeMapsWithGpu & CP
     device.destroy();
   }
 }, 120_000);
+
+it('retains split GPU correspondence across reuse and growth of the native bake arena', async () => {
+  const wasm = initModelingKernelWasmSync(readFileSync(modelingKernelWasmUrl()));
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) throw new Error('Dawn must supply a WebGPU adapter');
+  const device = await adapter.requestDevice();
+  try {
+    const { base, detail } = makeHighLowScene(1, 12);
+    const request = { base, detail, resolution: 48, tags: { floater: 'floater' } };
+    const correspondence = (await bakeCorrespondWithGpu(request, device)).unwrap();
+    const maps: readonly BakeMapKind[] = ['normal', 'ao'];
+    const options = { maps, mips: false, gutter: 0, ao: { rays: 4 } };
+    const reference = (await evaluateBakeMapsWithGpu(correspondence, options, device)).unwrap();
+    (await bakeMapsWithGpu({ ...request, ...options }, device)).unwrap();
+    wasm.mk_scratch_ensure(wasm.memory.buffer.byteLength + 1);
+    const reused = (await evaluateBakeMapsWithGpu(correspondence, options, device)).unwrap();
+    expect(reused.report.backendIdentity).toContain('/webgpu-correspond-eval/1');
+    expect(reused.provenance.rayHits).toBe(reference.provenance.rayHits);
+    for (const map of maps)
+      expect(
+        maxChannelDelta(
+          reused.textures[map]?.data as Uint8Array,
+          reference.textures[map]?.data as Uint8Array,
+        ),
+      ).toBe(0);
+  } finally {
+    device.destroy();
+  }
+});

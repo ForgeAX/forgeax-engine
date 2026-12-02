@@ -1,9 +1,10 @@
 #define_import_path forgeax_material::unlit
+#import forgeax_material::fragment_output::{applyViewFragmentOutput}
 #ifdef MATERIAL_FRAGMENT_OUTPUT_AVAILABLE
 #import forgeax_material::fragment_output::{applyFragmentOutput}
 #endif
 #import forgeax_clipping::planes::{applyViewClipping, applyLocalClipping}
-#import forgeax_view::common::{View, Mesh, meshMotionValid, InstanceData, view, sampleMaterialTextureLinear, transformNormal}
+#import forgeax_view::common::{View, Mesh, meshMotionValid, InstanceData, view, sampleMaterialTextureLinear, transformNormal, viewAlphaHashSample}
 #ifdef GPU_DRIVEN_SCENE_INDEX_AVAILABLE
 #import forgeax_view::common::{sceneIndexDraw, applyLodCoverage}
 #else
@@ -15,8 +16,8 @@
 #endif
 #import forgeax_shadow::surface::{projectShadowPosition}
 #import forgeax_scene_temporal::{encodeSceneVelocityRaster, packSceneTemporalV1WithValidity}
-#import forgeax_material::alpha_hash::{alphaHashThreshold, alphaCoverageValue, materialOutputAlpha, materialOutputColor}
-#import forgeax_material::texture_coordinates::{materialUvLinear}
+#import forgeax_material::alpha_hash::{alphaHashTemporalSample, alphaHashThreshold, alphaCoverageValue, materialOutputAlpha, materialOutputColor}
+#import forgeax_material::texture_coordinates::{materialUvLinear, materialUvOffset}
 #import forgeax_view::fog::{forward_fog}
 #import forgeax_view::fog::{vertex_height_fog}
 #import forgeax_material::oit::{OitOutput, oitAccumulate}
@@ -185,7 +186,7 @@ fn unlitUv(in : VsIn, uvSet : f32, transform : vec4<f32>, rotation : vec4<f32>) 
   if (uvSet >= 5.0) { source = in.uv5; }
   if (uvSet >= 6.0) { source = in.uv6; }
   if (uvSet >= 7.0) { source = in.uv7; }
-  return materialUvLinear(source, transform, rotation) + transform.xy;
+  return materialUvLinear(source, transform, rotation) + materialUvOffset(transform, rotation, view.fogHeightOpacity.w);
 }
 
 #if SKINNING_DISABLED == false
@@ -333,7 +334,8 @@ struct UnlitCoverageTest {
 
 // Derivatives precede every coverage, LOD and clipping discard. Color/depth
 // omit this call entirely in the opaque variant; temporal keeps its existing
-// exact material coverage even in the COVERAGE_ONLY publication lane.
+// exact material coverage even in the COVERAGE_ONLY publication lane. Color,
+// depth and temporal callers stage the View hash sample; shadow does not.
 fn unlitCoverageTest(positionOS : vec3<f32>, smoothing : f32, hash : f32) -> UnlitCoverageTest {
   let derivative = max(length(dpdx(positionOS)), length(dpdy(positionOS)));
   var threshold = 0.0;
@@ -368,6 +370,7 @@ fn unlitCoverageValue(textureAlpha : f32, vertexAlpha : f32, mappedAlpha : f32) 
 
 fn unlitColorCoverageRejected(coverage : f32, in : VsOut) -> bool {
 #if ALPHA_MASK == true
+  alphaHashTemporalSample = viewAlphaHashSample(in.clip);
   let test = unlitCoverageTest(in.positionOS, material.alphaToCoverage, unlitAlphaHash());
   return unlitCoverageRejected(coverage, test);
 #else
@@ -427,9 +430,12 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> @location(0
   return vec4<f32>(1.0);
 #else
   #ifdef MATERIAL_FRAGMENT_OUTPUT_AVAILABLE
-  return applyFragmentOutput(color, material.fragmentOutput);
+  if (material.fragmentOutput.x > 0.0 || material.fragmentOutput.z > 0.0) {
+    return applyFragmentOutput(color, material.fragmentOutput);
+  }
+  return applyViewFragmentOutput(color, view.ssrParams);
   #else
-  return color;
+  return applyViewFragmentOutput(color, view.ssrParams);
   #endif
 #endif
 }
@@ -615,6 +621,7 @@ fn unlitTemporalCoverage(in : TemporalVsOut) -> UnlitTemporalCoverage {
   let vertexColor = temporalVertexColor(in);
   let mappedAlpha = sampleMaterialTextureLinear(alphaTexture, alphaSampler, in.alphaUv, material.alphaTextureCoordinatesMetadata.zw)[u32(material.alphaChannel)];
   let coverage = unlitCoverageValue(texSample.a, vertexColor.a, mappedAlpha);
+  alphaHashTemporalSample = viewAlphaHashSample(in.clip);
   let test = unlitCoverageTest(in.positionOS, material.alphaToCoverage, unlitAlphaHash());
   return UnlitTemporalCoverage(coverage, unlitCoverageRejected(coverage, test));
 }

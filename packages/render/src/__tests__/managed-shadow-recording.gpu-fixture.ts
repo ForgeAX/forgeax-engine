@@ -643,7 +643,7 @@ export async function verifyManagedShadowRecording(): Promise<void> {
     // has a temporal producer. Test the actual CPU recorder against depth pixels.
     const temporalSources = c.validatedOrdered.map((row) => ({
       ...row.source,
-      lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenCoverage: 0.5 }],
+      lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenSize: 0.5 }],
     }));
     const temporalScene = new RenderScene();
     temporalScene.rebuild(temporalSources);
@@ -662,7 +662,7 @@ export async function verifyManagedShadowRecording(): Promise<void> {
                 geometry: 'triangle',
               },
             } as PreparedGpuDrivenDraw,
-            lod: { coverages: levels === 1 ? [1] : [1, 0.5], ranges: [] },
+            lod: { screenSizes: levels === 1 ? [1] : [1, 0.5], ranges: [] },
           })),
       );
       const temporalContext = {

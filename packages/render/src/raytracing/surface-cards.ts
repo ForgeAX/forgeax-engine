@@ -39,6 +39,7 @@ import {
   CardReceiverGeometry,
   packCardReceiverFacts,
 } from './card-receiver';
+import { createRayBuffer, rayBufferSize } from './global-sdf-buffers.js';
 import { createIndexAllocator, type IndexRun } from './index-allocator';
 import {
   createSurfaceMaterialBindings,
@@ -48,12 +49,7 @@ import {
   referenceSurfaceMaterialValues,
 } from './material-bindings';
 import type { RayPathMaterial } from './path-tracer';
-import {
-  RAY_TRIANGLE_STRIDE,
-  type RayReferenceError,
-  rayGeometryKey,
-  rayReferenceFailure,
-} from './scene';
+import { type RayReferenceError, rayGeometryKey, rayReferenceFailure } from './scene';
 import type { SdfMeshInstance } from './sdf-query';
 
 /** Private CardProjection uniform: projection, eye, proxy coverage, and padded mat3 basis. */
@@ -159,67 +155,6 @@ function receiverRangeValid(
     range.count <= count &&
     (range.count === 0 || range.first < count)
   );
-}
-
-function createCardPrimitiveTarget(device: RhiDevice, width: number, height: number) {
-  const texture = device.createTexture({
-    label: 'cards.primitiveIndex',
-    size: { width, height },
-    format: 'r32uint',
-    textureBindingViewDimension: '2d',
-    usage: 21,
-  });
-  if (!texture.ok) return texture;
-  const view = device.createTextureView(texture.value, {});
-  if (!view.ok) {
-    device.destroyTexture(texture.value);
-    return view;
-  }
-  return ok({ texture: texture.value, view: view.value });
-}
-
-function createCardReceiverStorage(
-  make: (
-    label: string,
-    bytes: Uint8Array,
-    uniform: boolean,
-    rasterInput: boolean,
-  ) => Result<Buffer, RhiError | RayReferenceError>,
-  size: number,
-) {
-  const staging = make('cards.receiver-staging', new Uint8Array(size), false, false);
-  if (!staging.ok) return staging;
-  const published = make('cards.receivers', new Uint8Array(size), false, false);
-  if (!published.ok) return published;
-  return ok({ staging: staging.value, published: published.value });
-}
-
-/** Pack section-local attributes before restoring the original Mesh primitive namespace. */
-function captureSectionScene(
-  instance: SurfaceCaptureSource['instance'],
-  section: {
-    readonly indexOffset: number;
-    readonly indexCount: number;
-    readonly materialId: number;
-  },
-): ReturnType<typeof buildRayRasterSurface> {
-  const result = buildRayRasterSurface({
-    ...instance,
-    materialId: section.materialId,
-    indices: Array.from(
-      { length: section.indexCount },
-      (_, i) => instance.indices[section.indexOffset + i] ?? NaN,
-    ),
-  });
-  if (!result.ok || section.indexOffset === 0) return result;
-  const data = result.value.triangles;
-  const ids = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const first = section.indexOffset / 3;
-  for (let row = 0; row < result.value.triangleCount; row++) {
-    const at = row * RAY_TRIANGLE_STRIDE + 56;
-    ids.setUint32(at, first + ids.getUint32(at, true), true);
-  }
-  return result;
 }
 
 export type CardCapturePhase = 'material' | 'identity';
@@ -651,68 +586,58 @@ export async function prepareSurfaceCapture(
   };
   const make = (
     label: string,
-    bytes: Uint8Array,
+    data: Uint8Array | number,
     uniform = false,
     rasterInput = true,
   ): Result<Buffer, RhiError | RayReferenceError> => {
-    if (allocatedBytes + bytes.byteLength > maxBytes)
+    const size = rayBufferSize(data);
+    if (allocatedBytes + size > maxBytes)
       return rayReferenceFailure('capture exceeds its complete resource byte budget', true);
-    const b = device.createBuffer({
-      label,
-      size: bytes.byteLength,
-      usage: (uniform ? 64 : 128) | 12,
-    });
+    const b = createRayBuffer(device, label, data, (uniform ? 64 : 128) | 12);
     if (!b.ok) return b;
     if (rasterInput) {
       bufferPositions.set(b.value, bufferReads.length);
       bufferReads.push({
         buffer: b.value,
-        size: bytes.byteLength,
+        size,
         usage: uniform ? 'uniform-read' : 'storage-read',
       });
     } else privateBuffers.push(b.value);
-    allocatedBytes += bytes.byteLength;
-    const write = device.queue.writeBuffer(b.value, 0, bytes);
-    return write.ok ? b : write;
+    allocatedBytes += size;
+    return b;
   };
   allocatedBytes += width * height * 40;
-  const textures = {} as Record<(typeof CARD_TEXTURES)[number], Texture>;
-  const views: TextureView[] = [];
-  for (const name of CARD_PLANES) {
+  const createPlane = (name: string, format: 'rgba16float' | 'r32uint' | 'depth32float') => {
     const texture = device.createTexture({
       label: `cards.${name}`,
       size: { width, height },
-      format: 'rgba16float',
+      format,
       textureBindingViewDimension: '2d',
       usage: 21,
     });
-    if (!texture.ok) return fail(texture);
+    if (!texture.ok) return texture;
     ownedTextures.push(texture.value);
-    textures[name] = texture.value;
     const view = device.createTextureView(texture.value, {});
-    if (!view.ok) return fail(view);
-    views.push(view.value);
+    return view.ok ? ok({ texture: texture.value, view: view.value }) : view;
+  };
+  const textures = {} as Record<(typeof CARD_TEXTURES)[number], Texture>;
+  const views = {} as Record<(typeof CARD_TEXTURES)[number], TextureView>;
+  for (const name of CARD_TEXTURES) {
+    const plane = createPlane(name, name === 'depth' ? 'depth32float' : 'rgba16float');
+    if (!plane.ok) return fail(plane);
+    textures[name] = plane.value.texture;
+    views[name] = plane.value.view;
   }
-  const depth = device.createTexture({
-    label: 'cards.depth',
-    size: { width, height },
-    format: 'depth32float',
-    textureBindingViewDimension: '2d',
-    usage: 21,
-  });
-  if (!depth.ok) return fail(depth);
-  ownedTextures.push(depth.value);
-  textures.depth = depth.value;
-  const depthView = device.createTextureView(depth.value, {});
-  if (!depthView.ok) return fail(depthView);
-  const primitive = createCardPrimitiveTarget(device, width, height);
+  const colorViews = CARD_PLANES.map((name) => views[name]);
+  const primitive = createPlane('primitiveIndex', 'r32uint');
   if (!primitive.ok) return fail(primitive);
-  const { texture: primitiveTexture, view: primitiveView } = primitive.value;
-  ownedTextures.push(primitiveTexture);
   const receiverSize = columns * atlasRows * CARD_RECEIVER_FACT_BYTES;
-  const receiverStorage = createCardReceiverStorage(make, receiverSize);
-  if (!receiverStorage.ok) return fail(receiverStorage);
-  const { staging: receiverStaging, published: receiverPublished } = receiverStorage.value;
+  const staging = make('cards.receiver-staging', receiverSize, false, false);
+  if (!staging.ok) return fail(staging);
+  const published = make('cards.receivers', receiverSize, false, false);
+  if (!published.ok) return fail(published);
+  const receiverStaging = staging.value,
+    receiverPublished = published.value;
   const layout = device.createBindGroupLayout({
     entries: [
       { binding: 0, visibility: 1, buffer: { type: 'read-only-storage' } },
@@ -1083,11 +1008,7 @@ export async function prepareSurfaceCapture(
       const cullMode = material.snapshot.renderState?.cullMode ?? 'back';
       if (cullMode !== 'back' && cullMode !== 'none')
         return rayReferenceFailure('invalid card culling');
-      const scene = captureSectionScene(instance, {
-        indexOffset: section.indexOffset,
-        indexCount: section.indexCount,
-        materialId: material.id,
-      });
+      const scene = buildRayRasterSurface({ ...instance, materialId: material.id }, section);
       if (!scene.ok) return scene;
       const value = scene.value;
       const triangles = make('cards.triangles', value.triangles),
@@ -1283,19 +1204,16 @@ export async function prepareSurfaceCapture(
       if (moved !== undefined) moved.entryIndex = record.entryIndex;
     }
   };
+  const exceedsCardDrawBudget = (source: SurfaceCaptureSource) =>
+    2 *
+      (drawCount +
+        source.sections.length * source.layout.cards.length +
+        tiles.end +
+        source.layout.cards.length) >
+    65_536;
   for (const source of sources) {
     // Residency stops at the first source past a ceiling; the rest stream in later.
-    if (
-      residency !== undefined &&
-      (editable.size >= 1024 ||
-        2 *
-          (drawCount +
-            source.sections.length * source.layout.cards.length +
-            tiles.end +
-            source.layout.cards.length) >
-          65_536)
-    )
-      break;
+    if (residency !== undefined && (editable.size >= 1024 || exceedsCardDrawBudget(source))) break;
     const admittedSource = await admit(source);
     if (!admittedSource.ok) return fail(admittedSource);
     const run =
@@ -1333,19 +1251,25 @@ export async function prepareSurfaceCapture(
     const written = device.queue.writeBuffer(buffer, 0, bytes);
     return written.ok ? ok(bytes) : rayReferenceFailure(written.error.expected);
   };
+  const drawClearTiles = (
+    pass: RhiRenderPassEncoder,
+    pipeline: RenderPipeline,
+    first: number,
+    count: number,
+  ) => {
+    pass.setPipeline(pipeline);
+    for (let tile = first; tile < first + count; tile++) {
+      tileRect(pass, tile);
+      pass.draw(3);
+      materialWork.clearDraws++;
+    }
+  };
   const editableSource = (source: SurfaceCaptureSource) => {
     if (disposed || request.kind !== 'cards')
       return rayReferenceFailure('in-place Card edits require a live Card capture');
     if (!admitted(source))
       return rayReferenceFailure('in-place Card source is not admitted; admit it first');
-    if (
-      2 *
-        (drawCount +
-          source.sections.length * source.layout.cards.length +
-          tiles.end +
-          source.layout.cards.length) >
-      65_536
-    )
+    if (exceedsCardDrawBudget(source))
       return rayReferenceFailure('capture exceeds 65536 material-card draw budget', true);
     return ok(undefined);
   };
@@ -1408,13 +1332,7 @@ export async function prepareSurfaceCapture(
     if (!ready.ok || range !== undefined) return ready;
     // Integer attachment clears can round UINT_MAX through a backend f32.
     // The typed shader owns exact sentinel and depth initialization.
-    pass.setPipeline(clearPipelines.identity);
-    const count = request.kind === 'cards' ? tiles.end : 1;
-    for (let tile = 0; tile < count; tile++) {
-      tileRect(pass, tile);
-      pass.draw(3);
-      materialWork.clearDraws++;
-    }
+    drawClearTiles(pass, clearPipelines.identity, 0, request.kind === 'cards' ? tiles.end : 1);
     return ready;
   };
   const receiverSnapshot = (tile: number): ReceiverSnapshot | undefined => {
@@ -1483,7 +1401,7 @@ export async function prepareSurfaceCapture(
   };
   let receiverEpoch = 0;
   return ok({
-    primitiveIndex: { texture: primitiveTexture, view: primitiveView },
+    primitiveIndex: primitive.value,
     receivers: {
       buffer: receiverPublished,
       staging: receiverStaging,
@@ -1663,10 +1581,7 @@ export async function prepareSurfaceCapture(
       return tiles.end;
     },
     textures,
-    views: Object.fromEntries([
-      ...views.map((view, i) => [CARD_PLANES[i], view]),
-      ['depth', depthView.value],
-    ]) as SurfaceCapture['views'],
+    views,
     bufferReads,
     textureReads,
     entries,
@@ -1692,20 +1607,22 @@ export async function prepareSurfaceCapture(
     record(encoder, range) {
       const work = rasterWork(range, range !== undefined);
       if (!work.ok) return work;
+      const loadOp = range === undefined ? ('clear' as const) : ('load' as const);
+      const depthStencilAttachment = {
+        view: views.depth,
+        depthLoadOp: loadOp,
+        depthStoreOp: 'store' as const,
+        depthClearValue: 1,
+      };
       const pass = encoder.beginRenderPass({
         label: 'cards.capture',
-        colorAttachments: views.map((view) => ({
+        colorAttachments: colorViews.map((view) => ({
           view,
-          loadOp: range === undefined ? ('clear' as const) : ('load' as const),
+          loadOp,
           storeOp: 'store' as const,
           clearValue: { r: 0, g: 0, b: 0, a: 0 },
         })),
-        depthStencilAttachment: {
-          view: depthView.value,
-          depthLoadOp: range === undefined ? 'clear' : 'load',
-          depthStoreOp: 'store',
-          depthClearValue: 1,
-        },
+        depthStencilAttachment,
       });
       let material: Result<void, RayReferenceError>;
       try {
@@ -1721,18 +1638,13 @@ export async function prepareSurfaceCapture(
         label: 'cards.capture-identity',
         colorAttachments: [
           {
-            view: primitiveView,
-            loadOp: range === undefined ? 'clear' : 'load',
+            view: primitive.value.view,
+            loadOp,
             storeOp: 'store',
             clearValue: { r: 0xffffffff, g: 0, b: 0, a: 0 },
           },
         ],
-        depthStencilAttachment: {
-          view: depthView.value,
-          depthLoadOp: range === undefined ? 'clear' : 'load',
-          depthStoreOp: 'store',
-          depthClearValue: 1,
-        },
+        depthStencilAttachment,
       });
       try {
         if (range !== undefined) {
@@ -1754,12 +1666,7 @@ export async function prepareSurfaceCapture(
       const pipeline = phase === 'identity' ? clearPipelines?.identity : clearPipelines?.material;
       if (disposed || pipeline === undefined)
         return rayReferenceFailure('surface card tile clears require live Card capture');
-      pass.setPipeline(pipeline);
-      for (let tile = tiles.first; tile < tiles.first + tiles.count; tile++) {
-        tileRect(pass, tile);
-        pass.draw(3);
-        materialWork.clearDraws++;
-      }
+      drawClearTiles(pass, pipeline, tiles.first, tiles.count);
       return ok(undefined);
     },
     admitted,
@@ -1831,7 +1738,10 @@ export async function prepareSurfaceCapture(
       }
       const scenes = [];
       for (const section of record.sections) {
-        const scene = captureSectionScene(instance, section);
+        const scene = buildRayRasterSurface(
+          { ...instance, materialId: section.materialId },
+          section,
+        );
         if (!scene.ok) return scene;
         const winding = new DataView(scene.value.attributes.buffer).getFloat32(108, true);
         if (Math.sign(winding) !== Math.sign(section.winding))

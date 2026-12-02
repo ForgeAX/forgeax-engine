@@ -5,11 +5,7 @@ import type { RenderPipelineGpuDrivenFilter } from '../render-pipeline';
 import { gpuLanePreparesAsynchronously } from './batch-execution';
 import type { LiveRasterBatch } from './live-raster';
 import { prepareHiddenGpuDrivenPipelines } from './material-artifacts';
-import {
-  type ProjectedRasterClass,
-  type RasterPipelineFor,
-  selectRasterPipeline,
-} from './production-raster-classes';
+import type { ProjectedRasterClass, RasterPipelineFor } from './production-raster-classes';
 import type { PipelinePreparationJob, ProjectedRasterGraph } from './production-raster-frame';
 
 /** Real consumer PSOs, retained by the compiled graph's preparation job map. */
@@ -60,10 +56,7 @@ export function registerRasterPipelinePreparation(
     for (const live of lives) {
       const batch = classFor(live);
       if (batch !== undefined)
-        target.set(
-          selectRasterPipeline(batch, fragmentEntryPoint, coverageOnly, seededDepth),
-          batch.artifact,
-        );
+        target.set(batch.pipelines(fragmentEntryPoint, coverageOnly, seededDepth), batch.artifact);
     }
     return target;
   };

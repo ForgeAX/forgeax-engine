@@ -123,6 +123,38 @@ describe('render feature diagnostics and capability gate', () => {
     ).toHaveLength(2);
   });
 
+  it('detaches retained cleanup failures while preserving the original stage exception', () => {
+    const host = createRenderFeatureHost([gatedFeature()]).unwrap();
+    const cause = new Error('prepare failed');
+    const cleanup = { featureIdentity: 'synthetic.gated', order: 0, code: 'retire-failed' };
+    const cleanupFailures = [cleanup];
+    host
+      .setStatus(cleanup.featureIdentity, 'failed', {
+        code: 'render-feature-stage-failed',
+        expected: 'prepare succeeds',
+        hint: 'retry',
+        detail: {
+          featureIdentity: cleanup.featureIdentity,
+          order: 0,
+          stage: 'plan',
+          recovery: 'next-frame',
+          cause,
+          cleanupFailures,
+        },
+      })
+      .unwrap();
+    const latest = host.diagnostics()[0]?.latestError;
+    cleanup.code = 'changed-after-publication';
+    cleanupFailures.length = 0;
+    expect(latest?.code).toBe('render-feature-stage-failed');
+    if (latest?.code !== 'render-feature-stage-failed') throw Error('stage failure missing');
+    expect(latest.detail.cause).toBe(cause);
+    expect(latest.detail.cleanupFailures?.[0]?.code).toBe('retire-failed');
+    expect(Object.isFrozen(latest.detail.cleanupFailures?.[0])).toBe(true);
+    expect(host.diagnostics()[0]?.latestError).toEqual(latest);
+    host.dispose();
+  });
+
   it('replaces the latest stage failure after retry and returns deep readonly snapshots', () => {
     let shouldFail = true;
     const feature: RenderFeature<{ readonly ready: true }> = {

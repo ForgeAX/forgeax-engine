@@ -20,12 +20,13 @@ const slot = (): TsrResurrectionSlot => ({
   storedAt: undefined,
   inputWidth: 0,
   inputHeight: 0,
+  exposure: 1,
 });
 const ring = (): TsrResurrection => ({ slots: [slot(), slot()], frame: 0, pending: undefined });
 const input = { width: 64, height: 32 };
 
 /** One accepted frame, publishing a snapshot when the ring asks for one (the graph's store pass). */
-function accept(resurrection: TsrResurrection, reset = false): boolean {
+function accept(resurrection: TsrResurrection, reset = false, exposure = 1): boolean {
   const due = resurrectionStoreDue(resurrection, reset);
   if (due)
     resurrection.pending = {
@@ -33,6 +34,7 @@ function accept(resurrection: TsrResurrection, reset = false): boolean {
       viewProjection: new Float32Array(16).fill(resurrection.frame + 1),
       inputWidth: input.width,
       inputHeight: input.height,
+      exposure,
       reset,
     };
   commitResurrection(resurrection);
@@ -89,10 +91,15 @@ it('applies a staged store only when its submit is accepted', () => {
     viewProjection: new Float32Array(16).fill(7),
     inputWidth: 8,
     inputHeight: 8,
+    exposure: 4,
     reset: false,
   };
   abortResurrection(resurrection);
   commitResurrection(resurrection);
   expect(resurrection.slots[0].storedAt).toBeUndefined();
+  expect(resurrection.slots[0].exposure).toBe(1);
   expect(resurrection.frame).toBe(1);
+
+  expect(accept(resurrection, false, 8)).toBe(true);
+  expect(resurrection.slots[0].exposure).toBe(8);
 });

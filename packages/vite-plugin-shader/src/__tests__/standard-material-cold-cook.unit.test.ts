@@ -72,11 +72,12 @@ describe.sequential('Standard material cold cook', () => {
     // Storage roots cover visible-surface, view clipping and both color ABIs
     // on direct/scene-index lanes. Rigid Standard additionally covers LOD
     // coverage and publishes ray-hit/Card; portable backends share source bytes.
+    // Each forward colour coverage form adds its inline-reflection sibling.
     expect(result.artifacts).toBe(
       module === 'forgeax_material::standard'
-        ? storageCapabilities.length * 32 + 6
+        ? storageCapabilities.length * 40 + 6
         : module === 'forgeax_material::pbr-skin'
-          ? storageCapabilities.length * 16 + 4
+          ? storageCapabilities.length * 20 + 4
           : storageCapabilities.length,
     );
     const { selections } = result;
@@ -111,6 +112,8 @@ describe.sequential('Standard material cold cook', () => {
                     .filter(
                       (selection) =>
                         selection.context.pipeline !== 'ray' &&
+                        // Inline-reflection siblings own their coverage (cooked-inline-ssr).
+                        selection.context.inlineReflection !== true &&
                         selection.context.capability === capability &&
                         (selection.context.visibleSurface === true) === visibleSurface &&
                         (selection.context.viewClipping === true) === viewClipping &&
@@ -133,6 +136,7 @@ describe.sequential('Standard material cold cook', () => {
                   (selection) =>
                     selection.context.backend === backend &&
                     selection.context.capability === 'uniform-fallback' &&
+                    selection.context.inlineReflection !== true &&
                     (selection.context.viewClipping === true) === viewClipping &&
                     selection.context.lodCoverage !== true &&
                     selection.vertexColor === vertexColor,

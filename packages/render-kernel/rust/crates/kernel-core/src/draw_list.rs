@@ -236,6 +236,7 @@ pub(crate) fn emit_draw_renderers(
     let mut cur_pso = u32::MAX;
     let mut cur_mat = u32::MAX;
     let mut cur_mesh = u32::MAX;
+    let mut cur_ib_mesh = u32::MAX;
 
     let mut i = 0usize;
     while i < items.len() {
@@ -278,16 +279,18 @@ pub(crate) fn emit_draw_renderers(
 
         if item.mesh_id != cur_mesh {
             cur_mesh = item.mesh_id;
+            cur_ib_mesh = u32::MAX;
             out_phys_cmds.push(cmd_header(PHYS_SET_VB, 4));
             out_phys_cmds.push(0);
             out_phys_cmds.push(item.mesh_id);
             out_phys_cmds.push(0);
-            if item.index_count > 0 {
-                out_phys_cmds.push(cmd_header(PHYS_SET_IB, 4));
-                out_phys_cmds.push(item.mesh_id);
-                out_phys_cmds.push(u32::from(item.is_uint32_index));
-                out_phys_cmds.push(0);
-            }
+        }
+        if item.index_count > 0 && item.mesh_id != cur_ib_mesh {
+            cur_ib_mesh = item.mesh_id;
+            out_phys_cmds.push(cmd_header(PHYS_SET_IB, 4));
+            out_phys_cmds.push(item.mesh_id);
+            out_phys_cmds.push(u32::from(item.is_uint32_index));
+            out_phys_cmds.push(0);
         }
 
         let first_instance = if item.layout_family_id == LAYOUT_FAMILY_SCENE_4BGL {

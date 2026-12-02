@@ -7,7 +7,6 @@ const shaderFiles = [
   'material/standard-physical-inputs.wgsl',
   'unlit.wgsl',
   'sprite.wgsl',
-  'sprite-lit.wgsl',
   'msdf-text.wgsl',
 ] as const;
 

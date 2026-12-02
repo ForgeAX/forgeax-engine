@@ -1,19 +1,30 @@
+import { defineSystem, defineSystemSet, type System } from '@forgeax/engine-ecs';
+import type { Plugin } from '@forgeax/engine-plugin';
+import { deriveActionStates } from './action-state';
+import { type InputBackend, snapshotFromSample } from './input-snapshot';
 import { INPUT_BACKEND_KEY, INPUT_MAP_KEY, INPUT_SNAPSHOT_RESOURCE_KEY } from './resources';
 
-// frame-start-scan-system.ts -- bridges an `InputBackend` producer into
-// the `InputSnapshot` Resource consumed by user systems (charter P5).
-//
-// Plan-strategy section 2.10 D-5 locks the system to a frame-start position
-// in the schedule: user systems declare `after: [InputFrameStartScan]`
-// to read the snapshot. The system itself holds zero queries; it only
-// pulls one sample from the backend and writes the Resource.
-//
-// The backend is supplied via the `InputBackend` World resource rather than a
-// captured closure. Resource reads remain explicit in the system body.
+declare module '@forgeax/engine-plugin' {
+  interface EngineContextServices {
+    input?: InputBackend;
+  }
+}
 
-import { defineSystem, defineSystemSet, type System } from '@forgeax/engine-ecs';
-import { deriveActionStates } from './action-state';
-import { snapshotFromSample } from './input-snapshot';
+export function inputBackendPlugin(backend: InputBackend): Plugin {
+  return ownedInputBackendPlugin(backend);
+}
+
+/** Provide an App-acquired input backend and release its Host listeners with the Fiber. */
+export function ownedInputBackendPlugin(backend: InputBackend, dispose?: () => void): Plugin {
+  return {
+    name: 'input-backend',
+    provide: 'input',
+    apply(ctx) {
+      ctx.provide('input', backend);
+      if (dispose !== undefined) ctx.effect(() => dispose, 'input/backend');
+    },
+  };
+}
 
 export const InputSet = defineSystemSet({ name: 'input' });
 

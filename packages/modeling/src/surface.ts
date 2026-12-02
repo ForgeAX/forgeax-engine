@@ -1,12 +1,19 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { maxOf, minOf, pushAll } from './arrays';
 import type { SurfaceBlend, SurfaceCorner } from './blend';
 import type { ComputeOptions } from './compute/job';
 import type { Region2, Shape2 } from './compute/region-ts';
 import { atan2, hypot2 } from './dmath';
-import { type ModelingError, modelingError } from './errors';
-import { add, cross, dot, length, normalize, scale, sub, type Tuple3 } from './geom';
+import {
+  failedPrecondition,
+  invalidArgument,
+  type ModelingError,
+  modelingError,
+  modelingFailure,
+} from './errors';
+import { add, cross, dot, facePoints, length, normalize, scale, sub, type Tuple3 } from './geom';
 import { type EditMesh, FACE_EDGE_ROUND, FACE_SURFACE_TRIM } from './mesh';
+import { pointSegmentDistance3 as segmentDistance } from './model-helpers';
 import {
   checkCurve,
   checkSurface,
@@ -20,7 +27,7 @@ import {
 } from './nurbs';
 import { surfaceSplit } from './nurbs-surface';
 import { type Attribution, addFaces, type OpDiagnostic, type RoleCounts } from './ops';
-import { triangulatePolygon } from './polygon2d';
+import { signedArea as ringArea, triangulatePolygon } from './polygon2d';
 import { orient2d } from './predicates';
 import type { Point2 } from './primitives';
 import { type RegionInput, region2d, toRegion } from './region2d';
@@ -32,6 +39,7 @@ import {
   SeamTable,
   type SideSplits,
   sidesOf,
+  unitSidePoint,
   Welder3,
 } from './surface-seams';
 import { isOrthoView, ORTHO_VIEWS, type OrthoView, toView } from './views';
@@ -182,13 +190,6 @@ function partials(patch: Patch, s: number, t: number): [Tuple3, Tuple3, Tuple3] 
     [su[0] * du, su[1] * du, su[2] * du],
     [sv[0] * dv, sv[1] * dv, sv[2] * dv],
   ];
-}
-
-function segmentDistance(p: Tuple3, a: Tuple3, b: Tuple3): number {
-  const ab = sub(b, a);
-  const len2 = dot(ab, ab);
-  const t = len2 === 0 ? 0 : Math.max(0, Math.min(1, dot(sub(p, a), ab) / len2));
-  return length(sub(p, [a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + ab[2] * t]));
 }
 
 function turn(a: Tuple3, b: Tuple3): number {
@@ -401,11 +402,9 @@ function domainRegion(
   if ('uv' in spec) input = toRegion(spec.uv);
   else {
     if (!isOrthoView(spec.view)) {
-      return err(
-        modelingError('model-invalid-argument', 'view is an orthographic view name', {
-          view: spec.view,
-        }),
-      );
+      return invalidArgument('view is an orthographic view name', {
+        view: spec.view,
+      });
     }
     const samples = grid ?? viewGrid(spec.view);
     input = toRegion(spec.region).map((shape) => {
@@ -419,11 +418,9 @@ function domainRegion(
     for (const ring of [shape.outer, ...(shape.holes ?? [])]) {
       for (const p of ring) {
         if (!Number.isFinite(p[0]) || !Number.isFinite(p[1])) {
-          return err(
-            modelingError('model-invalid-argument', 'domain region points are finite', {
-              point: p,
-            }),
-          );
+          return invalidArgument('domain region points are finite', {
+            point: p,
+          });
         }
       }
     }
@@ -558,25 +555,20 @@ function addSupport(patch: Patch, index: number): Result<void, ModelingError> {
     support.sides.length === 0 ||
     !support.sides.every((side) => ['u0', 'u1', 'v0', 'v1'].includes(side))
   )
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'support has sides among u0, u1, v0, v1 and one to three positive offsets',
-        { patch: index, support: support as unknown as Record<string, unknown> },
-      ),
+    return invalidArgument(
+      'support has sides among u0, u1, v0, v1 and one to three positive offsets',
+      { patch: index, support: support as unknown as Record<string, unknown> },
     );
   for (const side of support.sides) {
     const along = side[0] === 'u' ? 's' : 't';
     const params = offsets.map((o) => supportParam(patch, side, o));
     const list = along === 's' ? patch.s : patch.t;
     if (params.some((x) => !(x > 0 && x < 1)))
-      return err(
-        modelingError('model-precondition', 'every support offset lies inside the patch', {
-          patch: index,
-          side,
-          offsets,
-        }),
-      );
+      return failedPrecondition('every support offset lies inside the patch', {
+        patch: index,
+        side,
+        offsets,
+      });
     // The support isoparms replace grid isoparms closer to the side than the outermost.
     const far = side[1] === '0' ? maxOf(params) : minOf(params);
     const kept = list.filter((x) =>
@@ -610,7 +602,7 @@ function tagSupport(mesh: EditMesh, patches: readonly Patch[], before: ReadonlyS
   const tag = mesh.tagIndex('support', true);
   for (const f of mesh.faces()) {
     if (before.has(f)) continue;
-    const loop = mesh.faceVertices(f).map((v) => mesh.position(v));
+    const loop = facePoints(mesh, f);
     const c: Tuple3 = [0, 1, 2].map(
       (k) => loop.reduce((sum, p) => sum + (p[k] as number), 0) / loop.length,
     ) as Tuple3;
@@ -664,7 +656,7 @@ export function appendSurface(
   } = {},
 ): Result<RoleCounts, ModelingError> {
   if (!Array.isArray(options.patches) || options.patches.length === 0) {
-    return err(modelingError('model-invalid-argument', 'patches has at least one patch', {}));
+    return invalidArgument('patches has at least one patch', {});
   }
   const chord = options.chord ?? 0.001;
   const angle = options.angle ?? 12;
@@ -674,11 +666,9 @@ export function appendSurface(
   const sew = options.sew;
   const ring = options.trimRing ?? 0;
   if (!(Number.isFinite(ring) && ring >= 0))
-    return err(
-      modelingError('model-invalid-argument', 'trimRing is a finite number >= 0', {
-        trimRing: ring,
-      }),
-    );
+    return invalidArgument('trimRing is a finite number >= 0', {
+      trimRing: ring,
+    });
   for (const [name, value] of [
     ['chord', chord],
     ['angle', angle],
@@ -687,17 +677,15 @@ export function appendSurface(
     ['sew', sew ?? 1],
   ] as const) {
     if (!Number.isFinite(value) || value <= 0) {
-      return err(
-        modelingError('model-invalid-argument', `${name} is a finite number > 0`, {
-          [name]: value,
-        }),
-      );
+      return invalidArgument(`${name} is a finite number > 0`, {
+        [name]: value,
+      });
     }
   }
   if (!Number.isInteger(maxSegments) || maxSegments < 1) {
-    return err(
-      modelingError('model-invalid-argument', 'maxSegments is an integer >= 1', { maxSegments }),
-    );
+    return invalidArgument('maxSegments is an integer >= 1', {
+      maxSegments,
+    });
   }
   const criteria: Criteria = { chord, angle: angle * DEG, maxSegments };
   const patches: Patch[] = [];
@@ -705,8 +693,11 @@ export function appendSurface(
     const checked = checkSurface(spec.surface);
     if (!checked.ok) {
       const cause = checked.error;
-      return err(
-        modelingError(cause.code, cause.expected, { ...cause.detail, patch: index }, cause.hint),
+      return modelingFailure(
+        cause.code,
+        cause.expected,
+        { ...cause.detail, patch: index },
+        cause.hint,
       );
     }
     const [u, v] = surfaceDomain(spec.surface);
@@ -783,7 +774,7 @@ export function appendSurface(
     if (!changed && round > 0) break;
   }
   seams.sample();
-  const splits = patches.map((): SideSplits => ({ s0: [], s1: [], t0: [], t1: [] }));
+  const splits = patches.map((): SideSplits => ({ u0: [], u1: [], v0: [], v1: [] }));
   const conformed = seams.sampleTrims(given, splits, criteria.chord);
   const cuts: Cut[] = [];
   for (const [index, patch] of patches.entries()) {
@@ -811,11 +802,9 @@ export function appendSurface(
     });
   }
   if (options.spacing !== undefined && options.spacing !== 'adaptive' && options.spacing !== 'even')
-    return err(
-      modelingError('model-invalid-argument', "spacing is 'adaptive' or 'even'", {
-        spacing: options.spacing,
-      }),
-    );
+    return invalidArgument("spacing is 'adaptive' or 'even'", {
+      spacing: options.spacing,
+    });
   const names = patches.map((p, k) => io.names?.[k] ?? p.spec.name ?? 'surface');
   const judged = seams.check(names, tolerance, sew);
   if (!judged.ok) return judged;
@@ -926,7 +915,7 @@ interface Cut {
 
 function patchFailure(index: number) {
   return (e: ModelingError) =>
-    err(modelingError(e.code, e.expected, { ...e.detail, patch: index }, e.hint));
+    modelingFailure(e.code, e.expected, { ...e.detail, patch: index }, e.hint);
 }
 
 /** Whether a domain segment runs along a patch side. */
@@ -1097,13 +1086,10 @@ function ringLoop(
     return false;
   };
   if (!inside || Math.sign(area2(o)) !== Math.sign(area2(b)) || crosses())
-    return err(
-      modelingError(
-        'model-precondition',
-        'the trim ring stays inside the patch and does not fold over',
-        { trimRing: depth, insidePatch: inside },
-        'lower trimRing, keep trims clear of the patch sides, or round tight concave corners',
-      ),
+    return failedPrecondition(
+      'the trim ring stays inside the patch and does not fold over',
+      { trimRing: depth, insidePatch: inside },
+      'lower trimRing, keep trims clear of the patch sides, or round tight concave corners',
     );
   /** Parameters along p -> q where an isoparm of the grid crosses. */
   const crossings = (p: Point2, q: Point2): number[] => {
@@ -1430,9 +1416,7 @@ function splitSides(loop: readonly Point2[], splits: SideSplits): Point2[][] {
     if (inner.length === 0) continue;
     inner.sort((x, y) => (a.x < bx.x ? x - y : y - x));
     for (const x of inner) {
-      out.push(
-        a.side === 's0' ? [0, x] : a.side === 's1' ? [1, x] : a.side === 't0' ? [x, 0] : [x, 1],
-      );
+      out.push(unitSidePoint(a.side, x));
     }
     inserted = true;
   }
@@ -1624,15 +1608,6 @@ function simpleLoops(
   return out;
 }
 
-/** Unit normal of a patch at normalized domain coordinates (undefined at a degenerate point). */
-export function patchNormal(surface: NurbsSurface, s: number, t: number): Tuple3 | undefined {
-  const [u, v] = surfaceDomain(surface);
-  const patch: Patch = { spec: { surface }, surface, u, v, s: [], t: [] };
-  const [, su, sv] = partials(patch, s, t);
-  const n = cross(su, sv);
-  return length(n) === 0 ? undefined : normalize(n);
-}
-
 // ---- splitAlong --------------------------------------------------------------------------
 
 /** Where `splitAlong` cuts: an isoparm (`t` in the surface's own parameters) or a 3D curve on the patch. */
@@ -1722,17 +1697,6 @@ function walkAcross(
     d = d2;
   }
   return uv;
-}
-
-/** Signed area of a domain ring (positive counter-clockwise). */
-function ringArea(ring: readonly Point2[]): number {
-  let a = 0;
-  for (let k = 0; k < ring.length; k++) {
-    const p = ring[k] as Point2;
-    const q = ring[(k + 1) % ring.length] as Point2;
-    a += p[0] * q[1] - q[0] * p[1];
-  }
-  return a / 2;
 }
 
 /**
@@ -1924,7 +1888,7 @@ export function splitAlong(
   options: SplitAlongOptions,
 ): Result<SplitAlongResult, ModelingError> {
   const invalid = (expected: string, detail: Record<string, unknown>) =>
-    err(modelingError('model-invalid-argument', expected, detail));
+    invalidArgument(expected, detail);
   const { gap, names } = options;
   const { ring } = options;
   if (!(typeof gap === 'number' && Number.isFinite(gap) && gap > 0))
@@ -2049,13 +2013,10 @@ export function splitAlong(
     }
   }
   if (deviation > tolerance)
-    return err(
-      modelingError(
-        'model-precondition',
-        'the cut curve lies on the patch within tolerance',
-        { at: worst.point, distance: deviation, tolerance, curveParameter: worst.lambda },
-        'build the cut curve on the surface (points from surfacePoint, or an isoparm); splitAlong never projects a curve',
-      ),
+    return failedPrecondition(
+      'the cut curve lies on the patch within tolerance',
+      { at: worst.point, distance: deviation, tolerance, curveParameter: worst.lambda },
+      'build the cut curve on the surface (points from surfacePoint, or an isoparm); splitAlong never projects a curve',
     );
   const lu = arcLength(whole, 's');
   const lv = arcLength(whole, 't');
@@ -2066,17 +2027,14 @@ export function splitAlong(
     const [x, y] = s.uv;
     const away = Math.min(x * lu, (1 - x) * lu, y * lv, (1 - y) * lv);
     if (away > Math.max(tolerance, 1e-6))
-      return err(
-        modelingError(
-          'model-precondition',
-          'the cut runs from patch boundary to patch boundary',
-          { end, at: s.point, uv: s.uv, distanceToBoundary: away },
-          'extend the cut curve to the patch sides so it divides the patch in two',
-        ),
+      return failedPrecondition(
+        'the cut runs from patch boundary to patch boundary',
+        { end, at: s.point, uv: s.uv, distanceToBoundary: away },
+        'extend the cut curve to the patch sides so it divides the patch in two',
       );
   }
   const precondition = (expected: string, detail: Record<string, unknown>, hint: string) =>
-    err(modelingError('model-precondition', expected, { ...detail, gap }, hint));
+    failedPrecondition(expected, { ...detail, gap }, hint);
   const metric = (uv: Point2, d: Point2): Tuple3 => {
     const [, su, sv] = partials(whole, uv[0], uv[1]);
     return add(scale(su, d[0]), scale(sv, d[1]));

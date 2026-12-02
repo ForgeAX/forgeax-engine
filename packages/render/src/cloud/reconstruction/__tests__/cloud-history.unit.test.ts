@@ -6,7 +6,6 @@ import {
   invalidateCloudHistory,
   prepareCloudHistory,
 } from '../history';
-import { cloudMode0Layout } from '../reconstruction';
 
 const stamp = {
   viewId: 'main',
@@ -27,15 +26,6 @@ describe('Mode 0 submitted history transactions', () => {
     expect(acceptCloudHistory(state, pending, 'retired-device')).toBe(false);
     expect(state.accepted).toBeUndefined();
     expect(prepareCloudHistory(state, { ...stamp, deviceGeneration: 1 }).phase).toBe(0);
-  });
-  it('ceil-divides each level, preserving odd edges', () => {
-    expect(cloudMode0Layout(1919, 1079)).toEqual({
-      full: { width: 1919, height: 1079 },
-      reconstruct: { width: 960, height: 540 },
-      trace: { width: 480, height: 270 },
-    });
-    expect(cloudMode0Layout(5, 3).trace).toEqual({ width: 2, height: 1 });
-    expect(() => cloudMode0Layout(0, 5)).toThrow();
   });
   it('advances [0,2,3,1] only after actual acceptance, ignoring stale candidates', () => {
     const state = createCloudHistoryState<string>();

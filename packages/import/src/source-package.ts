@@ -5,11 +5,10 @@ import {
   type RuntimePackPublication,
   type RuntimePackPublicationInput,
 } from '@forgeax/engine-pack/build';
-import { type NativeCooker, NativeCookerRegistry } from '@forgeax/engine-pack/native-cooker';
+import type { NativeCooker } from '@forgeax/engine-pack/native-cooker';
 import type {
   CookProduct,
   ImportError,
-  ImportErrorDetail,
   ImportedAsset,
   ImportProduct,
   ImportProductFinalizeOptions,
@@ -22,6 +21,8 @@ import type { ImportRunnerFs, RunImportMeta } from './import-runner.js';
 import { runImport } from './import-runner.js';
 import type { ImporterRegistry } from './importer-registry.js';
 import { projectImportProductForBuild } from './pack-projection.js';
+import { lowerGuidSet } from './pack-value.js';
+import { createCookerRegistry } from './scriptable-pack-build.js';
 import {
   persistSourcePackageBuildProduct,
   prepareSourcePackageBuildProduct,
@@ -42,18 +43,14 @@ export type ProducerReadinessResult =
   | { readonly ok: false; readonly error: ProducerReadinessError };
 
 export function parseProducerReadiness(value: unknown): ProducerReadinessResult {
-  if (value === undefined || value === 'before-consume' || value === 'on-demand') {
-    return { ok: true, value: value ?? 'before-consume' };
-  }
-  return {
-    ok: false,
-    error: {
-      code: 'producer-readiness-invalid',
-      expected: "'before-consume' or 'on-demand'",
-      hint: 'set producerReadiness to before-consume or on-demand',
-      detail: { value },
-    },
-  };
+  if (value === undefined || value === 'before-consume' || value === 'on-demand')
+    return ok(value ?? 'before-consume');
+  return err({
+    code: 'producer-readiness-invalid',
+    expected: "'before-consume' or 'on-demand'",
+    hint: 'set producerReadiness to before-consume or on-demand',
+    detail: { value },
+  });
 }
 
 export interface SourcePackageProducerInput {
@@ -170,16 +167,13 @@ function closureError(
   declaredGuids: readonly string[],
   producedGuids: readonly string[],
 ): SourcePackageClosureError {
-  const declared = new Set(declaredGuids.map((guid) => guid.toLowerCase()));
-  const produced = new Set(producedGuids.map((guid) => guid.toLowerCase()));
+  const declared = lowerGuidSet(declaredGuids);
+  const produced = lowerGuidSet(producedGuids);
   const counts = new Map<string, number>();
   for (const guid of producedGuids) {
     const key = guid.toLowerCase();
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
-  const duplicateGuids = [...counts.entries()]
-    .filter(([, count]) => count > 1)
-    .map(([guid]) => guid);
   return {
     code: 'source-package-guid-closure-mismatch',
     expected: 'the importer to return exactly one asset for every declared Meta GUID',
@@ -188,22 +182,11 @@ function closureError(
       stage: 'closure',
       declaredGuids,
       producedGuids,
-      missingGuids: declaredGuids.filter((guid) => !produced.has(guid.toLowerCase())),
-      unexpectedGuids: producedGuids.filter((guid) => !declared.has(guid.toLowerCase())),
-      duplicateGuids,
+      missingGuids: declaredGuids.filter((g) => !produced.has(g.toLowerCase())),
+      unexpectedGuids: producedGuids.filter((g) => !declared.has(g.toLowerCase())),
+      duplicateGuids: [...counts].flatMap(([g, c]) => (c > 1 ? [g] : [])),
     },
   };
-}
-
-function producedGuidsFromImportFailure(
-  declaredGuids: readonly string[],
-  detail: ImportErrorDetail,
-): readonly string[] {
-  if ('missingGuids' in detail) {
-    return declaredGuids.filter((guid) => !detail.missingGuids.includes(guid));
-  }
-  if ('unexpectedGuids' in detail) return [...declaredGuids, ...detail.unexpectedGuids];
-  return [];
 }
 
 type SourcePackageImportResult =
@@ -218,22 +201,32 @@ type SourcePackageImportResult =
     }
   | { readonly ok: false; readonly error: ImportError };
 
+function hasExactGuidClosure(
+  declaredGuids: readonly string[],
+  producedGuids: readonly string[],
+): boolean {
+  if (declaredGuids.length !== producedGuids.length) return false;
+  const declared = lowerGuidSet(declaredGuids);
+  const produced = lowerGuidSet(producedGuids);
+  return (
+    produced.size === declared.size &&
+    declared.size === declaredGuids.length &&
+    producedGuids.every((g) => declared.has(g.toLowerCase()))
+  );
+}
+
 /** Share product admission; only consumers needing publication receipts reconstruct cached CookProducts. */
 export async function runSourcePackageImport(
   input: SourcePackageProducerInput,
 ): Promise<SourcePackageImportResult> {
-  const cookers = new NativeCookerRegistry();
-  for (const cooker of input.cookers ?? []) cookers.register(cooker);
+  const cookers = createCookerRegistry(input.cookers);
   const prepared =
-    input.ddc === undefined
-      ? undefined
-      : await prepareSourcePackageBuildProduct(input.meta, input.fs, input.ddc).catch(
-          () => undefined,
-        );
+    input.ddc &&
+    (await prepareSourcePackageBuildProduct(input.meta, input.fs, input.ddc).catch(
+      () => undefined,
+    ));
   const cached =
-    prepared === undefined
-      ? undefined
-      : await input.ddc?.products.read(prepared.subject).catch(() => undefined);
+    prepared && (await input.ddc?.products.read(prepared.subject).catch(() => undefined));
   if (cached !== undefined && (await input.ddc?.isCurrent?.().catch(() => false)) !== false)
     return ok({ product: cached.product });
   const result = await runImport(
@@ -242,63 +235,44 @@ export async function runSourcePackageImport(
     prepared?.fs ?? input.fs,
     cookers,
   );
-  if (result.ok && !('skipped' in result.value)) {
-    const declared = new Set(input.meta.subAssets.map((asset) => asset.guid.toLowerCase()));
-    const assets = result.value.product.assets;
-    if (
-      assets.length === declared.size &&
-      new Set(assets.map((asset) => asset.guid.toLowerCase())).size === declared.size &&
-      assets.every((asset) => declared.has(asset.guid.toLowerCase()))
+  if (
+    result.ok &&
+    !('skipped' in result.value) &&
+    hasExactGuidClosure(
+      input.meta.subAssets.map((a) => a.guid),
+      result.value.product.assets.map((a) => a.guid),
     )
-      await persistSourcePackageBuildProduct(input.ddc, prepared, result.value.product);
-  }
+  )
+    await persistSourcePackageBuildProduct(input.ddc, prepared, result.value.product);
   return result;
 }
 
 export async function produceSourcePackage(
   input: SourcePackageProducerInput,
 ): Promise<SourcePackageProducerResult> {
-  const declaredGuids = input.meta.subAssets.map((asset) => asset.guid);
+  const declaredGuids = input.meta.subAssets.map((a) => a.guid);
   const result = await runSourcePackageImport(input);
   if (!result.ok) {
     // Only output-topology failures describe GUID closure. Preserve the owning
     // import error for missing modules, unreadable sources and conversion failures.
     if (result.error.code !== 'guid-mismatch' && result.error.code !== 'import-produced-no-assets')
       return result;
-    const producedGuids = producedGuidsFromImportFailure(declaredGuids, result.error.detail);
-    return {
-      ok: false,
-      error: closureError(declaredGuids, producedGuids),
-    };
+    const { detail } = result.error;
+    const produced =
+      'missingGuids' in detail
+        ? declaredGuids.filter((g) => !detail.missingGuids.includes(g))
+        : 'unexpectedGuids' in detail
+          ? [...declaredGuids, ...detail.unexpectedGuids]
+          : [];
+    return err(closureError(declaredGuids, produced));
   }
-  if ('skipped' in result.value) {
-    return { ok: false, error: closureError(declaredGuids, []) };
-  }
+  if ('skipped' in result.value) return err(closureError(declaredGuids, []));
 
-  const producedGuids = result.value.product.assets.map((asset) => asset.guid);
-  const declaredSet = new Set(declaredGuids.map((guid) => guid.toLowerCase()));
-  const producedSet = new Set(producedGuids.map((guid) => guid.toLowerCase()));
-  const hasDuplicate =
-    new Set(producedGuids.map((guid) => guid.toLowerCase())).size !== producedGuids.length;
-  const complete =
-    !hasDuplicate &&
-    declaredGuids.length === producedGuids.length &&
-    declaredGuids.every((guid) => producedSet.has(guid.toLowerCase())) &&
-    producedGuids.every((guid) => declaredSet.has(guid.toLowerCase()));
-  if (!complete) return { ok: false, error: closureError(declaredGuids, producedGuids) };
-
-  const product = result.value.product;
-  const anchorGuid = [...declaredGuids].sort((left, right) => left.localeCompare(right))[0];
-  if (anchorGuid === undefined)
-    return { ok: false, error: closureError(declaredGuids, producedGuids) };
-  return {
-    ok: true,
-    value: {
-      anchorGuid,
-      declaredGuids,
-      product,
-    },
-  };
+  const producedGuids = result.value.product.assets.map((a) => a.guid);
+  const anchorGuid = [...declaredGuids].sort((a, b) => a.localeCompare(b))[0];
+  if (!hasExactGuidClosure(declaredGuids, producedGuids) || anchorGuid === undefined)
+    return err(closureError(declaredGuids, producedGuids));
+  return ok({ anchorGuid, declaredGuids, product: result.value.product });
 }
 
 export function sourcePackageAssetsByGuid(

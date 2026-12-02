@@ -76,8 +76,8 @@ function verifyCpuGeometry(frame: CpuOracleFrame) {
         Math.fround(uv[0] + frame.jitter[0]),
         Math.fround(uv[1] + frame.jitter[1]),
       ];
-      const ix = Math.max(0, Math.min(iw - 1, Math.trunc(Math.fround(uv[0] * iw))));
-      const iy = Math.max(0, Math.min(ih - 1, Math.trunc(Math.fround(uv[1] * ih))));
+      const ix = Math.max(0, Math.min(iw - 1, Math.trunc(Math.fround(current[0] * iw))));
+      const iy = Math.max(0, Math.min(ih - 1, Math.trunc(Math.fround(current[1] * ih))));
       const lowPacked = frame.input[iy * iw + ix];
       if (!lowPacked) throw new Error('missing dilated input');
       const low = { packed: lowPacked, edge: false };

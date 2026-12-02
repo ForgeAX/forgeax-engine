@@ -22,6 +22,7 @@ export function writeMaterialTextureCoordinateRecord(
   const angle = Math.fround(rotation);
   target[offset + 8] = Math.cos(angle);
   target[offset + 9] = Math.sin(angle);
-  target[offset + 10] = 0;
-  target[offset + 11] = 0;
+  // The rotation row's tail carries the scroll velocity (UV per second).
+  target[offset + 10] = transform?.scroll?.[0] ?? 0;
+  target[offset + 11] = transform?.scroll?.[1] ?? 0;
 }

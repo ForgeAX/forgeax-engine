@@ -9,10 +9,10 @@ import {
   packChromaticAberrationParams,
   packLensEffectsParams,
 } from '../features/lens-effects';
-import { createStandardOutputPlan } from '../pipeline/standard-output/graph';
 import { extractCameraSnapshots } from '../render-system-extract';
 import { setActiveCamera } from '../systems/active-camera';
 import { prepareFeatureFrame } from './feature-frame-driver';
+import { createStandardOutputPlan } from './helpers/standard-output-graph';
 
 function fixture() {
   const world = new World();

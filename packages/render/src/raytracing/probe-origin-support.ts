@@ -1,10 +1,12 @@
-import type { RhiComputePassEncoder, RhiDevice, ShaderModule } from '@forgeax/engine-rhi';
-import { RhiError } from '@forgeax/engine-rhi';
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { isBufferOffsetAligned, isBufferRangeWithinLimits } from './buffer-range';
+import type { RhiComputePassEncoder, RhiDevice, RhiError, ShaderModule } from '@forgeax/engine-rhi';
+import { ok, type Result } from '@forgeax/engine-types';
+import {
+  prepareRayBufferKernel,
+  recordRayBufferPass,
+  validateRayBufferRanges,
+} from './buffer-range';
 import { GLOBAL_SDF_SETTINGS_BYTES } from './global-sdf';
 import { GLOBAL_SDF_SAMPLE_WGSL, type GlobalSdfQueryInputs } from './global-sdf-query';
-import { prepareComputePipeline } from './prepare-pipeline';
 import { ProbeRayStatus } from './probe-rays';
 import { RAY_REFERENCE_LIMIT } from './scene';
 
@@ -14,10 +16,7 @@ import { RAY_REFERENCE_LIMIT } from './scene';
  * Clearance is a sampled SWRT diagnostic, never solid-exterior truth. */
 export const PROBE_ORIGIN_SUPPORT_STRIDE = 96;
 type ProbeOriginSupportInputs = Readonly<
-  Record<
-    'probes' | 'candidate' | 'emission' | 'hits' | 'voxels' | 'grid' | 'diagnostics',
-    GlobalSdfQueryInputs['rays']
-  >
+  Record<(typeof PROBE_ORIGIN_BUFFER_SLOTS)[number][0], GlobalSdfQueryInputs['rays']>
 >;
 
 export const PROBE_ORIGIN_SUPPORT_WGSL = `
@@ -68,53 +67,29 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 }
 `;
 
+const PROBE_ORIGIN_BUFFER_SLOTS = [
+  ['probes', 32, 'read-only-storage'],
+  ['candidate', 32, 'read-only-storage'],
+  ['emission', 16, 'read-only-storage'],
+  ['hits', 64, 'read-only-storage'],
+  ['voxels', 16, 'read-only-storage'],
+  ['grid', GLOBAL_SDF_SETTINGS_BYTES, 'uniform'],
+  ['diagnostics', PROBE_ORIGIN_SUPPORT_STRIDE, 'storage'],
+] as const;
+
 /** Borrowed post-trace recorder; the graph owns all producers and lifetimes. */
 export async function createProbeOriginSupportRecorder(device: RhiDevice, module: ShaderModule) {
-  const fail = (expected: string, code: RhiError['code'] = 'rhi-descriptor-invalid') =>
-    err(
-      new RhiError({
-        code,
-        expected,
-        hint: 'Supply current candidate, emission and Global query ranges from the same attempted frame.',
-      }),
-    );
-  if (!device.caps.compute || !device.caps.storageBuffer)
-    return fail(
-      'compute and storage-buffer support for probe origin diagnostics',
-      'rhi-not-available',
-    );
-  for (const [name, count] of [
-    ['maxBindGroups', 1],
-    ['maxBindingsPerBindGroup', 7],
-    ['maxStorageBuffersPerShaderStage', 6],
-    ['maxUniformBuffersPerShaderStage', 1],
-    ['maxUniformBufferBindingSize', GLOBAL_SDF_SETTINGS_BYTES],
-    ['maxComputeWorkgroupSizeX', 64],
-    ['maxComputeInvocationsPerWorkgroup', 64],
-  ] as const)
-    if (!(device.limits[name] >= count))
-      return fail(`probe origin diagnostics require ${name} >= ${count}`, 'limit-exceeded');
-  const layout = device.createBindGroupLayout({
-    entries: [32, 32, 16, 64, 16, GLOBAL_SDF_SETTINGS_BYTES, PROBE_ORIGIN_SUPPORT_STRIDE].map(
-      (minBindingSize, binding) => ({
-        binding,
-        visibility: 4,
-        buffer: {
-          type: binding === 5 ? 'uniform' : binding === 6 ? 'storage' : 'read-only-storage',
-          minBindingSize,
-        },
-      }),
-    ),
-  });
-  if (!layout.ok) return layout;
-  const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout.value] });
-  if (!pipelineLayout.ok) return pipelineLayout;
-  const pipeline = await prepareComputePipeline(device, {
-    label: 'probe-global.origin-support',
-    layout: pipelineLayout.value,
-    compute: { module, entryPoint: 'main' },
-  });
-  if (!pipeline.ok) return pipeline;
+  const prepared = await prepareRayBufferKernel(
+    device,
+    module,
+    PROBE_ORIGIN_BUFFER_SLOTS,
+    'probe-global.origin-support',
+    'main',
+    'probe origin diagnostics',
+    'Supply current candidate, emission and Global query ranges from the same attempted frame.',
+  );
+  if (!prepared.ok) return prepared;
+  const { layout, pipeline, fail } = prepared.value;
   return ok({
     record(
       pass: RhiComputePassEncoder,
@@ -133,53 +108,37 @@ export async function createProbeOriginSupportRecorder(device: RhiDevice, module
         Math.ceil(probeCount / 64) > device.limits.maxComputeWorkgroupsPerDimension
       )
         return fail('bounded complete probe and query counts', 'limit-exceeded');
-      const names = [
-        'probes',
-        'candidate',
-        'emission',
-        'hits',
-        'voxels',
-        'grid',
-        'diagnostics',
-      ] as const;
-      const sizes = [
-        probeCount * 32,
-        probeCount * 32,
-        probeCount * 16,
-        rayCount * 64,
-        input.voxels.size,
-        GLOBAL_SDF_SETTINGS_BYTES,
-        probeCount * PROBE_ORIGIN_SUPPORT_STRIDE,
-      ];
-      for (let binding = 0; binding < names.length; binding++) {
-        const name = names[binding];
-        if (name === undefined) return fail('complete support bindings');
-        const range = input[name];
-        if (
-          !isBufferOffsetAligned(device.limits, range.offset ?? 0, binding === 5) ||
-          !Number.isSafeInteger(range.size) ||
-          range.size <= 0 ||
-          range.size !== sizes[binding] ||
-          !isBufferRangeWithinLimits(device.limits, range, binding === 5) ||
-          (name === 'voxels' &&
-            (range.size % 16 !== 0 || range.size < 4 ** 3 * 16 || range.size > 128 ** 3 * 16))
-        )
-          return fail(`exact aligned ${name} support range`);
-      }
-      if (names.slice(0, 6).some((name) => input[name].buffer === input.diagnostics.buffer))
-        return fail('support output cannot alias a read input');
-      const group = device.createBindGroup({
-        layout: layout.value,
-        entries: names.map((name, binding) => ({
-          binding,
-          resource: { kind: 'buffer', value: input[name] },
-        })),
-      });
-      if (!group.ok) return group;
-      pass.setPipeline(pipeline.value);
-      pass.setBindGroup(0, group.value);
-      pass.dispatchWorkgroups(Math.ceil(probeCount / 64));
-      return ok(undefined);
+      const voxelBytes = input.voxels.size;
+      if (
+        input.probes.size !== probeCount * 32 ||
+        input.candidate.size !== probeCount * 32 ||
+        input.emission.size !== probeCount * 16 ||
+        input.hits.size !== rayCount * 64 ||
+        input.grid.size !== GLOBAL_SDF_SETTINGS_BYTES ||
+        input.diagnostics.size !== probeCount * PROBE_ORIGIN_SUPPORT_STRIDE ||
+        !Number.isSafeInteger(voxelBytes) ||
+        voxelBytes % 16 !== 0 ||
+        voxelBytes < 4 ** 3 * 16 ||
+        voxelBytes > 128 ** 3 * 16
+      )
+        return fail('exact aligned support range');
+      const valid = validateRayBufferRanges(
+        device.limits,
+        PROBE_ORIGIN_BUFFER_SLOTS,
+        input,
+        fail,
+        'support output cannot alias a read input',
+      );
+      if (!valid.ok) return valid;
+      return recordRayBufferPass(
+        device,
+        layout,
+        pipeline,
+        pass,
+        PROBE_ORIGIN_BUFFER_SLOTS,
+        input,
+        Math.ceil(probeCount / 64),
+      );
     },
   });
 }

@@ -1,14 +1,15 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { atan2, cos, sin } from '../dmath';
 import type { ModelingError } from '../errors';
 import type { Tuple3 } from '../geom';
 import { curveDerivatives, curvePoint as nurbsPoint } from '../nurbs';
 import { tally } from './ops';
 import { surfaceDomain, wrapPeriod } from './surfaces';
-import { brepError, type Curve, type PCurve, type Surface } from './types';
+import { brepFail, type Curve, type PCurve, type Surface } from './types';
 import {
   add3,
   cross3,
+  dist3,
   dot3,
   len3,
   madd3,
@@ -94,12 +95,10 @@ export function shiftPCurve(p: PCurve, du: number, dv: number): PCurve {
 const PARALLEL = 1e-9;
 
 function unsupported(surface: Surface, curve: Curve, why: string): Result<PCurve, ModelingError> {
-  return err(
-    brepError('brep-pcurve-unsupported', `a closed-form pcurve (${why})`, {
-      surface: surface.kind,
-      curve: curve.kind,
-    }),
-  );
+  return brepFail('brep-pcurve-unsupported', `a closed-form pcurve (${why})`, {
+    surface: surface.kind,
+    curve: curve.kind,
+  });
 }
 
 function parallel(a: P3, b: P3): boolean {
@@ -245,4 +244,18 @@ export function pcurveFor(
     }
   }
   return ok({ kind: 'line', o: [angleIn(surface, e), psi], d: [0, s] });
+}
+
+const CHORDS = 64;
+
+/** Arc length of an edge parameter span, by a fixed chord polyline. Depends only on the edge, so both faces agree. */
+export function curveSpanLength(curve: Curve, t0: number, t1: number): number {
+  let length = 0;
+  let prev = curvePoint(curve, t0);
+  for (let k = 1; k <= CHORDS; k++) {
+    const next = curvePoint(curve, t0 + ((t1 - t0) * k) / CHORDS);
+    length += dist3(prev, next);
+    prev = next;
+  }
+  return length;
 }

@@ -18,8 +18,9 @@ adding a new package surface.
 |:--|:--|
 | Install Engine, create a game, or discover its capabilities | `forgeax-engine-authoring` |
 | Investigate consumer reports or conversation traces, establish Engine responsibility and improve supported paths | `forgeax-engine-evolve` |
-| 复杂或原因不明的渲染问题：黑屏/缺物体、光照/阴影、闪烁、后处理、浏览器/后端分歧 | **先读 `forgeax-engine-rhi-debug`**：真实失败帧 → work/binding/resource/像素证据 → owning subsystem；再按证据加载领域 skill |
+| 渲染特性开发/调试中的视觉异常或多 pass 归因：反射/折射断裂、噪点白点、黑屏/缺物体、光照/阴影、闪烁、后处理或深度/分辨率失配、浏览器/后端分歧 | **优先用轻量、AI 友好的 `forgeax-engine-rhi-debug`**：抓真实失败帧 → `rhi summary/inspect/read/timing` 拿 pass 级绑定与中间 RT 证据 → 定位 owning subsystem；不要只凭截图猜 shader，再按证据加载领域 skill |
 | WeChat Mini Game / official AI DevTools / simulator / login QR / native host | `forgeax-engine-wechat` |
+| Reach AAA-level results: measured frame rate, high-end lighting and surfaces, rich procedural content; or a frame that looks flat, empty, stretched or slow | `forgeax-engine-3a`, then the owning skill it routes to |
 | Profile CPU/GPU costs, optimize preparation/material/shadow work, compare fixed workloads or contribute reusable performance tools | `forgeax-engine-performance` |
 | 引导 app / 跑游戏循环 / 读输入快照 | `forgeax-engine-app` |
 | 定义组件 / 写查询与系统 / 关系 / 反射 | `forgeax-engine-ecs` |
@@ -35,6 +36,8 @@ adding a new package surface.
 | Model a game mesh in code (hard-surface, organic, curves/surfaces, rigs, UVs and bakes) and check it with `forgeax model *` | `forgeax-engine-modeling`（owner `packages/modeling/README.md` + `reference/`） |
 | 写自定义 WGSL + cooked MaterialAsset module | `forgeax-engine-shader` |
 | 加 pass / 后处理 / tonemap / bloom / fxaa / skybox | `forgeax-engine-render-pipeline` |
+| Mount or tune an existing volumetric cloud layer, switch instances, or configure wind and cloud shadows | `forgeax-engine-render-pipeline` |
+| Match reference cloud shapes, bake a four-texture cloud set, or repair cloud banding or coverage traced to texture inputs | `forgeax-engine-cloud-authoring` |
 | Assemble a renderer, diagnose backend selection, or recover a lost renderer | `forgeax-engine-app` + `packages/runtime/README.md` assembly owner |
 | Vec/Mat/Quat/Color / 从 mat4 读 pose / screenToRay | `forgeax-engine-math` |
 | authored package → cook/catalog → assets.load（glTF .glb/.gltf / FBX .fbx）| `forgeax-engine-assets` |
@@ -54,7 +57,7 @@ adding a new package surface.
 | 明确错误 / 测试 / CI 出错 — 症状索引与 owner 路由 | `forgeax-engine-debug`；复杂渲染问题优先上面的 RHI Debug 路径 |
 | Every update after opening a PR / `CI-Repair-From` / passed-check reuse | `forgeax-engine-debug` → PR CI repair workflow; mandatory for all subsequent PR pushes |
 | Slow/flaky CI, instrumented cold producers, native Dawn placement, Browser work budgets, changed-source focused reruns or missing artifacts | `forgeax-engine-debug` → `scripts/ci/README.md`; retain complete owners and original deadlines |
-| RHI 录帧 / replay / 离线 per-draw inspect (capture→inspect→dispose) — 查 bindings+drawCall+RT PNG 定位渲染症状 | `forgeax-engine-rhi-debug` |
+| 轻量 RHI 录帧 / replay / 离线 per-pass inspect & GPU timing (`capture` → `summary`/`inspect`/`read`/`timing`) — 查 bindings + draw/dispatch + 中间 RT PNG 与耗时对比 | `forgeax-engine-rhi-debug` |
 
 聚合非 1:1 对包：`input` 折进 `app`,`pack` 折进 `assets`,`geometry` 折进 `material`。包名册全表：`AGENTS.md §Packages`。
 

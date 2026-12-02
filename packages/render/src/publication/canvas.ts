@@ -5,7 +5,7 @@ import {
 } from '../textures/canvas-texture';
 import { renderTextureSourceKey } from '../textures/source-token';
 
-import type { TextureConsumerRoster } from './texture-consumers';
+import type { TextureConsumerRoster } from './publisher';
 
 export interface PublishedCanvasFrame {
   readonly id: string;

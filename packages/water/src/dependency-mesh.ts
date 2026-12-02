@@ -143,9 +143,7 @@ function validTriangleSubmeshes(
   let hasTriangles = false;
   for (const row of submeshes) {
     if (!validSubmeshRange(row, indexCount)) return false;
-    if (row.topology === 'triangle-list') {
-      hasTriangles ||= row.indexCount > 0;
-    }
+    if (row.topology === 'triangle-list') hasTriangles ||= row.indexCount > 0;
   }
   return hasTriangles;
 }

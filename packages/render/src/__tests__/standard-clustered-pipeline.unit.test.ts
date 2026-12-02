@@ -1,10 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { createStandardOutputPlan } from '../pipeline/standard-output/graph';
 import { resolvePostColorDomainContract } from '../render-pipeline';
+import { createStandardOutputPlan } from './helpers/standard-output-graph';
 
 const clusteredSource = readFileSync(
   new URL('../pipeline/standard-deferred-lane.ts', import.meta.url),
+  'utf8',
+);
+const standardBuildContextSource = readFileSync(
+  new URL('../pipeline/standard-build-context.ts', import.meta.url),
   'utf8',
 );
 const clusterGraphSource = readFileSync(
@@ -75,7 +79,8 @@ describe('Standard clustered post color-domain order', () => {
     const result = resolvePostColorDomainContract('linear-hdr');
     expect(result).toContainEqual(['bloom', 'linear-hdr', 'linear-hdr']);
     expect(clusteredSource).toContain('spotShadow: shadows.spot');
-    expect(clusteredSource).toContain('spotShadow: sources.shadows.spot?.view');
+    expect(clusteredSource).toMatch(/addStandardVolumetricFog\([\s\S]*?sources\.shadows,/);
+    expect(standardBuildContextSource).toContain('spotShadow: shadows.spot?.view');
     expect(clusterGraphSource).toContain("'hdrp-light-index-list'");
   });
 

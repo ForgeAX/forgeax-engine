@@ -235,7 +235,11 @@ export default {
           const targetAssembly = createHostAssembly({ root: config.frontend
             ? { ...projectRoot, ...config.frontend.root, config: projectRoot.config }
             : projectRoot });
-          owner.provide('devkitWorkspaceFrontend', { assembly: targetAssembly, module: config.frontend?.module ?? VIEW_FRONTEND_MODULE });
+          owner.provide('devkitWorkspaceFrontend', {
+            assembly: targetAssembly,
+            module: config.frontend?.module ?? VIEW_FRONTEND_MODULE,
+            scenePreviewLighting: true,
+          });
           const removeAdmission = host.transport.onClientConnect(caller => {
             if (caller.kind === 'frontend' && caller.sourceId === 'view-frontend') {
               host.bindProjection(caller, { assembly });

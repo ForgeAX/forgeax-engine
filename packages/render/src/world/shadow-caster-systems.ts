@@ -1,4 +1,4 @@
-import { defineComponent, defineSystem, type EntityHandle, type World } from '@forgeax/engine-ecs';
+import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { box3, frustum } from '@forgeax/engine-math';
 import type { GpuDrawSelection } from '../gpu-driven/draw-selection';
 import { hasShadowViewDemand } from '../record/frame-targets';
@@ -8,7 +8,6 @@ import type { ExtractedFrame, RenderableSnapshot } from '../render-system-extrac
 import { type FrameList, sparseRowsOf } from '../scene/frame-list';
 import type { PersistentShadowCasterProjection } from '../scene/render-scene';
 import { RenderCascadeFitOrder, RenderViewFrameOrder } from '../system-order';
-
 import {
   shadowViewCasterChannels,
   ViewCascadeFit,
@@ -17,10 +16,17 @@ import {
 } from './render-lights';
 import { ViewRecorder } from './render-views';
 import { RenderPrepare, renderSubmission } from './render-world';
-import { readViewField, readViewState, requireViewField } from './view-field';
+import {
+  addSimpleSystem,
+  attachViewStates,
+  defineViewStateComponent,
+  type PendingViewStates,
+  readViewState,
+  requireViewState,
+} from './view-field';
 import { ViewFrame, type ViewFrameState } from './view-frame-systems';
 import { recordContext } from './view-record-context';
-import { ownerOf, type ViewSettlementOwner } from './view-settlement';
+import { requireViewOwner, type ViewSettlementOwner } from './view-settlement';
 
 /** System names other Render World systems order against. */
 export const RENDER_SHADOW_CASTERS_SYSTEM = 'render-shadow-casters';
@@ -78,10 +84,7 @@ interface ViewShadowCastersState {
   capture: boolean;
 }
 
-/** Every fitted view's caster query, captured by Prepare and memoized when demand resolves it. */
-export const ViewShadowCasters = defineComponent('ViewShadowCasters', {
-  state: 'unique<ViewShadowCasters>',
-});
+export const ViewShadowCasters = defineViewStateComponent('ViewShadowCasters');
 
 /**
  * Resolve this frame's CPU Skin casters under the demand consumer's current
@@ -176,68 +179,43 @@ export function projectSkinShadowCasters(
   }
 }
 
-/**
- * Register `render-shadow-casters` (RenderPrepare, after `render-view-frame`
- * and `render-cascade-fit`): each view whose frame resolved and whose fitted
- * lights demand shadow views captures a query in {@link ViewShadowCasters}.
- * Prepare captures the retained caster query and
- * fitted lights without walking Skin rows. The demand consumer resolves it
- * under its current GPU owner in Queue, so a lost owner widens this same
- * frame before any CPU palette is composed.
- */
 export function registerShadowCasterSystem(world: World): void {
-  const systemToken1 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderPrepare, {
     name: RENDER_SHADOW_CASTERS_SYSTEM,
     after: [RenderViewFrameOrder, RenderCascadeFitOrder],
     queries: [{ read: [ViewRecorder, ViewFrame], optional: [ViewCascadeFit, ViewShadowCasters] }],
-    fn: (world, [rows]) => {
-      const frame = renderSubmission(world).frame;
-      const first: { entity: EntityHandle; state: ViewShadowCastersState }[] = [];
-
+    fn: (w, [rows]) => {
+      const frame = renderSubmission(w).frame;
+      let first: PendingViewStates<ViewShadowCastersState> | undefined;
       rows.forEach((row) => {
         const entity = row.entity;
-
-        const view = world
-          .resolveUniqueRef<ViewFrameState>(requireViewField(world, entity, ViewFrame, 'state'))
-          .unwrap();
+        const view = requireViewState<ViewFrameState>(w, entity, ViewFrame);
         if (view.frame !== frame || view.mode === false || view.result?.ok !== true) return;
-        const lights = viewLightsOf(world, entity);
+        const lights = viewLightsOf(w, entity);
         if (lights === undefined || !hasShadowViewDemand(lights)) return;
-        const source = shadowCasterSource(
-          ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state')),
-          view.result.value,
-        );
+        const source = shadowCasterSource(requireViewOwner(w, entity), view.result.value);
         if (source === undefined) return;
-        const slot = readViewField(world, entity, ViewShadowCasters, 'state');
-        const state =
-          slot === undefined
-            ? {
-                frame,
-                skin: [],
-                volumes: new SkinShadowVolumes(),
-                source,
-                lights,
-                projected: false,
-                owner: undefined,
-                capture: false,
-              }
-            : world.resolveUniqueRef<ViewShadowCastersState>(slot).unwrap();
+        const existing = readViewState<ViewShadowCastersState>(w, entity, ViewShadowCasters);
+        const state = existing ?? {
+          frame,
+          skin: [],
+          volumes: new SkinShadowVolumes(),
+          source,
+          lights,
+          projected: false,
+          owner: undefined,
+          capture: false,
+        };
         state.frame = frame;
         state.source = source;
         state.lights = lights;
         state.projected = false;
-        if (slot === undefined) first.push({ entity: entity, state });
+        if (existing === undefined) {
+          first ??= [];
+          first.push({ entity, state });
+        }
       });
-      // A view's first projection attaches its component after the iteration.
-      for (const { entity, state } of first)
-        world
-          .addComponent(entity, {
-            component: ViewShadowCasters,
-            data: { state: world.allocUniqueRef('ViewShadowCasters', state) },
-          })
-          .unwrap();
+      attachViewStates(w, ViewShadowCasters, first);
     },
   });
-  world.addSystem(RenderPrepare, systemToken1).unwrap();
 }

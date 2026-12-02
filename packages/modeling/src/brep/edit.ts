@@ -3,7 +3,7 @@ import { pushAll } from '../arrays';
 import { atan2, cos, sin } from '../dmath';
 import type { ModelingError } from '../errors';
 import { splitCurve } from '../nurbs';
-import { edgeUses, shellOfFaces } from './adjacency';
+import { edgeUses, groupEdgeAtVertices, shellOfFaces } from './adjacency';
 import { curvePoint, pcurveFor, pcurvePoint } from './curves';
 import { coedgeEnds, coedgeGreen, gridOf, UV_TOL } from './faces';
 import {
@@ -837,9 +837,7 @@ export function simplify(shape: Shape): Result<EditResult, ModelingError> {
     const byVertex = new Map<number, number[]>();
     current.edges.forEach((e, i) => {
       if (e.curve < 0) return;
-      for (const v of e.v0 === e.v1 ? [e.v0] : [e.v0, e.v1]) {
-        byVertex.set(v, [...(byVertex.get(v) ?? []), i]);
-      }
+      groupEdgeAtVertices(byVertex, i, e.v0, e.v1);
     });
     for (const list of byVertex.values()) {
       const [a, b] = list;

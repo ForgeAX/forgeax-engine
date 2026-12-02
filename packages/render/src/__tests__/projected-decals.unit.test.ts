@@ -22,7 +22,7 @@ function setup() {
   world.bindAssets(assets).unwrap();
   assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
   const handle = testAssets(world)
-    .create(Materials.standard({ baseColor: [1, 0, 0, 1] }))
+    .create(Materials.decal({ baseColor: [1, 0, 0, 1] }))
     .unwrap();
   const entity = world
     .spawn(
@@ -38,6 +38,24 @@ function setup() {
 }
 
 describe('projected decal source contract', () => {
+  it('rejects empty, mistyped and unsupported projection outputs at the factory', () => {
+    expect(() => Materials.decal({})).toThrow(/projected output/);
+    expect(() => Materials.decal({ roughness: Number.NaN })).toThrow(/roughness/);
+    expect(() => Materials.decal({ roughness: 0.4, metallic: 1 } as never)).toThrow(/metallic/);
+  });
+  it('projects only the authored wet-mark roughness at default component weights', () => {
+    const { world, entity, extract } = setup();
+    const material = testAssets(world)
+      .create(Materials.decal({ roughness: 0.08 }))
+      .unwrap();
+    world.set(entity, ProjectedDecal, { material }).unwrap();
+    expect(extract()[0]).toMatchObject({
+      colorOpacity: 0,
+      normalOpacity: 0,
+      roughnessOpacity: 1,
+      material: { roughness: 0.08 },
+    });
+  });
   it('detaches mutable transforms and preserves shape identity across numeric edits', () => {
     const { world, entity, extract } = setup();
     const before = extract();
@@ -90,7 +108,7 @@ describe('projected decal source contract', () => {
       )
       .unwrap();
     world.set(entity, ProjectedDecal, { opacity: 1, material: unsupported }).unwrap();
-    expect(extract).toThrow(/metallicTexture/);
+    expect(extract).toThrow(/decal material/);
   });
   it('publishes the complete texture and sampler closure for a decal-only World', () => {
     const { world, entity, extract } = setup();
@@ -113,7 +131,7 @@ describe('projected decal source contract', () => {
       .unwrap();
     const material = testAssets(world)
       .create(
-        Materials.standard({
+        Materials.decal({
           baseColor: [1, 1, 1, 1],
           baseColorTexture: { texture: color, sampler },
         }),

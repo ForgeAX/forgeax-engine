@@ -72,6 +72,8 @@ function sectionLods(
 }
 
 const NO_SECTION_PASSES: readonly DispatchEntry[] = Object.freeze([]);
+const isShadowCasterPass = (tags: Record<string, unknown> | undefined, name: string | undefined) =>
+  tags?.LightMode === 'ShadowCaster' || name === 'shadow-caster';
 
 /** Bind this material's prepared Passes to the current physical section address. */
 function bindSectionPasses(
@@ -94,8 +96,7 @@ function bindSectionPasses(
   for (const pass of accepted.passes) {
     if (
       source.shadowCaster === false &&
-      (pass.tags.LightMode === 'ShadowCaster' ||
-        accepted.snapshot.passes[pass.passIndex]?.name === 'shadow-caster')
+      isShadowCasterPass(pass.tags, accepted.snapshot.passes[pass.passIndex]?.name)
     )
       continue;
     entries.push(
@@ -236,8 +237,10 @@ function appendSectionPasses(
       source.shadowCaster === false
         ? base.passes.filter(
             (pass) =>
-              (pass.renderState?.tags as Record<string, string> | undefined)?.LightMode !==
-                'ShadowCaster' && pass.name !== 'shadow-caster',
+              !isShadowCasterPass(
+                pass.renderState?.tags as Record<string, unknown> | undefined,
+                pass.name,
+              ),
           )
         : base.passes;
     const snapshot = material.snapshot;

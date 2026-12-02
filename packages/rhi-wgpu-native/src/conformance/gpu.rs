@@ -1,22 +1,26 @@
-mod vertex_return;
-
 use super::model::{AccelerationStructureLimits, EnvironmentSnapshot, FeatureSnapshot};
 use super::oracle::{approximately_equal, intersect_triangle, Ray, Triangle};
 use crate::device::{
-    create_native_instance, request_native_device, select_native_adapter, REQUIRED_BACKEND_NAME,
+    compact_blas_blocking, create_bind_group_entries, create_compute_pipeline_wgsl,
+    create_native_instance, create_readback_buffer, create_storage_and_readback, map_readback_pod,
+    request_native_device, select_native_adapter, REQUIRED_BACKEND_NAME,
 };
 use crate::{NativeCapabilities, NativeError, WGPU_VERSION};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use std::mem;
 use std::process::Command;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
 const WGPU_TAG_COMMIT: &str = "40f4a34ebaf56f9a046231f54125ad046239d3f3";
 const RAY_COUNT: usize = 4;
 const OBSERVATION_SIZE: usize = 176;
+const UNIT_TRIANGLE: [f32; 9] = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0];
+const DEFAULT_AS_FLAGS: wgpu::AccelerationStructureFlags =
+    wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE;
+const DEFAULT_UPDATE: wgpu::AccelerationStructureUpdateMode =
+    wgpu::AccelerationStructureUpdateMode::Build;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -123,16 +127,12 @@ pub struct GpuHarness {
 }
 
 struct ReferenceScene {
-    _vertices: wgpu::Buffer,
-    _indices: wgpu::Buffer,
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
     blas: wgpu::Blas,
     tlas: wgpu::Tlas,
     geometry_size: wgpu::BlasTriangleGeometrySizeDescriptor,
-    _rays: wgpu::Buffer,
-    output: wgpu::Buffer,
-    readback: wgpu::Buffer,
-    pipeline: wgpu::ComputePipeline,
-    bindings: wgpu::BindGroup,
+    query: QueryResources,
 }
 
 impl GpuHarness {
@@ -203,6 +203,193 @@ impl GpuHarness {
         })
     }
 
+    fn encoder(&self, label: &str) -> wgpu::CommandEncoder {
+        self.device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
+    }
+
+    fn poll_wait(&self, context: &str) -> Result<(), String> {
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map(|_| ())
+            .map_err(|error| format!("{context} poll failed: {error}"))
+    }
+
+    fn blas_input(&self, label: &str, bytes: &[u8]) -> wgpu::Buffer {
+        self.device.create_buffer_init(&BufferInitDescriptor {
+            label: Some(label),
+            contents: bytes,
+            usage: wgpu::BufferUsages::BLAS_INPUT,
+        })
+    }
+
+    fn make_triangle_blas(
+        &self,
+        label: &str,
+        descriptors: Vec<wgpu::BlasTriangleGeometrySizeDescriptor>,
+        flags: wgpu::AccelerationStructureFlags,
+        update_mode: wgpu::AccelerationStructureUpdateMode,
+    ) -> wgpu::Blas {
+        self.device.create_blas(
+            &wgpu::CreateBlasDescriptor {
+                label: Some(label),
+                flags,
+                update_mode,
+            },
+            wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors },
+        )
+    }
+
+    fn make_default_blas(
+        &self,
+        label: &str,
+        descriptors: Vec<wgpu::BlasTriangleGeometrySizeDescriptor>,
+    ) -> wgpu::Blas {
+        self.make_triangle_blas(label, descriptors, DEFAULT_AS_FLAGS, DEFAULT_UPDATE)
+    }
+
+    fn make_aabb_blas(
+        &self,
+        label: &str,
+        primitive_count: u32,
+    ) -> (wgpu::BlasAABBGeometrySizeDescriptor, wgpu::Blas) {
+        let size = wgpu::BlasAABBGeometrySizeDescriptor {
+            primitive_count,
+            flags: wgpu::AccelerationStructureGeometryFlags::empty(),
+        };
+        let blas = self.device.create_blas(
+            &wgpu::CreateBlasDescriptor {
+                label: Some(label),
+                flags: DEFAULT_AS_FLAGS,
+                update_mode: DEFAULT_UPDATE,
+            },
+            wgpu::BlasGeometrySizeDescriptors::AABBs {
+                descriptors: vec![size.clone()],
+            },
+        );
+        (size, blas)
+    }
+
+    fn make_single_tlas(
+        &self,
+        label: &str,
+        blas: &wgpu::Blas,
+        custom_data: u32,
+        flags: wgpu::AccelerationStructureFlags,
+        update_mode: wgpu::AccelerationStructureUpdateMode,
+    ) -> wgpu::Tlas {
+        let mut tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
+            label: Some(label),
+            max_instances: 1,
+            flags,
+            update_mode,
+        });
+        tlas[0] = Some(wgpu::TlasInstance::new(
+            blas,
+            affine_rows(Mat4::IDENTITY),
+            custom_data,
+            0xff,
+        ));
+        tlas
+    }
+
+    fn make_default_tlas(&self, label: &str, blas: &wgpu::Blas, custom_data: u32) -> wgpu::Tlas {
+        self.make_single_tlas(label, blas, custom_data, DEFAULT_AS_FLAGS, DEFAULT_UPDATE)
+    }
+
+    fn make_unit_scene(
+        &self,
+        tag: &str,
+        geom_flags: wgpu::AccelerationStructureGeometryFlags,
+        custom_data: u32,
+    ) -> (
+        wgpu::Buffer,
+        wgpu::BlasTriangleGeometrySizeDescriptor,
+        wgpu::Blas,
+        wgpu::Tlas,
+    ) {
+        let vertex_buffer = self.blas_input(
+            &format!("forgeax conformance {tag} vertices"),
+            bytemuck::cast_slice(&UNIT_TRIANGLE),
+        );
+        let size = unit_triangle_size(geom_flags);
+        let blas = self.make_default_blas(
+            &format!("forgeax conformance {tag} BLAS"),
+            vec![size.clone()],
+        );
+        let tlas = self.make_default_tlas(
+            &format!("forgeax conformance {tag} TLAS"),
+            &blas,
+            custom_data,
+        );
+        (vertex_buffer, size, blas, tlas)
+    }
+
+    fn submit_checked(
+        &self,
+        context: &str,
+        encode: impl FnOnce(&mut wgpu::CommandEncoder),
+    ) -> Result<(), String> {
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut encoder = self.encoder(context);
+        encode(&mut encoder);
+        self.queue.submit(Some(encoder.finish()));
+        self.poll_wait(context)?;
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            return Err(format!("{context} validation: {error}"));
+        }
+        Ok(())
+    }
+
+    fn query_observations(
+        &self,
+        context: &str,
+        tlas: &wgpu::Tlas,
+        rays: &[InputRay],
+        shader: Option<&'static str>,
+        encode_builds: impl FnOnce(&mut wgpu::CommandEncoder),
+    ) -> Result<Vec<GpuObservation>, String> {
+        let resources = match shader {
+            Some(source) => QueryResources::create_with_shader(&self.device, tlas, rays, source),
+            None => QueryResources::create(&self.device, tlas, rays),
+        };
+        self.submit_checked(context, |encoder| {
+            encode_builds(encoder);
+            resources.encode_query(encoder);
+        })?;
+        map_observations(&self.device, &resources.readback)
+    }
+
+    fn query_one(
+        &self,
+        context: &str,
+        tlas: &wgpu::Tlas,
+        ray: InputRay,
+        encode_builds: impl FnOnce(&mut wgpu::CommandEncoder),
+    ) -> Result<GpuObservation, String> {
+        self.query_observations(context, tlas, &[ray], None, encode_builds)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("{context} produced no observation"))
+    }
+
+    fn capture_validation_and_probe(
+        &self,
+        context: &str,
+        accepted_err: &str,
+        probe_variant: TriangleVariant,
+        probe_label: &str,
+        trigger: impl FnOnce(),
+    ) -> Result<String, String> {
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        trigger();
+        self.poll_wait(context)?;
+        let validation = pollster::block_on(scope.pop()).ok_or_else(|| accepted_err.to_string())?;
+        self.run_triangle_variant(probe_variant)
+            .map_err(|error| format!("device health probe failed after {probe_label}: {error}"))?;
+        Ok(format!("validation captured; device healthy: {validation}"))
+    }
+
     pub async fn validate_feature_disabled_boundary(&self) -> Result<String, String> {
         let (device, queue) = self
             .adapter
@@ -249,28 +436,21 @@ impl GpuHarness {
         schedule: BuildSchedule,
         iterations: u32,
     ) -> Result<CoreRunEvidence, String> {
-        let scene = ReferenceScene::create(&self.device)?;
+        let scene = ReferenceScene::create(self)?;
         let started = Instant::now();
         let mut first_observations = Vec::new();
         let mut expected_hash = None;
         for iteration in 0..iterations {
             let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
             self.execute_schedule(&scene, schedule)?;
-            self.device
-                .poll(wgpu::PollType::wait_indefinitely())
-                .map_err(|error| {
-                    format!(
-                        "{} iteration {iteration} poll failed: {error}",
-                        schedule.name()
-                    )
-                })?;
+            self.poll_wait(&format!("{} iteration {iteration}", schedule.name()))?;
             if let Some(error) = pollster::block_on(scope.pop()) {
                 return Err(format!(
                     "{} iteration {iteration} validation: {error}",
                     schedule.name()
                 ));
             }
-            let observations = map_observations(&self.device, &scene.readback)?;
+            let observations = map_observations(&self.device, &scene.query.readback)?;
             validate_reference_observations(&observations)?;
             let hash = hash_observations(&observations);
             match expected_hash {
@@ -297,10 +477,9 @@ impl GpuHarness {
     }
 
     pub fn run_triangle_variant(&self, variant: TriangleVariant) -> Result<GpuObservation, String> {
-        let target = [-1.0_f32, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0];
         let prefix = [20.0_f32, 20.0, 0.0, 21.0, 20.0, 0.0, 20.0, 21.0, 0.0];
-        let mut vertex_bytes = bytemuck::cast_slice(&target).to_vec();
-        let mut vertex_count = 3;
+        let mut vertex_bytes = bytemuck::cast_slice(&UNIT_TRIANGLE).to_vec();
+        let vertex_count = 3;
         let mut first_vertex = 0;
         let mut vertex_stride = mem::size_of::<[f32; 3]>() as u64;
         let mut vertex_format = wgpu::VertexFormat::Float32x3;
@@ -309,9 +488,9 @@ impl GpuHarness {
         let mut index_count = None;
         let mut first_index = None;
         let mut ray_origin = Vec3::new(0.0, 0.0, 2.0);
-        let mut blas_flags = wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE;
-        let mut tlas_flags = wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE;
-        let mut update_mode = wgpu::AccelerationStructureUpdateMode::Build;
+        let mut blas_flags = DEFAULT_AS_FLAGS;
+        let mut tlas_flags = DEFAULT_AS_FLAGS;
+        let mut update_mode = DEFAULT_UPDATE;
         let mut transform_values = None;
         match variant {
             TriangleVariant::NonIndexed => {}
@@ -329,9 +508,8 @@ impl GpuHarness {
             }
             TriangleVariant::Prefixed => {
                 let mut values = prefix.to_vec();
-                values.extend_from_slice(&target);
+                values.extend_from_slice(&UNIT_TRIANGLE);
                 vertex_bytes = bytemuck::cast_slice(&values).to_vec();
-                vertex_count = 3;
                 first_vertex = 3;
                 index_bytes = Some(bytemuck::cast_slice(&[0_u32, 0, 0, 0, 1, 2]).to_vec());
                 index_format = Some(wgpu::IndexFormat::Uint32);
@@ -370,24 +548,15 @@ impl GpuHarness {
                 update_mode = wgpu::AccelerationStructureUpdateMode::PreferUpdate;
             }
         }
-        let vertex_buffer = self.device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("forgeax conformance variant vertices"),
-            contents: &vertex_bytes,
-            usage: wgpu::BufferUsages::BLAS_INPUT,
-        });
-        let index_buffer = index_bytes.as_ref().map(|bytes| {
-            self.device.create_buffer_init(&BufferInitDescriptor {
-                label: Some("forgeax conformance variant indices"),
-                contents: bytes,
-                usage: wgpu::BufferUsages::BLAS_INPUT,
-            })
-        });
+        let vertex_buffer = self.blas_input("forgeax conformance variant vertices", &vertex_bytes);
+        let index_buffer = index_bytes
+            .as_ref()
+            .map(|bytes| self.blas_input("forgeax conformance variant indices", bytes));
         let transform_buffer = transform_values.as_ref().map(|values| {
-            self.device.create_buffer_init(&BufferInitDescriptor {
-                label: Some("forgeax conformance BLAS transform"),
-                contents: bytemuck::cast_slice(values),
-                usage: wgpu::BufferUsages::BLAS_INPUT,
-            })
+            self.blas_input(
+                "forgeax conformance BLAS transform",
+                bytemuck::cast_slice(values),
+            )
         });
         let geometry_size = wgpu::BlasTriangleGeometrySizeDescriptor {
             vertex_format,
@@ -396,28 +565,19 @@ impl GpuHarness {
             index_count,
             flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
         };
-        let blas = self.device.create_blas(
-            &wgpu::CreateBlasDescriptor {
-                label: Some("forgeax conformance variant BLAS"),
-                flags: blas_flags,
-                update_mode,
-            },
-            wgpu::BlasGeometrySizeDescriptors::Triangles {
-                descriptors: vec![geometry_size.clone()],
-            },
-        );
-        let mut tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
-            label: Some("forgeax conformance variant TLAS"),
-            max_instances: 1,
-            flags: tlas_flags,
+        let blas = self.make_triangle_blas(
+            "forgeax conformance variant BLAS",
+            vec![geometry_size.clone()],
+            blas_flags,
             update_mode,
-        });
-        tlas[0] = Some(wgpu::TlasInstance::new(
+        );
+        let tlas = self.make_single_tlas(
+            "forgeax conformance variant TLAS",
             &blas,
-            affine_rows(Mat4::IDENTITY),
             0x00_12_34,
-            0xff,
-        ));
+            tlas_flags,
+            update_mode,
+        );
         let build_entry = wgpu::BlasBuildEntry {
             blas: &blas,
             geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
@@ -432,110 +592,32 @@ impl GpuHarness {
             }]),
         };
         let ray = input_ray(ray_origin, Vec3::NEG_Z, 0xff);
-        let resources = QueryResources::create(&self.device, &tlas, &[ray]);
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forgeax conformance triangle variant"),
-            });
-        encoder.build_acceleration_structures([&build_entry], [&tlas]);
-        resources.encode_query(&mut encoder);
-        self.queue.submit(Some(encoder.finish()));
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("{} poll failed: {error}", variant.name()))?;
-        if let Some(error) = pollster::block_on(scope.pop()) {
-            return Err(format!("{} validation: {error}", variant.name()));
-        }
-        let observations = map_observations(&self.device, &resources.readback)?;
-        let observation = observations
-            .into_iter()
-            .next()
-            .ok_or_else(|| format!("{} produced no observation", variant.name()))?;
-        let cpu_triangle = Triangle {
-            vertices: [
-                Vec3::new(-1.0 + ray_origin.x, -1.0, 0.0),
-                Vec3::new(1.0 + ray_origin.x, -1.0, 0.0),
-                Vec3::new(ray_origin.x, 1.0, 0.0),
-            ],
-        };
-        let expected = intersect_triangle(
-            Ray {
-                origin: ray_origin,
-                direction: Vec3::NEG_Z,
-                t_min: 0.01,
-                t_max: 10.0,
-            },
-            cpu_triangle,
-        )
-        .ok_or_else(|| format!("{} CPU oracle missed", variant.name()))?;
-        if observation.kind != 1
-            || observation.geometry_index != 0
-            || observation.primitive_index != 0
-            || !approximately_equal(observation.t, expected.t)
-            || !approximately_equal(observation.barycentrics[0], expected.barycentrics[0])
-            || !approximately_equal(observation.barycentrics[1], expected.barycentrics[1])
-        {
-            return Err(format!(
-                "{} observation mismatch: {observation:?}",
-                variant.name()
-            ));
-        }
+        let observation = self.query_one(variant.name(), &tlas, ray, |encoder| {
+            encoder.build_acceleration_structures([&build_entry], [&tlas]);
+        })?;
+        let expected = unit_triangle_oracle(ray_origin.x)
+            .ok_or_else(|| format!("{} CPU oracle missed", variant.name()))?;
+        verify_triangle_hit(variant.name(), &observation, &expected)?;
         Ok(observation)
     }
 
     pub fn run_multi_geometry(&self) -> Result<GpuObservation, String> {
         let far_vertices: [f32; 9] = [20.0, 20.0, 0.0, 21.0, 20.0, 0.0, 20.0, 21.0, 0.0];
-        let target_vertices: [f32; 9] = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0];
-        let far_buffer = self.device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("forgeax conformance far geometry"),
-            contents: bytemuck::cast_slice(&far_vertices),
-            usage: wgpu::BufferUsages::BLAS_INPUT,
-        });
-        let target_buffer = self.device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("forgeax conformance target geometry"),
-            contents: bytemuck::cast_slice(&target_vertices),
-            usage: wgpu::BufferUsages::BLAS_INPUT,
-        });
-        let geometry_sizes = [
-            wgpu::BlasTriangleGeometrySizeDescriptor {
-                vertex_format: wgpu::VertexFormat::Float32x3,
-                vertex_count: 3,
-                index_format: None,
-                index_count: None,
-                flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
-            },
-            wgpu::BlasTriangleGeometrySizeDescriptor {
-                vertex_format: wgpu::VertexFormat::Float32x3,
-                vertex_count: 3,
-                index_format: None,
-                index_count: None,
-                flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
-            },
-        ];
-        let blas = self.device.create_blas(
-            &wgpu::CreateBlasDescriptor {
-                label: Some("forgeax conformance multi-geometry BLAS"),
-                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-            },
-            wgpu::BlasGeometrySizeDescriptors::Triangles {
-                descriptors: geometry_sizes.to_vec(),
-            },
+        let far_buffer = self.blas_input(
+            "forgeax conformance far geometry",
+            bytemuck::cast_slice(&far_vertices),
         );
-        let mut tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
-            label: Some("forgeax conformance multi-geometry TLAS"),
-            max_instances: 1,
-            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-        });
-        tlas[0] = Some(wgpu::TlasInstance::new(
-            &blas,
-            affine_rows(Mat4::IDENTITY),
-            0,
-            0xff,
-        ));
+        let target_buffer = self.blas_input(
+            "forgeax conformance target geometry",
+            bytemuck::cast_slice(&UNIT_TRIANGLE),
+        );
+        let opaque = unit_triangle_size(wgpu::AccelerationStructureGeometryFlags::OPAQUE);
+        let geometry_sizes = [opaque.clone(), opaque];
+        let blas = self.make_default_blas(
+            "forgeax conformance multi-geometry BLAS",
+            geometry_sizes.to_vec(),
+        );
+        let tlas = self.make_default_tlas("forgeax conformance multi-geometry TLAS", &blas, 0);
         let build_entry = wgpu::BlasBuildEntry {
             blas: &blas,
             geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
@@ -543,30 +625,14 @@ impl GpuHarness {
                 triangle_geometry(&geometry_sizes[1], &target_buffer),
             ]),
         };
-        let resources = QueryResources::create(
-            &self.device,
+        let observation = self.query_one(
+            "multi-geometry",
             &tlas,
-            &[input_ray(Vec3::new(0.0, 0.0, 2.0), Vec3::NEG_Z, 0xff)],
-        );
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forgeax conformance multi-geometry"),
-            });
-        encoder.build_acceleration_structures([&build_entry], [&tlas]);
-        resources.encode_query(&mut encoder);
-        self.queue.submit(Some(encoder.finish()));
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("multi-geometry poll failed: {error}"))?;
-        if let Some(error) = pollster::block_on(scope.pop()) {
-            return Err(format!("multi-geometry validation: {error}"));
-        }
-        let observation = map_observations(&self.device, &resources.readback)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| "multi-geometry produced no observation".to_string())?;
+            input_ray(Vec3::new(0.0, 0.0, 2.0), Vec3::NEG_Z, 0xff),
+            |encoder| {
+                encoder.build_acceleration_structures([&build_entry], [&tlas]);
+            },
+        )?;
         if observation.kind != 1
             || observation.geometry_index != 1
             || observation.primitive_index != 0
@@ -579,157 +645,80 @@ impl GpuHarness {
     }
 
     pub fn validate_descriptor_mismatch(&self) -> Result<String, String> {
-        let vertices: [f32; 9] = [0.0; 9];
-        let vertex_buffer = self.device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("forgeax conformance mismatch vertices"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::BLAS_INPUT,
-        });
+        let vertex_buffer = self.blas_input(
+            "forgeax conformance mismatch vertices",
+            bytemuck::cast_slice(&[0.0_f32; 9]),
+        );
         let size = wgpu::BlasTriangleGeometrySizeDescriptor {
-            vertex_format: wgpu::VertexFormat::Float32x3,
-            vertex_count: 3,
             index_format: Some(wgpu::IndexFormat::Uint32),
             index_count: Some(3),
-            flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+            ..unit_triangle_size(wgpu::AccelerationStructureGeometryFlags::OPAQUE)
         };
-        let blas = self.device.create_blas(
-            &wgpu::CreateBlasDescriptor {
-                label: Some("forgeax conformance mismatch BLAS"),
-                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+        let blas = self.make_default_blas("forgeax conformance mismatch BLAS", vec![size.clone()]);
+        let entry = single_triangle_build(&blas, &size, &vertex_buffer);
+        self.capture_validation_and_probe(
+            "descriptor mismatch",
+            "descriptor mismatch was accepted",
+            TriangleVariant::Uint32Indexed,
+            "mismatch",
+            || {
+                let mut encoder = self.encoder("forgeax conformance descriptor mismatch");
+                encoder.build_acceleration_structures([&entry], []);
+                self.queue.submit(Some(encoder.finish()));
             },
-            wgpu::BlasGeometrySizeDescriptors::Triangles {
-                descriptors: vec![size.clone()],
-            },
-        );
-        let entry = wgpu::BlasBuildEntry {
-            blas: &blas,
-            geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
-                size: &size,
-                vertex_buffer: &vertex_buffer,
-                first_vertex: 0,
-                vertex_stride: 12,
-                index_buffer: None,
-                first_index: None,
-                transform_buffer: None,
-                transform_buffer_offset: None,
-            }]),
-        };
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forgeax conformance descriptor mismatch"),
-            });
-        encoder.build_acceleration_structures([&entry], []);
-        self.queue.submit(Some(encoder.finish()));
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("descriptor mismatch poll failed: {error}"))?;
-        let validation = pollster::block_on(scope.pop())
-            .ok_or_else(|| "descriptor mismatch was accepted".to_string())?;
-        self.run_triangle_variant(TriangleVariant::Uint32Indexed)
-            .map_err(|error| format!("device health probe failed after mismatch: {error}"))?;
-        Ok(format!("validation captured; device healthy: {validation}"))
+        )
     }
 
     pub fn validate_limit_overflow(&self) -> Result<String, String> {
         let maximum = self.environment.limits.max_tlas_instance_count;
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let _invalid = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
-            label: Some("forgeax conformance TLAS limit overflow"),
-            max_instances: maximum.saturating_add(1),
-            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-        });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("limit overflow poll failed: {error}"))?;
-        let validation = pollster::block_on(scope.pop())
-            .ok_or_else(|| format!("TLAS max_instances {} was accepted", maximum + 1))?;
-        self.run_triangle_variant(TriangleVariant::NonIndexed)
-            .map_err(|error| format!("device health probe failed after overflow: {error}"))?;
-        Ok(format!(
-            "maxTlasInstanceCount={maximum}; validation captured; device healthy: {validation}"
-        ))
+        let detail = self.capture_validation_and_probe(
+            "limit overflow",
+            &format!("TLAS max_instances {} was accepted", maximum + 1),
+            TriangleVariant::NonIndexed,
+            "overflow",
+            || {
+                let _invalid = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
+                    label: Some("forgeax conformance TLAS limit overflow"),
+                    max_instances: maximum.saturating_add(1),
+                    flags: DEFAULT_AS_FLAGS,
+                    update_mode: DEFAULT_UPDATE,
+                });
+            },
+        )?;
+        Ok(format!("maxTlasInstanceCount={maximum}; {detail}"))
     }
 
     pub fn run_candidate_semantics(&self) -> Result<Vec<GpuObservation>, String> {
-        let vertices: [f32; 9] = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0];
-        let vertex_buffer = self.device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("forgeax conformance candidate vertices"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::BLAS_INPUT,
-        });
-        let size = wgpu::BlasTriangleGeometrySizeDescriptor {
-            vertex_format: wgpu::VertexFormat::Float32x3,
-            vertex_count: 3,
-            index_format: None,
-            index_count: None,
-            flags: wgpu::AccelerationStructureGeometryFlags::empty(),
-        };
-        let blas = self.device.create_blas(
-            &wgpu::CreateBlasDescriptor {
-                label: Some("forgeax conformance candidate BLAS"),
-                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-            },
-            wgpu::BlasGeometrySizeDescriptors::Triangles {
-                descriptors: vec![size.clone()],
-            },
-        );
-        let mut tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
-            label: Some("forgeax conformance candidate TLAS"),
-            max_instances: 1,
-            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-        });
-        tlas[0] = Some(wgpu::TlasInstance::new(
-            &blas,
-            affine_rows(Mat4::IDENTITY),
+        let (vertex_buffer, size, blas, tlas) = self.make_unit_scene(
+            "candidate",
+            wgpu::AccelerationStructureGeometryFlags::empty(),
             0x00_ab_cd,
-            0xff,
-        ));
-        let build_entry = wgpu::BlasBuildEntry {
-            blas: &blas,
-            geometry: wgpu::BlasGeometries::TriangleGeometries(vec![triangle_geometry(
-                &size,
-                &vertex_buffer,
-            )]),
-        };
+        );
+        let build_entry = single_triangle_build(&blas, &size, &vertex_buffer);
         let base = input_ray(Vec3::new(0.0, 0.0, 2.0), Vec3::NEG_Z, 0xff);
         let mut rays = [base; 9];
-        rays[0].flags_mask = [0x00, 0xff, 0, 0];
-        rays[1].flags_mask = [0x00, 0xff, 1, 0];
-        rays[2].flags_mask = [0x00, 0xff, 2, 0];
-        rays[3].flags_mask = [0x20, 0xff, 0, 0];
-        rays[4].flags_mask = [0x10, 0xff, 0, 0];
-        rays[5].flags_mask = [0x100, 0xff, 0, 0];
-        rays[6].flags_mask = [0x01, 0xff, 0, 0];
-        rays[7].flags_mask = [0x02, 0xff, 0, 0];
-        rays[8].flags_mask = [0x04, 0xff, 0, 0];
-        let resources = QueryResources::create_with_shader(
-            &self.device,
+        for (ray, flags_mask) in rays.iter_mut().zip([
+            [0x00, 0xff, 0, 0],
+            [0x00, 0xff, 1, 0],
+            [0x00, 0xff, 2, 0],
+            [0x20, 0xff, 0, 0],
+            [0x10, 0xff, 0, 0],
+            [0x100, 0xff, 0, 0],
+            [0x01, 0xff, 0, 0],
+            [0x02, 0xff, 0, 0],
+            [0x04, 0xff, 0, 0],
+        ]) {
+            ray.flags_mask = flags_mask;
+        }
+        let observations = self.query_observations(
+            "candidate semantics",
             &tlas,
             &rays,
-            include_str!("candidate_observation.wgsl"),
-        );
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forgeax conformance candidate semantics"),
-            });
-        encoder.build_acceleration_structures([&build_entry], [&tlas]);
-        resources.encode_query(&mut encoder);
-        self.queue.submit(Some(encoder.finish()));
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("candidate semantics poll failed: {error}"))?;
-        if let Some(error) = pollster::block_on(scope.pop()) {
-            return Err(format!("candidate semantics validation: {error}"));
-        }
-        let observations = map_observations(&self.device, &resources.readback)?;
+            Some(include_str!("candidate_observation.wgsl")),
+            |encoder| {
+                encoder.build_acceleration_structures([&build_entry], [&tlas]);
+            },
+        )?;
         if observations.len() != rays.len() {
             return Err(format!(
                 "candidate semantics expected {} observations, got {}",
@@ -741,65 +730,28 @@ impl GpuHarness {
     }
 
     pub fn run_tlas_replacement(&self) -> Result<Vec<GpuObservation>, String> {
-        let first_vertices: [f32; 9] = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0];
         let second_vertices: [f32; 9] = [2.0, -1.0, 0.0, 4.0, -1.0, 0.0, 3.0, 1.0, 0.0];
-        let first_buffer = self.device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("forgeax conformance replacement first vertices"),
-            contents: bytemuck::cast_slice(&first_vertices),
-            usage: wgpu::BufferUsages::BLAS_INPUT,
-        });
-        let second_buffer = self.device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("forgeax conformance replacement second vertices"),
-            contents: bytemuck::cast_slice(&second_vertices),
-            usage: wgpu::BufferUsages::BLAS_INPUT,
-        });
-        let size = wgpu::BlasTriangleGeometrySizeDescriptor {
-            vertex_format: wgpu::VertexFormat::Float32x3,
-            vertex_count: 3,
-            index_format: None,
-            index_count: None,
-            flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
-        };
-        let make_blas = |label| {
-            self.device.create_blas(
-                &wgpu::CreateBlasDescriptor {
-                    label: Some(label),
-                    flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                    update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-                },
-                wgpu::BlasGeometrySizeDescriptors::Triangles {
-                    descriptors: vec![size.clone()],
-                },
-            )
-        };
-        let first_blas = make_blas("forgeax conformance replacement first BLAS");
-        let second_blas = make_blas("forgeax conformance replacement second BLAS");
-        let first_entry = wgpu::BlasBuildEntry {
-            blas: &first_blas,
-            geometry: wgpu::BlasGeometries::TriangleGeometries(vec![triangle_geometry(
-                &size,
-                &first_buffer,
-            )]),
-        };
-        let second_entry = wgpu::BlasBuildEntry {
-            blas: &second_blas,
-            geometry: wgpu::BlasGeometries::TriangleGeometries(vec![triangle_geometry(
-                &size,
-                &second_buffer,
-            )]),
-        };
-        let mut tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
-            label: Some("forgeax conformance replacement TLAS"),
-            max_instances: 1,
-            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-        });
-        tlas[0] = Some(wgpu::TlasInstance::new(
-            &first_blas,
-            affine_rows(Mat4::IDENTITY),
-            0,
-            0xff,
-        ));
+        let first_buffer = self.blas_input(
+            "forgeax conformance replacement first vertices",
+            bytemuck::cast_slice(&UNIT_TRIANGLE),
+        );
+        let second_buffer = self.blas_input(
+            "forgeax conformance replacement second vertices",
+            bytemuck::cast_slice(&second_vertices),
+        );
+        let size = unit_triangle_size(wgpu::AccelerationStructureGeometryFlags::OPAQUE);
+        let first_blas = self.make_default_blas(
+            "forgeax conformance replacement first BLAS",
+            vec![size.clone()],
+        );
+        let second_blas = self.make_default_blas(
+            "forgeax conformance replacement second BLAS",
+            vec![size.clone()],
+        );
+        let first_entry = single_triangle_build(&first_blas, &size, &first_buffer);
+        let second_entry = single_triangle_build(&second_blas, &size, &second_buffer);
+        let mut tlas =
+            self.make_default_tlas("forgeax conformance replacement TLAS", &first_blas, 0);
         tlas[0]
             .as_mut()
             .expect("replacement slot is populated")
@@ -808,23 +760,10 @@ impl GpuHarness {
             input_ray(Vec3::new(0.0, 0.0, 2.0), Vec3::NEG_Z, 0xff),
             input_ray(Vec3::new(3.0, 0.0, 2.0), Vec3::NEG_Z, 0xff),
         ];
-        let resources = QueryResources::create(&self.device, &tlas, &rays);
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forgeax conformance replacement build"),
-            });
-        encoder.build_acceleration_structures([&first_entry, &second_entry], [&tlas]);
-        resources.encode_query(&mut encoder);
-        self.queue.submit(Some(encoder.finish()));
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("replacement poll failed: {error}"))?;
-        if let Some(error) = pollster::block_on(scope.pop()) {
-            return Err(format!("replacement validation: {error}"));
-        }
-        let observations = map_observations(&self.device, &resources.readback)?;
+        let observations =
+            self.query_observations("replacement", &tlas, &rays, None, |encoder| {
+                encoder.build_acceleration_structures([&first_entry, &second_entry], [&tlas]);
+            })?;
         if observations[0].kind != 0 || observations[1].kind != 1 {
             return Err(format!(
                 "replacement observation mismatch: {observations:?}"
@@ -834,48 +773,12 @@ impl GpuHarness {
     }
 
     pub fn run_fragment_query(&self) -> Result<[u32; 4], String> {
-        let vertices: [f32; 9] = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0];
-        let vertex_buffer = self.device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("forgeax conformance fragment vertices"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::BLAS_INPUT,
-        });
-        let size = wgpu::BlasTriangleGeometrySizeDescriptor {
-            vertex_format: wgpu::VertexFormat::Float32x3,
-            vertex_count: 3,
-            index_format: None,
-            index_count: None,
-            flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
-        };
-        let blas = self.device.create_blas(
-            &wgpu::CreateBlasDescriptor {
-                label: Some("forgeax conformance fragment BLAS"),
-                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-            },
-            wgpu::BlasGeometrySizeDescriptors::Triangles {
-                descriptors: vec![size.clone()],
-            },
-        );
-        let mut tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
-            label: Some("forgeax conformance fragment TLAS"),
-            max_instances: 1,
-            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-        });
-        tlas[0] = Some(wgpu::TlasInstance::new(
-            &blas,
-            affine_rows(Mat4::IDENTITY),
+        let (vertex_buffer, size, blas, tlas) = self.make_unit_scene(
+            "fragment",
+            wgpu::AccelerationStructureGeometryFlags::OPAQUE,
             0x00_a1_b2,
-            0xff,
-        ));
-        let build_entry = wgpu::BlasBuildEntry {
-            blas: &blas,
-            geometry: wgpu::BlasGeometries::TriangleGeometries(vec![triangle_geometry(
-                &size,
-                &vertex_buffer,
-            )]),
-        };
+        );
+        let build_entry = single_triangle_build(&blas, &size, &vertex_buffer);
         let shader = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -909,21 +812,20 @@ impl GpuHarness {
                 multiview_mask: None,
                 cache: None,
             });
-        let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("forgeax conformance fragment bindings"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::AccelerationStructure(&tlas),
-            }],
-        });
+        let bindings = create_bind_group_entries(
+            &self.device,
+            "forgeax conformance fragment bindings",
+            &pipeline.get_bind_group_layout(0),
+            &[(0, wgpu::BindingResource::AccelerationStructure(&tlas))],
+        );
+        let extent_1x1 = wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        };
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("forgeax conformance fragment output"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
+            size: extent_1x1,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -932,83 +834,47 @@ impl GpuHarness {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("forgeax conformance fragment readback"),
-            size: 256,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forgeax conformance fragment encoder"),
-            });
-        encoder.build_acceleration_structures([&build_entry], [&tlas]);
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("forgeax conformance fragment pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
+        let readback = readback_buffer(&self.device, "forgeax conformance fragment readback", 256);
+        self.submit_checked("fragment query", |encoder| {
+            encoder.build_acceleration_structures([&build_entry], [&tlas]);
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("forgeax conformance fragment pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, Some(&bindings), &[]);
+                pass.draw(0..3, 0..1);
+            }
+            encoder.copy_texture_to_buffer(
+                texture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(1),
                     },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, Some(&bindings), &[]);
-            pass.draw(0..3, 0..1);
-        }
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(256),
-                    rows_per_image: Some(1),
                 },
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.queue.submit(Some(encoder.finish()));
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("fragment query poll failed: {error}"))?;
-        if let Some(error) = pollster::block_on(scope.pop()) {
-            return Err(format!("fragment query validation: {error}"));
-        }
-        let (sender, receiver) = mpsc::channel();
-        readback.map_async(wgpu::MapMode::Read, .., move |result| {
-            let _ = sender.send(result);
-        });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("fragment map poll failed: {error}"))?;
-        receiver
-            .recv_timeout(Duration::from_secs(30))
-            .map_err(|error| format!("fragment map callback timed out: {error}"))?
-            .map_err(|error| format!("fragment map failed: {error}"))?;
-        let mapped = readback
-            .get_mapped_range(..16)
-            .map_err(|error| format!("fragment mapped range failed: {error}"))?;
-        let words: [u32; 4] = bytemuck::cast_slice::<u8, u32>(&mapped)
+                extent_1x1,
+            );
+        })?;
+        let words: Vec<u32> = map_readback(&self.device, &readback, "fragment", Some(16))?;
+        words
             .try_into()
-            .map_err(|_| "fragment readback was not four words".to_string())?;
-        drop(mapped);
-        readback.unmap();
-        Ok(words)
+            .map_err(|_| "fragment readback was not four words".to_string())
     }
 
     pub fn run_synchronized_blas_rebuild(&self) -> Result<Vec<GpuObservation>, String> {
@@ -1039,32 +905,20 @@ impl GpuHarness {
             minimum: [-1.0, -1.0, 0.0],
             maximum: [1.0, 1.0, 1.0],
         };
-        let aabb_buffer = self.device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("forgeax conformance AABB input"),
-            contents: bytemuck::bytes_of(&primitive),
-            usage: wgpu::BufferUsages::BLAS_INPUT,
-        });
-        let size = wgpu::BlasAABBGeometrySizeDescriptor {
-            primitive_count: 1,
-            flags: wgpu::AccelerationStructureGeometryFlags::empty(),
-        };
-        self.execute_aabb_query(
-            &aabb_buffer,
-            &size,
-            mem::size_of::<AabbPrimitive>() as u64,
-            0,
-        )
+        let aabb_buffer = self.blas_input(
+            "forgeax conformance AABB input",
+            bytemuck::bytes_of(&primitive),
+        );
+        self.execute_aabb_query(&aabb_buffer, 1, mem::size_of::<AabbPrimitive>() as u64, 0)
     }
 
     pub fn run_tlas_binding_array(&self) -> Result<Vec<GpuObservation>, String> {
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let scene = ReferenceScene::create(&self.device)?;
-        let mut second = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
-            label: Some("forgeax conformance array second TLAS"),
-            max_instances: 1,
-            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-        });
+        let scene = ReferenceScene::create(self)?;
+        let mut second = self.make_default_tlas(
+            "forgeax conformance array second TLAS",
+            &scene.blas,
+            0x00_c3_d4,
+        );
         second[0] = Some(wgpu::TlasInstance::new(
             &scene.blas,
             affine_rows(Mat4::from_translation(Vec3::new(0.0, 0.0, 0.5))),
@@ -1078,21 +932,11 @@ impl GpuHarness {
             &[ray, ray],
             include_str!("binding_array_observation.wgsl"),
         );
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forgeax conformance array build/query"),
-            });
-        encode_build(&mut encoder, &scene);
-        encoder.build_acceleration_structures([], [&second]);
-        resources.encode_query_groups(&mut encoder, 2);
-        self.queue.submit(Some(encoder.finish()));
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("TLAS array poll failed: {error}"))?;
-        if let Some(error) = pollster::block_on(scope.pop()) {
-            return Err(format!("TLAS array validation: {error}"));
-        }
+        self.submit_checked("TLAS array", |encoder| {
+            encode_build(encoder, &scene);
+            encoder.build_acceleration_structures([], [&second]);
+            resources.encode_query_groups(encoder, 2);
+        })?;
         let observations = map_observations(&self.device, &resources.readback)?;
         for (index, (data, t)) in [(0x00_a1_b2, 2.0), (0x00_c3_d4, 1.5)]
             .into_iter()
@@ -1132,18 +976,10 @@ impl GpuHarness {
         ];
         let mut bytes = 0_u64.to_ne_bytes().to_vec();
         bytes.extend_from_slice(bytemuck::cast_slice(&primitives));
-        let aabb_buffer = self.device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("forgeax conformance padded AABB input"),
-            contents: &bytes,
-            usage: wgpu::BufferUsages::BLAS_INPUT,
-        });
-        let size = wgpu::BlasAABBGeometrySizeDescriptor {
-            primitive_count: 2,
-            flags: wgpu::AccelerationStructureGeometryFlags::empty(),
-        };
+        let aabb_buffer = self.blas_input("forgeax conformance padded AABB input", &bytes);
         self.execute_aabb_query(
             &aabb_buffer,
-            &size,
+            2,
             mem::size_of::<PaddedAabbPrimitive>() as u64,
             8,
         )
@@ -1152,107 +988,37 @@ impl GpuHarness {
     fn execute_aabb_query(
         &self,
         aabb_buffer: &wgpu::Buffer,
-        size: &wgpu::BlasAABBGeometrySizeDescriptor,
+        primitive_count: u32,
         stride: u64,
         primitive_offset: u32,
     ) -> Result<GpuObservation, String> {
-        let blas = self.device.create_blas(
-            &wgpu::CreateBlasDescriptor {
-                label: Some("forgeax conformance AABB BLAS"),
-                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-            },
-            wgpu::BlasGeometrySizeDescriptors::AABBs {
-                descriptors: vec![size.clone()],
-            },
+        let (size, blas) = self.make_aabb_blas("forgeax conformance AABB BLAS", primitive_count);
+        let tlas = self.make_default_tlas("forgeax conformance AABB TLAS", &blas, 0);
+        let build_entry = single_aabb_build(&blas, &size, aabb_buffer, stride, primitive_offset);
+        let (output, readback) = create_storage_and_readback(
+            &self.device,
+            "forgeax conformance AABB observation",
+            "forgeax conformance AABB readback",
+            OBSERVATION_SIZE as u64,
         );
-        let mut tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
-            label: Some("forgeax conformance AABB TLAS"),
-            max_instances: 1,
-            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-        });
-        tlas[0] = Some(wgpu::TlasInstance::new(
-            &blas,
-            affine_rows(Mat4::IDENTITY),
-            0,
-            0xff,
-        ));
-        let build_entry = wgpu::BlasBuildEntry {
-            blas: &blas,
-            geometry: wgpu::BlasGeometries::AabbGeometries(vec![wgpu::BlasAabbGeometry {
-                size,
-                stride,
-                aabb_buffer,
-                primitive_offset,
-            }]),
-        };
-        let output = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("forgeax conformance AABB observation"),
-            size: OBSERVATION_SIZE as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("forgeax conformance AABB readback"),
-            size: OBSERVATION_SIZE as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let shader = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("forgeax conformance AABB shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("aabb_observation.wgsl").into()),
-            });
-        let pipeline = self
-            .device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("forgeax conformance AABB pipeline"),
-                layout: None,
-                module: &shader,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-        let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("forgeax conformance AABB bindings"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::AccelerationStructure(&tlas),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: output.as_entire_binding(),
-                },
-            ],
-        });
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forgeax conformance AABB encoder"),
-            });
-        encoder.build_acceleration_structures([&build_entry], [&tlas]);
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("forgeax conformance AABB query"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, Some(&bindings), &[]);
-            pass.dispatch_workgroups(1, 1, 1);
-        }
-        encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, OBSERVATION_SIZE as u64);
-        self.queue.submit(Some(encoder.finish()));
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("AABB poll failed: {error}"))?;
-        if let Some(error) = pollster::block_on(scope.pop()) {
-            return Err(format!("AABB validation: {error}"));
-        }
+        let (pipeline, bindings) = single_tlas_compute_pipeline(
+            &self.device,
+            "forgeax conformance AABB",
+            include_str!("aabb_observation.wgsl"),
+            &tlas,
+            &output,
+        );
+        self.submit_checked("AABB", |encoder| {
+            encoder.build_acceleration_structures([&build_entry], [&tlas]);
+            dispatch_compute(
+                encoder,
+                "forgeax conformance AABB query",
+                &pipeline,
+                &bindings,
+                1,
+            );
+            encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, OBSERVATION_SIZE as u64);
+        })?;
         map_observations(&self.device, &readback)?
             .into_iter()
             .next()
@@ -1264,52 +1030,29 @@ impl GpuHarness {
             minimum: [-1.0; 3],
             maximum: [1.0; 3],
         };
-        let aabb_buffer = self.device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("forgeax conformance invalid AABB input"),
-            contents: bytemuck::bytes_of(&primitive),
-            usage: wgpu::BufferUsages::BLAS_INPUT,
-        });
-        let size = wgpu::BlasAABBGeometrySizeDescriptor {
-            primitive_count: 1,
-            flags: wgpu::AccelerationStructureGeometryFlags::empty(),
-        };
-        let blas = self.device.create_blas(
-            &wgpu::CreateBlasDescriptor {
-                label: Some("forgeax conformance invalid AABB BLAS"),
-                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-            },
-            wgpu::BlasGeometrySizeDescriptors::AABBs {
-                descriptors: vec![size.clone()],
-            },
+        let aabb_buffer = self.blas_input(
+            "forgeax conformance invalid AABB input",
+            bytemuck::bytes_of(&primitive),
         );
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forgeax conformance invalid AABB encoder"),
-            });
-        encoder.build_acceleration_structures(
-            [&wgpu::BlasBuildEntry {
-                blas: &blas,
-                geometry: wgpu::BlasGeometries::AabbGeometries(vec![wgpu::BlasAabbGeometry {
-                    size: &size,
-                    stride: wgpu::AABB_GEOMETRY_MIN_STRIDE + 1,
-                    aabb_buffer: &aabb_buffer,
-                    primitive_offset: 0,
-                }]),
-            }],
-            [],
+        let (size, blas) = self.make_aabb_blas("forgeax conformance invalid AABB BLAS", 1);
+        let entry = single_aabb_build(
+            &blas,
+            &size,
+            &aabb_buffer,
+            wgpu::AABB_GEOMETRY_MIN_STRIDE + 1,
+            0,
         );
-        let _invalid = encoder.finish();
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("invalid AABB poll failed: {error}"))?;
-        let validation = pollster::block_on(scope.pop())
-            .ok_or_else(|| "invalid AABB stride was accepted".to_string())?;
-        self.run_triangle_variant(TriangleVariant::NonIndexed)
-            .map_err(|error| format!("device health probe failed after invalid AABB: {error}"))?;
-        Ok(format!("validation captured; device healthy: {validation}"))
+        self.capture_validation_and_probe(
+            "invalid AABB",
+            "invalid AABB stride was accepted",
+            TriangleVariant::NonIndexed,
+            "invalid AABB",
+            || {
+                let mut encoder = self.encoder("forgeax conformance invalid AABB encoder");
+                encoder.build_acceleration_structures([&entry], []);
+                let _invalid = encoder.finish();
+            },
+        )
     }
 
     pub fn run_skip_aabb_mixed_scene(&self) -> Result<GpuObservation, String> {
@@ -1317,53 +1060,25 @@ impl GpuHarness {
             minimum: [-1.0, -1.0, 0.5],
             maximum: [1.0, 1.0, 1.0],
         };
-        let aabb_buffer = self.device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("forgeax conformance mixed AABB input"),
-            contents: bytemuck::bytes_of(&aabb),
-            usage: wgpu::BufferUsages::BLAS_INPUT,
-        });
-        let aabb_size = wgpu::BlasAABBGeometrySizeDescriptor {
-            primitive_count: 1,
-            flags: wgpu::AccelerationStructureGeometryFlags::empty(),
-        };
-        let aabb_blas = self.device.create_blas(
-            &wgpu::CreateBlasDescriptor {
-                label: Some("forgeax conformance mixed AABB BLAS"),
-                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-            },
-            wgpu::BlasGeometrySizeDescriptors::AABBs {
-                descriptors: vec![aabb_size.clone()],
-            },
+        let aabb_buffer = self.blas_input(
+            "forgeax conformance mixed AABB input",
+            bytemuck::bytes_of(&aabb),
         );
-        let vertices: [f32; 9] = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0];
-        let vertex_buffer = self.device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("forgeax conformance mixed triangle input"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::BLAS_INPUT,
-        });
-        let triangle_size = wgpu::BlasTriangleGeometrySizeDescriptor {
-            vertex_format: wgpu::VertexFormat::Float32x3,
-            vertex_count: 3,
-            index_format: None,
-            index_count: None,
-            flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
-        };
-        let triangle_blas = self.device.create_blas(
-            &wgpu::CreateBlasDescriptor {
-                label: Some("forgeax conformance mixed triangle BLAS"),
-                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-            },
-            wgpu::BlasGeometrySizeDescriptors::Triangles {
-                descriptors: vec![triangle_size.clone()],
-            },
+        let (aabb_size, aabb_blas) = self.make_aabb_blas("forgeax conformance mixed AABB BLAS", 1);
+        let vertex_buffer = self.blas_input(
+            "forgeax conformance mixed triangle input",
+            bytemuck::cast_slice(&UNIT_TRIANGLE),
+        );
+        let triangle_size = unit_triangle_size(wgpu::AccelerationStructureGeometryFlags::OPAQUE);
+        let triangle_blas = self.make_default_blas(
+            "forgeax conformance mixed triangle BLAS",
+            vec![triangle_size.clone()],
         );
         let mut tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
             label: Some("forgeax conformance mixed TLAS"),
             max_instances: 2,
-            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+            flags: DEFAULT_AS_FLAGS,
+            update_mode: DEFAULT_UPDATE,
         });
         tlas[0] = Some(wgpu::TlasInstance::new(
             &aabb_blas,
@@ -1379,42 +1094,17 @@ impl GpuHarness {
         ));
         let mut ray = input_ray(Vec3::new(0.0, 0.0, 2.0), Vec3::NEG_Z, 0xff);
         ray.flags_mask[0] = 0x200;
-        let resources = QueryResources::create(&self.device, &tlas, &[ray]);
-        let aabb_entry = wgpu::BlasBuildEntry {
-            blas: &aabb_blas,
-            geometry: wgpu::BlasGeometries::AabbGeometries(vec![wgpu::BlasAabbGeometry {
-                size: &aabb_size,
-                stride: mem::size_of::<AabbPrimitive>() as u64,
-                aabb_buffer: &aabb_buffer,
-                primitive_offset: 0,
-            }]),
-        };
-        let triangle_entry = wgpu::BlasBuildEntry {
-            blas: &triangle_blas,
-            geometry: wgpu::BlasGeometries::TriangleGeometries(vec![triangle_geometry(
-                &triangle_size,
-                &vertex_buffer,
-            )]),
-        };
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forgeax conformance mixed build/query"),
-            });
-        encoder.build_acceleration_structures([&aabb_entry, &triangle_entry], [&tlas]);
-        resources.encode_query(&mut encoder);
-        self.queue.submit(Some(encoder.finish()));
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("mixed AABB poll failed: {error}"))?;
-        if let Some(error) = pollster::block_on(scope.pop()) {
-            return Err(format!("mixed AABB validation: {error}"));
-        }
-        let observation = map_observations(&self.device, &resources.readback)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| "mixed AABB query produced no observation".to_string())?;
+        let aabb_entry = single_aabb_build(
+            &aabb_blas,
+            &aabb_size,
+            &aabb_buffer,
+            mem::size_of::<AabbPrimitive>() as u64,
+            0,
+        );
+        let triangle_entry = single_triangle_build(&triangle_blas, &triangle_size, &vertex_buffer);
+        let observation = self.query_one("mixed AABB", &tlas, ray, |encoder| {
+            encoder.build_acceleration_structures([&aabb_entry, &triangle_entry], [&tlas]);
+        })?;
         if observation.kind != 1 || !approximately_equal(observation.t, 2.0) {
             return Err(format!(
                 "SKIP_AABBS did not preserve triangle hit: {observation:?}"
@@ -1424,203 +1114,144 @@ impl GpuHarness {
     }
 
     pub fn run_compaction(&self) -> Result<GpuObservation, String> {
-        let vertices: [f32; 9] = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0];
-        let vertex_buffer = self.device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("forgeax conformance compact vertices"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::BLAS_INPUT,
-        });
-        let size = wgpu::BlasTriangleGeometrySizeDescriptor {
-            vertex_format: wgpu::VertexFormat::Float32x3,
-            vertex_count: 3,
-            index_format: None,
-            index_count: None,
-            flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
-        };
-        let blas = self.device.create_blas(
-            &wgpu::CreateBlasDescriptor {
-                label: Some("forgeax conformance compact source BLAS"),
-                flags: wgpu::AccelerationStructureFlags::ALLOW_COMPACTION
-                    | wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-            },
-            wgpu::BlasGeometrySizeDescriptors::Triangles {
-                descriptors: vec![size.clone()],
-            },
+        let vertex_buffer = self.blas_input(
+            "forgeax conformance compact vertices",
+            bytemuck::cast_slice(&UNIT_TRIANGLE),
         );
-        let build_entry = wgpu::BlasBuildEntry {
-            blas: &blas,
-            geometry: wgpu::BlasGeometries::TriangleGeometries(vec![triangle_geometry(
-                &size,
-                &vertex_buffer,
-            )]),
-        };
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forgeax conformance compaction source build"),
-            });
-        encoder.build_acceleration_structures([&build_entry], []);
-        self.queue.submit(Some(encoder.finish()));
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("compaction source poll failed: {error}"))?;
-        let (sender, receiver) = mpsc::channel();
-        blas.prepare_compaction_async(move |result| {
-            let _ = sender.send(result.map_err(|error| error.to_string()));
-        });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("compaction preparation poll failed: {error}"))?;
-        receiver
-            .recv_timeout(Duration::from_secs(30))
-            .map_err(|error| format!("compaction callback timed out: {error}"))??;
-        if !blas.ready_for_compaction() {
-            return Err("BLAS callback completed but ready_for_compaction is false".to_string());
-        }
-        let compacted = self.queue.compact_blas(&blas);
-        self.queue.submit([]);
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("compaction execution poll failed: {error}"))?;
-        let mut tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
-            label: Some("forgeax conformance compacted TLAS"),
-            max_instances: 1,
-            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-        });
-        tlas[0] = Some(wgpu::TlasInstance::new(
-            &compacted,
-            affine_rows(Mat4::IDENTITY),
-            0,
-            0xff,
-        ));
-        let resources = QueryResources::create(
-            &self.device,
+        let size = unit_triangle_size(wgpu::AccelerationStructureGeometryFlags::OPAQUE);
+        let blas = self.make_triangle_blas(
+            "forgeax conformance compact source BLAS",
+            vec![size.clone()],
+            wgpu::AccelerationStructureFlags::ALLOW_COMPACTION | DEFAULT_AS_FLAGS,
+            DEFAULT_UPDATE,
+        );
+        let build_entry = single_triangle_build(&blas, &size, &vertex_buffer);
+        self.submit_checked("compaction source", |encoder| {
+            encoder.build_acceleration_structures([&build_entry], []);
+        })?;
+        let (compacted, _) = compact_blas_blocking(&self.device, &self.queue, &blas)?;
+        let tlas = self.make_default_tlas("forgeax conformance compacted TLAS", &compacted, 0);
+        let observation = self.query_one(
+            "compacted query",
             &tlas,
-            &[input_ray(Vec3::new(0.0, 0.0, 2.0), Vec3::NEG_Z, 0xff)],
-        );
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut query = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forgeax conformance compacted query"),
-            });
-        query.build_acceleration_structures([], [&tlas]);
-        resources.encode_query(&mut query);
-        self.queue.submit(Some(query.finish()));
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("compacted query poll failed: {error}"))?;
-        if let Some(error) = pollster::block_on(scope.pop()) {
-            return Err(format!("compacted query validation: {error}"));
-        }
-        let observation = map_observations(&self.device, &resources.readback)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| "compacted query produced no observation".to_string())?;
+            input_ray(Vec3::new(0.0, 0.0, 2.0), Vec3::NEG_Z, 0xff),
+            |query| {
+                query.build_acceleration_structures([], [&tlas]);
+            },
+        )?;
         if observation.kind != 1 || !approximately_equal(observation.t, 2.0) {
             return Err(format!("compacted observation mismatch: {observation:?}"));
         }
         Ok(observation)
     }
 
-    pub fn validate_invalid_compaction(&self) -> Result<String, String> {
-        let vertices: [f32; 9] = [0.0; 9];
-        let vertex_buffer = self.device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("forgeax conformance invalid compaction vertices"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::BLAS_INPUT,
-        });
+    pub fn run_hit_vertex_return(&self, indexed: bool) -> Result<Vec<[f32; 4]>, String> {
+        let vertices = [[-1.0f32, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]];
+        let vertex_buffer =
+            self.blas_input("vertex return triangle", bytemuck::cast_slice(&vertices));
+        let index_buffer =
+            self.blas_input("vertex return indices", bytemuck::cast_slice(&[2u32, 0, 1]));
         let size = wgpu::BlasTriangleGeometrySizeDescriptor {
-            vertex_format: wgpu::VertexFormat::Float32x3,
-            vertex_count: 3,
-            index_format: None,
-            index_count: None,
-            flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+            index_format: indexed.then_some(wgpu::IndexFormat::Uint32),
+            index_count: indexed.then_some(3),
+            ..unit_triangle_size(wgpu::AccelerationStructureGeometryFlags::empty())
         };
-        let blas = self.device.create_blas(
-            &wgpu::CreateBlasDescriptor {
-                label: Some("forgeax conformance invalid compaction BLAS"),
-                flags: wgpu::AccelerationStructureFlags::ALLOW_COMPACTION,
-                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-            },
-            wgpu::BlasGeometrySizeDescriptors::Triangles {
-                descriptors: vec![size.clone()],
-            },
+        let flags = wgpu::AccelerationStructureFlags::ALLOW_RAY_HIT_VERTEX_RETURN;
+        let blas = self.make_triangle_blas(
+            "vertex return BLAS",
+            vec![size.clone()],
+            flags,
+            DEFAULT_UPDATE,
         );
-        let entry = wgpu::BlasBuildEntry {
-            blas: &blas,
-            geometry: wgpu::BlasGeometries::TriangleGeometries(vec![triangle_geometry(
-                &size,
-                &vertex_buffer,
-            )]),
-        };
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forgeax conformance invalid compaction build"),
-            });
-        encoder.build_acceleration_structures([&entry], []);
-        self.queue.submit(Some(encoder.finish()));
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("invalid compaction build poll failed: {error}"))?;
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let _invalid = self.queue.compact_blas(&blas);
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("invalid compaction poll failed: {error}"))?;
-        let validation = pollster::block_on(scope.pop())
-            .ok_or_else(|| "unprepared BLAS compaction was accepted".to_string())?;
-        self.run_triangle_variant(TriangleVariant::NonIndexed)
-            .map_err(|error| format!("device health probe failed after compaction: {error}"))?;
-        Ok(format!("validation captured; device healthy: {validation}"))
-    }
-
-    pub fn run_invalid_ray_robustness(&self) -> Result<String, String> {
-        let vertices: [f32; 9] = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0];
-        let vertex_buffer = self.device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("forgeax conformance invalid-ray vertices"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::BLAS_INPUT,
-        });
-        let size = wgpu::BlasTriangleGeometrySizeDescriptor {
-            vertex_format: wgpu::VertexFormat::Float32x3,
-            vertex_count: 3,
-            index_format: None,
-            index_count: None,
-            flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
-        };
-        let blas = self.device.create_blas(
-            &wgpu::CreateBlasDescriptor {
-                label: Some("forgeax conformance invalid-ray BLAS"),
-                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-            },
-            wgpu::BlasGeometrySizeDescriptors::Triangles {
-                descriptors: vec![size.clone()],
-            },
-        );
-        let mut tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
-            label: Some("forgeax conformance invalid-ray TLAS"),
-            max_instances: 1,
-            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-        });
+        let mut tlas = self.make_single_tlas("vertex return TLAS", &blas, 0, flags, DEFAULT_UPDATE);
         tlas[0] = Some(wgpu::TlasInstance::new(
             &blas,
-            affine_rows(Mat4::IDENTITY),
+            affine_rows(Mat4::from_translation(Vec3::new(3.0, 0.0, 0.0))),
             0,
             0xff,
         ));
-        let build_entry = wgpu::BlasBuildEntry {
+        let (output, readback) = create_storage_and_readback(
+            &self.device,
+            "vertex return out",
+            "vertex return readback",
+            144,
+        );
+        let (pipeline, bind_group) = single_tlas_compute_pipeline(
+            &self.device,
+            "vertex return",
+            include_str!("gpu/vertex_return.wgsl"),
+            &tlas,
+            &output,
+        );
+        let entry = wgpu::BlasBuildEntry {
             blas: &blas,
-            geometry: wgpu::BlasGeometries::TriangleGeometries(vec![triangle_geometry(
-                &size,
-                &vertex_buffer,
-            )]),
+            geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
+                index_buffer: indexed.then_some(&index_buffer),
+                first_index: indexed.then_some(0),
+                ..triangle_geometry(&size, &vertex_buffer)
+            }]),
         };
+        let mut encoder = self.encoder("vertex return");
+        encoder.build_acceleration_structures([&entry], [&tlas]);
+        dispatch_compute(&mut encoder, "vertex return", &pipeline, &bind_group, 1);
+        encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, 144);
+        self.queue.submit([encoder.finish()]);
+        let result: Vec<[f32; 4]> = map_readback(&self.device, &readback, "vertex return", None)?;
+        let values: &[f32] = bytemuck::cast_slice(&result);
+        let order = if indexed { [2, 0, 1] } else { [0, 1, 2] };
+        for base in [0, 12] {
+            for (i, index) in order.into_iter().enumerate() {
+                if values[base + i * 4..base + i * 4 + 3] != vertices[index]
+                    || values[base + i * 4 + 3] != 1.0
+                {
+                    return Err(format!(
+                        "indexed={indexed} vertex readback mismatch: {values:?}"
+                    ));
+                }
+            }
+        }
+        if values[24..36] != [0.0; 12] {
+            return Err(format!(
+                "miss returned nonzero vertex positions: {values:?}"
+            ));
+        }
+        Ok(result)
+    }
+
+    pub fn validate_invalid_compaction(&self) -> Result<String, String> {
+        let vertex_buffer = self.blas_input(
+            "forgeax conformance invalid compaction vertices",
+            bytemuck::cast_slice(&[0.0_f32; 9]),
+        );
+        let size = unit_triangle_size(wgpu::AccelerationStructureGeometryFlags::OPAQUE);
+        let blas = self.make_triangle_blas(
+            "forgeax conformance invalid compaction BLAS",
+            vec![size.clone()],
+            wgpu::AccelerationStructureFlags::ALLOW_COMPACTION,
+            DEFAULT_UPDATE,
+        );
+        let entry = single_triangle_build(&blas, &size, &vertex_buffer);
+        self.submit_checked("invalid compaction build", |encoder| {
+            encoder.build_acceleration_structures([&entry], []);
+        })?;
+        self.capture_validation_and_probe(
+            "invalid compaction",
+            "unprepared BLAS compaction was accepted",
+            TriangleVariant::NonIndexed,
+            "compaction",
+            || {
+                let _invalid = self.queue.compact_blas(&blas);
+            },
+        )
+    }
+
+    pub fn run_invalid_ray_robustness(&self) -> Result<String, String> {
+        let (vertex_buffer, size, blas, tlas) = self.make_unit_scene(
+            "invalid-ray",
+            wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+            0,
+        );
+        let build_entry = single_triangle_build(&blas, &size, &vertex_buffer);
         let invalid = self.device.create_buffer_init(&BufferInitDescriptor {
             label: Some("forgeax conformance invalid-ray values"),
             contents: bytemuck::cast_slice(&[
@@ -1631,120 +1262,43 @@ impl GpuHarness {
             ]),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let shader = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("forgeax conformance invalid-ray shader"),
-                source: wgpu::ShaderSource::Wgsl(
-                    include_str!("invalid_ray_observation.wgsl").into(),
-                ),
-            });
-        let pipeline = self
-            .device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("forgeax conformance invalid-ray pipeline"),
-                layout: None,
-                module: &shader,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-        let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("forgeax conformance invalid-ray bindings"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::AccelerationStructure(&tlas),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: invalid.as_entire_binding(),
-                },
-            ],
-        });
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forgeax conformance invalid-ray encoder"),
-            });
-        encoder.build_acceleration_structures([&build_entry], [&tlas]);
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("forgeax conformance invalid-ray query"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, Some(&bindings), &[]);
-            pass.dispatch_workgroups(1, 1, 1);
-        }
-        self.queue.submit(Some(encoder.finish()));
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("invalid-ray device loss or poll failure: {error}"))?;
-        if let Some(error) = pollster::block_on(scope.pop()) {
-            return Err(format!("invalid-ray uncaptured validation: {error}"));
-        }
+        let (pipeline, bindings) = single_tlas_compute_pipeline(
+            &self.device,
+            "forgeax conformance invalid-ray",
+            include_str!("invalid_ray_observation.wgsl"),
+            &tlas,
+            &invalid,
+        );
+        self.submit_checked("invalid-ray", |encoder| {
+            encoder.build_acceleration_structures([&build_entry], [&tlas]);
+            dispatch_compute(
+                encoder,
+                "forgeax conformance invalid-ray query",
+                &pipeline,
+                &bindings,
+                1,
+            );
+        })?;
         self.run_triangle_variant(TriangleVariant::NonIndexed)
             .map_err(|error| format!("device health probe failed after invalid rays: {error}"))?;
         Ok("NaN, infinity, zero direction, reversed t range, and invalid flags caused no device loss; device remained healthy".to_string())
     }
 
     fn execute_blas_rebuild(&self, synchronize_tlas: bool) -> Result<RebuildOutcome, String> {
-        let initial_vertices: [f32; 9] = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0];
         let rebuilt_vertices: [f32; 9] = [2.0, -1.0, 0.0, 4.0, -1.0, 0.0, 3.0, 1.0, 0.0];
         let vertex_buffer = self.device.create_buffer_init(&BufferInitDescriptor {
             label: Some("forgeax conformance rebuild vertices"),
-            contents: bytemuck::cast_slice(&initial_vertices),
+            contents: bytemuck::cast_slice(&UNIT_TRIANGLE),
             usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST,
         });
-        let size = wgpu::BlasTriangleGeometrySizeDescriptor {
-            vertex_format: wgpu::VertexFormat::Float32x3,
-            vertex_count: 3,
-            index_format: None,
-            index_count: None,
-            flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
-        };
-        let blas = self.device.create_blas(
-            &wgpu::CreateBlasDescriptor {
-                label: Some("forgeax conformance rebuild BLAS"),
-                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-            },
-            wgpu::BlasGeometrySizeDescriptors::Triangles {
-                descriptors: vec![size.clone()],
-            },
-        );
-        let mut tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
-            label: Some("forgeax conformance rebuild TLAS"),
-            max_instances: 1,
-            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-        });
-        tlas[0] = Some(wgpu::TlasInstance::new(
-            &blas,
-            affine_rows(Mat4::IDENTITY),
-            0,
-            0xff,
-        ));
-        let build_entry = wgpu::BlasBuildEntry {
-            blas: &blas,
-            geometry: wgpu::BlasGeometries::TriangleGeometries(vec![triangle_geometry(
-                &size,
-                &vertex_buffer,
-            )]),
-        };
-        let mut initial = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forgeax conformance initial rebuild scene"),
-            });
+        let size = unit_triangle_size(wgpu::AccelerationStructureGeometryFlags::OPAQUE);
+        let blas = self.make_default_blas("forgeax conformance rebuild BLAS", vec![size.clone()]);
+        let tlas = self.make_default_tlas("forgeax conformance rebuild TLAS", &blas, 0);
+        let build_entry = single_triangle_build(&blas, &size, &vertex_buffer);
+        let mut initial = self.encoder("forgeax conformance initial rebuild scene");
         initial.build_acceleration_structures([&build_entry], [&tlas]);
         self.queue.submit(Some(initial.finish()));
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("initial rebuild scene poll failed: {error}"))?;
+        self.poll_wait("initial rebuild scene")?;
         self.queue
             .write_buffer(&vertex_buffer, 0, bytemuck::cast_slice(&rebuilt_vertices));
         let resources = QueryResources::create(
@@ -1756,11 +1310,7 @@ impl GpuHarness {
             ],
         );
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forgeax conformance BLAS rebuild"),
-            });
+        let mut encoder = self.encoder("forgeax conformance BLAS rebuild");
         if synchronize_tlas {
             encoder.build_acceleration_structures([&build_entry], [&tlas]);
         } else {
@@ -1768,9 +1318,7 @@ impl GpuHarness {
         }
         resources.encode_query(&mut encoder);
         self.queue.submit(Some(encoder.finish()));
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("BLAS rebuild poll failed: {error}"))?;
+        self.poll_wait("BLAS rebuild")?;
         let validation = pollster::block_on(scope.pop()).map(|error| error.to_string());
         if synchronize_tlas {
             if let Some(error) = validation {
@@ -1795,51 +1343,59 @@ impl GpuHarness {
     ) -> Result<(), String> {
         match schedule {
             BuildSchedule::OneEncoder => {
-                let mut encoder =
-                    self.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("forgeax conformance one-encoder"),
-                        });
+                let mut encoder = self.encoder("forgeax conformance one-encoder");
                 encode_build(&mut encoder, scene);
-                encode_query(&mut encoder, scene);
+                scene.query.encode_query_groups(&mut encoder, 1);
                 self.queue.submit(Some(encoder.finish()));
             }
             BuildSchedule::OrderedCommandBuffers => {
-                let mut build =
-                    self.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("forgeax conformance ordered build"),
-                        });
+                let mut build = self.encoder("forgeax conformance ordered build");
                 encode_build(&mut build, scene);
-                let mut query =
-                    self.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("forgeax conformance ordered query"),
-                        });
-                encode_query(&mut query, scene);
+                let mut query = self.encoder("forgeax conformance ordered query");
+                scene.query.encode_query_groups(&mut query, 1);
                 self.queue.submit([build.finish(), query.finish()]);
             }
             BuildSchedule::SeparateSubmitAndPoll => {
-                let mut build =
-                    self.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("forgeax conformance separate build"),
-                        });
+                let mut build = self.encoder("forgeax conformance separate build");
                 encode_build(&mut build, scene);
                 self.queue.submit(Some(build.finish()));
-                self.device
-                    .poll(wgpu::PollType::wait_indefinitely())
-                    .map_err(|error| format!("build poll failed: {error}"))?;
-                let mut query =
-                    self.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("forgeax conformance separate query"),
-                        });
-                encode_query(&mut query, scene);
+                self.poll_wait("build")?;
+                let mut query = self.encoder("forgeax conformance separate query");
+                scene.query.encode_query_groups(&mut query, 1);
                 self.queue.submit(Some(query.finish()));
             }
         }
         Ok(())
+    }
+}
+
+fn single_aabb_build<'a>(
+    blas: &'a wgpu::Blas,
+    size: &'a wgpu::BlasAABBGeometrySizeDescriptor,
+    aabb_buffer: &'a wgpu::Buffer,
+    stride: u64,
+    primitive_offset: u32,
+) -> wgpu::BlasBuildEntry<'a> {
+    wgpu::BlasBuildEntry {
+        blas,
+        geometry: wgpu::BlasGeometries::AabbGeometries(vec![wgpu::BlasAabbGeometry {
+            size,
+            stride,
+            aabb_buffer,
+            primitive_offset,
+        }]),
+    }
+}
+
+fn unit_triangle_size(
+    flags: wgpu::AccelerationStructureGeometryFlags,
+) -> wgpu::BlasTriangleGeometrySizeDescriptor {
+    wgpu::BlasTriangleGeometrySizeDescriptor {
+        vertex_format: wgpu::VertexFormat::Float32x3,
+        vertex_count: 3,
+        index_format: None,
+        index_count: None,
+        flags,
     }
 }
 
@@ -1857,6 +1413,60 @@ fn triangle_geometry<'a>(
         transform_buffer: None,
         transform_buffer_offset: None,
     }
+}
+
+pub(super) fn single_triangle_build<'a>(
+    blas: &'a wgpu::Blas,
+    size: &'a wgpu::BlasTriangleGeometrySizeDescriptor,
+    vertex_buffer: &'a wgpu::Buffer,
+) -> wgpu::BlasBuildEntry<'a> {
+    wgpu::BlasBuildEntry {
+        blas,
+        geometry: wgpu::BlasGeometries::TriangleGeometries(vec![triangle_geometry(
+            size,
+            vertex_buffer,
+        )]),
+    }
+}
+
+pub(super) fn readback_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    create_readback_buffer(device, label, size)
+}
+
+pub(super) fn single_tlas_compute_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    shader_source: &'static str,
+    tlas: &wgpu::Tlas,
+    buffer: &wgpu::Buffer,
+) -> (wgpu::ComputePipeline, wgpu::BindGroup) {
+    let pipeline = create_compute_pipeline_wgsl(device, label, shader_source, "main");
+    let bindings = create_bind_group_entries(
+        device,
+        label,
+        &pipeline.get_bind_group_layout(0),
+        &[
+            (0, wgpu::BindingResource::AccelerationStructure(tlas)),
+            (1, buffer.as_entire_binding()),
+        ],
+    );
+    (pipeline, bindings)
+}
+
+pub(super) fn dispatch_compute(
+    encoder: &mut wgpu::CommandEncoder,
+    label: &str,
+    pipeline: &wgpu::ComputePipeline,
+    bindings: &wgpu::BindGroup,
+    groups: u32,
+) {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some(label),
+        timestamp_writes: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, Some(bindings), &[]);
+    pass.dispatch_workgroups(groups, 1, 1);
 }
 
 struct QueryResources {
@@ -1894,52 +1504,35 @@ impl QueryResources {
             usage: wgpu::BufferUsages::STORAGE,
         });
         let size = (rays.len() * OBSERVATION_SIZE) as u64;
-        let output = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("forgeax conformance scenario observations"),
+        let (output, readback) = create_storage_and_readback(
+            device,
+            "forgeax conformance scenario observations",
+            "forgeax conformance scenario readback",
             size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("forgeax conformance scenario readback"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("forgeax conformance observation shader"),
-            source: wgpu::ShaderSource::Wgsl(shader_source.into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("forgeax conformance scenario pipeline"),
-            layout: None,
-            module: &shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("forgeax conformance scenario bindings"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: if scenes.len() == 1 {
+        );
+        let pipeline = create_compute_pipeline_wgsl(
+            device,
+            "forgeax conformance scenario",
+            shader_source,
+            "main",
+        );
+        let bindings = create_bind_group_entries(
+            device,
+            "forgeax conformance scenario bindings",
+            &pipeline.get_bind_group_layout(0),
+            &[
+                (
+                    0,
+                    if scenes.len() == 1 {
                         wgpu::BindingResource::AccelerationStructure(scenes[0])
                     } else {
                         wgpu::BindingResource::AccelerationStructureArray(scenes)
                     },
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: ray_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: output.as_entire_binding(),
-                },
+                ),
+                (1, ray_buffer.as_entire_binding()),
+                (2, output.as_entire_binding()),
             ],
-        });
+        );
         Self {
             _rays: ray_buffer,
             output,
@@ -1955,15 +1548,13 @@ impl QueryResources {
     }
 
     fn encode_query_groups(&self, encoder: &mut wgpu::CommandEncoder, groups: u32) {
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("forgeax conformance scenario query"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, Some(&self.bindings), &[]);
-            pass.dispatch_workgroups(groups, 1, 1);
-        }
+        dispatch_compute(
+            encoder,
+            "forgeax conformance scenario query",
+            &self.pipeline,
+            &self.bindings,
+            groups,
+        );
         encoder.copy_buffer_to_buffer(
             &self.output,
             0,
@@ -1975,41 +1566,29 @@ impl QueryResources {
 }
 
 impl ReferenceScene {
-    fn create(device: &wgpu::Device) -> Result<Self, String> {
-        let vertices: [f32; 9] = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0];
-        let indices: [u32; 3] = [0, 1, 2];
-        let vertex_buffer = device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("forgeax conformance triangle vertices"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::BLAS_INPUT,
-        });
-        let index_buffer = device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("forgeax conformance triangle indices"),
-            contents: bytemuck::cast_slice(&indices),
-            usage: wgpu::BufferUsages::BLAS_INPUT,
-        });
+    fn create(harness: &GpuHarness) -> Result<Self, String> {
+        let vertices = harness.blas_input(
+            "forgeax conformance triangle vertices",
+            bytemuck::cast_slice(&UNIT_TRIANGLE),
+        );
+        let index_buffer = harness.blas_input(
+            "forgeax conformance triangle indices",
+            bytemuck::cast_slice(&[0_u32, 1, 2]),
+        );
         let geometry_size = wgpu::BlasTriangleGeometrySizeDescriptor {
-            vertex_format: wgpu::VertexFormat::Float32x3,
-            vertex_count: 3,
             index_format: Some(wgpu::IndexFormat::Uint32),
             index_count: Some(3),
-            flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+            ..unit_triangle_size(wgpu::AccelerationStructureGeometryFlags::OPAQUE)
         };
-        let blas = device.create_blas(
-            &wgpu::CreateBlasDescriptor {
-                label: Some("forgeax conformance triangle BLAS"),
-                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-            },
-            wgpu::BlasGeometrySizeDescriptors::Triangles {
-                descriptors: vec![geometry_size.clone()],
-            },
+        let blas = harness.make_default_blas(
+            "forgeax conformance triangle BLAS",
+            vec![geometry_size.clone()],
         );
-        let mut tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
+        let mut tlas = harness.device.create_tlas(&wgpu::CreateTlasDescriptor {
             label: Some("forgeax conformance reference TLAS"),
             max_instances: 2,
-            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+            flags: DEFAULT_AS_FLAGS,
+            update_mode: DEFAULT_UPDATE,
         });
         tlas[0] = Some(wgpu::TlasInstance::new(
             &blas,
@@ -2029,61 +1608,14 @@ impl ReferenceScene {
             input_ray(Vec3::new(0.0, 3.0, 2.0), Vec3::NEG_Z, 0xff),
             input_ray(Vec3::new(0.0, 0.0, 2.0), Vec3::NEG_Z, 0x02),
         ];
-        let ray_buffer = device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("forgeax conformance rays"),
-            contents: bytemuck::cast_slice(&rays),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let output = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("forgeax conformance observations"),
-            size: (RAY_COUNT * OBSERVATION_SIZE) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("forgeax conformance observation readback"),
-            size: (RAY_COUNT * OBSERVATION_SIZE) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let shader = device.create_shader_module(wgpu::include_wgsl!("core_observation.wgsl"));
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("forgeax conformance core observation"),
-            layout: None,
-            module: &shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("forgeax conformance core bindings"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::AccelerationStructure(&tlas),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: ray_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: output.as_entire_binding(),
-                },
-            ],
-        });
+        let query = QueryResources::create(&harness.device, &tlas, &rays);
         Ok(Self {
-            _vertices: vertex_buffer,
-            _indices: index_buffer,
+            vertices,
+            indices: index_buffer,
             blas,
             tlas,
             geometry_size,
-            _rays: ray_buffer,
-            output,
-            readback,
-            pipeline,
-            bindings,
+            query,
         })
     }
 
@@ -2091,14 +1623,9 @@ impl ReferenceScene {
         wgpu::BlasBuildEntry {
             blas: &self.blas,
             geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
-                size: &self.geometry_size,
-                vertex_buffer: &self._vertices,
-                first_vertex: 0,
-                vertex_stride: mem::size_of::<[f32; 3]>() as u64,
-                index_buffer: Some(&self._indices),
+                index_buffer: Some(&self.indices),
                 first_index: Some(0),
-                transform_buffer: None,
-                transform_buffer_offset: None,
+                ..triangle_geometry(&self.geometry_size, &self.vertices)
             }]),
         }
     }
@@ -2108,47 +1635,55 @@ fn encode_build(encoder: &mut wgpu::CommandEncoder, scene: &ReferenceScene) {
     encoder.build_acceleration_structures(Some(&scene.build_entry()), Some(&scene.tlas));
 }
 
-fn encode_query(encoder: &mut wgpu::CommandEncoder, scene: &ReferenceScene) {
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("forgeax conformance query"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&scene.pipeline);
-        pass.set_bind_group(0, Some(&scene.bindings), &[]);
-        pass.dispatch_workgroups(1, 1, 1);
-    }
-    encoder.copy_buffer_to_buffer(
-        &scene.output,
-        0,
-        &scene.readback,
-        0,
-        (RAY_COUNT * OBSERVATION_SIZE) as u64,
-    );
+pub(super) fn map_readback<T: Pod>(
+    device: &wgpu::Device,
+    readback: &wgpu::Buffer,
+    label: &str,
+    byte_limit: Option<u64>,
+) -> Result<Vec<T>, String> {
+    map_readback_pod(device, readback, label, byte_limit, Duration::from_secs(30))
 }
 
 fn map_observations(
     device: &wgpu::Device,
     readback: &wgpu::Buffer,
 ) -> Result<Vec<GpuObservation>, String> {
-    let (sender, receiver) = mpsc::channel();
-    readback.map_async(wgpu::MapMode::Read, .., move |result| {
-        let _ = sender.send(result);
-    });
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|error| format!("observation map poll failed: {error}"))?;
-    receiver
-        .recv_timeout(Duration::from_secs(30))
-        .map_err(|error| format!("observation map callback timed out: {error}"))?
-        .map_err(|error| format!("observation map failed: {error}"))?;
-    let mapped = readback
-        .get_mapped_range(..)
-        .map_err(|error| format!("observation mapped range failed: {error}"))?;
-    let observations = bytemuck::cast_slice::<u8, GpuObservation>(&mapped).to_vec();
-    drop(mapped);
-    readback.unmap();
-    Ok(observations)
+    map_readback(device, readback, "observation", None)
+}
+
+fn unit_triangle_oracle(origin_x: f32) -> Option<super::oracle::TriangleHit> {
+    intersect_triangle(
+        Ray {
+            origin: Vec3::new(origin_x, 0.0, 2.0),
+            direction: Vec3::NEG_Z,
+            t_min: 0.01,
+            t_max: 10.0,
+        },
+        Triangle {
+            vertices: [
+                Vec3::new(-1.0 + origin_x, -1.0, 0.0),
+                Vec3::new(1.0 + origin_x, -1.0, 0.0),
+                Vec3::new(origin_x, 1.0, 0.0),
+            ],
+        },
+    )
+}
+
+fn verify_triangle_hit(
+    label: &str,
+    actual: &GpuObservation,
+    expected: &super::oracle::TriangleHit,
+) -> Result<(), String> {
+    if actual.kind != 1
+        || actual.geometry_index != 0
+        || actual.primitive_index != 0
+        || !approximately_equal(actual.t, expected.t)
+        || !approximately_equal(actual.barycentrics[0], expected.barycentrics[0])
+        || !approximately_equal(actual.barycentrics[1], expected.barycentrics[1])
+    {
+        return Err(format!("{label} observation mismatch: {actual:?}"));
+    }
+    Ok(())
 }
 
 fn validate_reference_observations(observations: &[GpuObservation]) -> Result<(), String> {
@@ -2158,34 +1693,12 @@ fn validate_reference_observations(observations: &[GpuObservation]) -> Result<()
             observations.len()
         ));
     }
-    let triangle = Triangle {
-        vertices: [
-            Vec3::new(-1.0, -1.0, 0.0),
-            Vec3::new(1.0, -1.0, 0.0),
-            Vec3::new(0.0, 1.0, 0.0),
-        ],
-    };
-    let expected = intersect_triangle(
-        Ray {
-            origin: Vec3::new(0.0, 0.0, 2.0),
-            direction: Vec3::NEG_Z,
-            t_min: 0.01,
-            t_max: 10.0,
-        },
-        triangle,
-    )
-    .ok_or_else(|| "CPU triangle oracle unexpectedly missed".to_string())?;
+    let expected = unit_triangle_oracle(0.0)
+        .ok_or_else(|| "CPU triangle oracle unexpectedly missed".to_string())?;
     for (index, custom_data, instance_index) in [(0, 0x00_a1_b2, 0), (1, 0x00_ff_ff_ff, 1)] {
         let actual = &observations[index];
-        if actual.kind != 1
-            || actual.instance_custom_data != custom_data
-            || actual.instance_index != instance_index
-            || actual.geometry_index != 0
-            || actual.primitive_index != 0
-            || !approximately_equal(actual.t, expected.t)
-            || !approximately_equal(actual.barycentrics[0], expected.barycentrics[0])
-            || !approximately_equal(actual.barycentrics[1], expected.barycentrics[1])
-        {
+        verify_triangle_hit(&format!("ray {index}"), actual, &expected)?;
+        if actual.instance_custom_data != custom_data || actual.instance_index != instance_index {
             return Err(format!("ray {index} observation mismatch: {actual:?}"));
         }
     }
@@ -2241,6 +1754,7 @@ fn environment_snapshot(
         .iter_names()
         .map(|(name, _)| name.to_string())
         .collect();
+    let has = |flag| features.contains(flag);
     EnvironmentSnapshot {
         wgpu_version: WGPU_VERSION.to_string(),
         wgpu_tag: format!("v{WGPU_VERSION}"),
@@ -2255,16 +1769,20 @@ fn environment_snapshot(
         capabilities,
         features: FeatureSnapshot {
             names,
-            experimental_ray_query: features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY),
-            experimental_ray_hit_vertex_return: features
-                .contains(wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN),
-            extended_acceleration_structure_vertex_formats: features
-                .contains(wgpu::Features::EXTENDED_ACCELERATION_STRUCTURE_VERTEX_FORMATS),
-            acceleration_structure_binding_array: features
-                .contains(wgpu::Features::ACCELERATION_STRUCTURE_BINDING_ARRAY),
-            experimental_ray_tracing_pipelines: features
-                .contains(wgpu::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES),
-            timestamp_query: features.contains(wgpu::Features::TIMESTAMP_QUERY),
+            experimental_ray_query: has(wgpu::Features::EXPERIMENTAL_RAY_QUERY),
+            experimental_ray_hit_vertex_return: has(
+                wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN,
+            ),
+            extended_acceleration_structure_vertex_formats: has(
+                wgpu::Features::EXTENDED_ACCELERATION_STRUCTURE_VERTEX_FORMATS,
+            ),
+            acceleration_structure_binding_array: has(
+                wgpu::Features::ACCELERATION_STRUCTURE_BINDING_ARRAY,
+            ),
+            experimental_ray_tracing_pipelines: has(
+                wgpu::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES,
+            ),
+            timestamp_query: has(wgpu::Features::TIMESTAMP_QUERY),
         },
         limits: AccelerationStructureLimits {
             max_blas_primitive_count: limits.max_blas_primitive_count,

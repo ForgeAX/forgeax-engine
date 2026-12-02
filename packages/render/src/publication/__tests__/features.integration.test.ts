@@ -102,15 +102,17 @@ it('resends retained exact material bytes and its old program to a new receiver 
   const world = new World({ assets });
   const key = 'game::retained-material-epoch';
   const shader = '@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(0); }';
-  assets.shaderRegistry.installMaterialArtifact(key, {
-    source: shader,
-    paramSchema: [],
-    receipt: createMaterialProgramArtifactReceipt({
-      schema: [],
-      directEntry: 'vs_main',
-      vertexInputs: [],
-    }),
-  });
+  const selected = 'game::retained-feature-program';
+  for (const program of [key, selected])
+    assets.shaderRegistry.installMaterialArtifact(program, {
+      source: shader,
+      paramSchema: [],
+      receipt: createMaterialProgramArtifactReceipt({
+        schema: [],
+        directEntry: 'vs_main',
+        vertexInputs: [],
+      }),
+    });
   const handle = assets.create(Materials.unlit([0.2, 0.4, 0.8, 1])).unwrap();
   const value = runtimeAssets(assets).resolveAsset(handle).unwrap();
   const projection: MaterialRenderProjection = {
@@ -158,6 +160,7 @@ it('resends retained exact material bytes and its old program to a new receiver 
           value: asset.value,
         });
       }
+      context.referenceMaterialProgram?.(selected);
       return ok(references);
     },
     plan: () => ok({ work: [{ scope: 'frame', resources: [], passes: [] }] }),
@@ -180,7 +183,10 @@ it('resends retained exact material bytes and its old program to a new receiver 
             value: { values: { baseColor: [0.2, 0.4, 0.8, 1] } },
           },
         ]);
-        expect(candidate.packet.programs.map((program) => program.key)).toEqual([key]);
+        expect(candidate.packet.programs.map((program) => program.key).sort()).toEqual([
+          selected,
+          key,
+        ]);
         const message = structuredClone(candidate.message, {
           transfer: renderPublicationTransfers(candidate.message),
         });
@@ -191,6 +197,9 @@ it('resends retained exact material bytes and its old program to a new receiver 
           materialSourceScope(accepted.resources, references).resolveAsset(handle).unwrap(),
         ).toMatchObject({ values: { baseColor: [0.2, 0.4, 0.8, 1] } });
         expect(receivedAssets.shaderRegistry.findMaterialArtifact(key).unwrap().source).toBe(
+          shader,
+        );
+        expect(receivedAssets.shaderRegistry.findMaterialArtifact(selected).unwrap().source).toBe(
           shader,
         );
         publisher.recycle(message.revision, renderPublicationTransfers(message)).unwrap();
@@ -416,7 +425,7 @@ it('publishes LOD GUID dependencies and rejects a missing lower-detail asset bef
   const assetHandle = assets
     .create({
       ...mesh,
-      lods: [{ mesh: parsed.value, screenCoverage: 0.5 }],
+      lods: [{ mesh: parsed.value, screenSize: 0.5 }],
     })
     .unwrap();
   world

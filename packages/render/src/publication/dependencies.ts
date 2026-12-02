@@ -4,18 +4,20 @@ import type {
   RenderableSnapshot,
 } from '../render-system-extract';
 
+const MATERIAL_HANDLE_KEYS = [
+  'materialHandle',
+  'baseColorTexture',
+  'metallicRoughnessTexture',
+  'normalTexture',
+  'emissiveTexture',
+  'occlusionTexture',
+] as const satisfies readonly (keyof MaterialSnapshot)[];
+
 /** Asset handles bound by one material, independent of its renderable's geometry. */
 export function collectMaterialDependencies(material: MaterialSnapshot, into: Set<number>): void {
-  if (material.materialHandle) into.add(material.materialHandle);
-  if (material.baseColorTexture) into.add(material.baseColorTexture);
-  if (material.metallicRoughnessTexture) into.add(material.metallicRoughnessTexture);
-  if (material.normalTexture) into.add(material.normalTexture);
-  if (material.emissiveTexture) into.add(material.emissiveTexture);
-  if (material.occlusionTexture) into.add(material.occlusionTexture);
-  if (material.textureHandles)
-    for (const handle of material.textureHandles.values()) into.add(handle);
-  if (material.samplerHandles)
-    for (const handle of material.samplerHandles.values()) into.add(handle);
+  for (const key of MATERIAL_HANDLE_KEYS) if (material[key]) into.add(material[key]);
+  for (const handle of material.textureHandles?.values() ?? []) into.add(handle);
+  for (const handle of material.samplerHandles?.values() ?? []) into.add(handle);
 }
 
 function collectRowMaterials(
@@ -144,18 +146,7 @@ export function forEachLightAsset(
 }
 
 /** Binding roots; transitive resource holds belong to the asset owner graph. */
-export function renderableAssetRoots(
-  row: Pick<
-    RenderableSnapshot,
-    | 'glyph'
-    | 'tilemap'
-    | 'terrain'
-    | 'assetHandle'
-    | 'skinBinding'
-    | 'materialOverrides'
-    | 'materials'
-  >,
-): readonly number[] {
+export function renderableAssetRoots(row: DependencyRow): readonly number[] {
   if (row.glyph !== undefined) return [row.glyph.font];
   if (row.tilemap !== undefined) return [row.tilemap.tileset];
   if (row.terrain !== undefined) return [row.terrain.handle];

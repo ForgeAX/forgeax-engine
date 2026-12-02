@@ -10,10 +10,17 @@ export { type DraftedPrismOptions, draftedPrism } from './draft';
 export * from './edit';
 export { type PipeElbowOptions, pipeElbow } from './elbow';
 export * from './feature-constraints';
-export { type EdgeBlend, filletBetween, filletEdgeGeometry } from './fillet';
-export { type FilletBoxOptions, filletBox } from './fillet-box';
-export { type FilletCylinderOptions, filletCylinder } from './fillet-cylinder';
-export { type FilletPrismOptions, filletPrism } from './fillet-prism';
+export {
+  type EdgeBlend,
+  type FilletBoxOptions,
+  type FilletCylinderOptions,
+  type FilletPrismOptions,
+  filletBetween,
+  filletBox,
+  filletCylinder,
+  filletEdgeGeometry,
+  filletPrism,
+} from './fillet';
 export * from './heal';
 export { type HousingOptions, housing } from './housing';
 export {
@@ -29,8 +36,13 @@ export {
   type SurfaceIntersection,
 } from './intersect';
 export * from './loft';
-export * from './measure';
-export { measureTrimmedFace, type TrimmedFaceMeasure } from './measure-trimmed';
+export {
+  type FaceMeasure,
+  type Measure,
+  measure,
+  measureTrimmedFace,
+  type TrimmedFaceMeasure,
+} from './measure';
 export { offsetSurface } from './offset';
 export * from './pattern';
 export {

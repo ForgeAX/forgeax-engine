@@ -94,6 +94,7 @@ export async function fullAtmosphereCases(backend: 'webgpu' | 'wgpu-webgl2') {
     host = await constructRuntimeRendererHost(canvas, {
       rhi: recorder.backend.rhi,
       rhiInstrumentation: {
+        onDeviceLost: () => recorder.deviceLost(),
         resolveSurfaceDevice: (device) =>
           ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
       },
@@ -475,8 +476,10 @@ export async function fullAtmosphereCases(backend: 'webgpu' | 'wgpu-webgl2') {
         const extension = canvas.getContext('webgl2')?.getExtension('WEBGL_lose_context');
         if (!extension) throw new Error('Actual WebGL context-loss extension required');
         lossRequested = true;
+        const captureGeneration = recorder.captureGeneration;
         extension.loseContext();
         await expect.poll(() => renderer.state()).toBe('device-lost');
+        expect(recorder.captureGeneration).toBe(captureGeneration + 1);
         const restored = new Promise<void>((resolve) =>
           canvas.addEventListener('webglcontextrestored', () => resolve(), { once: true }),
         );

@@ -1,14 +1,12 @@
 import { domainFailureError } from './errors.js';
 import { createToolRuntime } from './runtime.js';
 import type {
-  JsonValue,
   ToolCallerIdentity,
   ToolContribution,
   ToolDescriptor,
   ToolExecutionOwner,
   ToolRun,
   ToolRunOptions,
-  ToolRuntimeError,
   ToolTerminal,
 } from './types.js';
 import { TOOL_REALMS } from './types.js';
@@ -81,7 +79,6 @@ export interface ToolApi {
 interface ProviderRecord {
   readonly input: ToolApiProviderInput;
   readonly owner: ToolExecutionOwner;
-  readonly runtime: ReturnType<typeof createToolRuntime>;
   readonly runs: Set<ToolRun<unknown>>;
   state: ToolApiProviderState;
   fiberState?: string;
@@ -103,17 +100,14 @@ function providerKey(sourceId: string, providerId: string): string {
   return `${sourceId}\u0000${providerId}`;
 }
 
-function apiFailure(
+function failRun<TResult>(
   code: string,
   expected: string,
   hint: string,
-  detail: JsonValue,
-): ToolRuntimeError {
-  return domainFailureError(code, expected, hint, detail);
-}
-
-function failedRun<TResult>(failure: ToolRuntimeError): ToolRun<TResult> {
+  detail?: import('./types.js').JsonValue,
+): ToolRun<TResult> {
   const id = `api:${crypto.randomUUID()}`;
+  const failure = domainFailureError(code, expected, hint, detail);
   const terminal: Promise<ToolTerminal<TResult>> = Promise.resolve({
     outcome: 'failed',
     failure,
@@ -172,6 +166,27 @@ function validateProvider(input: ToolApiProviderInput): void {
   }
 }
 
+function providerSnapshot(record: ProviderRecord): ToolApiProviderSnapshot {
+  return {
+    owner: record.owner,
+    state: record.state,
+    ...(record.fiberState === undefined ? {} : { fiberState: record.fiberState }),
+    callable: record.state === 'active',
+    operationIds: record.input.tools.map(({ descriptor }) => descriptor.id),
+  };
+}
+
+function operationRecord(record: ProviderRecord, descriptor: ToolDescriptor): ToolApiRecord {
+  return {
+    descriptor,
+    owner: record.owner,
+    providerState: record.state,
+    declared: true,
+    callable: record.state === 'active',
+    ...(record.fiberState === undefined ? {} : { fiberState: record.fiberState }),
+  };
+}
+
 /**
  * Create the one effective Tool API capability for a Context/owner.
  *
@@ -181,12 +196,14 @@ function validateProvider(input: ToolApiProviderInput): void {
  */
 export function createToolApi(): ToolApi {
   const providers = new Map<string, ProviderRecord>();
+  const { run: execute } = createToolRuntime([]);
   const listeners = new Set<(snapshot: ToolApiSnapshot) => void>();
   let providerGeneration = 0;
   let disposed = false;
   let disposal: Promise<void> | undefined;
 
   const notify = (): void => {
+    if (!listeners.size) return;
     const value = api.snapshot();
     for (const listener of listeners) {
       try {
@@ -197,39 +214,25 @@ export function createToolApi(): ToolApi {
     }
   };
 
-  const snapshot = (): ToolApiSnapshot => {
-    const providerSnapshots: ToolApiProviderSnapshot[] = [];
+  const list = (): ToolApiRecord[] => {
     const operations: ToolApiRecord[] = [];
-    for (const record of providers.values()) {
-      providerSnapshots.push({
-        owner: record.owner,
-        state: record.state,
-        ...(record.fiberState === undefined ? {} : { fiberState: record.fiberState }),
-        callable: record.state === 'active',
-        operationIds: record.input.tools.map(({ descriptor }) => descriptor.id),
-      });
-      for (const contribution of record.input.tools) {
-        operations.push({
-          descriptor: contribution.descriptor,
-          owner: record.owner,
-          providerState: record.state,
-          declared: true,
-          callable: record.state === 'active',
-          ...(record.fiberState === undefined ? {} : { fiberState: record.fiberState }),
-        });
-      }
-    }
-    providerSnapshots.sort((left, right) =>
+    for (const record of providers.values())
+      for (const { descriptor } of record.input.tools)
+        operations.push(operationRecord(record, descriptor));
+    return operations.sort(
+      (left, right) =>
+        left.owner.sourceId.localeCompare(right.owner.sourceId) ||
+        left.descriptor.id.localeCompare(right.descriptor.id),
+    );
+  };
+  const snapshot = (): ToolApiSnapshot => ({
+    providers: Array.from(providers.values(), providerSnapshot).sort((left, right) =>
       providerKey(left.owner.sourceId, left.owner.providerId).localeCompare(
         providerKey(right.owner.sourceId, right.owner.providerId),
       ),
-    );
-    operations.sort((left, right) => {
-      const source = left.owner.sourceId.localeCompare(right.owner.sourceId);
-      return source !== 0 ? source : left.descriptor.id.localeCompare(right.descriptor.id);
-    });
-    return { providers: providerSnapshots, operations };
-  };
+    ),
+    operations: list(),
+  });
 
   const retireProvider = (record: ProviderRecord, reason: string): Promise<void> => {
     if (record.retirement !== undefined) return record.retirement;
@@ -279,11 +282,9 @@ export function createToolApi(): ToolApi {
       ...(input.fiberId === undefined ? {} : { fiberId: input.fiberId }),
       ...(input.module === undefined ? {} : { module: input.module }),
     };
-    const runtime = createToolRuntime(input.tools);
     const record: ProviderRecord = {
       input: { ...input, tools: [...input.tools] },
       owner,
-      runtime,
       runs: new Set(),
       state: input.initialState ?? 'active',
       ...(input.fiberState === undefined ? {} : { fiberState: input.fiberState }),
@@ -309,117 +310,86 @@ export function createToolApi(): ToolApi {
       owner,
       activate,
       fail,
-      snapshot: () => ({
-        owner,
-        state: record.state,
-        ...(record.fiberState === undefined ? {} : { fiberState: record.fiberState }),
-        callable: record.state === 'active',
-        operationIds: record.input.tools.map(({ descriptor }) => descriptor.id),
-      }),
+      snapshot: () => providerSnapshot(record),
       revoke: (reason = 'provider revoked') => retireProvider(record, reason),
     });
   };
 
-  const findRecords = (id: string, sourceId?: string): ProviderRecord[] =>
-    [...providers.values()].filter(
-      (record) =>
-        (sourceId === undefined || record.owner.sourceId === sourceId) &&
-        record.input.tools.some(({ descriptor }) => descriptor.id === id),
-    );
+  const find = (id: string, sourceId?: string) => {
+    const matches: { record: ProviderRecord; tool: ToolContribution }[] = [];
+    for (const record of providers.values()) {
+      if (sourceId !== undefined && record.owner.sourceId !== sourceId) continue;
+      const tool = record.input.tools.find(({ descriptor }) => descriptor.id === id);
+      if (tool) matches.push({ record, tool });
+    }
+    return matches;
+  };
 
   const run = <TResult = unknown>(
     id: string,
     args: unknown,
     options: ToolApiRunOptions = {},
   ): ToolRun<TResult> => {
-    if (disposed) {
-      return failedRun<TResult>(
-        apiFailure(
-          'api-disposed',
-          'the Tool API owner to remain available',
-          'Create a fresh owner and retry the operation.',
-          { operation: id },
-        ),
+    if (disposed)
+      return failRun<TResult>(
+        'api-disposed',
+        'the Tool API owner to remain available',
+        'Create a fresh owner and retry the operation.',
+        { operation: id },
       );
-    }
-    if (options.providerId !== undefined && options.sourceId === undefined) {
-      return failedRun<TResult>(
-        apiFailure(
-          'api-source-required',
-          `operation ${id} to include its explicit sourceId with providerId`,
-          'Refresh Tool API sources and pass both sourceId and providerId from one snapshot.',
-          { operation: id, providerId: options.providerId },
-        ),
+    if (options.providerId !== undefined && options.sourceId === undefined)
+      return failRun<TResult>(
+        'api-source-required',
+        `operation ${id} to include its explicit sourceId with providerId`,
+        'Refresh Tool API sources and pass both sourceId and providerId from one snapshot.',
+        { operation: id, providerId: options.providerId },
       );
-    }
-    const matches = findRecords(id, options.sourceId);
-    const active = matches.filter((record) => record.state === 'active');
-    const selected =
+    const matches = find(id, options.sourceId);
+    const active = matches.filter(({ record }) => record.state === 'active');
+    const match =
       options.providerId === undefined
         ? active.length === 1
           ? active[0]
           : undefined
-        : active.find((record) => record.owner.providerId === options.providerId);
-    if (selected === undefined) {
-      const code =
+        : active.find(({ record }) => record.owner.providerId === options.providerId);
+    if (match === undefined)
+      return failRun<TResult>(
         matches.length === 0 || active.length === 0
           ? 'api-operation-unavailable'
-          : 'api-provider-route-required';
-      return failedRun<TResult>(
-        apiFailure(
-          code,
-          `operation ${id} to have one active, explicitly routable provider`,
-          'Refresh Tool API sources and select the providerId/sourceId returned by discovery.',
-          {
-            operation: id,
-            ...(options.providerId === undefined ? {} : { providerId: options.providerId }),
-            providers: matches.map((record) => record.owner.providerId),
-          },
-        ),
+          : 'api-provider-route-required',
+        `operation ${id} to have one active, explicitly routable provider`,
+        'Refresh Tool API sources and select the providerId/sourceId returned by discovery.',
+        {
+          operation: id,
+          ...(options.providerId === undefined ? {} : { providerId: options.providerId }),
+          providers: matches.map(({ record }) => record.owner.providerId),
+        },
       );
-    }
-    if (options.generation !== undefined && options.generation !== selected.owner.generation) {
-      return failedRun<TResult>(
-        apiFailure(
-          'api-stale-generation',
-          `provider ${selected.owner.providerId} generation ${options.generation} to match ${selected.owner.generation}`,
-          'Refresh the source snapshot before retrying the operation.',
-          {
-            operation: id,
-            providerId: selected.owner.providerId,
-            expectedGeneration: selected.owner.generation,
-            actualGeneration: options.generation,
-          },
-        ),
+    const { record: selected, tool } = match;
+    if (options.generation !== undefined && options.generation !== selected.owner.generation)
+      return failRun<TResult>(
+        'api-stale-generation',
+        `provider ${selected.owner.providerId} generation ${options.generation} to match ${selected.owner.generation}`,
+        'Refresh the source snapshot before retrying the operation.',
+        {
+          operation: id,
+          providerId: selected.owner.providerId,
+          expectedGeneration: selected.owner.generation,
+          actualGeneration: options.generation,
+        },
       );
-    }
-    const contribution = selected.input.tools.find(({ descriptor }) => descriptor.id === id);
-    if (contribution === undefined) {
-      return failedRun<TResult>(
-        apiFailure(
-          'api-operation-unavailable',
-          `operation ${id} to remain published by its provider`,
-          'Refresh Tool API sources before retrying.',
-          { operation: id },
-        ),
+    if (selected.input.authorize?.(options.caller, tool.descriptor) === false)
+      return failRun<TResult>(
+        'api-unauthorized',
+        `caller to be authorized for operation ${id}`,
+        'Use the authenticated Host connection and the capability it was granted.',
+        { operation: id, providerId: selected.owner.providerId },
       );
-    }
-    if (selected.input.authorize?.(options.caller, contribution.descriptor) === false) {
-      return failedRun<TResult>(
-        apiFailure(
-          'api-unauthorized',
-          `caller to be authorized for operation ${id}`,
-          'Use the authenticated Host connection and the capability it was granted.',
-          { operation: id, providerId: selected.owner.providerId },
-        ),
-      );
-    }
-    const runOptions: ToolRunOptions = {
+    const activeRun = execute(tool, args, {
       ...options,
       owner: selected.owner,
       ...(options.caller === undefined ? {} : { caller: options.caller }),
-    };
-    const activeRun = selected.runtime.run(contribution, args, runOptions);
+    });
     selected.runs.add(activeRun as ToolRun<unknown>);
     void activeRun.executorExited.finally(() =>
       selected.runs.delete(activeRun as ToolRun<unknown>),
@@ -429,23 +399,9 @@ export function createToolApi(): ToolApi {
 
   const api: ToolApi = {
     snapshot,
-    list: () => snapshot().operations,
+    list,
     describe: (id, sourceId) =>
-      findRecords(id, sourceId).flatMap((record) => {
-        const contribution = record.input.tools.find(({ descriptor }) => descriptor.id === id);
-        return contribution === undefined
-          ? []
-          : [
-              {
-                descriptor: contribution.descriptor,
-                owner: record.owner,
-                providerState: record.state,
-                declared: true as const,
-                callable: record.state === 'active',
-                ...(record.fiberState === undefined ? {} : { fiberState: record.fiberState }),
-              },
-            ];
-      }),
+      find(id, sourceId).map(({ record, tool }) => operationRecord(record, tool.descriptor)),
     registerProvider,
     run,
     subscribe(listener) {

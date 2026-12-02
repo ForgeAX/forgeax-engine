@@ -1,11 +1,13 @@
+import { readFile } from 'node:fs/promises';
+import { basename } from 'node:path';
 import {
   compileShader,
   reachableShaderImportIds,
   validateMaterialProgramBindings,
 } from '@forgeax/engine-shader-compiler';
 import { describe, expect, it } from 'vitest';
+import { waterInfoRasterEngineEntries } from '../engine-inputs/engine-shader-roster';
 import { loadEngineShaderEntries } from '../engine-inputs/load-engine-shader-entries';
-import { waterInfoRasterEngineEntries } from '../engine-inputs/water-info-raster-roster';
 
 describe('WaterInfo Engine raster material shaders', () => {
   it('publishes each raster source under its reserved material identifier', async () => {
@@ -51,5 +53,30 @@ describe('WaterInfo Engine raster material shaders', () => {
       'forgeax::water-info-raster-ground',
       'forgeax::water-info-raster-dilation',
     ]);
+  });
+  it('can read a snapshot of the standalone entries before family templates existed', async () => {
+    const current = await loadEngineShaderEntries();
+    const historical = new Map(
+      [
+        current.waterInfoRasterWater,
+        current.waterInfoRasterGround,
+        current.waterInfoRasterDilation,
+        current.depthOfField,
+        current.depthOfFieldMsaa,
+      ].map((file) => [basename(file.id), file.source]),
+    );
+    const loaded = await loadEngineShaderEntries(async (path) => {
+      if (basename(path) === 'water-info-raster.wgsl')
+        throw Object.assign(new Error('File absent from this snapshot'), { code: 'ENOENT' });
+      return historical.get(basename(path)) ?? readFile(path, 'utf8');
+    });
+    for (const key of [
+      'waterInfoRasterWater',
+      'waterInfoRasterGround',
+      'waterInfoRasterDilation',
+      'depthOfField',
+      'depthOfFieldMsaa',
+    ] as const)
+      expect(loaded[key]).toEqual(current[key]);
   });
 });

@@ -445,6 +445,27 @@ impl<'a> DirectGpuPainter<'a> {
 impl RenderContext for DirectGpuPainter<'_> {}
 
 #[cfg(feature = "gpu-wgpu")]
+fn push_direct_gpu_layer(
+    scene: &mut Scene,
+    layers: &mut Vec<LayerKind>,
+    fill: Fill,
+    blend: BlendMode,
+    alpha: f32,
+    transform: Affine,
+    clip: &impl Shape,
+    filter: Option<Arc<Filter>>,
+) {
+    let vello_filter = filter
+        .as_deref()
+        .and_then(|f| convert_filter(f).ok().flatten());
+    scene.set_transform(transform);
+    scene.set_fill_rule(fill);
+    scene.push_clip_path(&clip.into_path(0.1));
+    scene.push_layer(None, Some(blend), Some(alpha), None, vello_filter);
+    layers.push(LayerKind::Layer);
+}
+
+#[cfg(feature = "gpu-wgpu")]
 impl PaintScene for DirectGpuPainter<'_> {
     fn reset(&mut self) {
         self.scene.reset();
@@ -458,19 +479,19 @@ impl PaintScene for DirectGpuPainter<'_> {
         alpha: f32,
         transform: Affine,
         clip: &impl Shape,
-        _filter: Option<Arc<Filter>>,
+        filter: Option<Arc<Filter>>,
         _backdrop_filter: Option<Arc<Filter>>,
     ) {
-        self.scene.set_transform(transform);
-        self.scene.set_fill_rule(fill);
-        self.scene.push_clip_path(&clip.into_path(0.1));
-        let _ = blend.into();
-        if alpha < 0.999 {
-            self.scene.push_layer(None, None, Some(alpha), None, None);
-            self.layers.push(LayerKind::Layer);
-        } else {
-            self.layers.push(LayerKind::Clip);
-        }
+        push_direct_gpu_layer(
+            self.scene,
+            &mut self.layers,
+            fill,
+            blend.into(),
+            alpha,
+            transform,
+            clip,
+            filter,
+        );
     }
 
     fn push_clip_layer(&mut self, fill: Fill, transform: Affine, clip: &impl Shape) {
@@ -723,5 +744,56 @@ mod tests {
             )
             .unwrap();
         assert_eq!(document.paint().unwrap().len(), 32 * 32 * 4);
+    }
+
+    #[cfg(feature = "gpu-wgpu")]
+    #[test]
+    fn direct_gpu_painter_preserves_blend_mode_for_css_mask_image() {
+        let mut scene = Scene::new(120, 40);
+        let mut layers = Vec::new();
+        let rect = Rect::new(0.0, 0.0, 120.0, 28.0);
+        push_direct_gpu_layer(
+            &mut scene,
+            &mut layers,
+            Fill::NonZero,
+            BlendMode::default(),
+            1.0,
+            Affine::IDENTITY,
+            &rect,
+            None,
+        );
+        scene.set_paint(PaintType::Solid(Color::WHITE));
+        scene.fill_path(&rect.into_path(0.1));
+        push_direct_gpu_layer(
+            &mut scene,
+            &mut layers,
+            Fill::NonZero,
+            BlendMode::from(vello_common::peniko::Compose::DestIn),
+            1.0,
+            Affine::IDENTITY,
+            &rect,
+            None,
+        );
+        scene.set_paint(PaintType::Solid(Color::BLACK));
+        scene.fill_path(&rect.into_path(0.1));
+        while let Some(kind) = layers.pop() {
+            match kind {
+                LayerKind::Layer => {
+                    scene.pop_layer();
+                    scene.pop_clip();
+                }
+                LayerKind::Clip => scene.pop_clip(),
+            }
+        }
+        let mut prep = Preparation::new(4096).unwrap();
+        prep.begin();
+        let frame = prep.prepare(&mut scene).unwrap();
+        assert!(
+            frame
+                .passes
+                .iter()
+                .any(|pass| matches!(pass, Pass::Blend { .. })),
+            "expected Pass::Blend for CSS mask-image DestIn layer in DirectGpuPainter"
+        );
     }
 }

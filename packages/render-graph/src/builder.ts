@@ -1,12 +1,6 @@
 import type { Buffer, RhiCaps, Texture, Tlas } from '@forgeax/engine-rhi';
 import type { AttachmentBindings } from './attachment-bindings.js';
 import { BoundGraphResources, releaseBoundResource } from './bound-resources.js';
-import {
-  type AttachmentSlots,
-  addAttachmentSlot,
-  placeColorAttachments,
-  privateSamples,
-} from './color-attachment-placement.js';
 import { type BoundRenderGraphRecording, CompiledRenderGraphImpl } from './compiled-graph.js';
 import { allocationBytes } from './compiled-inspection.js';
 import {
@@ -74,23 +68,114 @@ import type {
 } from './types.js';
 import { firstScopeConflict, type ScopeAccess, type ScopeWorkspace } from './usage-scope.js';
 
-const BUFFER_USAGE = {
-  copySrc: 0x0004,
-  copyDst: 0x0008,
-  index: 0x0010,
-  vertex: 0x0020,
-  uniform: 0x0040,
-  storage: 0x0080,
-  indirect: 0x0100,
-} as const;
+const BUFFER_USAGE: Record<GraphBufferAccess, number> = {
+  'copy-src': 0x0004,
+  'copy-dst': 0x0008,
+  'index-read': 0x0010,
+  'vertex-read': 0x0020,
+  'uniform-read': 0x0040,
+  'storage-read': 0x0080,
+  'storage-write': 0x0080,
+  'storage-read-write': 0x0080,
+  'indirect-read': 0x0100,
+};
 
-const TEXTURE_USAGE = {
-  copySrc: 0x01,
-  copyDst: 0x02,
-  textureBinding: 0x04,
-  storageBinding: 0x08,
-  renderAttachment: 0x10,
-} as const;
+const TEXTURE_COPY_SRC = 0x01;
+const TEXTURE_RENDER_ATTACHMENT = 0x10;
+const TEXTURE_USAGE: Record<GraphTextureAccess, number> = {
+  'copy-src': TEXTURE_COPY_SRC,
+  'copy-dst': 0x02,
+  'sampled-read': 0x04,
+  'storage-read': 0x08,
+  'storage-write': 0x08,
+  'storage-read-write': 0x08,
+  'sampled-storage-read-write': 0x0c,
+  'sampled-storage-write': 0x0c,
+  'color-attachment': TEXTURE_RENDER_ATTACHMENT,
+  'depth-stencil-read': TEXTURE_RENDER_ATTACHMENT,
+  'depth-stencil-write': TEXTURE_RENDER_ATTACHMENT,
+};
+
+function privateSamples<Frame>(resource: ResourceRecord<Frame> | undefined): boolean {
+  if (resource?.kind !== 'texture' || resource.origin !== 'created') return false;
+  const d = resource.descriptor;
+  return (
+    (d.sampleCount ?? 1) > 1 &&
+    d.lifetime !== 'persistent' &&
+    ((d.usage ?? 0) & ~TEXTURE_RENDER_ATTACHMENT) === 0
+  );
+}
+
+type AttachmentSlots = number | Set<number>;
+function addAttachmentSlot(slots: AttachmentSlots | undefined, id: number): AttachmentSlots {
+  if (slots === undefined || slots === id) return id;
+  return typeof slots === 'number' ? new Set([slots, id]) : slots.add(id);
+}
+
+function hasAttachmentSlot(slots: AttachmentSlots | undefined, id: number): boolean {
+  return typeof slots === 'number' ? slots === id : slots?.has(id) === true;
+}
+
+function placeColorAttachments<Frame extends RenderGraphFrame>(
+  entry: CompiledPass<Frame>,
+  omitted: AttachmentSlots | undefined,
+  physical: PhysicalGraphSlots<Frame>,
+  lastSubgraph: number,
+): CompiledPass<Frame> {
+  if (entry.pass.kind !== 'raster') return entry;
+  const descriptor = entry.pass.descriptor;
+  let discarded: AttachmentSlots | undefined;
+  const colorAttachments = descriptor.colorAttachments.map((attachment) => {
+    const target = omitted === undefined ? undefined : handleData(attachment.resolveTarget);
+    const omit = target?.kind === 'texture-view' && hasAttachmentSlot(omitted, target.textureId);
+    let storeOp = attachment.storeOp;
+    if (storeOp === 'auto') {
+      const data = handleData(attachment.view);
+      const use = data?.kind === 'texture-view' ? physical.resource(data.textureId) : undefined;
+      if (
+        !omit &&
+        attachment.resolveTarget !== undefined &&
+        descriptor.executeIf === undefined &&
+        data?.kind === 'texture-view' &&
+        use?.lastUse === entry.id &&
+        lastSubgraph < entry.id &&
+        use.firstClear === data.id
+      ) {
+        discarded = addAttachmentSlot(discarded, data.textureId);
+        storeOp = 'discard';
+      } else storeOp = 'store';
+    }
+    if (omit) {
+      const { resolveTarget: _resolve, ...retained } = attachment;
+      return Object.freeze({ ...retained, storeOp });
+    }
+    return storeOp === attachment.storeOp ? attachment : Object.freeze({ ...attachment, storeOp });
+  });
+  let textureWrites = entry.textureWrites;
+  if (omitted !== undefined || discarded !== undefined) {
+    const writes: (typeof textureWrites)[number][] = [];
+    for (const write of textureWrites) {
+      if (hasAttachmentSlot(omitted, write.texture.id)) continue;
+      writes.push(
+        hasAttachmentSlot(discarded, write.texture.id)
+          ? Object.freeze({ ...write, stored: false })
+          : write,
+      );
+    }
+    textureWrites = Object.freeze(writes);
+  }
+  return Object.freeze({
+    ...entry,
+    pass: {
+      kind: 'raster' as const,
+      descriptor: Object.freeze({
+        ...descriptor,
+        colorAttachments: Object.freeze(colorAttachments),
+      }),
+    },
+    textureWrites,
+  });
+}
 
 const NO_TEXTURE_WRITES = Object.freeze([]);
 const NO_CONSUMER_READS: readonly GraphAccess[] = Object.freeze([]);
@@ -216,23 +301,62 @@ function invalidImportUsage<Frame extends RenderGraphFrame>(
   });
 }
 
+function descriptorInvalid(
+  resourceLabel: string,
+  field: string,
+  expected: string,
+  hint: string,
+  expectedDetail: string,
+  actual?: string | number,
+): RenderGraphError {
+  return new RenderGraphError({
+    code: 'resource-descriptor-invalid',
+    expected,
+    hint,
+    detail: {
+      resourceLabel,
+      field,
+      expected: expectedDetail,
+      ...(actual === undefined ? {} : { actual }),
+    },
+  });
+}
+
+function allocationFailed(kind: string, resourceKey: string, rhiCode: string): RenderGraphError {
+  return new RenderGraphError({
+    code: 'resource-allocation-failed',
+    expected: `RHI creates graph ${kind} '${resourceKey}'`,
+    hint: `inspect detail.rhiCode and repair the ${kind === 'texture view' ? 'view ' : ''}descriptor/capability route`,
+    detail: { resourceKey, rhiCode },
+  });
+}
+
+function accessConflict(
+  passName: string,
+  expected: string,
+  hint: string,
+  extra: { resourceLabel?: string | undefined; usage?: string; accesses?: readonly string[] },
+): RenderGraphError {
+  return new RenderGraphError({
+    code: 'access-conflict',
+    expected,
+    hint,
+    detail: { passName, ...extra },
+  });
+}
+
 function surfaceExtentError(
   surfaceSize: RenderGraphCompileOptions['surfaceSize'],
 ): RenderGraphError | undefined {
-  if (surfaceSize.width <= 0 || surfaceSize.height <= 0) {
-    return new RenderGraphError({
-      code: 'resource-descriptor-invalid',
-      expected: 'surfaceSize width and height are positive integers',
-      hint: 'compile after the render surface has a non-zero physical extent',
-      detail: {
-        resourceLabel: 'surface',
-        field: 'surfaceSize',
-        expected: 'width > 0 and height > 0',
-        actual: `${surfaceSize.width}x${surfaceSize.height}`,
-      },
-    });
-  }
-  return undefined;
+  if (surfaceSize.width > 0 && surfaceSize.height > 0) return undefined;
+  return descriptorInvalid(
+    'surface',
+    'surfaceSize',
+    'surfaceSize width and height are positive integers',
+    'compile after the render surface has a non-zero physical extent',
+    'width > 0 and height > 0',
+    `${surfaceSize.width}x${surfaceSize.height}`,
+  );
 }
 
 function uninitializedRead(
@@ -278,49 +402,6 @@ function operandCapability(
       return RAY_QUERY_CAP;
     default:
       return 0;
-  }
-}
-
-function bufferUsage(access: GraphBufferAccess): number {
-  switch (access) {
-    case 'uniform-read':
-      return BUFFER_USAGE.uniform;
-    case 'storage-read':
-    case 'storage-write':
-    case 'storage-read-write':
-      return BUFFER_USAGE.storage;
-    case 'indirect-read':
-      return BUFFER_USAGE.indirect;
-    case 'vertex-read':
-      return BUFFER_USAGE.vertex;
-    case 'index-read':
-      return BUFFER_USAGE.index;
-    case 'copy-src':
-      return BUFFER_USAGE.copySrc;
-    case 'copy-dst':
-      return BUFFER_USAGE.copyDst;
-  }
-}
-
-function textureUsage(access: GraphTextureAccess): number {
-  switch (access) {
-    case 'sampled-read':
-      return TEXTURE_USAGE.textureBinding;
-    case 'storage-read':
-    case 'storage-write':
-    case 'storage-read-write':
-      return TEXTURE_USAGE.storageBinding;
-    case 'sampled-storage-read-write':
-    case 'sampled-storage-write':
-      return TEXTURE_USAGE.storageBinding | TEXTURE_USAGE.textureBinding;
-    case 'color-attachment':
-    case 'depth-stencil-read':
-    case 'depth-stencil-write':
-      return TEXTURE_USAGE.renderAttachment;
-    case 'copy-src':
-      return TEXTURE_USAGE.copySrc;
-    case 'copy-dst':
-      return TEXTURE_USAGE.copyDst;
   }
 }
 
@@ -488,14 +569,25 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
     return this.slotsByLabel === undefined;
   }
 
+  private reserveId(label: string): number | RenderGraphError {
+    if (this.sealed) return this.sealedError();
+    return this.reserveLabel(label) ?? this.nextId;
+  }
+
+  private ownedTexture(texture: GraphTexture): TextureSlot<FrameCtx> | RenderGraphError {
+    if (this.sealed) return this.sealedError();
+    const data = handleData(texture);
+    const record =
+      data?.kind === 'texture' && data.owner === this.owner ? this.resourceAt(data.id) : undefined;
+    return record?.kind === 'texture' ? record : this.foreignHandleError();
+  }
+
   createTexture(
     label: string,
     descriptor: GraphTextureDescriptor,
   ): Result<GraphTexture, RenderGraphError> {
-    if (this.sealed) return err(this.sealedError());
-    const unique = this.reserveLabel(label);
-    if (unique !== undefined) return err(unique);
-    const id = this.nextId;
+    const id = this.reserveId(label);
+    if (typeof id !== 'number') return err(id);
     this.declare({
       id,
       label,
@@ -515,10 +607,8 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
     resolve: (frame: FrameCtx) => Texture,
     native?: import('./types.js').NativeTextureImport,
   ): Result<GraphTexture, RenderGraphError> {
-    if (this.sealed) return err(this.sealedError());
-    const unique = this.reserveLabel(label);
-    if (unique !== undefined) return err(unique);
-    const id = this.nextId;
+    const id = this.reserveId(label);
+    if (typeof id !== 'number') return err(id);
     this.declare({
       id,
       label,
@@ -550,19 +640,18 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
     source: GraphTexture,
     sampleCount?: 1 | 4,
   ): Result<GraphTexture, RenderGraphError> {
-    if (this.sealed) return err(this.sealedError());
-    const data = handleData(source);
-    if (data?.kind !== 'texture' || data.owner !== this.owner)
-      return err(this.foreignHandleError());
-    const record = this.resourceAt(data.id);
-    if (record?.kind !== 'texture') return err(this.foreignHandleError());
+    const record = this.ownedTexture(source);
+    if (record instanceof RenderGraphError) return err(record);
     if (record.origin === 'imported' && record.native?.resolvedExtent !== undefined)
-      return RenderGraphError.failure({
-        code: 'resource-descriptor-invalid',
-        expected: 'a graph-created image has a fixed allocation descriptor',
-        hint: 'allocate the corresponding destination from the current owner extent',
-        detail: { resourceLabel: label, field: 'size', expected: 'fixed source extent' },
-      });
+      return err(
+        descriptorInvalid(
+          label,
+          'size',
+          'a graph-created image has a fixed allocation descriptor',
+          'allocate the corresponding destination from the current owner extent',
+          'fixed source extent',
+        ),
+      );
     return this.createTexture(
       label,
       sampleCount === undefined ? record.descriptor : { ...record.descriptor, sampleCount },
@@ -573,10 +662,8 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
     label: string,
     descriptor: GraphBufferDescriptor,
   ): Result<GraphBuffer, RenderGraphError> {
-    if (this.sealed) return err(this.sealedError());
-    const unique = this.reserveLabel(label);
-    if (unique !== undefined) return err(unique);
-    const id = this.nextId;
+    const id = this.reserveId(label);
+    if (typeof id !== 'number') return err(id);
     this.declare({
       id,
       label,
@@ -595,10 +682,8 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
     descriptor: ImportedBufferDescriptor,
     resolve: (frame: FrameCtx) => Buffer,
   ): Result<GraphBuffer, RenderGraphError> {
-    if (this.sealed) return err(this.sealedError());
-    const unique = this.reserveLabel(label);
-    if (unique !== undefined) return err(unique);
-    const id = this.nextId;
+    const id = this.reserveId(label);
+    if (typeof id !== 'number') return err(id);
     this.declare({
       id,
       label,
@@ -618,10 +703,8 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
     descriptor: ImportedAccelerationStructureDescriptor,
     resolve: (frame: FrameCtx) => Tlas,
   ): Result<GraphAccelerationStructure, RenderGraphError> {
-    if (this.sealed) return err(this.sealedError());
-    const unique = this.reserveLabel(label);
-    if (unique !== undefined) return err(unique);
-    const id = this.nextId;
+    const id = this.reserveId(label);
+    if (typeof id !== 'number') return err(id);
     this.declare({
       id,
       label,
@@ -640,13 +723,8 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
     texture: GraphTexture,
     descriptor: GraphTextureViewDescriptor = {},
   ): Result<GraphTextureView, RenderGraphError> {
-    if (this.sealed) return err(this.sealedError());
-    const data = handleData(texture);
-    if (data?.kind !== 'texture' || data.owner !== this.owner) {
-      return err(this.foreignHandleError());
-    }
-    const textureRecord = this.resourceAt(data.id);
-    if (textureRecord?.kind !== 'texture') return err(this.foreignHandleError());
+    const textureRecord = this.ownedTexture(texture);
+    if (textureRecord instanceof RenderGraphError) return err(textureRecord);
     return this.declareView(textureRecord, descriptor);
   }
 
@@ -655,30 +733,24 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
     descriptor: GraphTextureViewDescriptor,
     resolve: ImportedTextureViewResolver<FrameCtx>,
   ): Result<GraphTextureView, RenderGraphError> {
-    if (this.sealed) return err(this.sealedError());
-    const data = handleData(texture);
-    if (data?.kind !== 'texture' || data.owner !== this.owner) {
-      return err(this.foreignHandleError());
-    }
-    const textureRecord = this.resourceAt(data.id);
-    if (textureRecord?.kind !== 'texture' || textureRecord.origin !== 'imported') {
-      return RenderGraphError.failure({
-        code: 'resource-descriptor-invalid',
-        expected: 'an imported view belongs to an imported texture',
-        hint: 'use view() for graph-created textures and importView() for host-owned views',
-        detail: {
-          resourceLabel: textureRecord?.label ?? 'foreign',
-          field: 'origin',
-          expected: 'imported',
-          actual: textureRecord?.origin ?? 'foreign',
-        },
-      });
-    }
+    const textureRecord = this.ownedTexture(texture);
+    if (textureRecord instanceof RenderGraphError) return err(textureRecord);
+    if (textureRecord.origin !== 'imported')
+      return err(
+        descriptorInvalid(
+          textureRecord.label,
+          'origin',
+          'an imported view belongs to an imported texture',
+          'use view() for graph-created textures and importView() for host-owned views',
+          'imported',
+          textureRecord.origin,
+        ),
+      );
     return this.declareView(textureRecord, descriptor, resolve);
   }
 
   private declareView(
-    texture: Extract<CompiledResource<FrameCtx>, { kind: 'texture' }>,
+    texture: TextureSlot<FrameCtx>,
     descriptor: GraphTextureViewDescriptor,
     resolve?: ImportedTextureViewResolver<FrameCtx>,
   ): Result<GraphTextureView, RenderGraphError> {
@@ -693,12 +765,15 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
         (descriptor.baseArrayLayer ?? 0) !== 0 ||
         descriptor.arrayLayerCount !== undefined)
     ) {
-      return RenderGraphError.failure({
-        code: 'resource-descriptor-invalid',
-        expected: 'an owner-sized image exposes its complete single-mip imported view',
-        hint: 'record physical attachment slices inside the owner pass',
-        detail: { resourceLabel: label, field: 'view', expected: 'whole imported texture view' },
-      });
+      return err(
+        descriptorInvalid(
+          label,
+          'view',
+          'an owner-sized image exposes its complete single-mip imported view',
+          'record physical attachment slices inside the owner pass',
+          'whole imported texture view',
+        ),
+      );
     }
     const unique = this.reserveLabel(label);
     if (unique !== undefined) return err(unique);
@@ -752,16 +827,15 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
     options: RenderGraphCompileOptions,
   ): Result<CompiledRenderGraph<FrameCtx>, RenderGraphError> {
     if (this.bindings !== undefined)
-      return RenderGraphError.failure({
-        code: 'resource-descriptor-invalid',
-        expected: 'bind the resources of the active procedure',
-        hint: 'call bindResources on the procedure that owns the device and surface',
-        detail: {
-          resourceLabel: 'active procedure',
-          field: 'compile',
-          expected: 'bindResources',
-        },
-      });
+      return err(
+        descriptorInvalid(
+          'active procedure',
+          'compile',
+          'bind the resources of the active procedure',
+          'call bindResources on the procedure that owns the device and surface',
+          'bindResources',
+        ),
+      );
     return this.finish(bindingOptions(options));
   }
 
@@ -879,16 +953,15 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
         (encodeDirect !== undefined && typeof encodeDirect !== 'function') ||
         (typeof encode === 'function') === (typeof encodeDirect === 'function')
       )
-        return RenderGraphError.failure({
-          code: 'resource-descriptor-invalid',
-          expected: 'exactly one encode or encodeDirect callback',
-          hint: 'choose the context form or direct encoder/frame/resources arguments',
-          detail: {
-            resourceLabel: name,
-            field: 'encode',
-            expected: 'exactly one encoding callback',
-          },
-        });
+        return err(
+          descriptorInvalid(
+            name,
+            'encode',
+            'exactly one encode or encodeDirect callback',
+            'choose the context form or direct encoder/frame/resources arguments',
+            'exactly one encoding callback',
+          ),
+        );
     }
     const id = this.passNames.size;
     const record = {
@@ -921,24 +994,21 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
         normalized.usage !== 'sampled-read' &&
         normalized.usage !== 'copy-src'
       ) {
-        this.snapshotError ??= new RenderGraphError({
-          code: 'resource-descriptor-invalid',
-          expected: 'ordinary consumers sample or copy the owner-sized image',
-          hint: 'record shape-dependent attachments or writes with their physical producer',
-          detail: {
-            resourceLabel: resource.label,
-            field: 'usage',
-            expected: 'sampled-read or copy-src',
-            actual: normalized.usage,
-          },
-        });
+        this.snapshotError ??= descriptorInvalid(
+          resource.label,
+          'usage',
+          'ordinary consumers sample or copy the owner-sized image',
+          'record shape-dependent attachments or writes with their physical producer',
+          'sampled-read or copy-src',
+          normalized.usage,
+        );
       }
       requiredCaps |= operandCapability(normalized, resource?.kind);
       const usage =
         resource.kind === 'buffer'
-          ? bufferUsage(normalized.usage as GraphBufferAccess)
+          ? BUFFER_USAGE[normalized.usage as GraphBufferAccess]
           : resource.kind === 'texture'
-            ? textureUsage(normalized.usage as GraphTextureAccess)
+            ? TEXTURE_USAGE[normalized.usage as GraphTextureAccess]
             : 0;
       this.recordResourceUse(resource, record, normalized, usage, accesses);
       accesses.push(normalized);
@@ -1457,38 +1527,32 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
     if (conflict !== undefined) {
       const [left, right] = conflict;
       const label = this.resourceAt(left.resourceId)?.label;
-      return new RenderGraphError({
-        code: 'access-conflict',
-        expected: `pass '${pass.name}' uses resource '${label}' in one compatible WebGPU usage scope`,
-        hint: 'split conflicting read/write roles into ordered passes or use storage-read-write once',
-        detail: {
-          passName: pass.name,
-          resourceLabel: label,
-          accesses: [left.usage, right.usage],
-        },
-      });
+      return accessConflict(
+        pass.name,
+        `pass '${pass.name}' uses resource '${label}' in one compatible WebGPU usage scope`,
+        'split conflicting read/write roles into ordered passes or use storage-read-write once',
+        { resourceLabel: label, accesses: [left.usage, right.usage] },
+      );
     }
     if (pass.pass.kind !== 'compute') {
       const invalid = accesses.find((access) => access.usage === 'sampled-storage-write');
-      if (invalid !== undefined) {
-        return new RenderGraphError({
-          code: 'access-conflict',
-          expected: `pass '${pass.name}' uses ordered compute dispatches for sampled-storage-write`,
-          hint: 'move the write-then-sample chain into a compute pass',
-          detail: { passName: pass.name, usage: invalid.usage },
-        });
-      }
+      if (invalid !== undefined)
+        return accessConflict(
+          pass.name,
+          `pass '${pass.name}' uses ordered compute dispatches for sampled-storage-write`,
+          'move the write-then-sample chain into a compute pass',
+          { usage: invalid.usage },
+        );
     }
     if (pass.pass.kind !== 'copy') {
       const invalid = accesses.find((access) => access.usage === 'acceleration-structure-build');
-      if (invalid !== undefined) {
-        return new RenderGraphError({
-          code: 'access-conflict',
-          expected: `pass '${pass.name}' builds acceleration structures only from a copy pass`,
-          hint: 'record acceleration-structure-build in a copy pass ordered before its readers',
-          detail: { passName: pass.name, usage: invalid.usage },
-        });
-      }
+      if (invalid !== undefined)
+        return accessConflict(
+          pass.name,
+          `pass '${pass.name}' builds acceleration structures only from a copy pass`,
+          'record acceleration-structure-build in a copy pass ordered before its readers',
+          { usage: invalid.usage },
+        );
     }
     if (pass.pass.kind === 'copy') {
       const invalid = accesses.find(
@@ -1497,14 +1561,13 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
           access.usage !== 'copy-dst' &&
           access.usage !== 'acceleration-structure-build',
       );
-      if (invalid !== undefined) {
-        return new RenderGraphError({
-          code: 'access-conflict',
-          expected: `copy pass '${pass.name}' declares only copy-src/copy-dst/acceleration-structure-build accesses`,
-          hint: 'move shader or attachment work into raster/compute passes',
-          detail: { passName: pass.name, usage: invalid.usage },
-        });
-      }
+      if (invalid !== undefined)
+        return accessConflict(
+          pass.name,
+          `copy pass '${pass.name}' declares only copy-src/copy-dst/acceleration-structure-build accesses`,
+          'move shader or attachment work into raster/compute passes',
+          { usage: invalid.usage },
+        );
     }
     return undefined;
   }
@@ -1597,33 +1660,27 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
     surfaceSize: BindingOptions['surfaceSize'],
   ): RenderGraphError | undefined {
     if (resource.kind === 'buffer' && resource.descriptor.size <= 0) {
-      return new RenderGraphError({
-        code: 'resource-descriptor-invalid',
-        expected: `buffer '${resource.label}' size is greater than zero`,
-        hint: 'derive a positive byte size before creating/importing the buffer',
-        detail: {
-          resourceLabel: resource.label,
-          field: 'size',
-          expected: 'size > 0',
-          actual: resource.descriptor.size,
-        },
-      });
+      return descriptorInvalid(
+        resource.label,
+        'size',
+        `buffer '${resource.label}' size is greater than zero`,
+        'derive a positive byte size before creating/importing the buffer',
+        'size > 0',
+        resource.descriptor.size,
+      );
     }
     if (resource.kind !== 'texture') return undefined;
     const d = resource.descriptor;
     const extent = this.resolveExtent(d.size, surfaceSize);
     if (extent.width <= 0 || extent.height <= 0 || extent.depthOrArrayLayers <= 0) {
-      return new RenderGraphError({
-        code: 'resource-descriptor-invalid',
-        expected: `texture '${resource.label}' extent is positive`,
-        hint: 'repair the authored extent or compile surface size',
-        detail: {
-          resourceLabel: resource.label,
-          field: 'size',
-          expected: 'all extent axes > 0',
-          actual: `${extent.width}x${extent.height}x${extent.depthOrArrayLayers}`,
-        },
-      });
+      return descriptorInvalid(
+        resource.label,
+        'size',
+        `texture '${resource.label}' extent is positive`,
+        'repair the authored extent or compile surface size',
+        'all extent axes > 0',
+        `${extent.width}x${extent.height}x${extent.depthOrArrayLayers}`,
+      );
     }
     resource.textureShape = {
       descriptor: {
@@ -1647,17 +1704,14 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
     const allocationDimension = texture.descriptor.dimension ?? '2d';
     const viewDimension = view.descriptor.dimension;
     if (!isTextureViewDimensionCompatible(allocationDimension, viewDimension)) {
-      return new RenderGraphError({
-        code: 'resource-descriptor-invalid',
-        expected: `texture '${texture.label}' view dimension matches allocation dimension`,
-        hint: 'use a 3d view only for a 3d allocation and preserve array views on 2d allocations',
-        detail: {
-          resourceLabel: texture.label,
-          field: 'dimension',
-          expected: allocationDimension,
-          actual: viewDimension ?? '2d',
-        },
-      });
+      return descriptorInvalid(
+        texture.label,
+        'dimension',
+        `texture '${texture.label}' view dimension matches allocation dimension`,
+        'use a 3d view only for a 3d allocation and preserve array views on 2d allocations',
+        allocationDimension,
+        viewDimension ?? '2d',
+      );
     }
     return undefined;
   }
@@ -1677,7 +1731,7 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
         interval?.firstUse == null ||
         interval.lastUse === null ||
         shape === undefined ||
-        (shape.descriptor.usage & TEXTURE_USAGE.copySrc) !== 0
+        (shape.descriptor.usage & TEXTURE_COPY_SRC) !== 0
       )
         continue;
       while (cursor < interval.firstUse) {
@@ -1752,7 +1806,7 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
       if (
         resource.descriptor.lifetime === 'pass-local' &&
         !options.retainPassLocalTargets &&
-        (usage & TEXTURE_USAGE.copySrc) === 0
+        (usage & TEXTURE_COPY_SRC) === 0
       )
         resource.passLocal = true;
       const shape = resource.textureShape;
@@ -1767,13 +1821,7 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
       usage,
       mappedAtCreation: resource.descriptor.mappedAtCreation ?? false,
     });
-    if (!created.ok)
-      return new RenderGraphError({
-        code: 'resource-allocation-failed',
-        expected: `RHI creates graph buffer '${resource.label}'`,
-        hint: 'inspect detail.rhiCode and repair the descriptor/capability route',
-        detail: { resourceKey: resource.label, rhiCode: created.error.code },
-      });
+    if (!created.ok) return allocationFailed('buffer', resource.label, created.error.code);
     resource.handle = created.value;
     resources.own(resource);
     return undefined;
@@ -1809,13 +1857,7 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
         label,
         viewFormats: [...shape.descriptor.viewFormats],
       });
-      if (!created.ok)
-        return new RenderGraphError({
-          code: 'resource-allocation-failed',
-          expected: `RHI creates graph texture '${resource.label}'`,
-          hint: 'inspect detail.rhiCode and repair the descriptor/capability route',
-          detail: { resourceKey: resource.label, rhiCode: created.error.code },
-        });
+      if (!created.ok) return allocationFailed('texture', resource.label, created.error.code);
       allocation = {
         texture: created.value,
         shape,
@@ -1857,13 +1899,7 @@ export class RenderGraphBuilder<FrameCtx extends RenderGraphFrame> {
       physicalView = options.previous?.view(texture, view.descriptor);
       if (physicalView === undefined) {
         const created = options.device.createTextureView(texture, view.descriptor);
-        if (!created.ok)
-          return new RenderGraphError({
-            code: 'resource-allocation-failed',
-            expected: `RHI creates graph texture view '${view.label}'`,
-            hint: 'inspect detail.rhiCode and repair the view descriptor/capability route',
-            detail: { resourceKey: view.label, rhiCode: created.error.code },
-          });
+        if (!created.ok) return allocationFailed('texture view', view.label, created.error.code);
         physicalView = created.value;
       }
       bindings.bindView(texture, view.descriptor, physicalView);

@@ -5,6 +5,7 @@ import {
   type Result,
   type RhiDevice,
   RhiError,
+  type ShaderModule,
 } from '@forgeax/engine-rhi';
 import type { PipelineBuilderShaderModuleFactory } from '../pipeline-builder';
 
@@ -25,11 +26,10 @@ export type GpuDrivenViewCreationInput = {
 export type GpuDrivenViewCreationStep = void | Promise<void>;
 
 export function viewCreationInvalid(): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
-    expected: 'the original live View construction demand and device',
-    hint: 'discard this candidate and prepare again for the current owner',
-  });
+  return RhiError.invalidDescriptor(
+    'the original live View construction demand and device',
+    'discard this candidate and prepare again for the current owner',
+  );
 }
 
 export function viewCreationSupported(
@@ -38,20 +38,18 @@ export function viewCreationSupported(
 ): Result<void, RhiError> {
   if (!device.caps.compute || !device.caps.storageBuffer || !device.caps.indirectDrawing) {
     return err(
-      new RhiError({
-        code: 'feature-not-enabled',
-        expected: 'compute && storageBuffer && indirectDrawing',
-        hint: 'use the CPU projection and direct submission fallback on this device',
-      }),
+      RhiError.featureNotEnabled(
+        'compute && storageBuffer && indirectDrawing',
+        'use the CPU projection and direct submission fallback on this device',
+      ),
     );
   }
   if (completion && device.createComputePipelineAsync === undefined)
     return err(
-      new RhiError({
-        code: 'feature-not-enabled',
-        expected: 'completion-qualified native compute pipeline construction',
-        hint: 'use a backend with asynchronous pipeline preparation before qualifying this View',
-      }),
+      RhiError.featureNotEnabled(
+        'completion-qualified native compute pipeline construction',
+        'use a backend with asynchronous pipeline preparation before qualifying this View',
+      ),
     );
   return ok(undefined);
 }
@@ -78,11 +76,10 @@ export function* prepareViewPipeline(
   const prepare = device.createComputePipelineAsync;
   if (completion && prepare === undefined)
     return err(
-      new RhiError({
-        code: 'feature-not-enabled',
-        expected: 'completion-qualified native compute pipeline construction',
-        hint: 'use a backend with asynchronous pipeline preparation before qualifying this View',
-      }),
+      RhiError.featureNotEnabled(
+        'completion-qualified native compute pipeline construction',
+        'use a backend with asynchronous pipeline preparation before qualifying this View',
+      ),
     );
   const requested = completion
     ? prepare?.call(device, descriptor)
@@ -97,11 +94,10 @@ export function* prepareViewPipeline(
         result = err(
           cause instanceof RhiError
             ? cause
-            : new RhiError({
-                code: 'webgpu-runtime-error',
-                expected: 'successful completion of the requested native View pipeline',
-                hint: cause instanceof Error ? cause.message : String(cause),
-              }),
+            : RhiError.runtimeFailure(
+                'successful completion of the requested native View pipeline',
+                cause instanceof Error ? cause.message : String(cause),
+              ),
         );
       },
     );
@@ -110,4 +106,33 @@ export function* prepareViewPipeline(
   if (!current()) return err(viewCreationInvalid());
   yield;
   return result ?? err(viewCreationInvalid());
+}
+
+/** Await only the original producer's exact pending module receipt. */
+export function* prepareViewModule(
+  factory: PipelineBuilderShaderModuleFactory,
+  descriptor: Parameters<PipelineBuilderShaderModuleFactory['createShaderModule']>[0],
+  current: () => boolean,
+): Generator<GpuDrivenViewCreationStep, Result<ShaderModule, RhiError>> {
+  const invalid = () =>
+    err(
+      RhiError.invalidDescriptor(
+        'current native View module demand',
+        'retry the actual current View owner',
+      ),
+    );
+  for (;;) {
+    if (!current()) return invalid();
+    const module = factory.createShaderModule(descriptor);
+    if (!current()) return invalid();
+    if (module.ok) {
+      yield;
+      return current() ? module : invalid();
+    }
+    const completion = factory.pendingShaderModuleCompletion?.(module.error);
+    if (completion === undefined) return module;
+    yield completion.then((result) => {
+      result.unwrap();
+    });
+  }
 }

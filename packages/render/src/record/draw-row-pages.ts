@@ -394,9 +394,9 @@ export function recordingDrawRowAt(
   scratch: RecordingDrawRow,
   numericPose: boolean,
 ): ValidatedRenderable | undefined {
-  if (rows instanceof DrawRowPages) return rows.recordAt(index, scratch, numericPose);
-  if (rows instanceof JoinedDrawRows) return rows.recordAt(index, scratch, numericPose);
-  return rows.at(index);
+  return rows instanceof DrawRowPages || rows instanceof JoinedDrawRows
+    ? rows.recordAt(index, scratch, numericPose)
+    : rows.at(index);
 }
 
 /** A recording reads the selected matrix directly; retained rows expose their owned transform. */

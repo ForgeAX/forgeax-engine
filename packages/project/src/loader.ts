@@ -1,12 +1,68 @@
-import type { GuidResult } from '@forgeax/engine-pack/guid';
+import { AssetGuid, type GuidResult } from '@forgeax/engine-pack/guid';
+import { z } from 'zod';
 import {
   GameProjectError,
   type GameProjectErrorArgs,
   type GameProjectErrorCode,
 } from './errors.js';
-import { FORGE_JSON } from './paths.js';
-import type { GameProject } from './schema.js';
-import { GameProjectSchema } from './schema.js';
+
+export const GuidString = z
+  .string()
+  .refine(
+    (value) => value === value.toLowerCase() && AssetGuid.parse(value).ok,
+    'expected a canonical UUID string',
+  );
+
+export const AssetLibrarySpecifier = z
+  .string()
+  .regex(
+    /^(?:@forgeax\/engine\/[a-z0-9][a-z0-9-]*|(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*)$/,
+    'expected @forgeax/engine/<package-directory> or a bare npm package name',
+  );
+
+export const PluginRealmSchema = z.enum(['host', 'engine', 'build', 'frontend']);
+export const GameProjectRootsSchema = z
+  .object({
+    engine: GuidString.optional(),
+    host: GuidString.optional(),
+    frontend: GuidString.optional(),
+    build: GuidString.optional(),
+  })
+  .strict();
+
+export const GameProjectSchema = z
+  .object({
+    id: z.string().min(1),
+    name: z.string().min(1),
+    schemaVersion: z.literal('3.0.0'),
+    roots: GameProjectRootsSchema,
+    assetRoots: z
+      .array(
+        z
+          .string()
+          .min(1)
+          .refine(
+            (path) =>
+              !path.includes('\\') &&
+              !path.includes(':') &&
+              !path.includes('\0') &&
+              path.split('/').every((part) => part !== '' && part !== '.' && part !== '..'),
+            'expected a project-relative asset directory with forward slashes',
+          ),
+      )
+      .default(['assets']),
+    assetLibraries: z
+      .array(AssetLibrarySpecifier)
+      .refine((items) => new Set(items).size === items.length, 'expected unique asset libraries')
+      .default([]),
+  })
+  .strict();
+
+export type GameProject = z.infer<typeof GameProjectSchema>;
+export type GameProjectRoots = z.infer<typeof GameProjectRootsSchema>;
+
+/** The forge.json manifest filename, relative to a game root directory. */
+export const FORGE_JSON = 'forge.json' as const;
 
 function err<C extends GameProjectErrorCode>(
   code: C,

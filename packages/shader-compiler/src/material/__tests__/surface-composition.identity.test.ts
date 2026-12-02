@@ -1,6 +1,6 @@
 import type { MaterialAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { composeSurfaceSource } from '../compose.js';
+import { composeSurfaceSource, lowerSurfaceSource } from '../compose.js';
 import { buildMaterialSourceCatalog } from '../source-catalog.js';
 import { validateSurfaceSource } from '../surface-contract.js';
 
@@ -105,11 +105,13 @@ describe('Surface composition and identity contract', () => {
       expect(changed.ok).toBe(true);
       if (changed.ok && first.ok) expect(changed.value).not.toEqual(first.value);
     }
-    const invalid = composeSurfaceSource({
+    const invalidInput = {
       ...input,
       material: 'invalid-owner',
       sources: catalog(noise, `${customSurface}\n@group(1) @binding(0) var forbidden: sampler;`),
-    });
+    };
+    const invalid = composeSurfaceSource(invalidInput);
+    expect(lowerSurfaceSource(invalidInput, 'module-ids')).toEqual(invalid);
     expect(invalid).toMatchObject({
       ok: false,
       error: { code: 'material-surface-forbidden-interface' },
@@ -117,17 +119,21 @@ describe('Surface composition and identity contract', () => {
   });
 
   it('resolves one slot and includes transitive source closure for custom Surface', () => {
-    const result = composeSurfaceSource({
+    const request = {
       material: 'rusted-iron',
       pass: 'Forward',
       templateModule: 'forgeax_material::standard',
       surfaceModule: 'game::rusted_surface',
       sources: catalog(),
       generatedParameters: '#define_import_path forgeax_material::parameters\n',
-    });
+    };
+    const result = composeSurfaceSource(request);
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
+    expect([...lowerSurfaceSource(request, 'module-ids').unwrap()].sort()).toEqual(
+      result.value.sourceClosure,
+    );
     expect(result.value.surfaceModule).toBe('game::rusted_surface');
     expect(result.value.source).toContain('fbm3');
     expect(result.value.sourceClosure).toEqual([

@@ -10,17 +10,20 @@ import type {
   RenderWorldLease,
 } from '@forgeax/engine-render';
 import {
-  createDesktopNativeSceneRenderer,
-  type DesktopNativeSceneRenderer,
-  type DesktopNativeSceneRendererOptions,
-  type DesktopSceneStats,
-  type DesktopWitnessFrameResult,
+  createNativeStandardSceneRenderer,
+  type KernelStandardSceneRenderer,
+  type KernelStandardWitnessFrameResult,
+  type NativeRenderKernel,
+  type NativeStandardSceneRendererOptions,
   type NativeWindowEvent,
 } from '@forgeax/engine-render-kernel/native';
 import { err, ok, type Result, type UiPaintSource } from '@forgeax/engine-types';
-import { ForgeaxDesktopNativeRenderer } from './desktop-native-kernel.js';
+import {
+  ForgeaxDesktopNativeRenderer,
+  type ForgeaxDesktopNativeStats,
+} from './desktop-native-kernel.js';
 
-export interface NativeKernelDesktopHostOptions extends DesktopNativeSceneRendererOptions {
+export interface NativeKernelDesktopHostOptions extends NativeStandardSceneRendererOptions {
   /** Optional shared AssetRegistry; when omitted a fresh AssetRegistry is created and owned. */
   readonly assets?: AssetRegistry | undefined;
   /** Optional UI paint source (e.g. Blitz UI RGBA mode) composited over each frame. */
@@ -42,7 +45,8 @@ export interface NativeKernelDesktopHost {
   readonly renderer: Renderer;
   readonly assets: AssetRegistry;
   readonly canvas: NativeKernelDesktopCanvas;
-  readonly sceneRenderer: DesktopNativeSceneRenderer;
+  readonly kernel: NativeRenderKernel;
+  readonly sceneRenderer: KernelStandardSceneRenderer;
   readonly initialization: Promise<Result<void, unknown>>;
   readonly window: {
     facts(): Result<
@@ -64,8 +68,8 @@ export interface NativeKernelDesktopHost {
   renderWitnessFrame(
     width?: number,
     height?: number,
-  ): Result<DesktopWitnessFrameResult, unknown> | undefined;
-  getStats(): Result<DesktopSceneStats, unknown>;
+  ): Result<KernelStandardWitnessFrameResult, unknown> | undefined;
+  getStats(): Result<ForgeaxDesktopNativeStats, unknown>;
   dispose(): void;
 }
 
@@ -76,13 +80,15 @@ export interface NativeKernelDesktopHost {
 export function createNativeKernelDesktopHost(
   options?: NativeKernelDesktopHostOptions,
 ): Result<NativeKernelDesktopHost, unknown> {
-  const created = createDesktopNativeSceneRenderer(options);
+  const created = createNativeStandardSceneRenderer(options);
   if (!created.ok) return err(created.error);
-  const sceneRenderer = created.value;
+  const session = created.value;
+  const kernel = session.kernel;
+  const sceneRenderer = session.renderer;
 
   const ownedAssets = options?.assets === undefined;
   const assets = options?.assets ?? new AssetRegistry();
-  const initialFacts = sceneRenderer.getWindowFacts();
+  const initialFacts = kernel.getWindowFacts();
   const defaultWidth = Math.max(
     1,
     (initialFacts.ok && initialFacts.value.width > 0
@@ -116,8 +122,8 @@ export function createNativeKernelDesktopHost(
   };
 
   const resolveExtent = (): readonly [number, number] => {
-    if (!sceneRenderer.headless) {
-      const f = sceneRenderer.getWindowFacts();
+    if (!session.headless) {
+      const f = kernel.getWindowFacts();
       if (f.ok && f.value.width > 0 && f.value.height > 0) {
         canvas.width = f.value.width;
         canvas.height = f.value.height;
@@ -126,13 +132,29 @@ export function createNativeKernelDesktopHost(
     return [Math.max(1, canvas.width | 0), Math.max(1, canvas.height | 0)];
   };
 
+  const getHostStats = (): Result<ForgeaxDesktopNativeStats, unknown> => {
+    const thread = kernel.getThreadStats();
+    if (!thread.ok) return err(thread.error);
+    const s = sceneRenderer.stats();
+    return ok({
+      thread: thread.value,
+      trackedObjects: s.objectCount,
+      cachedMeshes: s.meshCount,
+      cachedMaterials: s.materialCount,
+      cachedTextures: s.textureCount,
+      sceneRevision: s.sceneRevision,
+      framesSubmitted: s.framesSubmitted,
+      lastDirtyTransformCount: s.lastDirtyTransformCount,
+      lastUpsertCount: s.lastUpsertCount,
+      lastRemoveCount: s.lastRemoveCount,
+    });
+  };
+
   const paintUi = (sampleTimeSeconds: number, width: number, height: number): void => {
     const ui = options?.ui;
     if (ui === undefined || ui.kind !== 'rgba') return;
     const rgba = ui.paint(sampleTimeSeconds * 1000, width, height);
-    if (rgba !== null) {
-      sceneRenderer.setUiOverlayRgba(width, height, rgba);
-    }
+    if (rgba !== null) sceneRenderer.setUiOverlayRgba(width, height, rgba);
   };
 
   const rendererAdapter = {
@@ -140,9 +162,7 @@ export function createNativeKernelDesktopHost(
     currentDeviceGeneration: () => deviceGeneration,
     ready: () => Promise.resolve(ok(undefined)),
     attach(world: World) {
-      if (state === 'disposed') {
-        return err(new Error('NativeKernelDesktopHost is disposed'));
-      }
+      if (state === 'disposed') return err(new Error('NativeKernelDesktopHost is disposed'));
       if (attachedWorld !== world || bridge === undefined) {
         attachedWorld = world;
         bridge = new ForgeaxDesktopNativeRenderer(
@@ -150,6 +170,7 @@ export function createNativeKernelDesktopHost(
           assets,
           sceneRenderer,
           options?.ambientColor,
+          kernel,
         );
       }
       const lease = {
@@ -164,9 +185,8 @@ export function createNativeKernelDesktopHost(
       return ok(lease);
     },
     draw(input: RenderFrameInput) {
-      if (state !== 'alive') {
+      if (state !== 'alive')
         return err(new Error(`NativeKernelDesktopHost cannot draw in state '${state}'`));
-      }
       const [width, height] = resolveExtent();
       const sampleTime =
         typeof input.sampleTimeSeconds === 'number' && Number.isFinite(input.sampleTimeSeconds)
@@ -214,7 +234,7 @@ export function createNativeKernelDesktopHost(
       return ok(receipt);
     },
     inspect() {
-      const statsRes = sceneRenderer.getStats();
+      const statsRes = getHostStats();
       const thread = statsRes.ok ? statsRes.value.thread : undefined;
       return {
         capabilities: {
@@ -241,9 +261,8 @@ export function createNativeKernelDesktopHost(
       };
     },
     recover() {
-      if (state === 'disposed') {
+      if (state === 'disposed')
         return Promise.resolve(err(new Error('NativeKernelDesktopHost is disposed')));
-      }
       const prev = state;
       if (prev === 'alive') {
         state = 'device-lost';
@@ -269,25 +288,24 @@ export function createNativeKernelDesktopHost(
       listeners.clear();
       bridge = undefined;
       attachedWorld = undefined;
-      sceneRenderer.dispose();
+      session.dispose();
       if (ownedAssets) assets.dispose();
     },
   } as unknown as Renderer;
 
   const windowAdapter = {
     facts: () => {
-      if (sceneRenderer.headless) {
+      if (session.headless)
         return ok({
           width: canvas.width,
           height: canvas.height,
           scaleFactor: 1,
           visible: state !== 'disposed',
         });
-      }
-      return sceneRenderer.getWindowFacts();
+      return kernel.getWindowFacts();
     },
     pollEvents: () => {
-      const evs = sceneRenderer.pollWindowEvents();
+      const evs = kernel.pollWindowEvents();
       if (!evs.ok) return evs;
       return ok(
         evs.value.map((ev) =>
@@ -295,10 +313,9 @@ export function createNativeKernelDesktopHost(
         ),
       );
     },
-    requestRedraw: () => sceneRenderer.requestRedraw(),
-    setPointerLock: (locked: boolean) => sceneRenderer.setPointerLock(locked),
-    setImeArea: (area: readonly [number, number, number, number] | null) =>
-      sceneRenderer.setImeArea(area),
+    requestRedraw: () => kernel.requestRedraw(),
+    setPointerLock: (locked: boolean) => kernel.setPointerLock(locked),
+    setImeArea: (area: readonly [number, number, number, number] | null) => kernel.setImeArea(area),
     close: () => {
       rendererAdapter.dispose();
       return ok(undefined);
@@ -309,6 +326,7 @@ export function createNativeKernelDesktopHost(
     renderer: rendererAdapter,
     assets,
     canvas,
+    kernel,
     sceneRenderer,
     initialization: Promise.resolve(ok(undefined)),
     window: windowAdapter,
@@ -318,7 +336,7 @@ export function createNativeKernelDesktopHost(
       const [w, h] = resolveExtent();
       return bridge.renderWitnessFrame(width ?? w, height ?? h);
     },
-    getStats: () => sceneRenderer.getStats(),
+    getStats: () => getHostStats(),
     dispose: () => rendererAdapter.dispose(),
   });
 }

@@ -1,24 +1,6 @@
 // File-entry wrappers (Node-only, dynamic-import isolated).
-//
-// `parseGltfFromFile` / `parseGlbFromFile` are the only members of this
-// package that touch the filesystem. They live in this dedicated module so
-// the main entry (`index.ts`) stays browser-clean: the `node:fs/promises`
-// and `node:path` dynamic imports below would otherwise trip vite's
-// "module externalized for browser compatibility" warning when the demo
-// bundles `@forgeax/engine-gltf` for the browser even though it never
-// calls these helpers.
-//
-// Sidecar policy (feat-20260521 unify-sidecar-meta-dispatch-by-content):
-//   <name>.gltf -> <name>.gltf.meta.json
-//   <name>.glb  -> <name>.glb.meta.json
-//
-// Both wrappers add a single fail-fast pre-step: stat the sibling
-// `<source>.meta.json`; return `gltf-meta-missing` if absent (same code
-// surfaced by the vite-plugin and the console CLI dry-run, charter
-// proposition 5 consistent abstraction). Callers with an ArrayBuffer /
-// parsed JSON should keep using `parseGltf` / `parseGlb` directly.
 
-import { gltfFailure, malformedHeader, type Result } from './errors.js';
+import { gltfFailure, malformedHeader, ok, type Result } from './errors.js';
 import {
   type ExternalLoader,
   type GltfDoc,
@@ -27,80 +9,46 @@ import {
   parseGltf,
 } from './parse-gltf.js';
 
-interface FsLike {
-  readonly stat: (path: string) => Promise<unknown>;
-  readonly readFile: (path: string) => Promise<Buffer>;
-}
+const toArrayBuffer = (buf: Buffer) =>
+  buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
 
-interface PathLike {
-  readonly dirname: (p: string) => string;
-  readonly resolve: (...segments: string[]) => string;
-}
-
-async function loadFsModule(): Promise<FsLike> {
-  const mod = (await import('node:fs/promises')) as unknown as FsLike;
-  return mod;
-}
-
-async function loadPathModule(): Promise<PathLike> {
-  const mod = (await import('node:path')) as unknown as PathLike;
-  return mod;
-}
-
-async function statExists(fs: FsLike, path: string): Promise<boolean> {
+async function readSourceWithMetaCheck(
+  filePath: string,
+): Promise<
+  Result<{ readonly bytes: Buffer; readonly fs: typeof import('node:fs/promises') }, GltfParseError>
+> {
+  const fs = await import('node:fs/promises');
+  const expectedMetaPath = `${filePath}.meta.json`;
   try {
-    await fs.stat(path);
-    return true;
+    await fs.stat(expectedMetaPath);
   } catch {
-    return false;
+    return gltfFailure('gltf-meta-missing', { filePath, expectedMetaPath });
   }
+  return ok({ bytes: await fs.readFile(filePath), fs });
 }
 
-function metaPathFor(filePath: string): string {
-  return `${filePath}.meta.json`;
-}
-
-/**
- * Parse a `.gltf` file from disk. Pre-step: stat the sibling
- * `<source>.meta.json`; if missing, return `gltf-meta-missing` without
- * reading the source bytes.
- */
+/** Parse a `.gltf` file from disk after verifying its sibling `<source>.meta.json`. */
 export async function parseGltfFromFile(
   filePath: string,
 ): Promise<Result<GltfDoc, GltfParseError>> {
-  const fs = await loadFsModule();
-  const path = await loadPathModule();
-  const expectedMetaPath = metaPathFor(filePath);
-  if (!(await statExists(fs, expectedMetaPath))) {
-    return gltfFailure('gltf-meta-missing', { filePath, expectedMetaPath });
-  }
-  const text = (await fs.readFile(filePath)).toString('utf-8');
+  const loaded = await readSourceWithMetaCheck(filePath);
+  if (!loaded.ok) return loaded;
   let json: unknown;
   try {
-    json = JSON.parse(text);
-  } catch (_e) {
+    json = JSON.parse(loaded.value.bytes.toString('utf-8'));
+  } catch {
     return malformedHeader(filePath, 0);
   }
+  const path = await import('node:path');
   const baseDir = path.dirname(filePath);
-  const externalLoader: ExternalLoader = async (uri: string) => {
-    const abs = path.resolve(baseDir, uri);
-    const buf = await fs.readFile(abs);
-    return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
-  };
+  const externalLoader: ExternalLoader = async (uri) =>
+    toArrayBuffer(await loaded.value.fs.readFile(path.resolve(baseDir, uri)));
   return parseGltf(json, externalLoader, filePath);
 }
 
-/**
- * Parse a `.glb` file from disk. Same fail-fast meta-stat pre-step as
- * `parseGltfFromFile`.
- */
+/** Parse a `.glb` file from disk after verifying its sibling `<source>.meta.json`. */
 export async function parseGlbFromFile(filePath: string): Promise<Result<GltfDoc, GltfParseError>> {
-  const fs = await loadFsModule();
-  const expectedMetaPath = metaPathFor(filePath);
-  if (!(await statExists(fs, expectedMetaPath))) {
-    return gltfFailure('gltf-meta-missing', { filePath, expectedMetaPath });
-  }
-  const buf = await fs.readFile(filePath);
-  const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
-  return parseGlb(ab, filePath);
+  const loaded = await readSourceWithMetaCheck(filePath);
+  if (!loaded.ok) return loaded;
+  return parseGlb(toArrayBuffer(loaded.value.bytes), filePath);
 }

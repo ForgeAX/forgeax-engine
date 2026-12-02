@@ -354,6 +354,8 @@ type RuntimeLayerError = RenderError | AssetRuntimeError | SkinError;
               return 'lens effects invalid parameter';
             case 'lens-flare-invalid-parameter':
               return 'lens flare invalid parameter';
+            case 'light-shafts-invalid-parameter':
+              return 'light shafts invalid parameter';
             case 'cloud-layer-invalid-parameter':
               return 'cloud layer invalid parameter';
             case 'cloud-layer-owner-conflict':
@@ -540,8 +542,8 @@ type RuntimeLayerError = RenderError | AssetRuntimeError | SkinError;
               return 'material sampled texture budget exceeded';
             case 'projector-binding-failed':
               return 'projector binding failed';
-            case 'volume-owner-conflict':
-              return 'volume owner conflict';
+            case 'volume-owner-budget-exceeded':
+              return 'volume owner budget exceeded';
             case 'volume-density-shape-mismatch':
               return 'volume density shape mismatch';
             case 'volume-invalid-bounds':
@@ -592,6 +594,8 @@ type RuntimeLayerError = RenderError | AssetRuntimeError | SkinError;
             case 'lens-effects-invalid-parameter':
               return 'ok';
             case 'lens-flare-invalid-parameter':
+              return 'ok';
+            case 'light-shafts-invalid-parameter':
               return 'ok';
             case 'cloud-layer-invalid-parameter':
               return 'ok';
@@ -764,7 +768,7 @@ type RuntimeLayerError = RenderError | AssetRuntimeError | SkinError;
               return 'ok';
             case 'projector-binding-failed':
               return 'ok';
-            case 'volume-owner-conflict':
+            case 'volume-owner-budget-exceeded':
               return 'ok';
             case 'volume-density-shape-mismatch':
               return 'ok';

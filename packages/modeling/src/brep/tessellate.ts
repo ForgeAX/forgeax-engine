@@ -1,12 +1,13 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { maxOf, pushAll } from '../arrays';
+import { maxOf } from '../arrays';
 import { atan2, cos, hypot3, sin } from '../dmath';
 import type { ModelingError } from '../errors';
 import { EDGE_SHARP, EditMesh } from '../mesh';
+import { UnionFind } from '../mesh-topology';
 import { type NurbsCurve, curvePoint as nurbsPoint } from '../nurbs';
 import { triangulatePolygon } from '../polygon2d';
+import { groupMembers } from './adjacency';
 import { curvePoint, pcurvePoint } from './curves';
-import { acos } from './dmath-acos';
 import {
   coedgeEnds,
   faceLoops,
@@ -21,7 +22,6 @@ import { structureError } from './structure';
 import { surfaceNormal, surfacePoint } from './surfaces';
 import { type TrimRing, triangulateTrimmed } from './tessellate-trimmed';
 import {
-  brepError,
   brepFail,
   type Coedge,
   type Curve,
@@ -31,7 +31,7 @@ import {
   type Surface,
   type Vertex,
 } from './types';
-import { dot3, type P2, type P3, sub3, TWO_PI, unit3 } from './vec';
+import { acos, dot3, type P2, type P3, sub3, TWO_PI, unit3 } from './vec';
 
 /** How `uv0` is laid out: one metric chart per face, packed into the material zone cells. */
 export interface UvOptions {
@@ -56,7 +56,7 @@ const DEFAULT_CREASE = Math.PI / 6;
 const SLACK = 1e-9;
 
 function fail<T>(why: string, ids: Record<string, unknown>): Result<T, ModelingError> {
-  return err(brepError('brep-face-unsupported', why, ids));
+  return brepFail('brep-face-unsupported', why, ids);
 }
 
 /** Segments of an arc `span` wide at `radius`: the tighter of the angle bound and the chord (sagitta) bound. */
@@ -313,7 +313,7 @@ function layoutCharts(
     const cell: readonly [number, number] = uv.zones.get(role) ?? [0, 0];
     c.cell = cell;
     const key = `${cell[0]},${cell[1]}`;
-    byCell.set(key, [...(byCell.get(key) ?? []), c]);
+    groupMembers(byCell, key).push(c);
   });
   let side = 0;
   for (const group of byCell.values()) side = Math.max(side, shelfPack(group, gutter));
@@ -387,82 +387,86 @@ function readUv(uv: UvOptions): Result<UvSnapshot, ModelingError> {
   return ok({ zones: cells, gutter });
 }
 
-class Groups {
-  private readonly parent: number[];
-  constructor(n: number) {
-    this.parent = Array.from({ length: n }, (_, i) => i);
-  }
-  find(a: number): number {
-    let r = a;
-    while (this.parent[r] !== r) r = this.parent[r] as number;
-    let x = a;
-    while (this.parent[x] !== r) {
-      const next = this.parent[x] as number;
-      this.parent[x] = r;
-      x = next;
-    }
-    return r;
-  }
-  union(a: number, b: number): void {
-    const ra = this.find(a);
-    const rb = this.find(b);
-    if (ra !== rb) this.parent[Math.max(ra, rb)] = Math.min(ra, rb);
-  }
-}
-
-interface Context {
+export interface EdgeSampleMesh {
   readonly shape: Shape;
   readonly mesh: EditMesh;
-  readonly vertexMesh: Map<number, number>;
-  readonly counts: number[];
+  readonly vertexIds: Map<number, number>;
   readonly samples: Map<number, number[]>;
+}
+
+interface Context extends EdgeSampleMesh {
+  readonly counts: number[];
   /** B-rep face of each mesh face, by mesh face id. */
   readonly owner: number[];
   readonly charts: readonly Chart[];
   readonly period: number;
 }
 
-function meshVertex(cx: Context, v: number): number {
-  let m = cx.vertexMesh.get(v);
+export function meshVertex(cx: EdgeSampleMesh, v: number): number {
+  let m = cx.vertexIds.get(v);
   if (m === undefined) {
     const p = (cx.shape.vertices[v] as Vertex).p;
     m = cx.mesh.addVertex(p[0], p[1], p[2]);
-    cx.vertexMesh.set(v, m);
+    cx.vertexIds.set(v, m);
   }
   return m;
 }
 
 /** Mesh vertices of an edge's samples from `t0` to `t1`; every use of the edge shares them. */
-function edgeSamples(cx: Context, ei: number): number[] {
+export function sampleMeshEdge(
+  cx: EdgeSampleMesh,
+  ei: number,
+  n: number,
+  fractions?: readonly number[],
+): number[] {
   const known = cx.samples.get(ei);
   if (known !== undefined) return known;
   const e = cx.shape.edges[ei] as Edge;
-  const n = cx.counts[ei] as number;
   const curve = cx.shape.curves[e.curve] as Curve;
-  const out: number[] = [meshVertex(cx, e.v0)];
+  const out = [meshVertex(cx, e.v0)];
   for (let k = 1; k < n; k++) {
-    const p = curvePoint(curve, e.t0 + ((e.t1 - e.t0) * k) / n);
+    const t =
+      fractions === undefined
+        ? e.t0 + ((e.t1 - e.t0) * k) / n
+        : e.t0 + (e.t1 - e.t0) * (fractions[k] as number);
+    const p = curvePoint(curve, t);
     out.push(cx.mesh.addVertex(p[0], p[1], p[2]));
   }
-  out.push(meshVertex(cx, e.v1));
+  if (n > 0) out.push(meshVertex(cx, e.v1));
   cx.samples.set(ei, out);
   return out;
 }
 
-function coedgeSamples(cx: Context, c: number): number[] {
-  const co = cx.shape.coedges[c] as Coedge;
-  const e = cx.shape.edges[co.edge] as Edge;
-  if (e.curve < 0) return [meshVertex(cx, e.v0)];
-  const s = edgeSamples(cx, co.edge);
-  return co.reversed ? s.slice().reverse() : s.slice();
+/** Append a coedge in traversal order, optionally omitting its joined endpoints. */
+export function appendEdgeSamples(
+  out: number[],
+  samples: readonly number[],
+  reversed: boolean,
+  skipFirst: boolean,
+  skipLast = false,
+): void {
+  const end = samples.length - Number(skipLast);
+  for (let i = Number(skipFirst); i < end; i++)
+    out.push(samples[reversed ? samples.length - 1 - i : i] as number);
 }
 
 /** Samples along consecutive coedges, sharing each junction vertex once. */
 function runSamples(cx: Context, coedges: readonly number[]): number[] {
   const out: number[] = [];
   for (const c of coedges) {
-    const s = coedgeSamples(cx, c);
-    out.push(...(out.length === 0 ? s : s.slice(1)));
+    const co = cx.shape.coedges[c] as Coedge;
+    const e = cx.shape.edges[co.edge] as Edge;
+    if (e.curve < 0) {
+      const pole = meshVertex(cx, e.v0);
+      if (out.length === 0) out.push(pole);
+    } else {
+      appendEdgeSamples(
+        out,
+        sampleMeshEdge(cx, co.edge, cx.counts[co.edge] as number),
+        co.reversed,
+        out.length > 0,
+      );
+    }
   }
   return out;
 }
@@ -489,11 +493,18 @@ export function stampFaceNames(
   m: number,
   face: Face,
   f: number,
+  previous?: number,
 ): Result<void, ModelingError> {
+  if (previous !== undefined) {
+    mesh.fLabel[m] = mesh.fLabel[previous] as number;
+    mesh.fRole[m] = mesh.fRole[previous] as number;
+    mesh.fMaterial[m] = mesh.fMaterial[previous] as number;
+    return ok(undefined);
+  }
   if (face.role === DEFAULT_SLOT) {
-    return err(
-      brepError('brep-bad-argument', 'face role is not the reserved "Default" slot', { face: f }),
-    );
+    return brepFail('brep-bad-argument', 'face role is not the reserved "Default" slot', {
+      face: f,
+    });
   }
   mesh.fLabel[m] = mesh.nameIndex(mesh.labelNames, face.label);
   const role = mesh.nameIndex(mesh.roleNames, face.role);
@@ -512,8 +523,7 @@ function finishFace(
   loop: readonly number[],
   corners: readonly P2[],
 ): Result<number, ModelingError> {
-  const ordered = face.reversed ? loop.slice().reverse() : loop.slice();
-  const uv = face.reversed ? corners.slice().reverse() : corners.slice();
+  const ordered = face.reversed ? loop.slice().reverse() : loop;
   const added = cx.mesh.addFace(ordered);
   if (!added.ok) {
     return fail('a face the mesh accepts', {
@@ -523,11 +533,13 @@ function finishFace(
   }
   const m = added.value;
   cx.owner[m] = f;
-  const stamped = stampFaceNames(cx.mesh, m, face, f);
+  const stamped = stampFaceNames(cx.mesh, m, face, f, cx.owner[m - 1] === f ? m - 1 : undefined);
   if (!stamped.ok) return stamped;
-  cx.mesh.faceHalves(m).forEach((h, k) => {
-    cx.mesh.setCorner('uv0', h, uv[k] as P2);
-  });
+  let h = cx.mesh.fHalf[m] as number;
+  for (let k = 0; k < corners.length; k++) {
+    cx.mesh.setCorner('uv0', h, corners[face.reversed ? corners.length - 1 - k : k] as P2);
+    h = cx.mesh.hNext[h] as number;
+  }
   return ok(m);
 }
 
@@ -550,22 +562,21 @@ function planarFace(
     return placeUv(chart, cx.period, dot3(q, frame.x), dot3(q, frame.y));
   };
   const outline = loops[0] as number[];
-  let convex = holes.length === 0;
-  if (convex) {
-    const pts = outline.map(toUv);
-    for (let i = 0; i < pts.length && convex; i++) {
-      const a = pts[i] as P2;
-      const b = pts[(i + 1) % pts.length] as P2;
-      const c = pts[(i + 2) % pts.length] as P2;
+  const flat = holes.length === 0 ? outline : loops.flat();
+  const points = flat.map(toUv);
+  if (holes.length === 0) {
+    let convex = true;
+    for (let i = 0; i < points.length && convex; i++) {
+      const a = points[i] as P2;
+      const b = points[(i + 1) % points.length] as P2;
+      const c = points[(i + 2) % points.length] as P2;
       if ((b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]) < -SLACK) convex = false;
     }
+    if (convex) {
+      const r = finishFace(cx, f, face, outline, points);
+      return r.ok ? ok(undefined) : r;
+    }
   }
-  if (convex) {
-    const r = finishFace(cx, f, face, outline, outline.map(toUv));
-    return r.ok ? ok(undefined) : r;
-  }
-  const flat = loops.flat();
-  const points = flat.map(toUv);
   const index: number[][] = [];
   let at = 0;
   for (const l of loops) {
@@ -629,7 +640,7 @@ function trimRings(cx: Context, f: number, angle: number): Result<TrimRing[], Mo
         const pole = meshVertex(cx, e.v0);
         m = q.map(() => pole);
       } else {
-        m = coedgeSamples(cx, c);
+        m = sampleMeshEdge(cx, co.edge, cx.counts[co.edge] as number);
         q = coedgeUvSamples(cx, c, cx.counts[co.edge] as number);
       }
       if (ids.length > 0) {
@@ -639,8 +650,8 @@ function trimRings(cx: Context, f: number, angle: number): Result<TrimRing[], Mo
           return fail('a trim loop closed in (u, v)', { face: f, coedge: c });
         }
       }
-      pushAll(ids, ids.length === 0 ? m : m.slice(1));
-      pushAll(uv, uv.length === 0 ? q : q.slice(1));
+      appendEdgeSamples(ids, m, co.reversed, ids.length > 0);
+      for (let i = Number(uv.length > 0); i < q.length; i++) uv.push(q[i] as P2);
     }
     const first = uv[0] as P2;
     const last = uv[uv.length - 1] as P2;
@@ -745,46 +756,48 @@ function gridFace(
   const left = rail(g.left, nv, 'v');
   if (!left.ok) return left;
   const bottomRail = bottom.value;
-  const topRail = top.value.slice().reverse();
+  const topRail = top.value.reverse();
   const rightRail = right.value;
-  const leftRail = left.value.slice().reverse();
-  const grid: number[][] = [];
+  const leftRail = left.value.reverse();
   const chart = cx.charts[f] as Chart;
   const uAt = (i: number) => g.u0 + ((g.u1 - g.u0) * i) / nu;
   const vAt = (j: number) => g.v0 + ((g.v1 - g.v0) * j) / nv;
-  for (let j = 0; j <= nv; j++) {
-    const row: number[] = [];
-    for (let i = 0; i <= nu; i++) {
-      if (j === 0) row.push(bottomRail[i] as number);
-      else if (j === nv) row.push(topRail[i] as number);
-      else if (i === 0) row.push(leftRail[j] as number);
-      else if (i === nu) row.push(rightRail[j] as number);
+  const loop: number[] = [];
+  const uv: P2[] = [];
+  const corner = (m: number, i: number, j: number): void => {
+    if (loop[loop.length - 1] !== m) {
+      loop.push(m);
+      uv.push(placeUv(chart, cx.period, uAt(i), vAt(j)));
+    }
+  };
+  // Each cell is complete when its upper-right vertex arrives. The bottom rail can serve as the rolling row.
+  const row = bottomRail;
+  for (let j = 1; j <= nv; j++) {
+    let belowLeft = row[0] as number;
+    let aboveLeft = (j === nv ? topRail[0] : leftRail[j]) as number;
+    row[0] = aboveLeft;
+    for (let i = 1; i <= nu; i++) {
+      const belowRight = row[i] as number;
+      let aboveRight: number;
+      if (j === nv) aboveRight = topRail[i] as number;
+      else if (i === nu) aboveRight = rightRail[j] as number;
       else {
         const p = surfacePoint(surface, uAt(i), vAt(j));
-        row.push(cx.mesh.addVertex(p[0], p[1], p[2]));
+        aboveRight = cx.mesh.addVertex(p[0], p[1], p[2]);
       }
-    }
-    grid.push(row);
-  }
-  for (let j = 0; j < nv; j++) {
-    for (let i = 0; i < nu; i++) {
-      const corners: [number, number][] = [
-        [i, j],
-        [i + 1, j],
-        [i + 1, j + 1],
-        [i, j + 1],
-      ];
-      const loop: number[] = [];
-      const uv: P2[] = [];
-      for (const [a, b] of corners) {
-        const m = (grid[b] as number[])[a] as number;
-        if (loop[loop.length - 1] === m) continue;
-        loop.push(m);
-        uv.push(placeUv(chart, cx.period, uAt(a), vAt(b)));
+      loop.length = 0;
+      uv.length = 0;
+      corner(belowLeft, i - 1, j - 1);
+      corner(belowRight, i, j - 1);
+      corner(aboveRight, i, j);
+      corner(aboveLeft, i - 1, j);
+      if (loop.length >= 3) {
+        const r = finishFace(cx, f, face, loop, uv);
+        if (!r.ok) return r;
       }
-      if (loop.length < 3) continue;
-      const r = finishFace(cx, f, face, loop, uv);
-      if (!r.ok) return r;
+      row[i] = aboveRight;
+      belowLeft = belowRight;
+      aboveLeft = aboveRight;
     }
   }
   return ok(undefined);
@@ -802,7 +815,7 @@ function resolveCounts(
   });
   const bad = counts.findIndex((n) => n < 0);
   if (bad >= 0) return fail('a line, circle or ellipse edge', { edge: bad });
-  const groups = new Groups(shape.edges.length);
+  const groups = new UnionFind(shape.edges.length);
   const grids = new Map<number, GridFace>();
   for (let f = 0; f < shape.faces.length; f++) {
     const surface = shape.surfaces[(shape.faces[f] as Face).surface] as Surface;
@@ -969,15 +982,13 @@ export function tessellateSampled(
   const angle = rawAngle ?? DEFAULT_ANGLE;
   const crease = rawCrease ?? DEFAULT_CREASE;
   if (!Number.isFinite(angle) || angle <= 0 || angle > Math.PI) {
-    return err(brepError('brep-bad-argument', 'angle in (0, pi]', { angle }));
+    return brepFail('brep-bad-argument', 'angle in (0, pi]', { angle });
   }
   if (chord !== undefined && !(Number.isFinite(chord) && chord > 0)) {
-    return err(
-      brepError('brep-bad-argument', 'chord is a finite number greater than 0', { chord }),
-    );
+    return brepFail('brep-bad-argument', 'chord is a finite number greater than 0', { chord });
   }
   if (!Number.isFinite(crease) || crease < 0 || crease > Math.PI) {
-    return err(brepError('brep-bad-argument', 'crease in [0, pi]', { crease }));
+    return brepFail('brep-bad-argument', 'crease in [0, pi]', { crease });
   }
   const snapshot = snapshotUv(uvOptions);
   if (!snapshot.ok) return snapshot;
@@ -990,7 +1001,7 @@ export function tessellateSampled(
   const cx: Context = {
     shape,
     mesh: new EditMesh(),
-    vertexMesh: new Map(),
+    vertexIds: new Map(),
     counts: resolved.value.counts,
     samples: new Map(),
     owner: [],

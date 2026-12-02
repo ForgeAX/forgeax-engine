@@ -10,7 +10,7 @@ const feature: FeatureDefinition = defineFeature({
   catalog: 'Projected decals',
   kind: 'visual',
   summary:
-    'ProjectedDecal projects a Standard material box onto visible Standard depth before lighting; color, normal and roughness go through graph-owned DBuffer targets. Forward and Deferred; no receiver mesh scan.',
+    'ProjectedDecal projects a decal material onto visible Standard depth before lighting; color, normal and roughness go through graph-owned DBuffer targets. Forward and Deferred; no receiver mesh scan.',
   expect:
     'ON: a red box-projected stain lies across the floor and wraps over the cube edge. OFF: opacity 0 removes the decal pass and the floor and cube are clean grey.',
   appOptions: { standardProfile: { ...DEFAULT_STANDARD_PROFILE, renderPath: 'forward' } },
@@ -28,7 +28,7 @@ const feature: FeatureDefinition = defineFeature({
     });
     const paint = material(
       world,
-      Materials.standard({ baseColor: [0.9, 0.05, 0.02, 1], roughness: 0.3 }),
+      Materials.decal({ baseColor: [0.9, 0.05, 0.02, 1], roughness: 0.3 }),
     );
     const decal = world
       .spawn(

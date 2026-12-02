@@ -33,7 +33,7 @@ export function createAssetRuntimeAssembly(
     rendererAssets !== undefined &&
     options.registry !== undefined &&
     rendererAssets !== options.registry
-  ) {
+  )
     return err(
       assemblyError(
         'registry',
@@ -42,10 +42,9 @@ export function createAssetRuntimeAssembly(
         ),
       ),
     );
-  }
 
   const registry = options.registry ?? rendererAssets;
-  if (registry === undefined) {
+  if (registry === undefined)
     return err(
       assemblyError(
         'registry',
@@ -54,7 +53,6 @@ export function createAssetRuntimeAssembly(
         ),
       ),
     );
-  }
 
   const contributions = [
     ...defaultAssetDecoderContributions,

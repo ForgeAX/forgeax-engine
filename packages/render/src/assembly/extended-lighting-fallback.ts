@@ -8,6 +8,7 @@ import type {
   TextureView,
 } from '@forgeax/engine-rhi';
 import { LTC_TABLE_HEIGHT, LTC_TABLE_WIDTH, LTC_TABLES } from '@forgeax/engine-shader';
+import { mipDimension, textureFormatBlock } from '@forgeax/engine-types';
 import type { DeviceScope } from '../device/device-scope';
 import {
   GPU_TEXTURE_USAGE_COPY_DST,
@@ -17,10 +18,12 @@ import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_UNIFORM } from '../gpu-usag
 import {
   COOKIE_MATRIX_BYTES,
   COOKIE_MIP_LEVEL_COUNT,
+  COOKIE_SLICE_CAPACITY,
   COOKIE_SLICE_MIP_CHAIN_BYTES,
   COOKIE_SLICE_SIZE,
   EXTENDED_LIGHTING_TOPOLOGY,
   type ExtendedLightingResourceCandidate,
+  IES_SLICE_CAPACITY,
   IES_SLICE_HEIGHT,
   IES_SLICE_WIDTH,
 } from '../prepare/extended-lighting/resources';
@@ -48,89 +51,73 @@ function requireResult<T>(fn: () => Result<T, RhiError>, expected: string, hint:
   return result.value;
 }
 
-function createModifierTexture(
+/** Publish a resident array or LTC table and its sampled view from the same extent. */
+function createLightingTexture(
   device: FallbackDevice,
   label: string,
-  width: number,
-  height: number,
-  format: 'r16float' | 'rgba8unorm',
-  mipLevelCount = 1,
-  additionalUsage = 0,
-): Texture {
-  return requireResult(
-    () =>
-      device.createTexture({
-        label,
-        size: { width, height, depthOrArrayLayers: 32 },
-        mipLevelCount,
-        sampleCount: 1,
-        dimension: '2d',
-        format,
-        usage: GPU_TEXTURE_USAGE_TEXTURE_BINDING | GPU_TEXTURE_USAGE_COPY_DST | additionalUsage,
-        viewFormats: [],
-        textureBindingViewDimension: undefined,
-      }),
-    `createTexture (${label}) succeeded`,
-    'check extended-lighting array-layer and texture-binding limits',
-  );
-}
-
-function writeModifierTexture(
-  device: FallbackDevice,
-  texture: Texture,
+  format: 'r16float' | 'rgba8unorm' | 'rgba16float',
+  size: { width: number; height: number; depthOrArrayLayers: number },
   data: Uint8Array,
-  width: number,
-  height: number,
-  bytesPerRow: number,
-  label: string,
-  mipLevel = 0,
-): void {
-  requireResult(
-    () =>
-      device.queue.writeTexture(
-        { texture, mipLevel, origin: { x: 0, y: 0, z: 0 } },
-        data,
-        { offset: 0, bytesPerRow, rowsPerImage: height },
-        { width, height, depthOrArrayLayers: 32 },
-      ),
-    `queue.writeTexture (${label}) succeeded`,
-    'verify extended-lighting modifier row alignment',
-  );
-}
-
-function createLtcView(device: FallbackDevice, label: string, table: Uint16Array): TextureView {
+  mipLevelCount = 1,
+  diagnostic = label,
+): { texture: Texture; view: TextureView } {
+  const table = size.depthOrArrayLayers === 1;
   const texture = requireResult(
     () =>
       device.createTexture({
         label,
-        size: { width: LTC_TABLE_WIDTH, height: LTC_TABLE_HEIGHT, depthOrArrayLayers: 1 },
-        mipLevelCount: 1,
+        size,
+        format,
+        mipLevelCount,
         sampleCount: 1,
         dimension: '2d',
-        format: 'rgba16float',
         usage: GPU_TEXTURE_USAGE_TEXTURE_BINDING | GPU_TEXTURE_USAGE_COPY_DST,
         viewFormats: [],
         textureBindingViewDimension: undefined,
       }),
     `createTexture (${label}) succeeded`,
-    'check resident LTC table texture capabilities',
+    table
+      ? 'check resident LTC table texture capabilities'
+      : 'check extended-lighting array-layer and texture-binding limits',
   );
-  requireResult(
+  const { bytesPerBlock } = textureFormatBlock(format);
+  for (let level = 0; level < mipLevelCount; ++level) {
+    const width = mipDimension(size.width, level);
+    const height = mipDimension(size.height, level);
+    const bytesPerRow = width * bytesPerBlock;
+    const byteLength = bytesPerRow * height * size.depthOrArrayLayers;
+    requireResult(
+      () =>
+        device.queue.writeTexture(
+          { texture, mipLevel: level, origin: { x: 0, y: 0, z: 0 } },
+          data.byteLength === byteLength ? data : data.subarray(0, byteLength),
+          { offset: 0, bytesPerRow, rowsPerImage: height },
+          { width, height, depthOrArrayLayers: size.depthOrArrayLayers },
+        ),
+      `queue.writeTexture (${diagnostic}) succeeded`,
+      table
+        ? 'verify resident LTC table row alignment'
+        : 'verify extended-lighting modifier row alignment',
+    );
+  }
+  const view = requireResult(
     () =>
-      device.queue.writeTexture(
-        { texture, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
-        new Uint8Array(table.buffer, table.byteOffset, table.byteLength),
-        { offset: 0, bytesPerRow: LTC_TABLE_WIDTH * 8, rowsPerImage: LTC_TABLE_HEIGHT },
-        { width: LTC_TABLE_WIDTH, height: LTC_TABLE_HEIGHT, depthOrArrayLayers: 1 },
+      device.createTextureView(
+        texture,
+        table
+          ? { label: `${label}-view`, dimension: '2d' }
+          : {
+              label: `${label}-view`,
+              dimension: '2d-array',
+              arrayLayerCount: size.depthOrArrayLayers,
+            },
       ),
-    `queue.writeTexture (${label}) succeeded`,
-    'verify resident LTC table row alignment',
+    `createTextureView (${diagnostic}) succeeded`,
+    table
+      ? 'verify resident LTC view matches shader binding'
+      : 'verify 2d-array view matches modifier BGL',
   );
-  return requireResult(
-    () => device.createTextureView(texture, { label: `${label}-view`, dimension: '2d' }),
-    `createTextureView (${label}) succeeded`,
-    'verify resident LTC view matches shader binding',
-  );
+  return { texture, view };
 }
 
 /** Allocate the always-valid fallback resources for the extended-lighting BGL. */
@@ -139,70 +126,49 @@ export function createExtendedLightingFallbackResources(
   enabled: boolean,
 ): ExtendedLightingFallbackResources | undefined {
   if (!enabled) return undefined;
-  const iesTexture = createModifierTexture(
+  const iesSize = {
+    width: IES_SLICE_WIDTH,
+    height: IES_SLICE_HEIGHT,
+    depthOrArrayLayers: IES_SLICE_CAPACITY,
+  };
+  const cookieSize = {
+    width: COOKIE_SLICE_SIZE,
+    height: COOKIE_SLICE_SIZE,
+    depthOrArrayLayers: COOKIE_SLICE_CAPACITY,
+  };
+  const iesBytes = IES_SLICE_WIDTH * IES_SLICE_HEIGHT * IES_SLICE_CAPACITY * 2;
+  const scratch = new Uint8Array(
+    Math.max(iesBytes, COOKIE_SLICE_SIZE ** 2 * COOKIE_SLICE_CAPACITY * 4),
+  );
+  // IEEE binary16 1.0 (little endian). writeTexture snapshots each upload before this scratch is reused.
+  for (let offset = 1; offset < iesBytes; offset += 2) scratch[offset] = 0x3c;
+  const ies = createLightingTexture(
     device,
     'fallback-ies-profile-array',
-    IES_SLICE_WIDTH,
-    IES_SLICE_HEIGHT,
     'r16float',
-  );
-  const cookieTexture = createModifierTexture(
-    device,
-    'fallback-cookie-array',
-    COOKIE_SLICE_SIZE,
-    COOKIE_SLICE_SIZE,
-    'rgba8unorm',
-    COOKIE_MIP_LEVEL_COUNT,
-  );
-  const iesData = new Uint8Array(IES_SLICE_WIDTH * 2 * IES_SLICE_HEIGHT * 32);
-  for (let offset = 0; offset < iesData.length; offset += 2) {
-    iesData[offset] = 0;
-    iesData[offset + 1] = 0x3c;
-  }
-  const cookieData = new Uint8Array(COOKIE_SLICE_SIZE * 4 * COOKIE_SLICE_SIZE * 32);
-  cookieData.fill(0xff);
-  writeModifierTexture(
-    device,
-    iesTexture,
-    iesData,
-    IES_SLICE_WIDTH,
-    IES_SLICE_HEIGHT,
-    IES_SLICE_WIDTH * 2,
+    iesSize,
+    scratch,
+    1,
     'fallback IES array',
   );
-  for (let level = 0; level < COOKIE_MIP_LEVEL_COUNT; level += 1) {
-    const size = COOKIE_SLICE_SIZE >> level;
-    writeModifierTexture(
+  scratch.fill(255);
+  const cookie = createLightingTexture(
+    device,
+    'fallback-cookie-array',
+    'rgba8unorm',
+    cookieSize,
+    scratch,
+    COOKIE_MIP_LEVEL_COUNT,
+    'fallback Cookie array',
+  );
+  const createLtc = (label: string, table: Uint16Array) =>
+    createLightingTexture(
       device,
-      cookieTexture,
-      cookieData.subarray(0, size * size * 4 * 32),
-      size,
-      size,
-      size * 4,
-      'fallback Cookie array',
-      level,
-    );
-  }
-  const iesProfileTextureView = requireResult(
-    () =>
-      device.createTextureView(iesTexture, {
-        label: 'fallback-ies-profile-array-view',
-        dimension: '2d-array',
-        arrayLayerCount: 32,
-      }),
-    'createTextureView (fallback IES array) succeeded',
-    'verify 2d-array view matches modifier BGL',
-  );
-  const cookieTextureView = requireResult(
-    () =>
-      device.createTextureView(cookieTexture, {
-        label: 'fallback-cookie-array-view',
-        dimension: '2d-array',
-        arrayLayerCount: 32,
-      }),
-    'createTextureView (fallback Cookie array) succeeded',
-    'verify 2d-array view matches modifier BGL',
-  );
+      label,
+      'rgba16float',
+      { width: LTC_TABLE_WIDTH, height: LTC_TABLE_HEIGHT, depthOrArrayLayers: 1 },
+      new Uint8Array(table.buffer, table.byteOffset, table.byteLength),
+    ).view;
   const cookieMatrixBuffer = requireResult(
     () =>
       device.createBuffer({
@@ -215,22 +181,23 @@ export function createExtendedLightingFallbackResources(
     'check uniform-buffer size and usage support',
   );
   requireResult(
-    () => device.queue.writeBuffer(cookieMatrixBuffer, 0, createCookieProjectionMatrixData(32)),
+    () =>
+      device.queue.writeBuffer(
+        cookieMatrixBuffer,
+        0,
+        createCookieProjectionMatrixData(COOKIE_SLICE_CAPACITY),
+      ),
     'queue.writeBuffer (fallback Cookie matrices) succeeded',
     'verify Cookie matrix payload alignment',
   );
   return {
-    iesProfileTexture: iesTexture,
-    cookieTexture,
+    iesProfileTexture: ies.texture,
+    cookieTexture: cookie.texture,
     cookieMatrixBuffer,
-    iesProfileTextureView,
-    cookieTextureView,
-    ltcLambertTextureView: createLtcView(
-      device,
-      'extended-lighting-ltc-lambert',
-      LTC_TABLES.lambert,
-    ),
-    ltcGgxTextureView: createLtcView(device, 'extended-lighting-ltc-ggx', LTC_TABLES.ggx),
+    iesProfileTextureView: ies.view,
+    cookieTextureView: cookie.view,
+    ltcLambertTextureView: createLtc('extended-lighting-ltc-lambert', LTC_TABLES.lambert),
+    ltcGgxTextureView: createLtc('extended-lighting-ltc-ggx', LTC_TABLES.ggx),
   };
 }
 
@@ -269,8 +236,8 @@ export function extendedLightingFallbackCandidate(
     cookieTexture: state.cookieTexture,
     cookieMatrixBuffer: state.cookieMatrixBuffer,
     descriptorBytes:
-      IES_SLICE_WIDTH * IES_SLICE_HEIGHT * 2 * 32 +
-      COOKIE_SLICE_MIP_CHAIN_BYTES * 32 +
+      IES_SLICE_WIDTH * IES_SLICE_HEIGHT * 2 * IES_SLICE_CAPACITY +
+      COOKIE_SLICE_MIP_CHAIN_BYTES * COOKIE_SLICE_CAPACITY +
       COOKIE_MATRIX_BYTES,
     uploadCount: 5,
   };

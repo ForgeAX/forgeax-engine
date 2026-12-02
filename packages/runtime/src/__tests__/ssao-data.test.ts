@@ -13,45 +13,27 @@
 import { describe, expect, it } from 'vitest';
 import { generateSsaoKernel, generateSsaoNoise } from '../../../render/src/ssao-buffers';
 
-function readFloat(v: Float32Array, idx: number): number {
-  const val = v[idx];
-  if (val === undefined) throw new Error(`missing float at index ${idx}`);
-  return val;
-}
-
-function readSample(kernel: readonly Float32Array[], i: number): Float32Array {
-  const s = kernel[i];
-  if (s === undefined) throw new Error(`missing sample at index ${i}`);
-  return s;
+function magnitude(kernel: Float32Array, sample: number): number {
+  return Math.hypot(...kernel.subarray(sample * 4, sample * 4 + 3));
 }
 
 describe('generateSsaoKernel', () => {
-  it('returns 64 vec3 samples', () => {
+  it('returns 64 vec3 samples with zero alignment padding', () => {
     const kernel = generateSsaoKernel();
-    expect(kernel).toHaveLength(64);
-    for (const v of kernel) {
-      expect(v).toHaveLength(3);
-    }
+    expect(kernel).toHaveLength(64 * 4);
+    for (let sample = 0; sample < 64; sample++) expect(kernel[sample * 4 + 3]).toBe(0);
   });
 
   it('all samples have z >= 0 (tangent-space hemisphere)', () => {
     const kernel = generateSsaoKernel();
-    for (const v of kernel) {
-      expect(readFloat(v, 2)).toBeGreaterThanOrEqual(0);
+    for (let sample = 0; sample < 64; sample++) {
+      expect(kernel[sample * 4 + 2]).toBeGreaterThanOrEqual(0);
     }
   });
 
   it('quadratic falloff: first sample magnitude < last sample magnitude', () => {
     const kernel = generateSsaoKernel();
-    const s0 = readSample(kernel, 0);
-    const s63 = readSample(kernel, 63);
-    const firstMag = Math.sqrt(
-      readFloat(s0, 0) ** 2 + readFloat(s0, 1) ** 2 + readFloat(s0, 2) ** 2,
-    );
-    const lastMag = Math.sqrt(
-      readFloat(s63, 0) ** 2 + readFloat(s63, 1) ** 2 + readFloat(s63, 2) ** 2,
-    );
-    expect(firstMag).toBeLessThan(lastMag);
+    expect(magnitude(kernel, 0)).toBeLessThan(magnitude(kernel, 63));
   });
 
   it('same seed produces byte-identical output', () => {
@@ -63,26 +45,13 @@ describe('generateSsaoKernel', () => {
   it('different seeds produce different output', () => {
     const a = generateSsaoKernel(1);
     const b = generateSsaoKernel(2);
-    let diff = false;
-    for (let i = 0; i < 64; i++) {
-      const sa = readSample(a, i);
-      const sb = readSample(b, i);
-      if (
-        readFloat(sa, 0) !== readFloat(sb, 0) ||
-        readFloat(sa, 1) !== readFloat(sb, 1) ||
-        readFloat(sa, 2) !== readFloat(sb, 2)
-      ) {
-        diff = true;
-        break;
-      }
-    }
-    expect(diff).toBe(true);
+    expect(a).not.toEqual(b);
   });
 
   it('samples are normalized directions scaled by length <= 1', () => {
     const kernel = generateSsaoKernel();
-    for (const v of kernel) {
-      const mag = Math.sqrt(readFloat(v, 0) ** 2 + readFloat(v, 1) ** 2 + readFloat(v, 2) ** 2);
+    for (let sample = 0; sample < 64; sample++) {
+      const mag = magnitude(kernel, sample);
       expect(mag).toBeGreaterThan(0);
       expect(mag).toBeLessThanOrEqual(1);
     }
@@ -90,25 +59,26 @@ describe('generateSsaoKernel', () => {
 });
 
 describe('generateSsaoNoise', () => {
-  it('returns a Float32Array of 48 floats (4*4*3)', () => {
+  it('returns a Float32Array of 64 floats (4*4 rgba32float)', () => {
     const noise = generateSsaoNoise();
     expect(noise).toBeInstanceOf(Float32Array);
-    expect(noise).toHaveLength(48);
+    expect(noise).toHaveLength(64);
   });
 
   it('all noise z-components are 0 (tangent-plane rotation)', () => {
     const noise = generateSsaoNoise();
     for (let i = 0; i < 16; i++) {
-      const z = noise[i * 3 + 2];
+      const z = noise[i * 4 + 2];
       expect(z).toBe(0);
+      expect(noise[i * 4 + 3]).toBe(1);
     }
   });
 
   it('each rotation vector is non-zero in xy plane', () => {
     const noise = generateSsaoNoise();
     for (let i = 0; i < 16; i++) {
-      const x = noise[i * 3 + 0];
-      const y = noise[i * 3 + 1];
+      const x = noise[i * 4 + 0];
+      const y = noise[i * 4 + 1];
       expect(x !== 0 || y !== 0).toBe(true);
     }
   });

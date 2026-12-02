@@ -87,35 +87,21 @@ export type TemporalResetReason =
   | 'device-recover'
   | 'submit-failure';
 
-export interface TemporalViewInput {
+interface TemporalViewCameraHistory {
+  readonly currentUnjitteredViewProjection: ArrayLike<number> | undefined;
+  readonly previousUnjitteredViewProjection: ArrayLike<number> | undefined;
+  readonly currentCameraPosition: readonly [number, number, number] | undefined;
+  readonly previousCameraPosition: readonly [number, number, number] | undefined;
+  /** Monotonic accepted sample time used to bridge failed render attempts. */
+  readonly sampleTimeSeconds: number | undefined;
+  readonly resetReason: TemporalResetReason | undefined;
+}
+
+interface TemporalViewCommon {
   readonly antialias: Antialias;
   readonly width: number;
   readonly height: number;
   /** Internal scene extent used to normalize TAA jitter for TAAU. */
-  readonly internalWidth?: number;
-  readonly internalHeight?: number;
-  readonly frameIndex?: number;
-  readonly historyVersion?: number;
-  readonly viewIdentity?: string;
-  readonly environmentSignature?: string;
-  readonly fogSignature?: string;
-  readonly deviceGeneration?: number;
-  readonly cameraCut?: boolean;
-  readonly historyValid?: boolean;
-  readonly currentUnjitteredViewProjection?: ArrayLike<number> | undefined;
-  readonly previousUnjitteredViewProjection?: ArrayLike<number> | undefined;
-  readonly currentCameraPosition?: readonly [number, number, number] | undefined;
-  readonly previousCameraPosition?: readonly [number, number, number] | undefined;
-  /** Monotonic accepted sample time used to bridge failed render attempts. */
-  readonly sampleTimeSeconds?: number | undefined;
-  readonly resetReason?: TemporalResetReason | undefined;
-}
-
-interface TemporalViewSnapshot {
-  readonly antialias: Antialias;
-  readonly width: number;
-  readonly height: number;
-  /** Internal scene extent used for TAAU jitter normalization. */
   readonly internalWidth: number;
   readonly internalHeight: number;
   readonly frameIndex: number;
@@ -126,15 +112,16 @@ interface TemporalViewSnapshot {
   readonly deviceGeneration: number;
   readonly cameraCut: boolean;
   readonly historyValid: boolean;
-  readonly currentUnjitteredViewProjection: ArrayLike<number> | undefined;
-  readonly previousUnjitteredViewProjection: ArrayLike<number> | undefined;
-  readonly currentCameraPosition: readonly [number, number, number] | undefined;
-  readonly previousCameraPosition: readonly [number, number, number] | undefined;
-  readonly sampleTimeSeconds: number | undefined;
-  readonly resetReason: TemporalResetReason | undefined;
 }
 
-export interface TemporalView {
+export interface TemporalViewInput
+  extends Pick<TemporalViewCommon, 'antialias' | 'width' | 'height'>,
+    Partial<Omit<TemporalViewCommon, 'antialias' | 'width' | 'height'>>,
+    Partial<TemporalViewCameraHistory> {}
+
+type TemporalViewSnapshot = TemporalViewCommon & TemporalViewCameraHistory;
+
+export interface TemporalView extends TemporalViewCameraHistory {
   readonly input: Readonly<TemporalViewSnapshot>;
   readonly historyVersion: number;
   readonly mode: 'off' | 'taa' | 'tsr';
@@ -145,24 +132,20 @@ export interface TemporalView {
   readonly materialTextureMipBias: number;
   readonly historyValid: boolean;
   readonly temporalFrameIndex: number;
-  /** Unjittered matrices are supplied by the renderer projection owner. */
-  readonly currentUnjitteredViewProjection: ArrayLike<number> | undefined;
-  readonly previousUnjitteredViewProjection: ArrayLike<number> | undefined;
-  /** Camera origins follow the same accepted-submit boundary as the matrices. */
-  readonly currentCameraPosition: readonly [number, number, number] | undefined;
-  readonly previousCameraPosition: readonly [number, number, number] | undefined;
-  /** Monotonic accepted sample time used to bridge failed render attempts. */
-  readonly sampleTimeSeconds: number | undefined;
   readonly currentProjection: 'jittered' | 'unjittered';
   readonly previousProjection: 'unjittered';
   readonly historyRequired: boolean;
-  readonly resetReason: TemporalResetReason | undefined;
 }
 
 function validDimension(value: number, field: string): number {
-  if (!Number.isSafeInteger(value) || value <= 0) {
+  if (!Number.isSafeInteger(value) || value <= 0)
     throw new RangeError(`${field} must be a positive safe integer.`);
-  }
+  return value;
+}
+
+function validNonNegativeInt(value: number, field: string): number {
+  if (!Number.isSafeInteger(value) || value < 0)
+    throw new RangeError(`${field} must be a non-negative safe integer.`);
   return value;
 }
 
@@ -171,18 +154,17 @@ export function createTemporalView(input: TemporalViewInput): TemporalView {
   const height = validDimension(input.height, 'height');
   const internalWidth = validDimension(input.internalWidth ?? width, 'internalWidth');
   const internalHeight = validDimension(input.internalHeight ?? height, 'internalHeight');
-  const historyVersion = input.historyVersion ?? 0;
-  const frameIndex = input.frameIndex ?? 0;
-  const deviceGeneration = input.deviceGeneration ?? 0;
-  if (!Number.isSafeInteger(historyVersion) || historyVersion < 0) {
-    throw new RangeError('historyVersion must be a non-negative safe integer.');
-  }
-  if (!Number.isSafeInteger(frameIndex) || frameIndex < 0) {
-    throw new RangeError('frameIndex must be a non-negative safe integer.');
-  }
-  if (!Number.isSafeInteger(deviceGeneration) || deviceGeneration < 0) {
-    throw new RangeError('deviceGeneration must be a non-negative safe integer.');
-  }
+  const historyVersion = validNonNegativeInt(input.historyVersion ?? 0, 'historyVersion');
+  const frameIndex = validNonNegativeInt(input.frameIndex ?? 0, 'frameIndex');
+  const deviceGeneration = validNonNegativeInt(input.deviceGeneration ?? 0, 'deviceGeneration');
+  const history: TemporalViewCameraHistory = {
+    currentUnjitteredViewProjection: input.currentUnjitteredViewProjection,
+    previousUnjitteredViewProjection: input.previousUnjitteredViewProjection,
+    currentCameraPosition: input.currentCameraPosition,
+    previousCameraPosition: input.previousCameraPosition,
+    sampleTimeSeconds: input.sampleTimeSeconds,
+    resetReason: input.resetReason,
+  };
   const normalized: TemporalViewSnapshot = Object.freeze({
     ...input,
     width,
@@ -197,12 +179,7 @@ export function createTemporalView(input: TemporalViewInput): TemporalView {
     deviceGeneration,
     cameraCut: input.cameraCut ?? false,
     historyValid: input.historyValid ?? false,
-    currentUnjitteredViewProjection: input.currentUnjitteredViewProjection,
-    previousUnjitteredViewProjection: input.previousUnjitteredViewProjection,
-    currentCameraPosition: input.currentCameraPosition,
-    previousCameraPosition: input.previousCameraPosition,
-    sampleTimeSeconds: input.sampleTimeSeconds,
-    resetReason: input.resetReason,
+    ...history,
   });
   const mode = isTemporalAntialias(input.antialias) ? input.antialias : 'off';
   const taa = mode !== 'off';
@@ -223,15 +200,10 @@ export function createTemporalView(input: TemporalViewInput): TemporalView {
     materialTextureMipBias: viewMaterialTextureMipBias(mode, resolutionFraction),
     historyValid: normalized.historyValid,
     temporalFrameIndex: frameIndex,
-    currentUnjitteredViewProjection: input.currentUnjitteredViewProjection,
-    previousUnjitteredViewProjection: input.previousUnjitteredViewProjection,
-    currentCameraPosition: input.currentCameraPosition,
-    previousCameraPosition: input.previousCameraPosition,
-    sampleTimeSeconds: input.sampleTimeSeconds,
+    ...history,
     currentProjection: taa ? 'jittered' : 'unjittered',
     previousProjection: 'unjittered',
     historyRequired: taa,
-    resetReason: input.resetReason,
   });
 }
 

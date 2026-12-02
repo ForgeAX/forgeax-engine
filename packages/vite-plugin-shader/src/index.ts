@@ -25,7 +25,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { readFile, realpath } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { dirname, isAbsolute, normalize, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, normalize, resolve, sep } from 'node:path';
 import { isStandardRootModule } from '@forgeax/engine-pack';
 import { parsePackSourceJson, projectDirectPackJson } from '@forgeax/engine-pack/source';
 import {
@@ -37,10 +37,12 @@ import {
   LIGHT_TEXTURE_RESAMPLE_FRAGMENT_IDENTIFIER,
   type MaterialShaderManifestEntry,
   type MaterialShaderManifestVariant,
+  manifestShaderSource,
   type PreparedTemplateProgram,
   publishShaderProgramTemplates,
   readShaderProgramTemplates,
   SHADER_PROJECT_MANIFEST_VERSION,
+  type ShaderProgramCompiler,
   type ShaderProgramTemplate,
   ShaderRegistry,
   type ShaderTemplateManifest,
@@ -49,17 +51,21 @@ import {
 } from '@forgeax/engine-shader';
 import {
   buildMaterialSourceCatalog,
-  type CompileResult,
   checkBindGroupOverflow,
   collectMaterialSources,
   cookMaterialAsset,
   createShaderProgramCompiler,
   engineMaterialArtifactReceipt as deriveEngineMaterialArtifactReceipt,
   engineMaterialForwardFog,
+  engineMaterialParamSchema,
   engineShaderDefines,
   engineShaderSourceImports,
+  filterImportsByDefines,
   MATERIAL_WGSL_PROFILE,
+  type MaterialSourceInput,
   projectShaderConditionals,
+  resolveImportModuleId,
+  stockShaderVariants,
 } from '@forgeax/engine-shader-compiler';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
 import {
@@ -78,18 +84,18 @@ import {
   type MaterialCompileJob,
 } from './engine-inputs/compile-material-sources.js';
 import {
+  engineManifestFiles,
+  visitViteEngineShaders,
+} from './engine-inputs/engine-shader-roster.js';
+import {
   type EngineShaderFile,
   extractDefineImportPath,
   loadEngineShaderEntries,
   loadPackageMaterialShaderEntries,
 } from './engine-inputs/load-engine-shader-entries.js';
-import {
-  engineMaterialParamSchema,
-  filterImportsByDefines,
-  resolveImportModuleId,
-  throwAuthoredMaterialError,
-} from './engine-inputs/prepare-engine-shader-source.js';
-import { waterInfoRasterEngineEntries } from './engine-inputs/water-info-raster-roster.js';
+import { throwAuthoredMaterialError } from './engine-inputs/prepare-engine-shader-source.js';
+
+export { engineManifestFiles } from './engine-inputs/engine-shader-roster.js';
 
 export {
   decodePackagedProfiles,
@@ -112,8 +118,6 @@ import {
 
 export { publishShaderManifest } from './manifest-publication.js';
 
-import { MaterialHmrGraph } from './material/hmr.js';
-import { inlineMaterialShaderComposedWgsl } from './material-source-projection.js';
 import { SHADER_MANIFEST_PATH } from './shader-manifest-path.js';
 import {
   hasCompleteEngineShaderProfile,
@@ -127,18 +131,78 @@ import {
 } from './shared-engine-inputs.js';
 import { toRollupLog } from './wrap.js';
 
-export { MaterialHmrGraph } from './material/hmr.js';
 export type { ForgeAXShaderRollupLog } from './wrap.js';
 export { toRollupLog } from './wrap.js';
 
-function engineMaterialArtifactReceipt(
-  file: EngineShaderFile,
-  compiled: CompileResult,
-  defines: Readonly<Record<string, boolean>> = {},
-): MaterialProgramAbi | undefined {
-  const result = deriveEngineMaterialArtifactReceipt(file, compiled, defines);
-  if (!result.ok) throwAuthoredMaterialError(result.error);
-  return result.value;
+function resolveEngineShaderSrcDir(): string {
+  return resolve(
+    dirname(createRequire(import.meta.url).resolve('@forgeax/engine-shader/package.json')),
+    'src',
+  );
+}
+
+function throwRollupError(error: Parameters<typeof toRollupLog>[0], prefix?: string): never {
+  throw Object.assign(
+    new Error(prefix === undefined ? error.message : `${prefix}: ${error.message}`),
+    {
+      ...toRollupLog(error),
+      ...(prefix === undefined ? {} : { message: `${prefix}: ${error.message}` }),
+    },
+  );
+}
+
+function normalizeBindingsJson(bindings: string | readonly BindGroupLayoutDescriptor[]): string {
+  return typeof bindings === 'string' ? bindings : JSON.stringify(bindings);
+}
+
+async function readMaterialPackage(
+  packagePath: string,
+): Promise<{ readonly resolvedPath: string; readonly materialPackage: MaterialPackageFile }> {
+  const resolvedPath = resolve(process.cwd(), packagePath);
+  return {
+    resolvedPath,
+    materialPackage: parseMaterialPackage(
+      JSON.parse(await readFile(resolvedPath, 'utf8')) as unknown,
+      resolvedPath,
+    ),
+  };
+}
+
+function findDirectSibling<T extends { readonly defines: Record<string, boolean> }>(
+  variants: readonly T[],
+  selected: T,
+): T | undefined {
+  return variants.find(
+    (variant) =>
+      variant.defines.GPU_DRIVEN_SCENE_INDEX_AVAILABLE === false &&
+      Object.entries(selected.defines).every(
+        ([axis, value]) =>
+          axis === 'GPU_DRIVEN_SCENE_INDEX_AVAILABLE' || variant.defines[axis] === value,
+      ),
+  );
+}
+
+function deleteVariantWgslPrefix(variantWgsl: Map<string, string>, prefix: string): void {
+  const match = `${prefix}#`;
+  for (const key of variantWgsl.keys()) {
+    if (key.startsWith(match)) variantWgsl.delete(key);
+  }
+}
+
+function removeMaterialShaders(
+  materialShaders: MaterialShaderManifestEntry[],
+  sourcePath: string,
+  identifier: string | undefined,
+): void {
+  materialShaders.splice(
+    0,
+    materialShaders.length,
+    ...materialShaders.filter(
+      (entry) =>
+        entry.sourcePath !== sourcePath &&
+        (identifier === undefined || entry.identifier !== identifier),
+    ),
+  );
 }
 
 /**
@@ -260,10 +324,7 @@ export async function buildEngineShaderTemplateManifest(
   const recipe = probe === undefined ? undefined : templates.get(probe.program);
   if (probe === undefined || recipe === undefined)
     throw new Error('Missing shared Cluster layout probe');
-  const compiler = new ShaderRegistry({
-    manifestUrl: undefined,
-    programCompiler: (await prepareShaderProgramCompiler()).unwrap(),
-  });
+  const compiler = (await prepareShaderProgramCompiler()).unwrap();
   entries[probeIndex] = publishTemplateReflection(probe, recipe, compiler);
   const preparedPrograms = publishDefaultRenderPrograms(entries, templates, compiler);
   const library = publishShaderProgramTemplates(templates).unwrap();
@@ -279,12 +340,11 @@ export async function buildEngineShaderTemplateManifest(
 function publishTemplateReflection(
   row: ShaderTemplateManifest['entries'][number],
   recipe: ShaderProgramTemplate,
-  registry: ShaderRegistry,
+  compiler: ShaderProgramCompiler,
 ): ShaderTemplateManifest['entries'][number] {
   const admitted = admitShaderProgramTemplate(recipe).unwrap();
   const selected = selectShaderProgramDefines(admitted, row.selection).unwrap();
-  registry.installProgramTemplate(row.program, admitted.template).unwrap();
-  const program = registry.resolveProgramTemplate(row.program, row.selection).unwrap();
+  const program = compiler.compile(admitted.template, selected.defines).unwrap();
   const reflection = program.manifestEntry.reflection;
   if (reflection === undefined) throw new Error('Cluster layout probe compiled without reflection');
   return {
@@ -292,7 +352,7 @@ function publishTemplateReflection(
     preparedReflection: {
       programIdentity: admitted.identity,
       selectionKey: selected.key,
-      sourceDigest: program.program.sourceReference.identity,
+      sourceDigest: manifestShaderSource(program.manifestEntry).identity,
       reflection,
     },
   };
@@ -317,7 +377,7 @@ const DEFAULT_RENDER_UTILITY_IDS = new Set([
 function publishDefaultRenderPrograms(
   rows: ShaderTemplateManifest['entries'],
   templates: ReadonlyMap<string, ShaderProgramTemplate>,
-  compiler: ShaderRegistry,
+  compiler: ShaderProgramCompiler,
 ): PreparedTemplateProgram[] {
   const prepared: PreparedTemplateProgram[] = [];
   for (const row of rows) {
@@ -326,17 +386,17 @@ function publishDefaultRenderPrograms(
     const selections = defaultRenderSelections(row, recipe);
     if (selections.length === 0) continue;
     const admitted = admitShaderProgramTemplate(recipe).unwrap();
-    compiler.installProgramTemplate(row.program, admitted.template).unwrap();
     for (const selection of selections) {
-      const { manifestEntry, receipt, uvSetCount, forwardFog, program } = compiler
-        .resolveProgramTemplate(row.program, selection)
-        .unwrap();
+      const selected = selectShaderProgramDefines(admitted, selection).unwrap();
+      const compiled = compiler.compile(admitted.template, selected.defines).unwrap();
+      const { manifestEntry, receipt, uvSetCount } = compiled;
+      const forwardFog = compiled.forwardFog ?? receipt?.forwardFog;
       prepared.push({
         program: row.program,
         programIdentity: admitted.identity,
         selection,
-        selectionKey: selectShaderProgramDefines(admitted, selection).unwrap().key,
-        sourceDigest: program.sourceReference.identity,
+        selectionKey: selected.key,
+        sourceDigest: manifestShaderSource(manifestEntry).identity,
         artifact: {
           manifestEntry,
           uvSetCount,
@@ -564,11 +624,8 @@ async function appendCookedMaterialPackages(
   const { publisher } = publication;
   const authoredMaterialCompiler = createShaderProgramCompiler();
   for (const packagePath of packagePaths) {
-    const resolvedPackagePath = resolve(process.cwd(), packagePath);
-    const materialPackage = parseMaterialPackage(
-      JSON.parse(await readFile(resolvedPackagePath, 'utf8')) as unknown,
-      resolvedPackagePath,
-    );
+    const { resolvedPath: resolvedPackagePath, materialPackage } =
+      await readMaterialPackage(packagePath);
     const programs = await prepareAuthoredMaterial(
       resolvedPackagePath,
       materialPackage,
@@ -820,36 +877,22 @@ function extractTransitiveImports(
   const visited = new Set<string>();
   const queue: string[] = [];
 
-  for (const rawId of scanImportModuleIds(source)) {
-    const moduleId = resolveImportModuleId(rawId, allImports);
-    if (moduleId !== undefined && !visited.has(moduleId)) {
-      const src = allImports[moduleId];
-      if (src !== undefined) {
-        visited.add(moduleId);
-        queue.push(moduleId);
-        result[moduleId] = src;
-      }
-    }
-  }
-
-  while (queue.length > 0) {
-    const current = queue.shift();
-    if (current === undefined) break;
-    const modSource = allImports[current];
-    if (modSource === undefined) continue;
-    for (const rawId of scanImportModuleIds(modSource)) {
+  const visit = (body: string): void => {
+    for (const rawId of scanImportModuleIds(body)) {
       const moduleId = resolveImportModuleId(rawId, allImports);
-      if (moduleId !== undefined && !visited.has(moduleId)) {
-        const src = allImports[moduleId];
-        if (src !== undefined) {
-          visited.add(moduleId);
-          queue.push(moduleId);
-          result[moduleId] = src;
-        }
-      }
+      if (moduleId === undefined || visited.has(moduleId)) continue;
+      const dependency = allImports[moduleId];
+      if (dependency === undefined) continue;
+      visited.add(moduleId);
+      queue.push(moduleId);
+      result[moduleId] = dependency;
     }
+  };
+  visit(source);
+  for (const moduleId of queue) {
+    const dependency = allImports[moduleId];
+    if (dependency !== undefined) visit(dependency);
   }
-
   return result;
 }
 
@@ -985,6 +1028,49 @@ interface CompiledUserMaterialVariant {
   readonly receipt?: MaterialProgramAbi;
 }
 
+function materialManifestEntry(
+  identifier: string,
+  sourcePath: string,
+  paramSchema: string,
+  primary: CompiledUserMaterialVariant,
+  variants: readonly CompiledUserMaterialVariant[],
+): MaterialShaderManifestEntry {
+  const artifact = (variant: CompiledUserMaterialVariant) => ({
+    ...compiledArtifactProjection(variant.manifestEntry),
+    composedWgsl: `./${variant.manifestEntry.hash}.composed.wgsl`,
+    ...(variant.receipt === undefined ? {} : { receipt: variant.receipt }),
+  });
+  return {
+    identifier,
+    sourcePath,
+    ...artifact(primary),
+    paramSchema,
+    variants: variants.map((variant) => ({
+      definesKey: variant.definesKey,
+      defines: variant.defines,
+      ...artifact(variant),
+    })),
+    uvSetCount: primary.manifestEntry.uvSetCount,
+  };
+}
+
+function shaderViteModule(
+  entry: ManifestEntryValue,
+  bindings: readonly BindGroupLayoutDescriptor[],
+) {
+  const { hash, wgsl, uvSetCount } = entry;
+  return {
+    code: [
+      '// generated by @forgeax/engine-vite-plugin-shader',
+      `export default ${JSON.stringify({ hash, wgsl })};`,
+      `export const reflection = ${JSON.stringify(bindings)};`,
+      `export const uvSetCount = ${uvSetCount};`,
+      'if (import.meta.hot) { import.meta.hot.accept(() => {}); }',
+    ].join('\n'),
+    map: null,
+  };
+}
+
 /**
  * Compile a user material shader once per declared boolean variant axis.
  *
@@ -1044,17 +1130,9 @@ async function compileUserMaterialVariants(
       imports: variantImports,
       defines: effectiveDefines,
     });
-    if (!r.ok) {
-      throw Object.assign(new Error(r.error.message), {
-        ...toRollupLog(r.error),
-        message: `${id}: ${r.error.message}`,
-      });
-    }
+    if (!r.ok) throwRollupError(r.error, id);
     const { manifestEntry, uvSetCount } = r.value;
-    const bindingsJson =
-      typeof manifestEntry.bindings === 'string'
-        ? manifestEntry.bindings
-        : JSON.stringify(manifestEntry.bindings);
+    const bindingsJson = normalizeBindingsJson(manifestEntry.bindings);
     const standardModule = extractDefineImportPath(source);
     const receipt =
       standardModule !== undefined &&
@@ -1097,25 +1175,77 @@ async function isAuthoredStandardTemplate(
   authoredSource: string,
   engineImports: Readonly<Record<string, string>>,
 ): Promise<boolean> {
-  const engineShaderSourceDir = resolve(
-    dirname(createRequire(import.meta.url).resolve('@forgeax/engine-shader/package.json')),
-    'src',
-  );
+  if (sourceModule === undefined || !isStandardRootModule(sourceModule)) return false;
+  if (engineImports[sourceModule] === authoredSource) return true;
   const engineRootFile =
-    sourceModule === 'forgeax_material::standard'
+    sourceModule === 'forgeax_material::standard' || sourceModule === 'forgeax_material::pbr-skin'
       ? 'default-standard-pbr.wgsl'
-      : sourceModule === 'forgeax_material::pbr-skin'
-        ? 'default-standard-pbr-skin.wgsl'
-        : undefined;
-  const engineRootPath =
-    engineRootFile === undefined ? undefined : resolve(engineShaderSourceDir, engineRootFile);
-  return (
-    sourceModule !== undefined &&
-    isStandardRootModule(sourceModule) &&
-    (engineImports[sourceModule] === authoredSource ||
-      (engineRootPath !== undefined &&
-        (sourcePath === engineRootPath || (await realpath(sourcePath)) === engineRootPath)))
-  );
+      : undefined;
+  if (engineRootFile === undefined) return false;
+  const engineRootPath = resolve(resolveEngineShaderSrcDir(), engineRootFile);
+  if (sourcePath === engineRootPath) return true;
+  const resolved = await realpath(sourcePath).catch(() => undefined);
+  if (resolved === engineRootPath) return true;
+  if (sourceModule === 'forgeax_material::pbr-skin') {
+    const engineBase = await readFile(engineRootPath, 'utf8');
+    const projected = stockShaderVariants(engineRootFile, engineBase)?.find(
+      (variant) => variant.fileName === 'default-standard-pbr-skin.wgsl',
+    )?.source;
+    return projected === authoredSource;
+  }
+  return false;
+}
+
+function projectAuthoredCatalog(
+  sources: { engine: MaterialSourceInput[]; project: MaterialSourceInput[] },
+  catalog: ReturnType<typeof buildMaterialSourceCatalog>,
+  defines: Record<string, boolean> | undefined,
+  standardRoot: boolean,
+) {
+  if (standardRoot || defines === undefined) return catalog;
+  const project = (records: readonly MaterialSourceInput[]) =>
+    records.map((record) => ({
+      ...record,
+      source: projectShaderConditionals(record.source, defines, scanVariantAxes(record.source)),
+    }));
+  return buildMaterialSourceCatalog({
+    engine: project(sources.engine),
+    project: project(sources.project),
+  });
+}
+
+const STOCK_VARIANT_BASE: Readonly<Record<string, string>> = {
+  'default-standard-pbr-skin.wgsl': 'default-standard-pbr.wgsl',
+  'sprite-lit.wgsl': 'sprite.wgsl',
+};
+
+async function readAuthoredMaterialSource(
+  sourcePath: string,
+  sourceOverride?: { readonly path: string; readonly source: string },
+): Promise<string> {
+  if (sourceOverride?.path === sourcePath) return sourceOverride.source;
+  const fileName = basename(sourcePath);
+  try {
+    const raw = await readFile(sourcePath, 'utf8');
+    return (
+      stockShaderVariants(fileName, raw)?.find((variant) => variant.fileName === fileName)
+        ?.source ?? raw
+    );
+  } catch (error) {
+    const baseFile = STOCK_VARIANT_BASE[fileName];
+    if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT' && baseFile !== undefined) {
+      const siblingBase = resolve(dirname(sourcePath), baseFile);
+      const engineBase = resolve(resolveEngineShaderSrcDir(), baseFile);
+      const baseSource = await readFile(siblingBase, 'utf8').catch(() =>
+        readFile(engineBase, 'utf8'),
+      );
+      const projected = stockShaderVariants(baseFile, baseSource)?.find(
+        (variant) => variant.fileName === fileName,
+      )?.source;
+      if (projected !== undefined) return projected;
+    }
+    throw error;
+  }
 }
 
 async function prepareAuthoredMaterial(
@@ -1131,10 +1261,7 @@ async function prepareAuthoredMaterial(
   if (passes === undefined || firstPass === undefined) {
     throw new Error(`material pack has no pass module: ${packagePath}`);
   }
-  const authoredSource =
-    sourceOverride?.path === sourcePath
-      ? sourceOverride.source
-      : await readFile(sourcePath, 'utf8');
+  const authoredSource = await readAuthoredMaterialSource(sourcePath, sourceOverride);
   const sourceModule = extractDefineImportPath(authoredSource);
   const standardTemplate = await isAuthoredStandardTemplate(
     sourceModule,
@@ -1212,18 +1339,7 @@ async function prepareAuthoredMaterial(
   const compiled = new Map<string, CompiledUserMaterialVariant[]>();
   let paramSchema: readonly ParamSchemaEntry[] = [];
   for (const defines of combinations) {
-    const projectVariantSources = (records: typeof sources.engine) =>
-      records.map((record) => ({
-        ...record,
-        source:
-          defines === undefined || standardRoot
-            ? record.source
-            : projectShaderConditionals(record.source, defines, scanVariantAxes(record.source)),
-      }));
-    const variantCatalog = buildMaterialSourceCatalog({
-      engine: projectVariantSources(sources.engine),
-      project: projectVariantSources(sources.project),
-    });
+    const variantCatalog = projectAuthoredCatalog(sources, catalog, defines, standardRoot);
     if (!variantCatalog.ok) throwAuthoredMaterialError(variantCatalog.error);
     const cooked = await cookMaterialAsset(
       {
@@ -1340,11 +1456,8 @@ async function findAuthoredMaterialForSource(
   };
   let linkedMatch: (() => ReturnType<typeof prepareMatch>) | undefined;
   for (const packagePath of packagePaths) {
-    const resolvedPackagePath = resolve(process.cwd(), packagePath);
-    const materialPackage = parseMaterialPackage(
-      JSON.parse(await readFile(resolvedPackagePath, 'utf8')) as unknown,
-      resolvedPackagePath,
-    );
+    const { resolvedPath: resolvedPackagePath, materialPackage } =
+      await readMaterialPackage(packagePath);
     // Producer-owned packs (for example gltf:material:Name) already carry a
     // cooked Standard shader module. They are runtime material publications,
     // not authored WGSL sources for this plugin to compile.
@@ -1362,7 +1475,9 @@ async function findAuthoredMaterialForSource(
     if (
       linkedMatch === undefined &&
       candidateSourcePath !== sourcePath &&
-      (await realpath(candidateSourcePath).catch(() => undefined)) === sourcePath
+      ((await realpath(candidateSourcePath).catch(() => undefined)) === sourcePath ||
+        (Object.hasOwn(STOCK_VARIANT_BASE, basename(candidateSourcePath)) &&
+          basename(candidateSourcePath) === basename(sourcePath)))
     ) {
       // Vite may resolve symbolic links before transform. Keep the Pack's
       // declared path for overrides and prefer explicit paths over this fallback.
@@ -1411,6 +1526,46 @@ function shouldCompileShaderRequest(id: string): boolean {
 // the map (never writes) to resolve downstream modules when a dep file
 // changes. The Map + Set combo is safe under JS single-threaded
 // transform serialisation (plan-strategy §3 RISK-3 — no manual locking).
+export class MaterialHmrGraph {
+  private readonly reverseDeps = new Map<string, Set<string>>();
+
+  replace(importer: string, dependencies: readonly string[]): void {
+    for (const [dependency, importers] of this.reverseDeps) {
+      importers.delete(importer);
+      if (importers.size === 0) this.reverseDeps.delete(dependency);
+    }
+    this.record(importer, dependencies);
+  }
+
+  record(importer: string, dependencies: readonly string[]): void {
+    for (const dependency of dependencies) {
+      let importers = this.reverseDeps.get(dependency);
+      if (importers === undefined) {
+        importers = new Set<string>();
+        this.reverseDeps.set(dependency, importers);
+      }
+      importers.add(importer);
+    }
+  }
+
+  collect(seed: string): string[] {
+    const visited = new Set<string>();
+    const importers: string[] = [];
+    const pending = [seed];
+    while (pending.length > 0) {
+      const current = pending.pop();
+      if (current === undefined) break;
+      for (const importer of this.reverseDeps.get(current) ?? []) {
+        if (visited.has(importer)) continue;
+        visited.add(importer);
+        importers.push(importer);
+        pending.push(importer);
+      }
+    }
+    return importers;
+  }
+}
+
 const reverseDeps = new MaterialHmrGraph();
 
 /**
@@ -1438,7 +1593,6 @@ function resolveImportToFile(importerFile: string, name: string): string {
 }
 
 const IMPORT_DIRECTIVE_RE = /^\s*(?:\/\/\s*)?#import\s+([A-Za-z0-9_:-]+)/;
-const DEFINE_IMPORT_PATH_RE = /^\s*#define_import_path\s+([A-Za-z0-9_.:-]+)/;
 const PRAGMA_VARIANT_AXIS_RE = /^#pragma\s+variant_axis\s+(\w+)/gm;
 
 /**
@@ -1476,99 +1630,6 @@ function cartesianDefines(axes: readonly string[]): Record<string, boolean>[] {
     results.push(defines);
   }
   return results;
-}
-
-/**
- * Engine shader files published by {@link buildEngineShaderManifest}, in
- * emission order. Exported so the variant row-count snapshot test walks the
- * exact same list the manifest builder compiles.
- */
-export function engineManifestFiles(
-  eng: Awaited<ReturnType<typeof loadEngineShaderEntries>>,
-  particle: readonly EngineShaderFile[],
-): EngineShaderFile[] {
-  return [
-    eng.defaultStandardPbr,
-    eng.defaultStandardPbrSkin,
-    ...eng.terrain,
-    eng.unlit,
-    eng.pointsLines,
-    ...waterInfoRasterEngineEntries(eng),
-    eng.waterMeshRaster,
-    eng.waterMeshPrecise,
-    eng.waterMeshPreciseMsaa,
-    eng.tonemap,
-    eng.standardOutputV2,
-    eng.analyticFog,
-    eng.cloudLayer,
-    eng.taaResolve,
-    eng.motionBlur,
-    eng.depthOfField,
-    eng.depthOfFieldMsaa,
-    eng.shadowCaster,
-    eng.sprite,
-    eng.spriteLit,
-    eng.msdfText,
-    eng.iblEquirectToCube,
-    eng.iblPrefilter,
-    eng.iblBrdfLut,
-    eng.probeBackground,
-    eng.fxaa,
-    eng.skybox,
-    eng.hdrpSsao,
-    eng.hdrpGtaoCompute,
-    eng.lightTextureResampleCompute,
-    eng.lightTextureResampleFragment,
-    // bug-20260625: the 3 bloom post-process entries must be in the
-    // dawn-node manifest too, otherwise createRenderer never finds them and
-    // bloom stays uninitialised on the smoke path (browser-only manifests
-    // had them via the buildStart hook, but buildEngineShaderManifest -- used
-    // by dawn smoke -- omitted them, so smoke could never catch a bloom
-    // break). They import only forgeax_view::common, like tonemap/fxaa, so
-    // they compose through naga_oil cleanly; identified downstream by their
-    // BloomHorizontalParams / BloomVerticalParams / BloomCompositeParams struct names.
-    eng.bloomHorizontal,
-    eng.bloomVertical,
-    eng.bloomComposite,
-    eng.atmosphereCube,
-    eng.atmosphereBackground,
-    eng.atmosphereLuts,
-    eng.atmosphereLutsFragment,
-    eng.atmosphereCompose,
-    ...eng.cloudAtmosphere,
-    eng.volumeInject,
-    eng.volumeTemporal,
-    eng.volumeIntegrate,
-    eng.volumeComposite,
-    eng.depthPyramidSeed,
-    eng.depthPyramidReduce,
-    eng.depthPyramidSeedFragment,
-    eng.depthPyramidReduceFragment,
-    eng.ssrTrace,
-    eng.ssrTraceFragment,
-    eng.ssrCompose,
-    eng.ssrComposeFragment,
-    eng.rayQuery,
-    eng.rayPathTracer,
-    eng.rayRasterSource,
-    eng.rayProbePlacement,
-    eng.rayDiffuseComposite,
-    eng.rayDiffuseReconstruct,
-    eng.rayIrradianceField,
-    eng.rayBakedField,
-    eng.rayScreenProbe,
-    eng.rayScreenProbeGenerate,
-    eng.rayScreenProbeAtlas,
-    eng.rayReflectionComposite,
-    eng.standardDeferred,
-    eng.forwardScreenCompose,
-    eng.forwardDirectionalShadow,
-    eng.forwardContact,
-    eng.decalProject,
-    eng.decalApply,
-    eng.subsurfaceDiffusion,
-    ...particle,
-  ];
 }
 
 /**
@@ -1675,14 +1736,7 @@ function directEntryVariantKey(
   const selected = variants.find((variant) => variant.definesKey === key);
   if (selected?.defines.GPU_DRIVEN_SCENE_INDEX_AVAILABLE !== true || selected.receipt === undefined)
     return key;
-  const direct = variants.find(
-    (variant) =>
-      variant.defines.GPU_DRIVEN_SCENE_INDEX_AVAILABLE === false &&
-      Object.entries(selected.defines).every(
-        ([axis, value]) =>
-          axis === 'GPU_DRIVEN_SCENE_INDEX_AVAILABLE' || variant.defines[axis] === value,
-      ),
-  );
+  const direct = findDirectSibling(variants, selected);
   return direct !== undefined && direct.receipt === undefined ? direct.definesKey : key;
 }
 
@@ -1757,40 +1811,11 @@ async function collectSiblingImports(
   importerFile: string,
 ): Promise<Record<string, string>> {
   const result: Record<string, string> = {};
-  const moduleIds = scanImportModuleIds(source);
-  for (const moduleId of moduleIds) {
-    const siblingPath = resolveImportToFile(importerFile, moduleId);
-    const siblingSource = await readFile(siblingPath, 'utf8');
-    let canonicalId = moduleId;
-    for (const line of siblingSource.split(/\r?\n/)) {
-      const header = DEFINE_IMPORT_PATH_RE.exec(line);
-      if (header?.[1] !== undefined) {
-        canonicalId = header[1];
-        break;
-      }
-    }
-    result[canonicalId] = siblingSource;
+  for (const moduleId of scanImportModuleIds(source)) {
+    const siblingSource = await readFile(resolveImportToFile(importerFile, moduleId), 'utf8');
+    result[extractDefineImportPath(siblingSource) ?? moduleId] = siblingSource;
   }
   return result;
-}
-
-/**
- * Record every `depFile -> importerFile` edge implied by the directives
- * discovered by `scanImportDirectives`. Called from the transform hook on
- * every successful compile; Vite's transform pipeline is single-threaded so
- * no mutex is required (plan-strategy §3 RISK-3).
- */
-function updateReverseDeps(importerFile: string, depFiles: readonly string[]): void {
-  reverseDeps.replace(importerFile, depFiles);
-}
-
-/**
- * Walk `reverseDeps` starting at `seed` and collect every transitively
- * reachable importer file (a -> b -> c: editing c returns {b, a}).
- * Handles self-referential cycles via a visited set.
- */
-function collectTransitiveImporters(seed: string): string[] {
-  return reverseDeps.collect(seed);
 }
 
 // === 4-hook shape (minimal Vite Plugin interface contract) =========================
@@ -2054,15 +2079,6 @@ function manifestSourcePath(sourcePath: string): string {
  * Runtime consumer (createRenderer) passes composedWgsl directly to
  * installMaterialArtifact({ source: wgsl }) and WGSL tokenizers reject path strings.
  */
-function projectManifestMaterialSourcePaths(
-  materialShaders: readonly MaterialShaderManifestEntry[],
-): MaterialShaderManifestEntry[] {
-  return materialShaders.map((materialShader) => ({
-    ...materialShader,
-    sourcePath: manifestSourcePath(materialShader.sourcePath),
-  }));
-}
-
 function stripFalseImportSources(
   imports: Record<string, string>,
   defines: Record<string, boolean>,
@@ -2179,17 +2195,7 @@ async function compileEngineEntry(
     total: variantJobs.length,
   });
   const selected = variantJobs.find((variant) => variant.definesKey === canonical);
-  const direct =
-    selected === undefined
-      ? undefined
-      : variantJobs.find(
-          (variant) =>
-            variant.defines.GPU_DRIVEN_SCENE_INDEX_AVAILABLE === false &&
-            Object.entries(selected.defines).every(
-              ([axis, value]) =>
-                axis === 'GPU_DRIVEN_SCENE_INDEX_AVAILABLE' || variant.defines[axis] === value,
-            ),
-        );
+  const direct = selected === undefined ? undefined : findDirectSibling(variantJobs, selected);
   // Only the selected direct/root candidates need a complete body after their
   // admission. Every sibling immediately enters the same publication owner.
   const candidateKeys = new Set([canonical, direct?.definesKey, variantJobs[0]?.definesKey]);
@@ -2202,21 +2208,19 @@ async function compileEngineEntry(
   }> = [];
   let uvSetCount = 0;
   const compiled = state.compiledEngine;
+  const forwardFog = engineMaterialForwardFog(file);
   await compileMaterialSources(
     variantJobs.map((variant) => variant.job),
     imports,
     (result, index) => {
       const job = variantJobs[index];
       if (job === undefined) throw new Error('Missing engine variant descriptor');
-      if (!result.ok)
-        throw Object.assign(
-          new Error(`${job.uniqueId}: ${result.error.message}`),
-          toRollupLog(result.error),
-        );
+      if (!result.ok) throwRollupError(result.error, job.uniqueId);
       const value = result.value;
       uvSetCount = value.uvSetCount;
-      const receipt = engineMaterialArtifactReceipt(file, value, job.defines);
-      const forwardFog = engineMaterialForwardFog(file);
+      const receiptResult = deriveEngineMaterialArtifactReceipt(file, value, job.defines);
+      if (!receiptResult.ok) throwAuthoredMaterialError(receiptResult.error);
+      const receipt = receiptResult.value;
       if (candidateKeys.has(job.definesKey))
         candidates.set(job.definesKey, {
           ...value.manifestEntry,
@@ -2224,10 +2228,7 @@ async function compileEngineEntry(
           ...(file.reservedIdentifier === undefined ? {} : { identifier: baseIdentifier }),
           defines: job.job.options.defines ?? {},
           ...(file.programContract === undefined ? {} : { programContract: file.programContract }),
-          bindings:
-            typeof value.manifestEntry.bindings === 'string'
-              ? value.manifestEntry.bindings
-              : JSON.stringify(value.manifestEntry.bindings),
+          bindings: normalizeBindingsJson(value.manifestEntry.bindings),
           uvSetCount: value.uvSetCount,
         });
       variants.push({
@@ -2292,9 +2293,7 @@ async function compileEngineEntry(
         {
           ...compiledArtifactProjection(root),
           composedWgsl: root.wgsl,
-          ...(engineMaterialForwardFog(file) === undefined
-            ? {}
-            : { forwardFog: engineMaterialForwardFog(file) }),
+          ...(forwardFog === undefined ? {} : { forwardFog }),
           ...(primary.receipt === undefined ? {} : { receipt: primary.receipt }),
         },
         identifier,
@@ -2306,20 +2305,6 @@ async function compileEngineEntry(
     });
   }
   state.onProgress?.({ phase: 'ready', sourcePath: file.id, completed, total: variantJobs.length });
-}
-
-async function compileWaterEngineEntries(
-  state: ManifestEntries,
-  eng: Awaited<ReturnType<typeof loadEngineShaderEntries>>,
-): Promise<void> {
-  for (const entry of [
-    ...waterInfoRasterEngineEntries(eng),
-    eng.waterMeshRaster,
-    eng.waterMeshPrecise,
-    eng.waterMeshPreciseMsaa,
-  ]) {
-    await compileEngineEntry(state, entry, eng.imports);
-  }
 }
 
 // === Main factory ===================================================================
@@ -2408,12 +2393,8 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
 
   let engineShaderRoots: string[];
   try {
-    const packageSrc = resolve(
-      dirname(createRequire(import.meta.url).resolve('@forgeax/engine-shader/package.json')),
-      'src',
-    );
     engineShaderRoots = options.engineShaderRoots ?? [
-      packageSrc,
+      resolveEngineShaderSrcDir(),
       resolve(process.cwd(), 'packages/shader/src'),
     ];
   } catch {
@@ -2506,6 +2487,20 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
       await ensureAuthoredMaterialPackages(currentMaterialPackages(), getEngineImports());
   };
 
+  const publishAuthoredManifest = (
+    entries: ReadonlyMap<string, ManifestEntryValue>,
+    materialShaders: readonly MaterialShaderManifestEntry[],
+  ) =>
+    publishShaderManifest(
+      projectShaderManifestEntries(entries),
+      inlineMaterialShaderComposedWgsl(materialShaders, state.entries, state.variantWgsl).map(
+        (materialShader) => ({
+          ...materialShader,
+          sourcePath: manifestSourcePath(materialShader.sourcePath),
+        }),
+      ),
+    );
+
   const publishNativeSourceManifest = () => {
     const base = nativeEnginePublication;
     if (!loadedEngineShaderState)
@@ -2543,16 +2538,7 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
     const cooked =
       state.materialShaders.length === 0
         ? undefined
-        : publishShaderManifest(
-            projectShaderManifestEntries(cookedEntries),
-            projectManifestMaterialSourcePaths(
-              inlineMaterialShaderComposedWgsl(
-                state.materialShaders,
-                state.entries,
-                state.variantWgsl,
-              ),
-            ),
-          );
+        : publishAuthoredManifest(cookedEntries, state.materialShaders);
     if (programs.size === 0) return cooked ?? publishShaderManifest([], []);
     const templates = admitShaderTemplateManifest({
       schemaVersion: '7.0.0',
@@ -2592,15 +2578,9 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
     const baseMaterials = shared
       ? sharedEngineMaterialShaders
       : new Set(usablePackagedEngineInputs?.materialShaders ?? []);
-    const authored = publishShaderManifest(
-      projectShaderManifestEntries(publishedEntries),
-      projectManifestMaterialSourcePaths(
-        inlineMaterialShaderComposedWgsl(
-          state.materialShaders.filter((row) => !baseMaterials.has(row)),
-          state.entries,
-          state.variantWgsl,
-        ),
-      ),
+    const authored = publishAuthoredManifest(
+      publishedEntries,
+      state.materialShaders.filter((row) => !baseMaterials.has(row)),
     );
     if (base === undefined || (appShardDelta && !fresh)) return authored;
     return mergeShaderManifestPublications(
@@ -2621,22 +2601,12 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
     const identifier = previous?.moduleId ?? moduleId;
     if (identifier !== undefined) {
       state.entries.delete(identifier);
-      for (const key of state.variantWgsl.keys()) {
-        if (key.startsWith(`${identifier}#`)) state.variantWgsl.delete(key);
-      }
+      deleteVariantWgslPrefix(state.variantWgsl, identifier);
       authoredMaterialIdentifiers.delete(identifier);
     }
     state.authoredMaterials.delete(sourcePath);
     authoredMaterialSources.delete(sourcePath);
-    state.materialShaders.splice(
-      0,
-      state.materialShaders.length,
-      ...state.materialShaders.filter(
-        (entry) =>
-          entry.sourcePath !== sourcePath &&
-          (identifier === undefined || entry.identifier !== identifier),
-      ),
-    );
+    removeMaterialShaders(state.materialShaders, sourcePath, identifier);
   };
 
   const clearAuthoredMaterialState = (): void => {
@@ -2650,10 +2620,6 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
     state.entries.set(prepared.moduleId, {
       ...primary.manifestEntry,
       ...compiledArtifactProjection(primary.manifestEntry),
-      hash: primary.manifestEntry.hash,
-      wgsl: primary.manifestEntry.wgsl,
-      bindings: primary.manifestEntry.bindings,
-      uvSetCount: primary.manifestEntry.uvSetCount,
     });
     for (const variant of prepared.variants) {
       state.variantWgsl.set(
@@ -2662,22 +2628,15 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
       );
     }
     if (publishAuthoredMaterialShaders) {
-      state.materialShaders.push({
-        identifier: prepared.moduleId,
-        sourcePath: prepared.sourcePath,
-        ...compiledArtifactProjection(primary.manifestEntry),
-        composedWgsl: `./${primary.manifestEntry.hash}.composed.wgsl`,
-        paramSchema: JSON.stringify(prepared.paramSchema),
-        variants: prepared.variants.map((variant) => ({
-          definesKey: variant.definesKey,
-          defines: variant.defines,
-          ...compiledArtifactProjection(variant.manifestEntry),
-          composedWgsl: `./${variant.manifestEntry.hash}.composed.wgsl`,
-          ...(variant.receipt === undefined ? {} : { receipt: variant.receipt }),
-        })),
-        uvSetCount: primary.manifestEntry.uvSetCount,
-        ...(primary.receipt === undefined ? {} : { receipt: primary.receipt }),
-      });
+      state.materialShaders.push(
+        materialManifestEntry(
+          prepared.moduleId,
+          prepared.sourcePath,
+          JSON.stringify(prepared.paramSchema),
+          primary,
+          prepared.variants,
+        ),
+      );
     }
     authoredMaterialIdentifiers.add(prepared.moduleId);
     authoredMaterialSources.add(prepared.sourcePath);
@@ -2708,10 +2667,7 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
           if (loadedMaterialPackageKey === key) return;
           const preparedMaterials: PreparedAuthoredMaterial[] = [];
           for (const packagePath of requestedPaths) {
-            const materialPackage = parseMaterialPackage(
-              JSON.parse(await readFile(packagePath, 'utf8')) as unknown,
-              packagePath,
-            );
+            const { materialPackage } = await readMaterialPackage(packagePath);
             if (!isAbsolute(materialPackage.source) && materialPackage.source.includes(':'))
               continue;
             preparedMaterials.push(
@@ -2862,143 +2818,13 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
       const packageMaterialShaders = await loadPackageMaterialShaderEntries(
         '@forgeax/engine-vfx-render',
       );
-      // feat-20260523-shader-template-instance-split M5 / T09: pbr.wgsl is
-      // retired; default-standard-pbr.wgsl is the engine PBR entry. The
-      // runtime createRenderer.ts identifies the entry by `f_schlick`
-      // content marker (unchanged); M6 host wiring calls
-      // registry.installMaterialArtifact('forgeax::default-standard-pbr', ...)
-      // off the manifest entry + default-standard-pbr.schema.json sidecar.
-      await compileEngineEntry(state, eng.defaultStandardPbr, eng.imports, wantPointShadows);
-      // feat-20260523-skin-skeleton-animation M3 / T-34: pbr-skin entry compiled
-      // at buildStart alongside default-standard-pbr; the composed WGSL is
-      // surfaced in manifest.json, where createRenderer installs it from
-      // manifest.materialShaders at engine boot.
-      await compileEngineEntry(state, eng.defaultStandardPbrSkin, eng.imports, wantPointShadows);
-      for (const terrain of eng.terrain)
-        await compileEngineEntry(state, terrain, eng.imports, wantPointShadows);
-      await compileEngineEntry(state, eng.unlit, eng.imports);
-      await compileEngineEntry(state, eng.pointsLines, eng.imports);
-      await compileWaterEngineEntries(state, eng);
-      await compileEngineEntry(state, eng.tonemap, eng.imports);
-      await compileEngineEntry(state, eng.analyticFog, eng.imports);
-      await compileEngineEntry(state, eng.standardOutputV2, eng.imports);
-      await compileEngineEntry(state, eng.cloudLayer, eng.imports);
-      await compileEngineEntry(state, eng.taaResolve, eng.imports);
-      await compileEngineEntry(state, eng.motionBlur, eng.imports);
-      await compileEngineEntry(state, eng.depthOfField, eng.imports);
-      await compileEngineEntry(state, eng.depthOfFieldMsaa, eng.imports);
-      // feat-20260520-directional-light-shadow-mapping: shadow_caster.wgsl
-      // engine entry compiled at buildStart so the runtime
-      // shadowCasterPipeline can pick up the composed module.
-      await compileEngineEntry(state, eng.shadowCaster, eng.imports);
-      // feat-20260520-2d-sprite-layer-mvp / M-3 / w20: 5th engine entry
-      // for sprite alpha-blend pipeline; same #import peers as the other
-      // three (AC-04 §2 + plan-strategy §3 SH1 + AC-19 derivation row 7).
-      await compileEngineEntry(state, eng.sprite, eng.imports);
-      // feat-20260624-sprite-lit-shading-model-pure-2d-lighting M1' / w4:
-      // sprite-lit engine entry compiled alongside sprite at buildStart so
-      // the runtime createRenderer installs the composed module from
-      // manifest.materialShaders at boot.
-      await compileEngineEntry(state, eng.spriteLit, eng.imports);
-      // feat-20260531-world-space-msdf-text-rendering M5 / w21: world-space
-      // MSDF text entry compiled at buildStart alongside the other material
-      // entries; same #import forgeax_view::common peer. Runtime createRenderer
-      // registers forgeax::msdf-text off the manifest materialShaders[] row.
-      await compileEngineEntry(state, eng.msdfText, eng.imports);
-      // M5-amend Gap A (feat-20260520-skylight-ibl-cubemap): also pre-compose
-      // the 4 IBL precompute entries (equirect-to-cube / irradiance / prefilter
-      // / brdf-lut). Each module ships its own cubemap_vs / fullscreen_vs +
-      // fragment entry; naga_oil resolves the #import forgeax_pbr::ibl_shared
-      // (+ ibl_sampling for prefilter / brdf-lut) chain. Runtime createRenderer
-      // identifies them by entry-point marker (equirectToCube_fs /
-      // irradianceConvolve_fs / prefilterEnv_fs / brdfLutBake_fs) and calls
-      // setIblComposedShaders before IblPipelineCache.createIblPipelines runs.
-      await compileEngineEntry(state, eng.iblEquirectToCube, eng.imports);
-      await compileEngineEntry(state, eng.iblPrefilter, eng.imports);
-      await compileEngineEntry(state, eng.iblBrdfLut, eng.imports);
-      await compileEngineEntry(state, eng.probeBackground, eng.imports);
-      // feat-20260528-fxaa-post-processing / w6: FXAA fullscreen post-process
-      // shader compiled at buildStart alongside the other engine entries.
-      await compileEngineEntry(state, eng.fxaa, eng.imports);
-      // feat-20260531-bloom-first-declarative-render-graph-pass / w9:
-      // 3 bloom engine entries (bright / blur / composite) compiled at
-      // buildStart alongside the other engine entries.
-      await compileEngineEntry(state, eng.bloomHorizontal, eng.imports);
-      await compileEngineEntry(state, eng.bloomVertical, eng.imports);
-      await compileEngineEntry(state, eng.bloomComposite, eng.imports);
-      // Volumetric fog entries share the same composed engine import map as
-      // the rest of the render path. Compile them during buildStart so both
-      // development and production manifests carry the volume programs.
-      await compileEngineEntry(state, eng.volumeInject, eng.imports);
-      await compileEngineEntry(state, eng.volumeTemporal, eng.imports);
-      await compileEngineEntry(state, eng.volumeIntegrate, eng.imports);
-      await compileEngineEntry(state, eng.volumeComposite, eng.imports);
-      // The depth pyramid and spatial SSR artifacts are utility programs owned
-      // by Renderer. They share the content-addressed engine manifest but never
-      // enter the materialShaders channel or the runtime compiler package.
-      await compileEngineEntry(state, eng.depthPyramidSeed, eng.imports);
-      await compileEngineEntry(state, eng.depthPyramidReduce, eng.imports);
-      await compileEngineEntry(state, eng.depthPyramidSeedFragment, eng.imports);
-      await compileEngineEntry(state, eng.depthPyramidReduceFragment, eng.imports);
-      await compileEngineEntry(state, eng.ssrTrace, eng.imports);
-      await compileEngineEntry(state, eng.ssrTraceFragment, eng.imports);
-      await compileEngineEntry(state, eng.ssrCompose, eng.imports);
-      await compileEngineEntry(state, eng.ssrComposeFragment, eng.imports);
-      await compileEngineEntry(state, eng.rayQuery, eng.imports);
-      await compileEngineEntry(state, eng.rayPathTracer, eng.imports);
-      await compileEngineEntry(state, eng.rayRasterSource, eng.imports);
-      await compileEngineEntry(state, eng.rayProbePlacement, eng.imports);
-      await compileEngineEntry(state, eng.rayDiffuseComposite, eng.imports);
-      await compileEngineEntry(state, eng.rayDiffuseReconstruct, eng.imports);
-      await compileEngineEntry(state, eng.rayIrradianceField, eng.imports);
-      await compileEngineEntry(state, eng.rayBakedField, eng.imports);
-      await compileEngineEntry(state, eng.rayScreenProbe, eng.imports);
-      await compileEngineEntry(state, eng.rayScreenProbeGenerate, eng.imports);
-      await compileEngineEntry(state, eng.rayScreenProbeAtlas, eng.imports);
-      await compileEngineEntry(state, eng.rayReflectionComposite, eng.imports);
-      await compileEngineEntry(state, eng.standardDeferred, eng.imports, wantPointShadows);
-      await compileEngineEntry(state, eng.forwardScreenCompose, eng.imports);
-      await compileEngineEntry(state, eng.forwardDirectionalShadow, eng.imports);
-      await compileEngineEntry(state, eng.forwardContact, eng.imports);
-      await compileEngineEntry(state, eng.decalProject, eng.imports);
-      await compileEngineEntry(state, eng.decalApply, eng.imports);
-      await compileEngineEntry(state, eng.subsurfaceDiffusion, eng.imports);
-      // Analytic atmosphere entries share the build-time Daylight import
-      // closure and are consumed by the renderer-owned environment graph.
-      await compileEngineEntry(state, eng.atmosphereCube, eng.imports);
-      await compileEngineEntry(state, eng.atmosphereBackground, eng.imports);
-      await compileEngineEntry(state, eng.atmosphereLuts, eng.imports);
-      await compileEngineEntry(state, eng.atmosphereLutsFragment, eng.imports);
-      await compileEngineEntry(state, eng.atmosphereCompose, eng.imports);
-      for (const entry of eng.cloudAtmosphere) await compileEngineEntry(state, entry, eng.imports);
-      for (const file of packageMaterialShaders) {
-        // Package-owned material entries participate in the same render
-        // topology as the built-in Standard roots. When point shadows are
-        // enabled, forward clustered variants must receive the
-        // POINT_SHADOW_AVAILABLE define too; otherwise VFX mesh materials
-        // silently compile the unshadowed evalPoint path while the runtime
-        // still binds the point-shadow atlas.
-        await compileEngineEntry(state, file, eng.imports, wantPointShadows);
-      }
-      // feat-20260531-skybox-env-background M3 / w14: skybox fullscreen
-      // cubemap shader compiled at buildStart alongside tonemap/fxaa.
-      await compileEngineEntry(state, eng.skybox, eng.imports);
-      // feat-20260612-hdrp-ssao M6 / w27: SSAO fullscreen post-process shader
-      // compiled at buildStart so Vite dev/prod manifests match the standalone
-      // buildEngineShaderManifest() path and createRenderer can build both
-      // fs_ssao_calc and fs_ssao_blur pipelines.
-      if (wantHdrpSsao) {
-        await compileEngineEntry(state, eng.hdrpSsao, eng.imports);
-      }
-      // The compute adapter is a separate engine entry so WebGPU production
-      // manifests can select GTAO through the renderer-owned graph. Its WGSL
-      // imports the same raw visibility function as the fragment adapter.
-      await compileEngineEntry(state, eng.hdrpGtaoCompute, eng.imports);
-      // Cluster-light cookie resampling programs are independent production
-      // utilities. Keep them in the same content-addressed publication as the
-      // renderer consumers, regardless of the optional SSAO setting.
-      await compileEngineEntry(state, eng.lightTextureResampleCompute, eng.imports);
-      await compileEngineEntry(state, eng.lightTextureResampleFragment, eng.imports);
+      await visitViteEngineShaders(
+        eng,
+        packageMaterialShaders,
+        wantPointShadows,
+        wantHdrpSsao,
+        (file, pointShadows) => compileEngineEntry(state, file, eng.imports, pointShadows),
+      );
       loadedEngineShaderState = true;
     },
 
@@ -3045,11 +2871,9 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
       }
       if (authored !== undefined) {
         const { primary } = authored;
-        const bindings = primary.bindings;
-        const hash = primary.manifestEntry.hash;
         // Vite's module graph and watcher use slash-normalized file identities.
         const viteSourcePath = sourcePath.replaceAll('\\', '/');
-        updateReverseDeps(viteSourcePath, [
+        reverseDeps.replace(viteSourcePath, [
           ...scanImportDirectives(code, viteSourcePath),
           ...[...state.authoredMaterials.values()]
             .filter(
@@ -3059,22 +2883,12 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
             )
             .map((program) => program.sourcePath.replaceAll('\\', '/')),
         ]);
-        return {
-          code: [
-            '// generated by @forgeax/engine-vite-plugin-shader',
-            `export default ${JSON.stringify({ hash, wgsl: primary.manifestEntry.wgsl })};`,
-            `export const reflection = ${JSON.stringify(bindings)};`,
-            `export const uvSetCount = ${primary.manifestEntry.uvSetCount};`,
-            'if (import.meta.hot) { import.meta.hot.accept(() => {}); }',
-          ].join('\n'),
-          map: null,
-        };
+        return shaderViteModule(primary.manifestEntry, primary.bindings);
       }
 
       // Material identity comes from the WGSL module declaration. Parameter
       // contracts are supplied by authored material packages, never by a
       // shader sidecar.
-      const paramSchemaJson = '[]';
       let isMaterialShader = false;
       let materialShaderIdentifier: string | undefined;
       let engineImports: Record<string, string> = {};
@@ -3118,7 +2932,6 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
       );
       const { primary, variants: compiledVariants } = compiledMaterial;
       const { manifestEntry } = primary;
-      const { bindings: bindingsJson, uvSetCount } = manifestEntry;
       // Keep schema/BGL validation anchored to the non-downlevel branch when
       // present. `textureSampleLevel` legitimately reflects a non-filtering
       // sampler in naga, while the authored `texture2d` param remains the
@@ -3132,31 +2945,11 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
       // WebGPU binding-group limit.
       if (isMaterialShader) {
         const overflowResult = checkBindGroupOverflow(bindings, id);
-        if (!overflowResult.ok) {
-          throw Object.assign(
-            new Error(overflowResult.error.message),
-            toRollupLog(overflowResult.error),
-          );
-        }
+        if (!overflowResult.ok) throwRollupError(overflowResult.error);
       }
-      // feat-20260523-shader-template-instance-split M9-T05 (incidental fix):
-      // store the post-naga_oil composed source from `manifestEntry.wgsl`,
-      // not the raw `code` (which still carries #import directives the WGSL
-      // tokenizer rejects). Engine entries already use this shape via
-      // `compileEngineEntry` line 621; user-shader transform now matches
-      // (charter P4 consistent abstraction across the two compile paths).
       devManifestBody = undefined;
-      state.entries.set(id, {
-        ...manifestEntry,
-        ...compiledArtifactProjection(manifestEntry),
-        hash,
-        wgsl: manifestEntry.wgsl,
-        bindings: bindingsJson,
-        uvSetCount,
-      });
-      for (const key of state.variantWgsl.keys()) {
-        if (key.startsWith(`${id}#`)) state.variantWgsl.delete(key);
-      }
+      state.entries.set(id, { ...manifestEntry, ...compiledArtifactProjection(manifestEntry) });
+      deleteVariantWgslPrefix(state.variantWgsl, id);
       for (const variant of compiledVariants) {
         state.variantWgsl.set(`${id}#${variant.definesKey}`, variant.manifestEntry.wgsl);
       }
@@ -3165,59 +2958,26 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
       // handleHotUpdate can fan out to the downstream Vite ModuleNodes when a
       // dep file is saved.
       const viteSourcePath = sourcePath.replaceAll('\\', '/');
-      updateReverseDeps(viteSourcePath, scanImportDirectives(code, viteSourcePath));
+      reverseDeps.replace(viteSourcePath, scanImportDirectives(code, viteSourcePath));
 
       if (isMaterialShader) {
         // Push a module inspection entry; authored parameter declarations stay
         // in MaterialAsset values and are not reconstructed from WGSL.
         // composedWgsl indexes producer state; publication replaces it with
         // the complete digest-addressed source.
-        state.materialShaders.splice(
-          0,
-          state.materialShaders.length,
-          ...state.materialShaders.filter(
-            (entry) => entry.sourcePath !== id && entry.identifier !== materialShaderIdentifier,
+        removeMaterialShaders(state.materialShaders, id, materialShaderIdentifier);
+        state.materialShaders.push(
+          materialManifestEntry(
+            materialShaderIdentifier ?? extractDefineImportPath(code) ?? hash,
+            id,
+            '[]',
+            primary,
+            compiledVariants,
           ),
         );
-        const composedWgslPath = `./${hash}.composed.wgsl`;
-        state.materialShaders.push({
-          identifier: materialShaderIdentifier ?? extractDefineImportPath(code) ?? hash,
-          sourcePath: id,
-          ...compiledArtifactProjection(primary.manifestEntry),
-          composedWgsl: composedWgslPath,
-          paramSchema: paramSchemaJson,
-          variants: compiledVariants.map((variant) => ({
-            definesKey: variant.definesKey,
-            defines: variant.defines,
-            ...compiledArtifactProjection(variant.manifestEntry),
-            composedWgsl: `./${variant.manifestEntry.hash}.composed.wgsl`,
-            ...(variant.receipt === undefined ? {} : { receipt: variant.receipt }),
-          })),
-          uvSetCount,
-          ...(primary.receipt === undefined ? {} : { receipt: primary.receipt }),
-        });
       }
 
-      // Return a JS module — injects the `import.meta.hot.accept(` literal
-      // (research Finding 3 whitespace-sensitive HMR fallback hard constraint).
-      // The default export `wgsl` field carries the post-naga_oil composed
-      // source (manifestEntry.wgsl) so that consumers passing
-      // `pulseShader.wgsl` directly into device.createShaderModule (e.g.
-      // hello-custom-shader -> installMaterialArtifact({ source })) receive a
-      // tokenizer-valid WGSL string. Storing raw `code` here would re-feed
-      // `#define_import_path` / `#import` directives into the GPU compiler
-      // and produce `RhiError shader-compile-failed: invalid character found`
-      // on every frame (matches the state.entries store on line 823).
-      const moduleSource = [
-        `// generated by @forgeax/engine-vite-plugin-shader`,
-        `export default ${JSON.stringify({ hash, wgsl: manifestEntry.wgsl })};`,
-        `export const reflection = ${JSON.stringify(bindings)};`,
-        `// feat-20260629 M4: uvSetCount from naga vertex @location reflection (D-3)`,
-        `export const uvSetCount = ${uvSetCount};`,
-        `if (import.meta.hot) { import.meta.hot.accept(() => {}); }`,
-      ].join('\n');
-
-      return { code: moduleSource, map: null };
+      return shaderViteModule(manifestEntry, bindings);
     },
 
     // hook 3: generateBundle — prod-only manifest.json aggregation
@@ -3296,7 +3056,7 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
       if (!ctx.file.endsWith('.wgsl')) return undefined;
 
       const direct = ctx.modules;
-      const importers = collectTransitiveImporters(ctx.file);
+      const importers = reverseDeps.collect(ctx.file);
       if (importers.length === 0) return direct;
 
       const moduleGraph = ctx.server?.moduleGraph;
@@ -3388,22 +3148,12 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
  * the example surfaces a downstream `shader-not-found` rather than the
  * misleading `manifest-malformed`).
  */
-function resolveWgslEntries(server: ViteDevServerLike): readonly string[] {
-  return resolveRollupInputEntries(server).filter((id) => id.endsWith('.wgsl'));
-}
-
 function resolveRollupInputEntries(server: ViteDevServerLike): readonly string[] {
   const input = server.config?.build?.rollupOptions?.input;
   if (input === undefined) return [];
-  if (typeof input === 'string') {
-    return [input];
-  }
-  if (Array.isArray(input)) {
-    return input.filter((id): id is string => typeof id === 'string');
-  }
-  // Object form: pick every entry; the graph walk below filters to WGSL.
-  const values = Object.values(input as Record<string, string>);
-  return values.filter((id): id is string => typeof id === 'string');
+  const raw =
+    typeof input === 'string' ? [input] : Array.isArray(input) ? input : Object.values(input);
+  return raw.filter((id): id is string => typeof id === 'string');
 }
 
 /**
@@ -3412,13 +3162,14 @@ function resolveRollupInputEntries(server: ViteDevServerLike): readonly string[]
  * — transformation remains owned by `server.transformRequest`.
  */
 function resolveDevWgslEntries(server: ViteDevServerLike): readonly string[] {
-  const out = new Set(resolveWgslEntries(server));
+  const roots = resolveRollupInputEntries(server);
+  const out = new Set(roots.filter((id) => id.endsWith('.wgsl')));
   const moduleGraph = server.moduleGraph;
   if (moduleGraph === undefined) return [...out];
 
   const seen = new Set<HmrModuleNodeLike>();
   const pending: HmrModuleNodeLike[] = [];
-  for (const root of resolveRollupInputEntries(server)) {
+  for (const root of roots) {
     for (const node of moduleGraph.getModulesByFile(root) ?? []) pending.push(node);
   }
   while (pending.length > 0) {
@@ -3438,6 +3189,47 @@ function isEngineShaderPath(id: string, roots: readonly string[]): boolean {
     id.includes('/packages/shader/src/') ||
     id.includes('/node_modules/@forgeax/engine-shader/src/')
   );
+}
+
+export function inlineMaterialShaderComposedWgsl(
+  materialShaders: readonly MaterialShaderManifestEntry[],
+  entries: ReadonlyMap<string, { readonly wgsl: string }>,
+  variantWgsl: ReadonlyMap<string, string>,
+): MaterialShaderManifestEntry[] {
+  const variantSource = (material: MaterialShaderManifestEntry, definesKey: string) =>
+    variantWgsl.get(`${material.identifier}#${definesKey}`) ??
+    variantWgsl.get(`${material.sourcePath}#${definesKey}`);
+  return materialShaders.map((material) => {
+    const defaultEntry = entries.get(material.identifier) ?? entries.get(material.sourcePath);
+    const variants = material.variants.map((variant) => ({
+      ...variant,
+      composedWgsl: variantSource(material, variant.definesKey) ?? variant.composedWgsl,
+    }));
+    let entryComposedWgsl = defaultEntry?.wgsl ?? material.composedWgsl;
+    if (material.variants.length > 0) {
+      if (material.hash === undefined)
+        throw new Error(`material primary compiled hash is missing: ${material.identifier}`);
+      const primaryMatches = material.variants.filter(
+        (variant) =>
+          variant.hash === material.hash &&
+          (material.sourceDigest === undefined || variant.sourceDigest === material.sourceDigest),
+      );
+      if (primaryMatches.length === 0)
+        throw new Error(
+          `material primary artifact is not represented by variants: ${material.identifier}`,
+        );
+      const primarySources = primaryMatches.map((variant) =>
+        variantSource(material, variant.definesKey),
+      );
+      const primaryWgsl = primarySources[0];
+      if (primaryWgsl === undefined || primarySources.some((source) => source !== primaryWgsl))
+        throw new Error(
+          `material primary source is missing or ambiguous for ${material.identifier}`,
+        );
+      entryComposedWgsl = primaryWgsl;
+    }
+    return { ...material, composedWgsl: entryComposedWgsl, variants };
+  });
 }
 
 export {

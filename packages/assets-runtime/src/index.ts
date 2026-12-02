@@ -1,4 +1,4 @@
-export type { MeshGeometry } from './mesh-geometry.js';
+export type { MeshGeometry } from './internal/asset-source.js';
 export type { TextureRegion } from './runtime-texture';
 // Runtime assets: one owner for identity, content, revisions and lifetime.
 
@@ -42,13 +42,7 @@ export type {
 } from './asset-registry.js';
 export { AssetRegistry } from './asset-registry.js';
 export { captureAssetPublication } from './capture-publication.js';
-export {
-  type CatalogHotChannel,
-  type CatalogListener,
-  type CatalogSource,
-  createCatalogHotSubscription,
-  createCatalogSource,
-} from './catalog-source.js';
+export * from './catalog-source.js';
 // ─── Runtime image byte decoder (tweak-20260714 M1) ──────────────────────────
 export { decodeImageBytes } from './decode-image-bytes.js';
 // ─── Dynamic per-frame texture store ────────────────────────────────────────
@@ -74,12 +68,13 @@ export {
   DEFAULT_ASSET_BUDGET_BYTES,
   validateAssetBudgetBytes,
 } from './internal/asset-records.js';
-export { gpuTextureContribution } from './loaders/gpu-texture.js';
-export { iesProfileContribution } from './loaders/ies-profile';
-// ─── Loader-injection surface ───────────────────────────────────────────────
-export { subsurfaceProfileContribution } from './loaders/subsurface-profile';
-export { terrainContribution } from './loaders/terrain';
-export { textureGeneratorContribution } from './loaders/texture-generator.js';
+export {
+  gpuTextureContribution,
+  iesProfileContribution,
+  subsurfaceProfileContribution,
+  terrainContribution,
+  textureGeneratorContribution,
+} from './loaders/contributions.js';
 export { MaterialGenerationCache } from './material/generation-cache.js';
 export {
   inspectMaterialRuntime,

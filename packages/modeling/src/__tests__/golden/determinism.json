@@ -60,8 +60,8 @@
     "triangles": 3838
   },
   "voxel-remesh": {
-    "fxem": "b46ef6b9ceea69a804ca6353b9d66e0e84c7cb85aff07fe1d39cca974fb9746a",
-    "mesh": "4cee487d155528f704cb36f2946a3c01269bfd1792727d276bdf44b91c37ce34",
+    "fxem": "4a94baebed4065d5027c4d374d52e301dcb1fb8f3b9a036b9fc86242c41e72d2",
+    "mesh": "d9e8f192ff017c587bdb3be02ddb106266b6f7293ceff9e495e80034a5c8a6d5",
     "fxemBytes": 123472,
     "triangles": 1468
   },

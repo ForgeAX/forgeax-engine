@@ -666,6 +666,7 @@ describe('shared Feature graph systems', () => {
             expect(physical).toBe(stableSolver.get(state.label));
           }
           const passes = graph.inspect().passes.map((pass) => pass.name);
+          expect(passes.some((name) => name.endsWith('-retain-state'))).toBe(false);
           expect(passes.filter((name) => name.endsWith('-initialize-state'))).toHaveLength(
             frameNumber <= 2 ? 1 : 0,
           );

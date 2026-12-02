@@ -115,47 +115,24 @@ function applyDeadzone(rawAbs: number, deadzone: number): number {
  */
 function bindingContribution(binding: ActionBinding, sample: InputBackendSample): number {
   switch (binding.type) {
-    case 'key': {
-      const down = sample.downKeys.has(binding.key);
-      return down ? 1 : 0;
-    }
-    case 'mouseButton': {
-      const down = sample.buttons[binding.button] === true;
-      return down ? 1 : 0;
-    }
+    case 'key':
+      return sample.downKeys.has(binding.key) ? 1 : 0;
+    case 'mouseButton':
+      return sample.buttons[binding.button] === true ? 1 : 0;
     case 'gamepadButton': {
-      // D-9: aggregate across ALL connected standardMapping slots.
-      const slots = sample.gamepads ?? [];
-      let anyPressed = false;
-      for (const slot of slots) {
-        if (!slot.standardMapping) continue;
-        if (slot.pressed.has(binding.button)) {
-          anyPressed = true;
-          break;
-        }
+      for (const slot of sample.gamepads ?? []) {
+        if (slot.standardMapping && slot.pressed.has(binding.button)) return 1;
       }
-      return anyPressed ? 1 : 0;
+      return 0;
     }
     case 'gamepadAxis': {
-      // D-9: aggregate across ALL connected standardMapping slots (MAX).
-      const slots = sample.gamepads ?? [];
       let maxRawAbs = 0;
-      for (const slot of slots) {
+      for (const slot of sample.gamepads ?? []) {
         if (!slot.standardMapping) continue;
         const rawAxis = slot.axes[binding.axis];
-        const sign = binding.sign;
-        if (sign === undefined) {
-          // Trigger semantics: contribute |value|
-          const abs = Math.abs(rawAxis);
-          if (abs > maxRawAbs) maxRawAbs = abs;
-        } else if (sign === 1) {
-          const v = Math.max(0, rawAxis);
-          if (v > maxRawAbs) maxRawAbs = v;
-        } else {
-          // sign === -1
-          const v = Math.max(0, -rawAxis);
-          if (v > maxRawAbs) maxRawAbs = v;
-        }
+        const v =
+          binding.sign === undefined ? Math.abs(rawAxis) : Math.max(0, rawAxis * binding.sign);
+        if (v > maxRawAbs) maxRawAbs = v;
       }
       return maxRawAbs;
     }
@@ -262,35 +239,11 @@ export interface GetVectorOptions {
  * @param pos - Action name for the positive direction (e.g. 'moveRight').
  */
 export function getAxis(actionStates: readonly ActionState[], neg: string, pos: string): number {
-  const posState = actionStates.find((s) => s.action === pos);
-  const negState = actionStates.find((s) => s.action === neg);
-  const posStrength = posState?.strength ?? 0;
-  const negStrength = negState?.strength ?? 0;
   if (neg === pos) return 0;
-  return posStrength - negStrength;
+  const find = (name: string) => actionStates.find((s) => s.action === name)?.strength ?? 0;
+  return find(pos) - find(neg);
 }
 
-/**
- * Compose a 2D vector from four directional actions using a single radial
- * deadzone (Godot input.cpp three-branch formula, F2).
- *
- * Reads `raw` (not `strength`) from actionStates to avoid per-axis deadzone
- * stacking into a square deadzone. Applies one radial deadzone:
- *
- * - length <= deadzone → (0, 0)
- * - length > 1 → vector / length  (clamp to unit circle)
- * - otherwise → vector * inverse_lerp(deadzone, 1, length) / length
- *
- * Default deadzone = average of the 4 actions' per-action deadzones.
- * `opts.deadzone` overrides it.
- *
- * @param actionStates - Derived action states.
- * @param negX - Action name for negative X (e.g. 'moveLeft').
- * @param posX - Action name for positive X (e.g. 'moveRight').
- * @param negY - Action name for negative Y (e.g. 'moveUp').
- * @param posY - Action name for positive Y (e.g. 'moveDown').
- * @param opts - Optional override (deadzone).
- */
 export function getVector(
   actionStates: readonly ActionState[],
   negX: string,
@@ -299,53 +252,24 @@ export function getVector(
   posY: string,
   opts?: GetVectorOptions,
 ): { readonly x: number; readonly y: number } {
-  // Look up raw values (not strength!) for each directional action.
-  // getVector uses raw to avoid per-action deadzone stacking into a square
-  // deadzone (F2: Godot getVector applies a SINGLE radial deadzone).
-  const posXState = actionStates.find((s) => s.action === posX);
-  const negXState = actionStates.find((s) => s.action === negX);
-  const posYState = actionStates.find((s) => s.action === posY);
-  const negYState = actionStates.find((s) => s.action === negY);
+  const find = (name: string) => actionStates.find((s) => s.action === name);
+  const posXState = find(posX);
+  const negXState = find(negX);
+  const posYState = find(posY);
+  const negYState = find(negY);
 
   const x = (posXState?.raw ?? 0) - (negXState?.raw ?? 0);
   const y = (posYState?.raw ?? 0) - (negYState?.raw ?? 0);
+  const deadzone =
+    opts?.deadzone ??
+    ((negXState?.deadzone ?? DEFAULT_DEADZONE) +
+      (posXState?.deadzone ?? DEFAULT_DEADZONE) +
+      (negYState?.deadzone ?? DEFAULT_DEADZONE) +
+      (posYState?.deadzone ?? DEFAULT_DEADZONE)) /
+      4;
 
-  // Compute radial deadzone.
-  // Default = average of the 4 per-action deadzones, using only registered actions.
-  const deadzone = opts?.deadzone ?? computeAverageDeadzone(actionStates, negX, posX, negY, posY);
-
-  const length = Math.sqrt(x * x + y * y);
-
-  // Three-branch formula (Godot input.cpp, F2):
-  if (length <= deadzone) {
-    // Below deadzone → zero vector (deadzone applied).
-    return { x: 0, y: 0 };
-  }
-  if (length > 1) {
-    // Clamp to unit circle.
-    return { x: x / length, y: y / length };
-  }
-  // Intermediate zone: smoothly remap from deadzone→1 to 0→unit.
-  // vec * inverse_lerp(deadzone, 1, length) / length
-  const factor = inverseLerp(deadzone, 1, length) / length;
+  const length = Math.hypot(x, y);
+  if (length <= deadzone) return { x: 0, y: 0 };
+  const factor = length > 1 ? 1 / length : inverseLerp(deadzone, 1, length) / length;
   return { x: x * factor, y: y * factor };
-}
-
-/**
- * Compute the average deadzone for 4 action names from the input map.
- * Actions not registered contribute DEFAULT_DEADZONE.
- */
-function computeAverageDeadzone(
-  actionStates: readonly ActionState[],
-  negX: string,
-  posX: string,
-  negY: string,
-  posY: string,
-): number {
-  const map = new Map(actionStates.map((state) => [state.action, state.deadzone]));
-  const dzNegX = map.get(negX) ?? DEFAULT_DEADZONE;
-  const dzPosX = map.get(posX) ?? DEFAULT_DEADZONE;
-  const dzNegY = map.get(negY) ?? DEFAULT_DEADZONE;
-  const dzPosY = map.get(posY) ?? DEFAULT_DEADZONE;
-  return (dzNegX + dzPosX + dzNegY + dzPosY) / 4;
 }

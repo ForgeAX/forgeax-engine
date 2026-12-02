@@ -4,7 +4,7 @@ import type { ModelingError } from '../../errors';
 import { booleanSolids } from '../boolean';
 import { cylinder } from '../build';
 import { measure } from '../measure';
-import { closedHoleLoops } from '../nurbs-chain';
+import { closedHoleLoops } from '../nurbs-clip';
 import { joinBranches } from '../query/stitch';
 import { sweep } from '../sweep';
 import { transformShape } from '../transform';

@@ -166,6 +166,65 @@ function readInfluenceWeight(raw: number | undefined, denominator: number): numb
   return denominator === 1 ? weight : Math.fround(weight / denominator);
 }
 
+function finiteComponents(values: ArrayLike<number>): boolean {
+  for (let i = 0; i < values.length; i++) if (!Number.isFinite(values[i])) return false;
+  return true;
+}
+
+function restRanges(vector: ArrayLike<number>): [number, number][] {
+  return [0, 1, 2].map((axis) => {
+    const value = vector[axis] ?? NaN;
+    return [value, value];
+  });
+}
+
+/** Each channel expands its source node's interval exactly once. */
+function animationEnvelopes(
+  nodes: readonly AnimatedBoundsNode[],
+  channels: readonly AnimatedBoundsChannel[],
+) {
+  const envelopes = nodes.map((node) => ({
+    translation: restRanges(node.translation),
+    scale: restRanges(node.scale),
+    rotation: node.rotation,
+    animatedRotation: false,
+  }));
+  for (const node of nodes) {
+    if (
+      !finiteComponents(node.translation) ||
+      !finiteComponents(node.scale) ||
+      !finiteComponents(node.rotation) ||
+      Math.hypot(...Array.from(node.rotation)) === 0
+    )
+      return undefined;
+  }
+  for (const { node, property, values, interpolation } of channels) {
+    const target = envelopes[node];
+    const rotation = property === 'rotation';
+    if (
+      !target ||
+      (interpolation !== 'LINEAR' && interpolation !== 'STEP') ||
+      values.length % (rotation ? 4 : 3) !== 0
+    )
+      return undefined;
+    if (rotation) {
+      if (!finiteComponents(values)) return undefined;
+      target.animatedRotation = true;
+    } else {
+      for (let i = 0; i < values.length; i++) {
+        const value = values[i] ?? NaN;
+        if (!Number.isFinite(value)) return undefined;
+        const range = target[property][i % 3];
+        if (range) {
+          range[0] = Math.min(range[0], value);
+          range[1] = Math.max(range[1], value);
+        }
+      }
+    }
+  }
+  return envelopes;
+}
+
 /**
  * Encloses every imported clip and their convex TRS blends in each mesh's local
  * coordinates. Common ancestors cancel before interval propagation. Invalid,
@@ -186,55 +245,9 @@ export function deriveConservativeAnimatedBounds(input: {
     meshes.length === 0
   )
     return undefined;
-  if (
-    channels.some(
-      (channel) => channel.interpolation !== 'LINEAR' && channel.interpolation !== 'STEP',
-    )
-  )
-    return undefined;
-  if (
-    Array.from(inverseBindMatrices).some((value) => !Number.isFinite(value)) ||
-    nodes.some(
-      (node) =>
-        [
-          ...Array.from(node.translation),
-          ...Array.from(node.scale),
-          ...Array.from(node.rotation),
-        ].some((value) => !Number.isFinite(value)) ||
-        Math.hypot(...Array.from(node.rotation)) === 0,
-    ) ||
-    channels.some(
-      (channel) =>
-        nodes[channel.node] === undefined ||
-        Array.from(channel.values).some((value) => !Number.isFinite(value)) ||
-        channel.values.length % (channel.property === 'rotation' ? 4 : 3) !== 0,
-    )
-  )
-    return undefined;
-  const envelopes = nodes.map((node, index): NodeEnvelope => {
-    const ranges = (property: 'translation' | 'scale'): Range[] =>
-      [0, 1, 2].map((axis) => {
-        let lo = node[property][axis] ?? NaN,
-          hi = lo;
-        for (const channel of channels)
-          if (channel.node === index && channel.property === property) {
-            if (channel.values.length % 3 !== 0) return [NaN, NaN];
-            for (let key = axis; key < channel.values.length; key += 3) {
-              lo = Math.min(lo, channel.values[key] ?? NaN);
-              hi = Math.max(hi, channel.values[key] ?? NaN);
-            }
-          }
-        return [lo, hi];
-      });
-    return {
-      translation: ranges('translation'),
-      scale: ranges('scale'),
-      rotation: node.rotation,
-      animatedRotation: channels.some(
-        (channel) => channel.node === index && channel.property === 'rotation',
-      ),
-    };
-  });
+  if (!finiteComponents(inverseBindMatrices)) return undefined;
+  const envelopes = animationEnvelopes(nodes, channels);
+  if (!envelopes) return undefined;
   const ancestry = (index: number): number[] | undefined => {
     const chain: number[] = [];
     let current: number | null = index;

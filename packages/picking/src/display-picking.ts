@@ -6,8 +6,12 @@ import {
   mapDisplayToScene,
   mapSceneToDisplay,
 } from '@forgeax/engine-render';
-import { type PickHit, pickWithScreenRay } from './pick';
-import { computeScreenRayFromMatrices, type ScreenRay } from './pick-core';
+import {
+  computeScreenRayFromMatrices,
+  type PickHit,
+  pickWithScreenRay,
+  type ScreenRay,
+} from './pick-core';
 import { pickTriangleWithScreenRay, type TrianglePickResult } from './pick-triangle';
 import {
   pickVertexOnEntityWithScreenRay,
@@ -34,50 +38,41 @@ export function displayToScenePixel(
   displayX: number,
   displayY: number,
 ): boolean {
-  if (mapping === undefined) return false;
-  return mapDisplayToScene(out, mapping, displayX, displayY);
+  return mapping !== undefined && mapDisplayToScene(out, mapping, displayX, displayY);
 }
 
-interface DisplayQuery {
-  readonly scene: DisplayPoint;
-  readonly screenRay: ScreenRay;
-  readonly mapping: BarrelDistortionMapping;
-}
+const _dispViewProj = mat4.create();
+const _dispScenePt = vec2.create();
+const _dispPt: DisplayPoint = { x: 0, y: 0 };
 
-/** Validate the submitted extent and resolve one display sample before any World access. */
 function displayQuery(
   displayX: number,
   displayY: number,
   mapping: BarrelDistortionMapping | undefined,
   viewportWidth: number,
   viewportHeight: number,
-): DisplayQuery | undefined {
-  if (mapping === undefined || mapping.camera === undefined) return undefined;
+) {
   if (
+    !mapping?.camera ||
+    !(mapping.width > 0) ||
+    !(mapping.height > 0) ||
     !Number.isFinite(mapping.width) ||
     !Number.isFinite(mapping.height) ||
-    mapping.width <= 0 ||
-    mapping.height <= 0 ||
     viewportWidth !== mapping.width ||
     viewportHeight !== mapping.height ||
-    !Number.isFinite(displayX) ||
-    !Number.isFinite(displayY) ||
-    displayX < 0 ||
-    displayX > mapping.width ||
-    displayY < 0 ||
-    displayY > mapping.height
+    !(displayX >= 0 && displayX <= mapping.width) ||
+    !(displayY >= 0 && displayY <= mapping.height)
   )
     return undefined;
   const scene = { x: 0, y: 0 };
   if (!displayToScenePixel(scene, mapping, displayX, displayY)) return undefined;
-  const camera = mapping.camera;
   const screenRay = computeScreenRayFromMatrices(
     scene.x,
     scene.y,
     mapping.width,
     mapping.height,
-    camera.viewMatrix,
-    camera.projectionMatrix,
+    mapping.camera.viewMatrix,
+    mapping.camera.projectionMatrix,
   );
   return screenRay === undefined ? undefined : { scene, screenRay, mapping };
 }
@@ -131,30 +126,20 @@ function remapVertexHits(
   viewportHeight: number,
   radius: number | undefined,
 ): VertexHit[] {
-  const viewProj = mat4.create();
-  mat4.multiply(viewProj, screenRay.proj, screenRay.view);
-  const scenePoint = vec2.create();
-  const displayPoint: DisplayPoint = { x: 0, y: 0 };
+  mat4.multiply(_dispViewProj, screenRay.proj, screenRay.view);
   const remapped: VertexHit[] = [];
   for (const hit of hits) {
-    const projected = ray.worldToScreen(
-      scenePoint,
-      hit.worldPos,
-      viewProj,
-      viewportWidth,
-      viewportHeight,
-    );
-    if (projected.behind) continue;
-    if (!mapSceneToDisplay(displayPoint, mapping, scenePoint[0] as number, scenePoint[1] as number))
+    if (
+      ray.worldToScreen(_dispScenePt, hit.worldPos, _dispViewProj, viewportWidth, viewportHeight)
+        .behind ||
+      !mapSceneToDisplay(_dispPt, mapping, _dispScenePt[0] as number, _dispScenePt[1] as number)
+    )
       continue;
-    const dx = displayPoint.x - displayX;
-    const dy = displayPoint.y - displayY;
-    const screenDist = Math.hypot(dx, dy);
+    const screenDist = Math.hypot(_dispPt.x - displayX, _dispPt.y - displayY);
     if (radius !== undefined && (!Number.isFinite(radius) || screenDist > radius)) continue;
     remapped.push({ ...hit, screenDist });
   }
-  remapped.sort((left, right) => left.screenDist - right.screenDist);
-  return remapped;
+  return remapped.sort((left, right) => left.screenDist - right.screenDist);
 }
 
 function pickDisplayVertices(

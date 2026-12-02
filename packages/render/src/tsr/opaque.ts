@@ -1,4 +1,4 @@
-import type { RenderGraphBuilder } from '@forgeax/engine-render-graph';
+import type { GraphBuffer, RenderGraphBuilder } from '@forgeax/engine-render-graph';
 import type {
   BindGroup,
   BindGroupLayout,
@@ -10,7 +10,9 @@ import { TSR_OPAQUE_FRAGMENT_WGSL, TSR_OPAQUE_WGSL } from '@forgeax/engine-shade
 import { ok } from '@forgeax/engine-types';
 import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_UNIFORM } from '../gpu-usage';
 import { renderInternalCopySize, renderInternalSize } from '../pipeline/render-extent';
+import { hasValidAutoExposureState } from '../pipeline/standard-output/auto-exposure/gpu';
 import { createRasterState, type RasterState } from '../raster-graph-state';
+import type { _InternalRenderPipelineContext } from '../record/render-context';
 import {
   createRenderPipelineTarget,
   type RenderPipelineFrame,
@@ -61,6 +63,7 @@ export function addTsrOpaqueGuide(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   topology: RenderPipelineTopology,
   scene: RenderPipelineTarget,
+  autoExposureState?: GraphBuffer,
 ) {
   if (topology.camera.antialias !== 'tsr') return ok(undefined);
   const target = createRenderPipelineTarget(graph, 'tsr-opaque-guide', {
@@ -69,6 +72,33 @@ export function addTsrOpaqueGuide(
   });
   if (!target.ok) return target;
   const paramsState = createOpaqueParamsState();
+  let paramsGraphBuffer: GraphBuffer | undefined;
+  if (autoExposureState !== undefined) {
+    const imported = graph.importBuffer(
+      'tsr-measure-opaque-params',
+      { size: 16, usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST },
+      (frame) => syncOpaqueParams(frame.runtime.device, paramsState, frame.camera.exposure),
+    );
+    if (!imported.ok) return imported;
+    const importedParams = imported.value;
+    paramsGraphBuffer = importedParams;
+    const synced = graph.addCopyPass('tsr-opaque-exposure-sync', {
+      accesses: [
+        { resource: autoExposureState, usage: 'copy-src' },
+        { resource: importedParams, usage: 'copy-dst' },
+      ],
+      encodeDirect(encoder, frame, resources) {
+        const frameState = (frame as _InternalRenderPipelineContext).frameState;
+        const auto =
+          frameState.pendingAutoExposureGpuResources ?? frameState.autoExposureGpuResources;
+        const dst = resources.buffer(importedParams).unwrap();
+        if (!hasValidAutoExposureState(auto)) return;
+        encoder.copyBufferToBuffer(resources.buffer(autoExposureState).unwrap(), 0, dst, 0, 4);
+        paramsState.lastExposure = Number.NaN;
+      },
+    });
+    if (!synced.ok) return synced;
+  }
   if (!usesTsrCompute(topology.lane)) {
     let state: RasterState | undefined;
     const bindings: { source: unknown; group: BindGroup }[] = [];
@@ -76,6 +106,9 @@ export function addTsrOpaqueGuide(
       accesses: [
         { resource: scene.view, usage: 'sampled-read' },
         { resource: target.value.view, usage: 'color-attachment' },
+        ...(paramsGraphBuffer === undefined
+          ? []
+          : [{ resource: paramsGraphBuffer, usage: 'uniform-read' as const }]),
       ],
       colorAttachments: [{ view: target.value.view, loadOp: 'clear', storeOp: 'store' }],
       encodeDirect(pass, frame, resources) {
@@ -130,6 +163,9 @@ export function addTsrOpaqueGuide(
     accesses: [
       { resource: scene.view, usage: 'sampled-read' },
       { resource: target.value.view, usage: 'storage-write' },
+      ...(paramsGraphBuffer === undefined
+        ? []
+        : [{ resource: paramsGraphBuffer, usage: 'uniform-read' as const }]),
     ],
     encodeDirect(pass, frame, resources) {
       const device = frame.runtime.device;

@@ -33,39 +33,42 @@ export interface ArtifactReadRequest {
 
 type ArtifactFetcher = PackageFetcher;
 
-function failure(
+function fail(
   code: AssetArtifactError['code'],
   request: ArtifactReadRequest,
   expected: string,
   hint: string,
   observed: string,
-): AssetArtifactError {
-  if (code === 'asset-artifact-missing') {
-    return {
-      code,
-      expected,
-      hint,
-      detail: {
-        guid: request.guid,
-        artifactKey: request.artifactKey,
-        path: request.descriptor.path,
-        observed,
-        expected,
-      },
-    };
-  }
-  return {
+): Result<never, AssetArtifactError> {
+  const base = { guid: request.guid, artifactKey: request.artifactKey, observed, expected };
+  return err({
     code,
     expected,
     hint,
-    detail: {
-      guid: request.guid,
-      artifactKey: request.artifactKey,
-      observed,
-      expected,
-    },
-  };
+    detail: code === 'asset-artifact-missing' ? { ...base, path: request.descriptor.path } : base,
+  } as AssetArtifactError);
 }
+
+const unsupportedEncoding = (request: ArtifactReadRequest, encoding: string) =>
+  fail(
+    'asset-artifact-encoding-unsupported',
+    request,
+    "contentEncoding 'identity' or 'zstd'",
+    'change the descriptor to a supported outer content encoding and re-cook the package',
+    encoding,
+  );
+
+const traceArtifact = (
+  phase: Parameters<typeof traceAssetLoadPhase>[0],
+  request: ArtifactReadRequest,
+  detail: Record<string, unknown>,
+) =>
+  traceAssetLoadPhase(phase, {
+    guid: request.guid,
+    packageUrl: request.packageUrl,
+    artifactKey: request.artifactKey,
+    detail,
+  });
 
 export function artifactUrl(packageUrl: string, path: string): string {
   try {
@@ -95,32 +98,19 @@ export async function decodeArtifactTransport(
 ): Promise<Result<Uint8Array, AssetArtifactError>> {
   const encoding = request.descriptor.contentEncoding ?? 'identity';
   if (encoding === 'identity') return ok(bytes);
-  if (encoding !== 'zstd') {
-    return err(
-      failure(
-        'asset-artifact-encoding-unsupported',
-        request,
-        "contentEncoding 'identity' or 'zstd'",
-        'change the descriptor to a supported outer content encoding and re-cook the package',
-        encoding,
-      ),
-    );
-  }
+  if (encoding !== 'zstd') return unsupportedEncoding(request, encoding);
   const decoded = await (request.descriptor.mediaType === 'text/wgsl'
     ? decompressRetainedZstd(bytes)
     : decompressZstd(bytes));
-  if (!decoded.ok) {
-    return err(
-      failure(
+  return decoded.ok
+    ? ok(decoded.value)
+    : fail(
         'asset-artifact-decode-failed',
         request,
         'valid bytes for the declared outer content encoding',
         're-cook the artifact and verify the stored bytes before loading again',
         JSON.stringify(decoded.error.detail),
-      ),
-    );
-  }
-  return ok(decoded.value);
+      );
 }
 
 export async function finishArtifactBytes(
@@ -129,14 +119,12 @@ export async function finishArtifactBytes(
 ): Promise<Result<Uint8Array, AssetArtifactError>> {
   const selected = selectDecodedArtifactBytes(bytes, request.descriptor);
   if (!selected.ok)
-    return err(
-      failure(
-        'asset-artifact-integrity-mismatch',
-        request,
-        'a bounded decoded artifact window',
-        'rebuild the player package and retry',
-        selected.error,
-      ),
+    return fail(
+      'asset-artifact-integrity-mismatch',
+      request,
+      'a bounded decoded artifact window',
+      'rebuild the player package and retry',
+      selected.error,
     );
   const verified = await verifyArtifactBytes(selected.value, request);
   if (verified.ok && selected.value !== bytes)
@@ -149,31 +137,25 @@ export async function verifyArtifactBytes(
   request: ArtifactReadRequest,
 ): Promise<Result<Uint8Array, AssetArtifactError>> {
   const expectedLength = request.descriptor.byteLength;
-  if (expectedLength !== undefined && expectedLength !== bytes.byteLength) {
-    return err(
-      failure(
-        'asset-artifact-integrity-mismatch',
-        request,
-        `decoded artifact byteLength ${expectedLength}`,
-        're-cook the package or update its artifact descriptor to match the bytes',
-        String(bytes.byteLength),
-      ),
+  if (expectedLength !== undefined && expectedLength !== bytes.byteLength)
+    return fail(
+      'asset-artifact-integrity-mismatch',
+      request,
+      `decoded artifact byteLength ${expectedLength}`,
+      're-cook the package or update its artifact descriptor to match the bytes',
+      String(bytes.byteLength),
     );
-  }
   const integrity = request.descriptor.integrity;
   if (integrity === undefined) return ok(bytes);
   const digest = await sha256(bytes);
-  if (!matchesArtifactSha256(integrity.digest, digest)) {
-    return err(
-      failure(
-        'asset-artifact-integrity-mismatch',
-        request,
-        `sha256 digest ${integrity.digest}`,
-        're-cook the artifact or replace the corrupted stored bytes',
-        artifactDigestHex(digest),
-      ),
+  if (!matchesArtifactSha256(integrity.digest, digest))
+    return fail(
+      'asset-artifact-integrity-mismatch',
+      request,
+      `sha256 digest ${integrity.digest}`,
+      're-cook the artifact or replace the corrupted stored bytes',
+      artifactDigestHex(digest),
     );
-  }
   return ok(bytes);
 }
 
@@ -322,17 +304,14 @@ export async function readArtifact(
       : ok(read.value.slice(range.offset, range.offset + range.length));
   },
 ): Promise<Result<Uint8Array, AssetArtifactError>> {
-  if (request.descriptor.mediaType.trim().length === 0) {
-    return err(
-      failure(
-        'asset-artifact-media-unsupported',
-        request,
-        'a non-empty durable artifact mediaType',
-        'set the artifact mediaType during production and re-publish the package',
-        request.descriptor.mediaType,
-      ),
+  if (request.descriptor.mediaType.trim().length === 0)
+    return fail(
+      'asset-artifact-media-unsupported',
+      request,
+      'a non-empty durable artifact mediaType',
+      'set the artifact mediaType during production and re-publish the package',
+      request.descriptor.mediaType,
     );
-  }
   const path = validateArtifactPath(request.descriptor.path, {
     packageRoot: request.packageUrl,
     guid: request.guid,
@@ -341,87 +320,57 @@ export async function readArtifact(
   if (!path.ok) return path;
 
   const encoding = request.descriptor.contentEncoding ?? 'identity';
-  if (encoding !== 'identity' && encoding !== 'zstd') {
-    return err(
-      failure(
-        'asset-artifact-encoding-unsupported',
-        request,
-        "contentEncoding 'identity' or 'zstd'",
-        'change the descriptor to a supported outer content encoding and re-cook the package',
-        encoding,
-      ),
-    );
-  }
+  if (encoding !== 'identity' && encoding !== 'zstd') return unsupportedEncoding(request, encoding);
 
   const range = request.descriptor.byteRange;
   const decodedIssue = decodedArtifactRangeIssue(request.descriptor);
   if (decodedIssue !== undefined)
-    return err(
-      failure(
-        'asset-artifact-integrity-mismatch',
-        request,
-        'a bounded decoded artifact window',
-        'rebuild the player package and retry',
-        decodedIssue,
-      ),
+    return fail(
+      'asset-artifact-integrity-mismatch',
+      request,
+      'a bounded decoded artifact window',
+      'rebuild the player package and retry',
+      decodedIssue,
     );
   if (storedArtifactRangeIssue(request.descriptor) !== undefined)
-    return err(
-      failure(
-        'asset-artifact-integrity-mismatch',
-        request,
-        'a safe stored byte window with individual artifact integrity and no streaming delivery',
-        'rebuild the artifact transport and retry the same GUID',
-        'invalid byteRange',
-      ),
+    return fail(
+      'asset-artifact-integrity-mismatch',
+      request,
+      'a safe stored byte window with individual artifact integrity and no streaming delivery',
+      'rebuild the artifact transport and retry the same GUID',
+      'invalid byteRange',
     );
 
   const url = artifactUrl(request.packageUrl, path.value);
-  traceAssetLoadPhase('artifact.fetch.start', {
-    guid: request.guid,
-    packageUrl: request.packageUrl,
-    artifactKey: request.artifactKey,
-    detail: { url },
-  });
+  traceArtifact('artifact.fetch.start', request, { url });
   const read = await readBytes(url, range);
   if (!read.ok) {
     if ('code' in read.error)
-      return err(
-        failure(
-          read.error.code,
-          request,
-          read.error.expected,
-          read.error.hint,
-          read.error.detail.observed,
-        ),
-      );
-    return err(
-      failure(
-        'asset-artifact-missing',
+      return fail(
+        read.error.code,
         request,
-        `readable artifact at ${path.value}`,
-        `${read.error.observed} at ${url}; publish the artifact at the declared package-relative path and retry the load (${read.error.attempts} request(s))`,
-        read.error.observed,
-      ),
+        read.error.expected,
+        read.error.hint,
+        read.error.detail.observed,
+      );
+    return fail(
+      'asset-artifact-missing',
+      request,
+      `readable artifact at ${path.value}`,
+      `${read.error.observed} at ${url}; publish the artifact at the declared package-relative path and retry the load (${read.error.attempts} request(s))`,
+      read.error.observed,
     );
   }
   if (range !== undefined && read.value.byteLength !== range.length)
-    return err(
-      failure(
-        'asset-artifact-integrity-mismatch',
-        request,
-        `stored artifact window length ${range.length}`,
-        'rebuild the artifact transport and retry the same GUID',
-        String(read.value.byteLength),
-      ),
+    return fail(
+      'asset-artifact-integrity-mismatch',
+      request,
+      `stored artifact window length ${range.length}`,
+      'rebuild the artifact transport and retry the same GUID',
+      String(read.value.byteLength),
     );
   const bytes = read.value;
-  traceAssetLoadPhase('artifact.body.complete', {
-    guid: request.guid,
-    packageUrl: request.packageUrl,
-    artifactKey: request.artifactKey,
-    detail: { byteLength: bytes.byteLength },
-  });
+  traceArtifact('artifact.body.complete', request, { byteLength: bytes.byteLength });
   const endDecode = beginLoadTimeline('decode', url, {
     stage: 'artifact',
     encoding,
@@ -429,19 +378,9 @@ export async function readArtifact(
   });
   const decoded = await decodeArtifactTransport(bytes, request);
   if (!decoded.ok) return decoded;
-  traceAssetLoadPhase('artifact.decode.complete', {
-    guid: request.guid,
-    packageUrl: request.packageUrl,
-    artifactKey: request.artifactKey,
-    detail: { byteLength: decoded.value.byteLength },
-  });
+  traceArtifact('artifact.decode.complete', request, { byteLength: decoded.value.byteLength });
   const verified = await finishArtifactBytes(decoded.value, request);
   endDecode(decoded.value.byteLength, { verified: verified.ok });
-  traceAssetLoadPhase('artifact.verify.complete', {
-    guid: request.guid,
-    packageUrl: request.packageUrl,
-    artifactKey: request.artifactKey,
-    detail: { ok: verified.ok },
-  });
+  traceArtifact('artifact.verify.complete', request, { ok: verified.ok });
   return verified;
 }

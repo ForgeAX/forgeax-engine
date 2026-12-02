@@ -101,24 +101,36 @@ export function declareOrderedCloudPhase(
     : declareStandardCloudPhase(context, color, depth, { size, domain: 'linear-hdr' }, true);
 }
 
-/**
- * Single-sample scene target the CloudLayer composite resolves into, declared
- * only when the lane can project the composite this frame.
- */
+const CLOUD_SAMPLED_USAGE =
+  GPU_TEXTURE_USAGE_COPY_SRC |
+  GPU_TEXTURE_USAGE_RENDER_ATTACHMENT |
+  GPU_TEXTURE_USAGE_TEXTURE_BINDING;
+
+function cloudTarget(
+  context: StandardPipelineBuildContext,
+  label: string,
+  descriptor: Pick<GraphTextureDescriptor, 'format' | 'size'> & {
+    readonly domain?: GraphTextureDescriptor['domain'];
+    readonly usage?: number;
+  },
+): Result<RenderPipelineTarget, RenderGraphError> {
+  return createRenderPipelineTarget(context.graph, label, {
+    domain: 'linear-hdr',
+    ...descriptor,
+    sampleCount: 1,
+    usage: descriptor.usage ?? CLOUD_SAMPLED_USAGE,
+  });
+}
+
 function createStandardCloudSceneTarget(
   context: StandardPipelineBuildContext,
   enabled: boolean,
   descriptor: Pick<GraphTextureDescriptor, 'format' | 'size' | 'domain'>,
 ): Result<RenderPipelineTarget | undefined, RenderGraphError> {
   if (!enabled) return ok(undefined);
-  return createRenderPipelineTarget(context.graph, 'cloud-layer-scene-color', {
+  return cloudTarget(context, 'cloud-layer-scene-color', {
     ...descriptor,
     format: context.cloudHistory?.currentRadiance.format ?? descriptor.format,
-    sampleCount: 1,
-    usage:
-      GPU_TEXTURE_USAGE_COPY_SRC |
-      GPU_TEXTURE_USAGE_RENDER_ATTACHMENT |
-      GPU_TEXTURE_USAGE_TEXTURE_BINDING,
   });
 }
 
@@ -131,10 +143,6 @@ function standardCloudShadowLayout(context: StandardPipelineBuildContext) {
   );
 }
 
-/**
- * CloudLayer's spatial receiver shadow, declared only when the feature has
- * a projected filter writer and the renderer resolved a shadow resolution.
- */
 /** Allocate the receiver map when the view has a Beer shadow producer. */
 export function createStandardCloudShadowTarget(
   context: StandardPipelineBuildContext,
@@ -148,28 +156,16 @@ export function createStandardCloudShadowTarget(
       true
   )
     return ok(undefined);
-  return createRenderPipelineTarget(context.graph, 'cloud-layer-shadow', {
+  return cloudTarget(context, 'cloud-layer-shadow', {
     format: context.cloudShadowFormat ?? 'rgba32float',
     size: {
       width: layout.filteredResolution,
       height: layout.filteredResolution,
       depthOrArrayLayers: 1,
     },
-    sampleCount: 1,
-    domain: 'linear-hdr',
-    usage:
-      GPU_TEXTURE_USAGE_COPY_SRC |
-      GPU_TEXTURE_USAGE_RENDER_ATTACHMENT |
-      GPU_TEXTURE_USAGE_TEXTURE_BINDING,
   });
 }
 
-/**
- * Project the Standard scene feature-target roster and run the CloudLayer
- * spatial Beer shadow before opaque receivers. The composite is a
- * later scene pass that each lane projects after its receiver pass; the
- * returned roster is reused there.
- */
 function contributeStandardCloudPreOpaque(
   context: StandardPipelineBuildContext,
   targets: {
@@ -189,18 +185,12 @@ function contributeStandardCloudPreOpaque(
     ];
     for (const { output, resolution } of stages) {
       if (output === CLOUD_SHADOW_FINAL_TARGET) continue;
-      const target = createRenderPipelineTarget(
-        context.graph,
+      const target = cloudTarget(
+        context,
         output === layout.traceTarget ? 'cloud-layer-shadow-raw' : output,
         {
           format: cloudShadow.format,
           size: { width: resolution, height: resolution, depthOrArrayLayers: 1 },
-          sampleCount: 1,
-          domain: 'linear-hdr',
-          usage:
-            GPU_TEXTURE_USAGE_COPY_SRC |
-            GPU_TEXTURE_USAGE_RENDER_ATTACHMENT |
-            GPU_TEXTURE_USAGE_TEXTURE_BINDING,
         },
       );
       if (!target.ok) return target;
@@ -208,27 +198,12 @@ function contributeStandardCloudPreOpaque(
     }
   }
   const featureTargets: readonly RenderPipelineFeatureTarget[] = [
-    {
-      name: 'linear-hdr',
-      kind: 'scene-color',
-      texture: color.texture,
-      view: color.view,
-      format: color.format,
-      sampleCount: 1,
-    },
-    {
-      kind: 'scene-depth',
-      texture: depth.texture,
-      view: depth.view,
-      format: depth.format,
-      sampleCount: depth.sampleCount,
-    },
+    { ...color, name: 'linear-hdr', kind: 'scene-color', sampleCount: 1 },
+    { ...depth, kind: 'scene-depth' },
     ...Object.entries(shadowTargets).map(([name, target]) => ({
+      ...target,
       name,
       kind: 'scene-color' as const,
-      texture: target.texture,
-      view: target.view,
-      format: target.format,
       sampleCount: 1 as const,
     })),
     ...(context.cloudHistory === undefined
@@ -243,16 +218,9 @@ function contributeStandardCloudPreOpaque(
     placement: 'scene',
     passNames: STANDARD_FEATURE_PRE_OPAQUE_PASSES,
   });
-  if (!contributed.ok) return contributed;
-  return ok(featureTargets);
+  return contributed.ok ? ok(featureTargets) : contributed;
 }
 
-/**
- * Project the CloudLayer composite after the lane's opaque receiver has
- * populated `input`. One half-resolution transport MRT produces radiance,
- * transmittance and representative depth; the full-resolution resolve consumes
- * that same frame and advances the ping-pong history on submit.
- */
 export function contributeStandardCloudComposite(
   context: StandardPipelineBuildContext,
   featureTargets: readonly RenderPipelineFeatureTarget[],
@@ -289,53 +257,39 @@ export function contributeStandardCloudComposite(
       true
     ) {
       for (const name of CLOUD_MODE0_PROBE_TARGETS) {
-        const created = createRenderPipelineTarget(context.graph, name, {
+        const created = cloudTarget(context, name, {
           size: { width: 1, height: 1 },
           format: name.endsWith('depth') ? 'rgba32float' : 'rgba16float',
-          domain: 'linear-hdr',
-          sampleCount: 1,
-          usage:
-            GPU_TEXTURE_USAGE_COPY_SRC |
-            GPU_TEXTURE_USAGE_RENDER_ATTACHMENT |
-            GPU_TEXTURE_USAGE_TEXTURE_BINDING,
         });
         if (!created.ok) return created;
         namedOutputs[name] = created.value;
       }
     }
     for (const name of CLOUD_MODE0_TRACE_TARGETS) {
-      const created = createRenderPipelineTarget(context.graph, name, {
+      const created = cloudTarget(context, name, {
         size: 'quarter-surface',
         format: name.endsWith('depth')
           ? history.currentDepth.format
           : history.currentRadiance.format,
-        domain: 'linear-hdr',
-        sampleCount: 1,
-        usage:
-          GPU_TEXTURE_USAGE_COPY_SRC |
-          GPU_TEXTURE_USAGE_RENDER_ATTACHMENT |
-          GPU_TEXTURE_USAGE_TEXTURE_BINDING,
       });
       if (!created.ok) return created;
       namedOutputs[name] = created.value;
     }
-  }
-  if (history === undefined) {
+  } else {
     for (const [name, format] of [
       [ANALYTIC_CLOUD_LT, 'rgba16float'],
       [ANALYTIC_CLOUD_DEPTH, 'rgba32float'],
     ] as const) {
-      const created = createRenderPipelineTarget(context.graph, name, {
+      const created = cloudTarget(context, name, {
         size,
         format,
-        domain: 'linear-hdr',
-        sampleCount: 1,
         usage: GPU_TEXTURE_USAGE_COPY_SRC | GPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
       });
       if (!created.ok) return created;
       namedOutputs[name] = created.value;
     }
   }
+  const atmoFmt = atmosphere?.ue5 === true ? ('rg11b10ufloat' as const) : ('rgba16float' as const);
   return context.contributeFeatures({
     targets: featureTargets,
     semanticTargets: [],
@@ -347,14 +301,12 @@ export function contributeStandardCloudComposite(
         : {
             [CLOUD_ATMOSPHERE_TARGETS.transmittance]: {
               ...atmosphere.cloudSources.transmittance,
-              format:
-                atmosphere.ue5 === true ? ('rg11b10ufloat' as const) : ('rgba16float' as const),
+              format: atmoFmt,
               sampleCount: 1 as const,
             },
             [CLOUD_ATMOSPHERE_TARGETS.distantSkyLight]: {
               ...atmosphere.cloudSources.distantSkyLight,
-              format:
-                atmosphere.ue5 === true ? ('rg11b10ufloat' as const) : ('rgba16float' as const),
+              format: atmoFmt,
               sampleCount: 1 as const,
             },
           }),
@@ -374,6 +326,6 @@ export function contributeStandardCloudComposite(
     standardSurfaceAccesses: receiverAccesses,
     placement: 'scene',
     passNames: STANDARD_FEATURE_SCENE_COMPOSITE_PASSES,
-    atmosphere: atmosphere,
+    atmosphere,
   });
 }

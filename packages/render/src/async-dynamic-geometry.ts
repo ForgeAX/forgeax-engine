@@ -2,8 +2,9 @@ import type { World } from '@forgeax/engine-ecs';
 import type { AssetHandle } from '@forgeax/engine-types';
 import { err, type Result } from '@forgeax/engine-types';
 import {
+  cancelledDynamicGeometryPreparation,
   type DynamicGeometryCandidate,
-  DynamicGeometryError,
+  type DynamicGeometryError,
   type DynamicGeometryPrepareInput,
   MeshResidencyError,
   type PreparedMeshResidency,
@@ -47,14 +48,7 @@ export function createAsyncDynamicGeometryHost(renderer: Renderer): AsyncDynamic
     currentGeneration: () =>
       renderer.state() === 'alive' ? renderer.inspect().frame.deviceGeneration : undefined,
     async prepareDynamicGeometry(input, options) {
-      if (options?.signal?.aborted)
-        return err(
-          new DynamicGeometryError(
-            'dynamic-geometry-candidate-state',
-            'preparation has not been cancelled',
-            'discard the cancelled preparation',
-          ),
-        );
+      if (options?.signal?.aborted) return cancelledDynamicGeometryPreparation();
       const prepared = renderer.prepareDynamicGeometry(input);
       if (!prepared.ok) return prepared;
       const pipelines = await renderer.prepareDynamicGeometryPipelines([prepared.value], options);
@@ -65,14 +59,7 @@ export function createAsyncDynamicGeometryHost(renderer: Renderer): AsyncDynamic
       return prepared;
     },
     async prepareDynamicGeometryCandidates(inputs, options) {
-      if (options?.signal?.aborted)
-        return err(
-          new DynamicGeometryError(
-            'dynamic-geometry-candidate-state',
-            'preparation has not been cancelled',
-            'discard the cancelled preparation',
-          ),
-        );
+      if (options?.signal?.aborted) return cancelledDynamicGeometryPreparation();
       const prepared = renderer.prepareDynamicGeometryCandidates(inputs);
       if (!prepared.ok) return prepared;
       const pipelines = await renderer.prepareDynamicGeometryPipelines(prepared.value, options);

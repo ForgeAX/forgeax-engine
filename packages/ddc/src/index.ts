@@ -13,4 +13,3 @@ export {
 } from './errors.js';
 export { semanticDdcKey } from './key.js';
 export * from './lifecycle.js';
-export * from './native-cook-cache.js';

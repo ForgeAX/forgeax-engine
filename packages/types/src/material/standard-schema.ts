@@ -1,5 +1,6 @@
 import type { ParamSchemaEntry } from '../index.js';
 import type { MaterialParameter } from './asset.js';
+import type { MaterialColorSpace } from './color-space.js';
 import {
   STANDARD_PHYSICAL_PARAMETER_NAMES,
   STANDARD_TRANSMISSION_PARAMETER_NAMES,
@@ -154,4 +155,46 @@ export function standardSurfaceParameters(
     optional: true,
   }));
   return [...implicit.filter((parameter) => !authoredNames.has(parameter.name)), ...parameters];
+}
+
+/** Fixed Terrain material ABI. Section and view values occupy this shared layout. */
+export const TERRAIN_MATERIAL_PARAMETERS: readonly MaterialParameter[] = standardSurfaceParameters([
+  { name: 'terrainHeightTexture', type: 'texture' },
+  { name: 'terrainWeightTexture', type: 'texture' },
+  { name: 'terrainColorLayers', type: 'texture_2d_array' },
+  { name: 'terrainNormalHeightLayers', type: 'texture_2d_array' },
+  { name: 'terrainOrmLayers', type: 'texture_2d_array' },
+  { name: 'terrainEmissionLayers', type: 'texture_2d_array' },
+  { name: 'terrainLayerIndices', type: 'vec4', default: [0, -1, -1, -1] },
+  { name: 'terrainSection', type: 'vec4', default: [0, 0, 1, 2] },
+  { name: 'terrainLod', type: 'vec4', default: [0, 0, 0, 1] },
+  { name: 'terrainNeighbors', type: 'vec4', default: [0, 0, 0, 0] },
+  { name: 'terrainShadowFamily', type: 'f32', default: 0 },
+  { name: 'terrainLayerModes', type: 'vec4', default: [0, 3, 3, 3] },
+  // Texture repeats per Terrain-local metre for each active layer slot.
+  { name: 'terrainLayerFrequencies', type: 'vec4', default: [1, 1, 1, 1] },
+]);
+
+export const TERRAIN_WEIGHT_DETAIL_PARAMETERS: readonly MaterialParameter[] = [
+  ...TERRAIN_MATERIAL_PARAMETERS,
+  { name: 'terrainWeightDetail', type: 'texture' },
+  { name: 'terrainWeightDetailParams', type: 'vec2', default: [1, 0] },
+];
+
+/** Shared authored contract for engine factories and format producers. */
+export function unlitMaterialParameters(
+  colorSpace: MaterialColorSpace,
+): readonly MaterialParameter[] {
+  return [
+    { name: 'baseColor', type: 'color', colorSpace },
+    { name: 'alphaCutoff', type: 'f32', optional: true },
+    { name: 'alphaHash', type: 'f32', optional: true },
+    { name: 'shadowAlphaMode', type: 'f32', optional: true },
+    { name: 'alphaMode', type: 'f32', optional: true },
+    { name: 'alphaToCoverage', type: 'f32', optional: true },
+    { name: 'shading', type: 'f32', optional: true },
+    { name: 'alphaChannel', type: 'f32', optional: true, default: 1 },
+    { name: 'baseColorTexture', type: 'texture', optional: true },
+    { name: 'alphaTexture', type: 'texture', optional: true },
+  ];
 }

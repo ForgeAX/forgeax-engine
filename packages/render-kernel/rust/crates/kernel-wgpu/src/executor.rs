@@ -5,8 +5,9 @@ use crate::scene_gpu::{Scene4BglState, SceneSyncStats};
 use crate::types::{
     bytes_per_pixel, decode_format_code, format_to_webgpu_str, parse_address_mode,
     parse_compare_function, parse_filter_mode, parse_mipmap_filter_mode, parse_texture_format,
-    parse_vertex_format, NativeBufferDesc, NativeKernelError, NativeMaterialDesc, NativeMeshDesc,
-    NativeSamplerDesc, NativeShaderProgramDesc, NativeTextureDesc,
+    parse_vertex_format, NativeBlendComponent, NativeBlendState, NativeBufferDesc,
+    NativeKernelError, NativeMaterialDesc, NativeMeshDesc, NativeSamplerDesc,
+    NativeShaderProgramDesc, NativeTextureDesc,
 };
 use forgeax_render_kernel_core::planner::{
     PHYS_BEGIN_COMPUTE_PASS, PHYS_BEGIN_RENDER_PASS, PHYS_COPY_BUFFER, PHYS_COPY_TEXTURE,
@@ -17,7 +18,8 @@ use forgeax_render_kernel_core::planner::{
     PHYS_SET_VIEWPORT, TEMP_TEXTURE_TAG_BIT,
 };
 use forgeax_render_kernel_core::pso::{
-    BGL_SLOT_MATERIAL, BGL_SLOT_VIEW, LAYOUT_FAMILY_SCENE_4BGL, SURFACE_SWAPCHAIN_HANDLE,
+    BGL_SLOT_MATERIAL, BGL_SLOT_VIEW, LAYOUT_FAMILY_SCENE_4BGL, PASS_TAG_DEPTH_PREPASS,
+    PASS_TAG_SHADOW_DEPTH, SURFACE_SWAPCHAIN_HANDLE,
 };
 use forgeax_render_kernel_core::scene::RetainedRenderScene;
 use std::collections::HashMap;
@@ -109,7 +111,52 @@ struct NativeMaterial {
     emissive_texture_id: Option<u32>,
     occlusion_texture_id: Option<u32>,
     sampler_id: Option<u32>,
+    dynamic_texture_ids: Vec<u32>,
     bind_group: Option<wgpu::BindGroup>,
+}
+
+fn parse_blend_operation(op: Option<&str>) -> wgpu::BlendOperation {
+    match op {
+        Some("subtract") => wgpu::BlendOperation::Subtract,
+        Some("reverse-subtract") => wgpu::BlendOperation::ReverseSubtract,
+        Some("min") => wgpu::BlendOperation::Min,
+        Some("max") => wgpu::BlendOperation::Max,
+        _ => wgpu::BlendOperation::Add,
+    }
+}
+
+fn parse_blend_factor(factor: Option<&str>, default: wgpu::BlendFactor) -> wgpu::BlendFactor {
+    match factor {
+        Some("zero") => wgpu::BlendFactor::Zero,
+        Some("one") => wgpu::BlendFactor::One,
+        Some("src") => wgpu::BlendFactor::Src,
+        Some("one-minus-src") => wgpu::BlendFactor::OneMinusSrc,
+        Some("src-alpha") => wgpu::BlendFactor::SrcAlpha,
+        Some("one-minus-src-alpha") => wgpu::BlendFactor::OneMinusSrcAlpha,
+        Some("dst") => wgpu::BlendFactor::Dst,
+        Some("one-minus-dst") => wgpu::BlendFactor::OneMinusDst,
+        Some("dst-alpha") => wgpu::BlendFactor::DstAlpha,
+        Some("one-minus-dst-alpha") => wgpu::BlendFactor::OneMinusDstAlpha,
+        Some("src-alpha-saturated") => wgpu::BlendFactor::SrcAlphaSaturated,
+        Some("constant") => wgpu::BlendFactor::Constant,
+        Some("one-minus-constant") => wgpu::BlendFactor::OneMinusConstant,
+        _ => default,
+    }
+}
+
+fn parse_blend_component(c: &NativeBlendComponent) -> wgpu::BlendComponent {
+    wgpu::BlendComponent {
+        src_factor: parse_blend_factor(c.src_factor.as_deref(), wgpu::BlendFactor::One),
+        dst_factor: parse_blend_factor(c.dst_factor.as_deref(), wgpu::BlendFactor::Zero),
+        operation: parse_blend_operation(c.operation.as_deref()),
+    }
+}
+
+fn parse_custom_blend_state(bs: &NativeBlendState) -> wgpu::BlendState {
+    wgpu::BlendState {
+        color: parse_blend_component(&bs.color),
+        alpha: parse_blend_component(&bs.alpha),
+    }
 }
 
 fn parse_blend_mode(mode: Option<&str>) -> Option<wgpu::BlendState> {
@@ -118,7 +165,7 @@ fn parse_blend_mode(mode: Option<&str>) -> Option<wgpu::BlendState> {
         Some("premultiplied") => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
         Some("additive") => Some(wgpu::BlendState {
             color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
+                src_factor: wgpu::BlendFactor::SrcAlpha,
                 dst_factor: wgpu::BlendFactor::One,
                 operation: wgpu::BlendOperation::Add,
             },
@@ -182,6 +229,20 @@ fn parse_front_face(name: Option<&str>) -> wgpu::FrontFace {
 }
 
 fn decode_binding_subresource_view(tex: &NativeTex, packed: u32) -> Option<wgpu::TextureView> {
+    const BINDING_TEX_CUBE_VIEW_FLAG: u32 = 1 << 31;
+    if (packed & BINDING_TEX_CUBE_VIEW_FLAG) != 0 && tex.array_layer_count >= 6 {
+        return Some(tex.texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("kernel.cube-view"),
+            format: None,
+            dimension: Some(wgpu::TextureViewDimension::Cube),
+            usage: None,
+            aspect: wgpu::TextureAspect::All,
+            base_mip_level: 0,
+            mip_level_count: Some(tex.mip_level_count),
+            base_array_layer: 0,
+            array_layer_count: Some(6),
+        }));
+    }
     if (packed & BINDING_TEX_SUBRESOURCE_FLAG) == 0 {
         return None;
     }
@@ -261,6 +322,7 @@ fn format_to_webgpu_name(format: wgpu::TextureFormat) -> String {
         wgpu::TextureFormat::Rgba8Unorm => "rgba8unorm",
         wgpu::TextureFormat::Rgba8UnormSrgb => "rgba8unorm-srgb",
         wgpu::TextureFormat::Rgba16Float => "rgba16float",
+        wgpu::TextureFormat::Rgb10a2Unorm => "rgb10a2unorm",
         _ => "bgra8unorm",
     }
     .to_owned()
@@ -372,6 +434,13 @@ impl<T> SlotVec<T> {
         } else {
             self.overflow.get_mut(&id)
         }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&u32, &T)> {
+        self.dense
+            .iter()
+            .filter_map(|entry| entry.as_ref().map(|(id, v)| (id, v)))
+            .chain(self.overflow.iter())
     }
 
     #[inline]
@@ -781,11 +850,16 @@ impl WgpuKernelExecutor {
         self.recovery_count
     }
 
+    pub fn supports_scene_4bgl(&self) -> bool {
+        self.scene_4bgl.is_some()
+    }
+
     fn tex_bytes(t: &NativeTex) -> u64 {
         (t.width as u64)
             .saturating_mul(t.height as u64)
             .saturating_mul(bytes_per_pixel(t.format) as u64)
             .saturating_mul(t.samples.max(1) as u64)
+            .saturating_mul(t.array_layer_count.max(1) as u64)
     }
 
     pub fn pool_memory_bytes(&self) -> u64 {
@@ -1089,67 +1163,45 @@ impl WgpuKernelExecutor {
         });
         if let Some(bytes) = initial_bytes {
             if !bytes.is_empty() {
-                if layers > 1 && bw == 1 && bh == 1 {
-                    let bpp = block_bytes;
-                    let layer_bytes = (width as usize) * (height as usize) * (bpp as usize);
-                    let upload_layers =
-                        if bytes.len() >= layer_bytes.saturating_mul(layers as usize) {
-                            layers
-                        } else {
-                            1
-                        };
+                let mut offset = 0usize;
+                for mip in 0..mips {
+                    let mw = (raw_w >> mip).max(1);
+                    let mh = (raw_h >> mip).max(1);
+                    let blocks_x = mw.div_ceil(bw);
+                    let blocks_y = mh.div_ceil(bh);
+                    let row_bytes = blocks_x * block_bytes;
+                    let slice_bytes = (row_bytes as usize) * (blocks_y as usize);
+                    if slice_bytes == 0 || offset + slice_bytes > bytes.len() {
+                        break;
+                    }
+                    let upload_layers = if layers > 1
+                        && offset + slice_bytes.saturating_mul(layers as usize) <= bytes.len()
+                    {
+                        layers
+                    } else {
+                        1
+                    };
+                    let total_mip_bytes = slice_bytes * (upload_layers as usize);
                     self.queue.write_texture(
                         wgpu::TexelCopyTextureInfo {
                             texture: &texture,
-                            mip_level: 0,
+                            mip_level: mip,
                             origin: wgpu::Origin3d::ZERO,
                             aspect: wgpu::TextureAspect::All,
                         },
-                        bytes,
+                        &bytes[offset..offset + total_mip_bytes],
                         wgpu::TexelCopyBufferLayout {
                             offset: 0,
-                            bytes_per_row: Some(width * bpp),
-                            rows_per_image: Some(height),
+                            bytes_per_row: Some(row_bytes),
+                            rows_per_image: Some(blocks_y),
                         },
                         wgpu::Extent3d {
-                            width,
-                            height,
+                            width: blocks_x * bw,
+                            height: blocks_y * bh,
                             depth_or_array_layers: upload_layers,
                         },
                     );
-                } else {
-                    let mut offset = 0usize;
-                    for mip in 0..mips {
-                        let mw = (raw_w >> mip).max(1);
-                        let mh = (raw_h >> mip).max(1);
-                        let blocks_x = mw.div_ceil(bw);
-                        let blocks_y = mh.div_ceil(bh);
-                        let row_bytes = blocks_x * block_bytes;
-                        let mip_bytes = (row_bytes as usize) * (blocks_y as usize);
-                        if offset + mip_bytes > bytes.len() {
-                            break;
-                        }
-                        self.queue.write_texture(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &texture,
-                                mip_level: mip,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            &bytes[offset..offset + mip_bytes],
-                            wgpu::TexelCopyBufferLayout {
-                                offset: 0,
-                                bytes_per_row: Some(row_bytes),
-                                rows_per_image: Some(blocks_y),
-                            },
-                            wgpu::Extent3d {
-                                width: blocks_x * bw,
-                                height: blocks_y * bh,
-                                depth_or_array_layers: 1,
-                            },
-                        );
-                        offset += mip_bytes;
-                    }
+                    offset += total_mip_bytes;
                 }
             }
         }
@@ -1188,15 +1240,40 @@ impl WgpuKernelExecutor {
             if let Some(ref mut s4) = self.scene_4bgl {
                 s4.invalidate_shadow_bgs();
             }
+            self.rebuild_materials_referencing_texture(tex_id);
         }
     }
 
-    pub fn create_dynamic_texture(&mut self, tex_id: u32, width: u32, height: u32, format_code: u8) {
-        let format = decode_format_code(format_code);
-        let width = width.max(1);
-        let height = height.max(1);
+    pub fn create_dynamic_texture(
+        &mut self,
+        tex_id: u32,
+        width: u32,
+        height: u32,
+        format_code: u8,
+    ) {
+        self.allocate_dynamic_texture(
+            tex_id,
+            width.max(1),
+            height.max(1),
+            decode_format_code(format_code),
+            "kernel.dynamic-tex",
+        );
+    }
+
+    fn allocate_dynamic_texture(
+        &mut self,
+        tex_id: u32,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        label: &str,
+    ) {
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::RENDER_ATTACHMENT;
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("kernel.dynamic-tex"),
+            label: Some(label),
             size: wgpu::Extent3d {
                 width,
                 height,
@@ -1206,16 +1283,7 @@ impl WgpuKernelExecutor {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: {
-                let mut u = wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::COPY_SRC;
-                #[cfg(feature = "vello-gpu")]
-                {
-                    u |= wgpu::TextureUsages::RENDER_ATTACHMENT;
-                }
-                u
-            },
+            usage,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1245,60 +1313,22 @@ impl WgpuKernelExecutor {
     ) -> Result<(), NativeKernelError> {
         let width = width.max(1);
         let height = height.max(1);
-        let format = self
-            .dynamic_textures
-            .get(&tex_id)
-            .map(|t| t.format)
-            .ok_or_else(|| NativeKernelError::ResourceNotFound(format!("dynamic texture {tex_id}")))?;
-        let need_realloc = reallocated
-            || self
-                .dynamic_textures
-                .get(&tex_id)
-                .map(|t| t.width != width || t.height != height)
-                .unwrap_or(true);
-        if need_realloc {
-            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("kernel.dynamic-tex"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: {
-                    let mut u = wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_DST
-                        | wgpu::TextureUsages::COPY_SRC;
-                    #[cfg(feature = "vello-gpu")]
-                    {
-                        u |= wgpu::TextureUsages::RENDER_ATTACHMENT;
-                    }
-                    u
-                },
-                view_formats: &[],
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            self.dynamic_textures.insert(
+        let current = self.dynamic_textures.get(&tex_id).ok_or_else(|| {
+            NativeKernelError::ResourceNotFound(format!("dynamic texture {tex_id}"))
+        })?;
+        if reallocated || current.width != width || current.height != height {
+            self.allocate_dynamic_texture(
                 tex_id,
-                NativeTex {
-                    texture,
-                    view,
-                    cube_view: None,
-                    width,
-                    height,
-                    format,
-                    samples: 1,
-                    mip_level_count: 1,
-                    array_layer_count: 1,
-                },
+                width,
+                height,
+                current.format,
+                "kernel.dynamic-tex",
             );
             self.invalidate_frame_bg_cache();
             if let Some(ref mut s4) = self.scene_4bgl {
                 s4.invalidate_shadow_bgs();
             }
+            self.rebuild_materials_referencing_texture(tex_id);
         }
         if !bytes.is_empty() {
             if let Some(tex) = self.dynamic_textures.get(&tex_id) {
@@ -1333,6 +1363,7 @@ impl WgpuKernelExecutor {
             if let Some(ref mut s4) = self.scene_4bgl {
                 s4.invalidate_shadow_bgs();
             }
+            self.rebuild_materials_referencing_texture(tex_id);
         }
     }
 
@@ -1392,54 +1423,20 @@ impl WgpuKernelExecutor {
         let height = pending.height.clamp(1, 4096);
         let w16 = width as u16;
         let h16 = height as u16;
-        let format = match self.dynamic_textures.get(&pending.tex_id) {
-            Some(t) => t.format,
-            None => {
-                let _ = pending.recycle_tx.send((pending.scene, pending.resources));
-                return Err(NativeKernelError::ResourceNotFound(format!(
-                    "dynamic texture {}",
-                    pending.tex_id
-                )));
-            }
+        let Some(current) = self.dynamic_textures.get(&pending.tex_id) else {
+            let _ = pending.recycle_tx.send((pending.scene, pending.resources));
+            return Err(NativeKernelError::ResourceNotFound(format!(
+                "dynamic texture {}",
+                pending.tex_id
+            )));
         };
-        let need_realloc = pending.reallocated
-            || self
-                .dynamic_textures
-                .get(&pending.tex_id)
-                .map(|t| t.width != width || t.height != height)
-                .unwrap_or(true);
-        if need_realloc {
-            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("kernel.dynamic-tex.vello-gpu"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            self.dynamic_textures.insert(
+        if pending.reallocated || current.width != width || current.height != height {
+            self.allocate_dynamic_texture(
                 pending.tex_id,
-                NativeTex {
-                    texture,
-                    view,
-                    cube_view: None,
-                    width,
-                    height,
-                    format,
-                    samples: 1,
-                    mip_level_count: 1,
-                    array_layer_count: 1,
-                },
+                width,
+                height,
+                current.format,
+                "kernel.dynamic-tex.vello-gpu",
             );
             self.invalidate_frame_bg_cache();
         }
@@ -1724,9 +1721,96 @@ impl WgpuKernelExecutor {
                 emissive_texture_id: desc.emissive_texture_id,
                 occlusion_texture_id: desc.occlusion_texture_id,
                 sampler_id: desc.sampler_id,
+                dynamic_texture_ids: desc.dynamic_texture_ids.clone(),
                 bind_group,
             },
         );
+    }
+
+    fn rebuild_materials_referencing_texture(&mut self, tex_id: u32) {
+        let affected: Vec<u32> = self
+            .materials
+            .iter()
+            .filter_map(|(&mat_id, mat)| {
+                let uses = mat.base_color_texture_id == Some(tex_id)
+                    || mat.normal_texture_id == Some(tex_id)
+                    || mat.metallic_roughness_texture_id == Some(tex_id)
+                    || mat.emissive_texture_id == Some(tex_id)
+                    || mat.occlusion_texture_id == Some(tex_id)
+                    || mat.dynamic_texture_ids.contains(&tex_id);
+                uses.then_some(mat_id)
+            })
+            .collect();
+        if affected.is_empty() || self.scene_4bgl.is_none() {
+            return;
+        }
+        for mat_id in affected {
+            let Some(mat) = self.materials.get(&mat_id) else {
+                continue;
+            };
+            let tex_view = mat
+                .base_color_texture_id
+                .and_then(|tid| self.resolve_tex(tid).map(|t| &t.view));
+            let normal_view = mat
+                .normal_texture_id
+                .and_then(|tid| self.resolve_tex(tid).map(|t| &t.view));
+            let mr_view = mat
+                .metallic_roughness_texture_id
+                .and_then(|tid| self.resolve_tex(tid).map(|t| &t.view));
+            let emissive_view = mat
+                .emissive_texture_id
+                .and_then(|tid| self.resolve_tex(tid).map(|t| &t.view));
+            let occlusion_view = mat
+                .occlusion_texture_id
+                .and_then(|tid| self.resolve_tex(tid).map(|t| &t.view));
+            let sampler = mat.sampler_id.and_then(|sid| self.samplers.get(&sid));
+            let new_bg = self.scene_4bgl.as_ref().map(|s4| {
+                s4.create_material_bind_group(
+                    &self.device,
+                    &mat.uniform_buffer,
+                    tex_view,
+                    sampler,
+                    normal_view,
+                    mr_view,
+                    emissive_view,
+                    occlusion_view,
+                )
+            });
+            if let Some(mat_mut) = self.materials.get_mut(&mat_id) {
+                mat_mut.bind_group = new_bg;
+            }
+        }
+    }
+
+    pub fn update_material_params(
+        &mut self,
+        mat_id: u32,
+        param_bytes: &[u8],
+    ) -> Result<(), NativeKernelError> {
+        let mat = self
+            .materials
+            .get(&mat_id)
+            .ok_or_else(|| NativeKernelError::ResourceNotFound(format!("material {mat_id}")))?;
+        if !param_bytes.is_empty() {
+            let aligned = align4_bytes(param_bytes);
+            let write_len = aligned.len().min(mat.uniform_size as usize);
+            if write_len > 0 {
+                self.queue
+                    .write_buffer(&mat.uniform_buffer, 0, &aligned[..write_len]);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn upload_skin_joints(
+        &mut self,
+        slot_offset: u32,
+        joint_matrices: &[f32],
+    ) -> Result<(), NativeKernelError> {
+        if let Some(ref mut s4) = self.scene_4bgl {
+            s4.upload_skin_joints(&self.device, &self.queue, slot_offset, joint_matrices);
+        }
+        Ok(())
     }
 
     pub fn destroy_material(&mut self, mat_id: u32) {
@@ -1823,6 +1907,7 @@ impl WgpuKernelExecutor {
             self.set_pso_slot(slot_id, target_samples, pair);
             return;
         }
+        let pass_tag = (w0 & 0xFF) as u8;
         let shader_id = (w1 >> 8) & 0x00FF_FFFF;
         let layout_family_id = ((w3 >> 16) & 0xFFFF) as u16;
         let render_state_bits = (w2 >> 16) | ((w3 & 0xFFFF) << 16);
@@ -1831,30 +1916,27 @@ impl WgpuKernelExecutor {
         };
         let is_4bgl = layout_family_id == LAYOUT_FAMILY_SCENE_4BGL
             || shader.desc.layout_family_id == LAYOUT_FAMILY_SCENE_4BGL as u32;
-        let is_depth_only = shader.desc.fragment_entry_point.is_none()
-            && shader.desc.color_formats.is_empty()
-            && shader.desc.color_targets.is_empty()
-            && (shader.desc.depth_format.is_some() || shader.desc.depth_stencil.is_some());
-        let blend_state = parse_blend_mode(shader.desc.blend_mode.as_deref()).or_else(|| {
-            if (render_state_bits & (1 << 6)) != 0 {
-                Some(wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::SrcAlpha,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                    alpha: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::One,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                })
-            } else if (render_state_bits & (1 << 5)) != 0 {
-                Some(wgpu::BlendState::ALPHA_BLENDING)
-            } else {
-                None
-            }
-        });
+        let is_depth_only = pass_tag == PASS_TAG_SHADOW_DEPTH
+            || pass_tag == PASS_TAG_DEPTH_PREPASS
+            || (shader.desc.fragment_entry_point.is_none()
+                && shader.desc.color_formats.is_empty()
+                && shader.desc.color_targets.is_empty()
+                && (shader.desc.depth_format.is_some() || shader.desc.depth_stencil.is_some()));
+        let blend_state = shader
+            .desc
+            .blend_state
+            .as_ref()
+            .map(parse_custom_blend_state)
+            .or_else(|| parse_blend_mode(shader.desc.blend_mode.as_deref()))
+            .or_else(|| {
+                if (render_state_bits & (1 << 6)) != 0 {
+                    parse_blend_mode(Some("additive"))
+                } else if (render_state_bits & (1 << 5)) != 0 {
+                    Some(wgpu::BlendState::ALPHA_BLENDING)
+                } else {
+                    None
+                }
+            });
         let topology = parse_primitive_topology(shader.desc.primitive_topology.as_deref());
         let default_color_fmt = self
             .surface
@@ -1869,10 +1951,14 @@ impl WgpuKernelExecutor {
                 .color_targets
                 .iter()
                 .map(|ct| {
-                    let ct_blend = match ct.blend_mode.as_deref() {
-                        Some("none") => None,
-                        Some(mode) => parse_blend_mode(Some(mode)),
-                        None => blend_state,
+                    let ct_blend = if let Some(ref custom) = ct.blend_state {
+                        Some(parse_custom_blend_state(custom))
+                    } else {
+                        match ct.blend_mode.as_deref() {
+                            Some("none") => None,
+                            Some(mode) => parse_blend_mode(Some(mode)),
+                            None => blend_state,
+                        }
                     };
                     let write_mask = ct
                         .write_mask
@@ -1968,10 +2054,8 @@ impl WgpuKernelExecutor {
                 ),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState {
-                    constant: ds.depth_bias.unwrap_or(if is_depth_only { 2 } else { 0 }),
-                    slope_scale: ds
-                        .depth_bias_slope_scale
-                        .unwrap_or(if is_depth_only { 2.0 } else { 0.0 }),
+                    constant: ds.depth_bias.unwrap_or(0),
+                    slope_scale: ds.depth_bias_slope_scale.unwrap_or(0.0),
                     clamp: ds.depth_bias_clamp.unwrap_or(0.0),
                 },
             })
@@ -2097,7 +2181,12 @@ impl WgpuKernelExecutor {
             .as_ref()
             .map(|s| s.format)
             .unwrap_or(wgpu::TextureFormat::Rgba8Unorm);
-        let fs_blend = parse_blend_mode(shader.desc.blend_mode.as_deref());
+        let fs_blend = shader
+            .desc
+            .blend_state
+            .as_ref()
+            .map(parse_custom_blend_state)
+            .or_else(|| parse_blend_mode(shader.desc.blend_mode.as_deref()));
         let color_targets: Vec<Option<wgpu::ColorTargetState>> =
             if !shader.desc.color_targets.is_empty() {
                 shader
@@ -2105,10 +2194,14 @@ impl WgpuKernelExecutor {
                     .color_targets
                     .iter()
                     .map(|ct| {
-                        let ct_blend = match ct.blend_mode.as_deref() {
-                            Some("none") => None,
-                            Some(mode) => parse_blend_mode(Some(mode)),
-                            None => fs_blend,
+                        let ct_blend = if let Some(ref custom) = ct.blend_state {
+                            Some(parse_custom_blend_state(custom))
+                        } else {
+                            match ct.blend_mode.as_deref() {
+                                Some("none") => None,
+                                Some(mode) => parse_blend_mode(Some(mode)),
+                                None => fs_blend,
+                            }
                         };
                         let write_mask = ct
                             .write_mask
@@ -2152,7 +2245,11 @@ impl WgpuKernelExecutor {
                         .unwrap_or(wgpu::CompareFunction::Always),
                 ),
                 stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: ds.depth_bias.unwrap_or(0),
+                    slope_scale: ds.depth_bias_slope_scale.unwrap_or(0.0),
+                    clamp: ds.depth_bias_clamp.unwrap_or(0.0),
+                },
             })
         } else {
             shader
@@ -2460,6 +2557,9 @@ impl WgpuKernelExecutor {
         if let Some(&idx) = self.frame_bg_index.get(&key) {
             return Some(idx);
         }
+        if self.frame_bg_cache.len() >= 512 {
+            self.invalidate_frame_bg_cache();
+        }
         let bg = self.create_frame_bind_group(layout, set_id)?;
         let idx = self.frame_bg_cache.len();
         self.frame_bg_cache.push(bg);
@@ -2501,7 +2601,7 @@ impl WgpuKernelExecutor {
                 let set_id = phys_cmds[scan + 2];
                 if scan_pso_slot.is_none() || scan_pso_is_4bgl {
                     if slot == BGL_SLOT_VIEW && set_id != 0 {
-                        let (shadow_handle, env_handle) = self
+                        let (shadow_spec, env_handle) = self
                             .frame_binding_sets
                             .get(&set_id)
                             .map(|entries| {
@@ -2515,7 +2615,7 @@ impl WgpuKernelExecutor {
                                             | BINDING_KIND_TEMP_TEXTURE
                                     ) {
                                         if e.slot == 0 {
-                                            sh = Some(e.handle);
+                                            sh = Some((e.handle, e.offset));
                                         } else if e.slot == 1 {
                                             env = Some(e.handle);
                                         }
@@ -2524,27 +2624,31 @@ impl WgpuKernelExecutor {
                                 (sh, env)
                             })
                             .unwrap_or((None, None));
-                        if shadow_handle.is_some() || env_handle.is_some() {
+                        if shadow_spec.is_some() || env_handle.is_some() {
                             let bg_idx = if let Some(ref mut s4) = self.scene_4bgl {
-                                let sh_view = shadow_handle.and_then(|sh| {
+                                let sh_tex = shadow_spec.and_then(|(sh, _)| {
                                     if (sh & TEMP_TEXTURE_TAG_BIT) != 0 {
-                                        self.pool_textures
-                                            .get(&(sh & !TEMP_TEXTURE_TAG_BIT))
-                                            .map(|t| &t.view)
+                                        self.pool_textures.get(&(sh & !TEMP_TEXTURE_TAG_BIT))
                                     } else {
                                         self.textures
                                             .get(&sh)
                                             .or_else(|| self.dynamic_textures.get(&sh))
-                                            .map(|t| &t.view)
                                     }
                                 });
+                                let owned_sh_sub = shadow_spec.and_then(|(_, packed)| {
+                                    sh_tex.and_then(|t| decode_binding_subresource_view(t, packed))
+                                });
+                                let sh_view = owned_sh_sub.as_ref().or_else(|| sh_tex.map(|t| &t.view));
                                 let env_view = env_handle.and_then(|eh| {
                                     self.textures.get(&eh).and_then(|t| t.cube_view.as_ref())
                                 });
+                                let sh_key = shadow_spec
+                                    .map(|(h, packed)| h ^ packed.rotate_left(13))
+                                    .unwrap_or(0);
                                 if sh_view.is_some() || env_view.is_some() {
                                     Some(s4.get_or_create_scene_bg_index(
                                         &self.device,
-                                        shadow_handle.unwrap_or(0),
+                                        sh_key,
                                         sh_view,
                                         env_handle.unwrap_or(0),
                                         env_view,
@@ -2566,7 +2670,8 @@ impl WgpuKernelExecutor {
                             .get_pso_slot(pso_slot, pass_sample_count)
                             .map(|(pso, _)| pso.get_bind_group_layout(slot))
                         {
-                            let owner_tag = (1u64 << 32) | (pso_slot as u64);
+                            let msaa_bit = u64::from(pass_sample_count > 1) << 40;
+                            let owner_tag = (1u64 << 32) | msaa_bit | (pso_slot as u64);
                             if let Some(idx) =
                                 self.get_or_create_frame_bg_slot(owner_tag, slot, &layout, set_id)
                             {
@@ -2593,7 +2698,8 @@ impl WgpuKernelExecutor {
                         })
                         .map(|pso| pso.get_bind_group_layout(0))
                     {
-                        let owner_tag = (2u64 << 32) | (shader_id as u64);
+                        let msaa_bit = u64::from(pass_sample_count > 1) << 40;
+                        let owner_tag = (2u64 << 32) | msaa_bit | (shader_id as u64);
                         if let Some(idx) = self.get_or_create_frame_bg_slot(
                             owner_tag,
                             0,
@@ -2899,8 +3005,18 @@ impl WgpuKernelExecutor {
                     }
                 }
                 PHYS_DEF_BINDING_SET => {
+                    if word_len < 3 {
+                        return Err(NativeKernelError::MalformedPhysicalStream(
+                            "PHYS_DEF_BINDING_SET truncated header".to_owned(),
+                        ));
+                    }
                     let set_id = phys_cmds[cursor + 1];
                     let count = phys_cmds[cursor + 2] as usize;
+                    if 3usize.saturating_add(count.saturating_mul(3)) > word_len {
+                        return Err(NativeKernelError::MalformedPhysicalStream(
+                            "PHYS_DEF_BINDING_SET count exceeds command length".to_owned(),
+                        ));
+                    }
                     let mut entries = Vec::with_capacity(count);
                     for i in 0..count {
                         let b = cursor + 3 + i * 3;

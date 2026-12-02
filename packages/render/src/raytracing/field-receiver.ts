@@ -115,11 +115,10 @@ const sameSource = (a: AcceptedSource, b: AcceptedSource) =>
   a.every((word, index) => word === b[index]);
 function invalid(expected: string): Result<never, RhiError> {
   return err(
-    new RhiError({
-      code: 'rhi-descriptor-invalid',
+    RhiError.invalidDescriptor(
       expected,
-      hint: 'use the same admitted raster frame and accepted canonical placement; do not synthesize receiver identities',
-    }),
+      'use the same admitted raster frame and accepted canonical placement; do not synthesize receiver identities',
+    ),
   );
 }
 /** Finite numeric owner snapshots compare as their admitted f32 bits, including signed zero. */

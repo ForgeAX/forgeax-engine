@@ -1,10 +1,27 @@
-import { defineResource } from '@forgeax/engine-ecs';
+import { defineComponent, defineResource } from '@forgeax/engine-ecs';
 // Realm-neutral controls and observations; native playback belongs to the Host.
 
 import type { AssetHandle, AssetReferenceOwner, AudioError } from '@forgeax/engine-types';
-import type { AcousticEnvironment, AcousticRoutes } from './acoustic-controls';
+import type { AcousticEnvironment, AcousticRoutes } from './acoustic-regions';
 import type { AudioBus } from './audio-buses';
 import type { MusicCommand, MusicState } from './music';
+
+export const AudioSource = defineComponent('AudioSource', {
+  clip: { type: 'asset<audio>' },
+  playing: { type: 'bool', default: false },
+  loop: { type: 'bool', default: false },
+  paused: { type: 'bool', default: false },
+  playbackRate: { type: 'f32', default: 1 },
+  fromPosition: { type: 'f32', default: 0 },
+  volume: { type: 'f32', default: 1.0 },
+  spatialBlend: { type: 'f32', default: 0 },
+  coneInnerAngle: { type: 'f32', default: 360 },
+  coneOuterAngle: { type: 'f32', default: 360 },
+  coneOuterGain: { type: 'f32', default: 0 },
+  bus: { type: 'string', default: 'sfx' },
+});
+
+export const AudioListener = defineComponent('AudioListener', {});
 
 export type BusName = string;
 

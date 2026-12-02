@@ -1,15 +1,15 @@
-import { createHash } from 'node:crypto';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { PackageId } from '@forgeax/engine-pack/guid';
 import type { NativeCooker } from '@forgeax/engine-pack/native-cooker';
 import type { ScriptablePackSourceClosureEntry } from '@forgeax/engine-pack/source';
 import type { TerminalImportProduct } from './import-product.js';
 import type { ImportRunnerFs, RunImportMeta } from './import-runner.js';
+import { defined } from './pack-value.js';
 import type {
   PackBuildCacheSubject,
   ScriptablePackBuildProductCache,
 } from './scriptable-pack-build-core.js';
-import { createPackBuildProductCache } from './scriptable-pack-product-cache.js';
+import { createPackBuildProductCache, sha256Digest } from './scriptable-pack-product-cache.js';
 
 /** Meta uses the ordinary Pack product DDC, with the host's sealed producer identity. */
 export interface SourcePackageBuildDdc {
@@ -60,38 +60,45 @@ export async function prepareSourcePackageBuildProduct(
   const remember = (path: string, bytes: Uint8Array) => {
     const owned = new Uint8Array(bytes);
     sourceBytes.set(path, owned);
-    reads.set(path, { path, digest: `sha256:${createHash('sha256').update(owned).digest('hex')}` });
+    reads.set(path, { path, digest: sha256Digest(owned) });
     return owned;
+  };
+  const cachedRead = async (
+    key: string,
+    load: () => ReturnType<ImportRunnerFs['readSource']>,
+    cacheFailure: boolean,
+  ) => {
+    const captured = sourceBytes.get(key);
+    if (captured !== undefined) return { ok: true as const, value: new Uint8Array(captured) };
+    if (cacheFailure && sourceFailures.has(key))
+      return { ok: false as const, error: sourceFailures.get(key) };
+    const result = await load();
+    if (!result.ok) {
+      if (cacheFailure) sourceFailures.set(key, result.error);
+      return result;
+    }
+    return { ok: true as const, value: new Uint8Array(remember(key, result.value)) };
   };
   const snapshotFs: ImportRunnerFs = {
     ...fs,
-    ...(sourceIdentityFor === undefined ? {} : { sourceIdentityFor }),
-    ...(decodeImage === undefined ? {} : { decodeImage }),
-    async readSource(path) {
-      const key = pathOf(path),
-        captured = sourceBytes.get(key);
-      if (captured !== undefined) return { ok: true, value: new Uint8Array(captured) };
-      if (sourceFailures.has(key)) return { ok: false, error: sourceFailures.get(key) };
-      const result = await fs
-        .readSource(path)
-        .catch((error: unknown) => ({ ok: false as const, error }));
-      if (!result.ok) sourceFailures.set(key, result.error);
-      return result.ok ? { ok: true, value: new Uint8Array(remember(key, result.value)) } : result;
-    },
-    ...(readSibling === undefined
-      ? {}
-      : {
-          async readSibling(source: string, uri: string) {
-            const key = resolve(dirname(pathOf(source)), uri),
-              captured = sourceBytes.get(key);
-            if (captured !== undefined)
-              return { ok: true as const, value: new Uint8Array(captured) };
-            const result = await readSibling.call(fs, source, uri);
-            return result.ok
-              ? { ok: true as const, value: new Uint8Array(remember(key, result.value)) }
-              : result;
-          },
-        }),
+    ...defined({ sourceIdentityFor, decodeImage }),
+    readSource: (path) =>
+      cachedRead(
+        pathOf(path),
+        () => fs.readSource(path).catch((error: unknown) => ({ ok: false as const, error })),
+        true,
+      ),
+    ...defined({
+      readSibling:
+        readSibling === undefined
+          ? undefined
+          : (source: string, uri: string) =>
+              cachedRead(
+                resolve(dirname(pathOf(source)), uri),
+                () => readSibling.call(fs, source, uri),
+                false,
+              ),
+    }),
   };
   await snapshotFs.readSource(meta.source);
   const anchor = [...meta.subAssets.map((row) => row.guid)].sort()[0];

@@ -90,11 +90,12 @@ describe('direct light snapshot buffer layout', () => {
 });
 
 describe('DirectLightSlot ABI', () => {
-  it('locks the six-row 96-byte host contract and closed kind values', () => {
+  it('locks the seven-row 112-byte host contract and closed kind values', () => {
     const layout = STANDARD_CLUSTER_TEST_ABI.directLightSlot;
     expect(layout.capacity).toBe(1024);
-    expect(layout.byteSize).toBe(96);
-    expect(layout.rowByteOffsets).toEqual([0, 16, 32, 48, 64, 80]);
+    expect(layout.byteSize).toBe(112);
+    expect(layout.rowByteOffsets).toEqual([0, 16, 32, 48, 64, 80, 96]);
+    expect(layout.sourceOffset).toBe(96);
     expect(layout.metadataByteOffset).toBe(64);
     expect(layout.kindByteOffset).toBe(64);
     expect(layout.shadowByteOffset).toBe(68);
@@ -105,20 +106,39 @@ describe('DirectLightSlot ABI', () => {
     expect(DirectLightSlotKind).toEqual({ POINT: 0, SPOT: 1, RECT_AREA: 2, DIRECTIONAL: 3 });
   });
 
-  it('packs Point, Spot, and Rect fields into the same six rows', () => {
+  it('packs Point, Spot, and Rect fields into the same seven rows', () => {
     const packedPoint = packDirectLightSlot(point as never);
     const packedSpot = packDirectLightSlot(spot as never);
     const packedRect = packDirectLightSlot(rect as never);
 
     for (const packed of [packedPoint, packedSpot, packedRect]) {
       expect(packed).toBeInstanceOf(Float32Array);
-      expect(packed.byteLength).toBe(96);
+      expect(packed.byteLength).toBe(112);
+      // A point source and the Rect keep the extended-source row zero.
+      expect([...packed.slice(24, 28)]).toEqual([0, 0, 0, 0]);
     }
 
     expect([...packedPoint.slice(0, 4)]).toEqual([1, 2, 3, 0.25]);
     expect([...packedSpot.slice(4, 7)]).toEqual([10, 11, 12]);
     expect([...packedSpot.slice(8, 11)]).toEqual([0, -1, 0]);
     expect([...packedRect.slice(8, 16)]).toEqual([0, 1, 0, 3, 1, 0, 0, 0]);
+  });
+
+  it('packs the extended source as the tube half axis and the sphere radius', () => {
+    const tube = packDirectLightSlot({
+      ...point,
+      sourceRadius: 0.05,
+      sourceLength: 1,
+      sourceAxis: [0, 1, 0],
+    } as never);
+    expect([...tube.slice(24, 28)]).toEqual([0, 0.5, 0, Math.fround(0.05)]);
+    // A Spot's tube lies on its cone axis.
+    const spotTube = packDirectLightSlot({ ...spot, sourceLength: 2 } as never);
+    expect([...spotTube.slice(24, 28)]).toEqual([0, -1, 0, 0]);
+    // A tube length without an axis (no sourceAxis) stays a point source.
+    expect([...packDirectLightSlot({ ...point, sourceLength: 2 } as never).slice(24, 28)]).toEqual([
+      0, 0, 0, 0,
+    ]);
   });
 
   it('stores Spot decay next to receiver channels without increasing the slot stride', () => {
@@ -205,7 +225,7 @@ describe('directional DirectLightSlot', () => {
     } as never);
     const words = new Uint32Array(packed.buffer);
 
-    expect(packed.byteLength).toBe(96);
+    expect(packed.byteLength).toBe(112);
     expect([...packed.slice(0, 4)]).toEqual([0, 0, 0, 0]);
     expect([...packed.slice(4, 7)]).toEqual([3, 2, 1]);
     expect([...packed.slice(8, 11)].map((v) => Math.round(v * 10) / 10)).toEqual([0.6, -0.8, 0]);

@@ -4,6 +4,7 @@ import {
 } from '@forgeax/engine-render-graph';
 import { RhiError } from '@forgeax/engine-rhi';
 import type { PassKind, PassSelector } from '@forgeax/engine-types';
+import { getOrInit } from '../assembly/bgl-helpers';
 import { isTemporalAntialias } from '../components/camera';
 import type { MeshGpuHandles } from '../device/gpu-residency';
 import type { MeshChanges } from '../device/mesh-changes';
@@ -220,36 +221,24 @@ export function selectDirectPassMaterial(
   materials: MaterialFrame,
   gpu: GpuDrawSelection,
 ): (binding: GpuDrivenBatchBinding) => MaterialSnapshot | undefined {
-  let matches = passMatches.get(request);
-  if (matches === undefined) {
-    matches = new WeakMap();
-    passMatches.set(request, matches);
-  }
-  const matched = matches;
+  const matched = getOrInit(passMatches, request, () => new WeakMap<object, boolean>());
   return (binding) => {
     if (request.late) return undefined;
     const accepted = materials.get(binding.material);
     if (accepted === undefined)
       throw new Error('Scene Pass requires its accepted material version');
-    let match = matched.get(accepted);
-    if (match === undefined) {
-      match = materialMatchesPass(
-        accepted,
-        request.selector,
-        request.recordMode,
-        request.excludeSelector,
-      );
-      matched.set(accepted, match);
-    }
-    if (!match) return undefined;
+    const match = getOrInit(matched, accepted, () =>
+      materialMatchesPass(accepted, request.selector, request.recordMode, request.excludeSelector),
+    );
     if (
-      request.gpu &&
-      gpu.ownsBinding(
-        binding,
-        request.passKind,
-        request.gpuFilter,
-        isMediumMaterial(accepted.snapshot),
-      )
+      !match ||
+      (request.gpu &&
+        gpu.ownsBinding(
+          binding,
+          request.passKind,
+          request.gpuFilter,
+          isMediumMaterial(accepted.snapshot),
+        ))
     )
       return undefined;
     return accepted.snapshot;
@@ -269,16 +258,6 @@ export interface ScenePassDraws {
   readonly geometryMaterialPasses?: PreparedGeometryMaterialPasses | undefined;
 }
 
-/** Borrowed values and capacity-clipped rows still need ordinary record selection. */
-function completeOwnedPassRequest(
-  request: ScenePassRequest,
-  materials: MaterialFrame,
-  submittedRows: number,
-  preparedRows: number,
-): ScenePassRequest | undefined {
-  return materials.hasBorrowedValues || submittedRows !== preparedRows ? undefined : request;
-}
-
 /** Only the exact complete emitted dispatch may consume its phase-owned groups. */
 function preparedGeometryPasses(
   request: ScenePassRequest | undefined,
@@ -290,7 +269,9 @@ function preparedGeometryPasses(
   if (
     request === undefined ||
     request.passKind === 'shadow' ||
-    !stockGeometrySelector(request.selector) ||
+    (request.selector !== FORWARD_PASS_SELECTOR &&
+      request.selector !== DEFERRED_PASS_SELECTOR &&
+      request.selector !== COLOR_PASS_SELECTOR) ||
     candidate.dispatch !== candidate.output.dispatch ||
     groups === undefined
   )
@@ -302,14 +283,6 @@ function preparedGeometryPasses(
     temporal: request.passKind === 'temporal',
     groups,
   };
-}
-
-function stockGeometrySelector(selector: PassSelector | undefined): boolean {
-  return (
-    selector === FORWARD_PASS_SELECTOR ||
-    selector === DEFERRED_PASS_SELECTOR ||
-    selector === COLOR_PASS_SELECTOR
-  );
 }
 
 /** Submitted rows normally occupy a single interval. Only an interleaved pass
@@ -997,12 +970,10 @@ function finishScenePassRequest(
   phaseOrder: boolean,
   materials: MaterialFrame,
 ): ScenePassDraws {
-  const owned = completeOwnedPassRequest(
-    request,
-    materials,
-    positions.length,
-    candidate.end - candidate.start,
-  );
+  const owned =
+    materials.hasBorrowedValues || positions.length !== candidate.end - candidate.start
+      ? undefined
+      : request;
   const slots = plan.materialSlotIndices;
   // Every submitted position was appended exactly once in plan order. A
   // request covering the entire plan already owns the required row/slot order.

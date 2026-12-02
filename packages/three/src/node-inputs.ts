@@ -15,7 +15,7 @@ import {
   type ReferenceInput,
   referenceValue,
 } from './node-reference';
-import { boundSurfaceRoot } from './node-surface';
+import { boundSurfaceRoot, originalMethods } from './node-surface';
 
 // One fixed contract for admission, value reads and replaced image slots.
 export const SURFACE_INPUTS = {
@@ -105,27 +105,16 @@ const textureFields = [
   'referenceNode',
 ] as const;
 
-function hooks(prototype: object): readonly (readonly [string, unknown])[] {
-  const entries = new Map<string, unknown>();
-  let current: object | null = prototype;
-  while (current !== null && current !== Object.prototype) {
-    for (const name of Object.getOwnPropertyNames(current)) {
-      const value = Object.getOwnPropertyDescriptor(current, name)?.value;
-      if (name !== 'constructor' && typeof value === 'function' && !entries.has(name))
-        entries.set(name, value);
-    }
-    current = Object.getPrototypeOf(current) as object | null;
-  }
-  return [...entries];
-}
-const leafHooks = new Map<object, ReturnType<typeof hooks>>([
-  [UniformNode, hooks(UniformNode.prototype)],
-  [TextureNode, hooks(TextureNode.prototype)],
-  [MaterialReferenceNode, hooks(MaterialReferenceNode.prototype)],
-  [ReferenceNode, hooks(ReferenceNode.prototype)],
-  [ReferenceBaseNode, hooks(ReferenceBaseNode.prototype)],
-  [UserDataNode, hooks(UserDataNode.prototype)],
-]);
+const leafHooks = new Map<object, ReturnType<typeof originalMethods>>(
+  [
+    UniformNode,
+    TextureNode,
+    MaterialReferenceNode,
+    ReferenceNode,
+    ReferenceBaseNode,
+    UserDataNode,
+  ].map((ctor) => [ctor, originalMethods(ctor.prototype)]),
+);
 
 /** Fixed leaf admission, never a graph evaluator. Source objects remain authoritative. */
 export function admitSurfaceInput(

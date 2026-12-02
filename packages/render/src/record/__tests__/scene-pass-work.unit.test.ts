@@ -151,7 +151,7 @@ function fixture(count: number) {
           deformation: 'rigid',
         },
       } as PreparedGpuDrivenDraw,
-      ...(batch.binding?.material === shared ? { lod: { coverages: [1, 0.5], ranges: [] } } : {}),
+      ...(batch.binding?.material === shared ? { lod: { screenSizes: [1, 0.5], ranges: [] } } : {}),
     }));
   const mesh = {
     submeshes: Array.from({ length: 3 }, () => ({ materialSlot: 0 })),

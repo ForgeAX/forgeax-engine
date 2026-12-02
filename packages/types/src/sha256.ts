@@ -44,3 +44,12 @@ export function sha256Bytes(input: Uint8Array): string {
   if (nodeCrypto !== undefined) return nodeCrypto.createHash('sha256').update(input).digest('hex');
   return bytesToHex(digest(input));
 }
+
+/** Compute a hex digest with Web Crypto. Web Crypto snapshots ordinary byte views on submission. */
+export async function sha256Async(input: Uint8Array): Promise<string> {
+  const bytes =
+    input.buffer instanceof ArrayBuffer
+      ? (input as Uint8Array<ArrayBuffer>)
+      : new Uint8Array(input);
+  return bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
+}

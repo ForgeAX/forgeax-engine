@@ -13,6 +13,6 @@ describe('hello-lod-occlusion asset closure', () => {
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
     expect(parsed.value.lod?.lodNodeIds).toEqual([1, 2]);
-    expect(meta.sourceOverrides.mesh.lods.map((level) => level.screenCoverage)).toEqual([0.5, 0.2]);
+    expect(meta.sourceOverrides.mesh.lods.map((level) => level.screenSize)).toEqual([0.25, 0.1]);
   });
 });

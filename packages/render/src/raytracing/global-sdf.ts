@@ -4,12 +4,18 @@ import type {
   RhiCommandEncoder,
   RhiComputePassEncoder,
   RhiDevice,
+  RhiError,
   ShaderModule,
 } from '@forgeax/engine-rhi';
-import { RhiError } from '@forgeax/engine-rhi';
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { isBufferOffsetAligned, isBufferRangeWithinLimits } from './buffer-range';
-import { createGlobalSdfBuffers } from './global-sdf-buffers';
+import { ok, type Result } from '@forgeax/engine-types';
+import {
+  rayBufferFailure,
+  rayBufferLayout,
+  rayBufferLimit,
+  recordRayBufferPass,
+  validateRayBufferRanges,
+} from './buffer-range';
+import { createRayBuffers, rayBufferSize } from './global-sdf-buffers';
 import { prepareComputePipeline } from './prepare-pipeline';
 import { type RayReferenceError, rayGeometryKey, rayReferenceFailure } from './scene';
 import {
@@ -174,8 +180,16 @@ function boundsPoolOptions(
   };
 }
 
+/** Reference/debug consumers request CPU bytes, including the initially empty voxel image. */
+export function packGlobalSdfComposition(...inputs: Parameters<typeof planGlobalSdfComposition>) {
+  const plan = planGlobalSdfComposition(...inputs);
+  if (!plan.ok) return plan;
+  const { data } = plan.value;
+  return ok({ ...plan.value, data: { ...data, voxels: new Uint8Array(data.voxels) } });
+}
+
 /** Canonical frozen scene/grid projection shared by reference and Renderer owners. */
-export function packGlobalSdfComposition(
+export function planGlobalSdfComposition(
   source: readonly SdfMeshInstance[],
   grid: GlobalSdfGrid,
   boundsOptions: {
@@ -237,7 +251,7 @@ export function packGlobalSdfComposition(
     fields: packed.value.fields,
     bounds: pool.value.bytes,
     settings,
-    voxels: new Uint8Array(count * GLOBAL_SDF_VOXEL_STRIDE),
+    voxels: count * GLOBAL_SDF_VOXEL_STRIDE,
   };
   return ok({
     grid: frozen,
@@ -312,7 +326,7 @@ export async function createGlobalSdfComposition(
   source: readonly SdfMeshInstance[],
   grid: GlobalSdfGrid,
 ): Promise<Result<GlobalSdfComposition, RayReferenceError | RhiError>> {
-  const prepared = packGlobalSdfComposition(source, grid, {
+  const prepared = planGlobalSdfComposition(source, grid, {
     maxBytes: Math.min(
       WORLD_BOUNDS_POOL_MAX_BYTES,
       device.limits.maxBufferSize,
@@ -321,7 +335,7 @@ export async function createGlobalSdfComposition(
   });
   if (!prepared.ok) return prepared;
   const { grid: frozen, voxelCount: count, sources, data } = prepared.value;
-  const allocated = createGlobalSdfBuffers(device, 'global-sdf', data);
+  const allocated = createRayBuffers(device, 'global-sdf', data);
   if (!allocated.ok) return allocated;
   const allocation = allocated.value;
   const { buffers, dispose } = allocation;
@@ -329,19 +343,13 @@ export async function createGlobalSdfComposition(
     code: GLOBAL_SDF_COMPOSE_WGSL,
     label: 'global-sdf.compose',
   });
-  if (!shader.ok) {
-    dispose();
-    return shader;
-  }
+  if (!shader.ok) return allocation.fail(shader);
   const recorder = await createGlobalSdfCompositionRecorder(device, shader.value);
-  if (!recorder.ok) {
-    dispose();
-    return recorder;
-  }
+  if (!recorder.ok) return allocation.fail(recorder);
   const input = Object.fromEntries(
     (Object.keys(data) as (keyof typeof data)[]).map((name) => [
       name,
-      { buffer: buffers[name], size: data[name].byteLength },
+      { buffer: buffers[name], size: rayBufferSize(data[name]) },
     ]),
   ) as GlobalSdfCompositionInputs;
   return ok({
@@ -375,6 +383,14 @@ export type GlobalSdfCompositionInputs = Readonly<
   >
 >;
 
+const GLOBAL_SDF_BUFFER_SLOTS = [
+  ['instances', SDF_INSTANCE_STRIDE, 'read-only-storage'],
+  ['fields', 4, 'read-only-storage'],
+  ['bounds', WORLD_BOUNDS_HEADER_BYTES + WORLD_BOUNDS_ROW_BYTES, 'read-only-storage'],
+  ['settings', GLOBAL_SDF_SETTINGS_BYTES, 'uniform'],
+  ['voxels', GLOBAL_SDF_VOXEL_STRIDE, 'storage'],
+] as const;
+
 /** Borrowed compute-pass composition. The producer supplies the already validated
  * packed scene and matching grid settings; this recorder checks resource ranges,
  * not their GPU contents. It owns no buffers, uploads, pass boundaries or submission. */
@@ -393,46 +409,18 @@ export async function prepareGlobalSdfCompositionRecorder(device: RhiDevice, mod
 }
 
 function globalSdfCompositionRecipe(device: RhiDevice, module: ShaderModule) {
-  const failure = (expected: string, code: RhiError['code'] = 'rhi-descriptor-invalid') =>
-    err(
-      new RhiError({
-        code,
-        expected,
-        hint: 'Supply supported limits and exact borrowed ranges from the admitted Global SDF scene/grid producer.',
-      }),
-    );
+  const failure = rayBufferFailure(
+    'Supply supported limits and exact borrowed ranges from the admitted Global SDF scene/grid producer.',
+  );
   if (!device.caps.compute || !device.caps.storageBuffer)
     return failure(
       'compute and storage-buffer support for Global SDF composition',
       'rhi-not-available',
     );
-  for (const [name, required] of [
-    ['maxBindGroups', 1],
-    ['maxBindingsPerBindGroup', 5],
-    ['maxStorageBuffersPerShaderStage', 4],
-    ['maxUniformBuffersPerShaderStage', 1],
-    ['maxUniformBufferBindingSize', GLOBAL_SDF_SETTINGS_BYTES],
-    ['maxComputeWorkgroupSizeX', 64],
-    ['maxComputeInvocationsPerWorkgroup', 64],
-  ] as const)
-    if (!(device.limits[name] >= required))
-      return failure(`Global SDF composition requires ${name} >= ${required}`, 'limit-exceeded');
-  const layout = device.createBindGroupLayout({
-    entries: [
-      SDF_INSTANCE_STRIDE,
-      4,
-      WORLD_BOUNDS_HEADER_BYTES + WORLD_BOUNDS_ROW_BYTES,
-      GLOBAL_SDF_SETTINGS_BYTES,
-      GLOBAL_SDF_VOXEL_STRIDE,
-    ].map((minBindingSize, binding) => ({
-      binding,
-      visibility: 4,
-      buffer: {
-        type: binding === 3 ? 'uniform' : binding === 4 ? 'storage' : 'read-only-storage',
-        minBindingSize,
-      },
-    })),
-  });
+  const limit = rayBufferLimit(device.limits, GLOBAL_SDF_BUFFER_SLOTS);
+  if (limit !== undefined)
+    return failure(`Global SDF composition requires ${limit}`, 'limit-exceeded');
+  const layout = rayBufferLayout(device, GLOBAL_SDF_BUFFER_SLOTS);
   if (!layout.ok) return layout;
   const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout.value] });
   if (!pipelineLayout.ok) return pipelineLayout;
@@ -475,37 +463,25 @@ function globalSdfCompositionRecipe(device: RhiDevice, module: ShaderModule) {
           return failure(
             'matching packed instance/bounds rows, u32 field words and exact grid/voxel ranges',
           );
-        for (const name of ['instances', 'fields', 'bounds', 'settings', 'voxels'] as const) {
-          const range = input[name],
-            offset = range.offset ?? 0;
-          const uniform = name === 'settings';
-          if (!isBufferOffsetAligned(device.limits, offset, uniform))
-            return failure(`device-aligned nonnegative ${name} offset`);
-          if (!isBufferRangeWithinLimits(device.limits, range, uniform))
-            return failure(`${name} range within device buffer limits`, 'limit-exceeded');
-        }
-        if (
-          (['instances', 'fields', 'bounds', 'settings'] as const).some(
-            (name) => input[name].buffer === input.voxels.buffer,
-          )
-        )
-          return failure('Global SDF composition voxels must not alias any borrowed input');
-        const group = device.createBindGroup({
-          layout: layout.value,
-          entries: [input.instances, input.fields, input.bounds, input.settings, input.voxels].map(
-            (value, binding) => ({
-              binding,
-              resource: { kind: 'buffer' as const, value },
-            }),
-          ),
-        });
-        if (!group.ok) return group;
-        pass.setPipeline(pipeline);
-        pass.setBindGroup(0, group.value);
+        const valid = validateRayBufferRanges(
+          device.limits,
+          GLOBAL_SDF_BUFFER_SLOTS,
+          input,
+          failure,
+          'Global SDF composition voxels must not alias any borrowed input',
+        );
+        if (!valid.ok) return valid;
         if (!Number.isSafeInteger(dispatchCount) || dispatchCount < 1 || dispatchCount > voxelCount)
           return failure('Global SDF edit dispatch within 1..voxelCount', 'limit-exceeded');
-        pass.dispatchWorkgroups(Math.ceil(dispatchCount / 64));
-        return ok(undefined);
+        return recordRayBufferPass(
+          device,
+          layout.value,
+          pipeline,
+          pass,
+          GLOBAL_SDF_BUFFER_SLOTS,
+          input,
+          Math.ceil(dispatchCount / 64),
+        );
       },
     }),
   });

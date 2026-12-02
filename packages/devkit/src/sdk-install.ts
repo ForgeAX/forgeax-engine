@@ -84,9 +84,8 @@ async function restoreNpmGitIgnores(root: string, manifest: SdkManifest): Promis
 
 async function packageVersion(): Promise<string> {
   const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
-  if (typeof manifest.version !== 'string' || manifest.version.length === 0) {
+  if (typeof manifest.version !== 'string' || manifest.version.length === 0)
     throw new Error('sdk-installer-version-missing');
-  }
   return manifest.version;
 }
 
@@ -98,14 +97,13 @@ export async function sdkInstallCommand(
     commandError(cause, 'sdk-install-failed'),
   );
   if (typeof occupancy !== 'string') return { ok: false, error: occupancy };
-  if (occupancy === 'occupied') {
+  if (occupancy === 'occupied')
     return failCommand(
       'sdk-target-not-empty',
       'the SDK install target to be absent or empty',
       'Choose an empty versioned SDK directory so existing files cannot be overwritten.',
       { root },
     );
-  }
 
   const version = options.version ?? (await packageVersion());
   const parent = dirname(root);

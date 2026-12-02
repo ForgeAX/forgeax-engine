@@ -1,13 +1,12 @@
 import type {
-  BindGroup,
   Buffer,
-  ComputePipeline,
   RhiCommandEncoder,
   RhiDevice,
   RhiError,
   ShaderModule,
 } from '@forgeax/engine-rhi';
 import { ok, type Result } from '@forgeax/engine-types';
+import { createRayBuffers } from './global-sdf-buffers';
 import {
   packReferenceRays,
   RAY_HIT_STRIDE,
@@ -17,24 +16,120 @@ import {
   rayReferenceFailure,
 } from './scene';
 
-export interface RayReferenceQuery {
-  /** Named resources are captured by RHI Debug as normal storage buffers. */
-  readonly buffers: {
-    readonly triangles: Buffer;
-    readonly nodes: Buffer;
-    readonly rays: Buffer;
-    readonly hits: Buffer;
-  };
+/** A frozen GPU query owns its buffers, while the caller owns submission. */
+export interface PackedRayQuery<Kind extends QueryKind> {
+  readonly buffers: Readonly<Record<QuerySlot<Kind>, Buffer>>;
   readonly rayCount: number;
-  /** The caller owns submission. Recording creates exactly one observable compute work. */
   record(encoder: RhiCommandEncoder): Result<void, RayReferenceError>;
   dispose(): void;
 }
 
+export type RayReferenceQuery = PackedRayQuery<'ray-reference'>;
+
 type CompileShader = (
   device: RhiDevice,
-  desc: { code: string; label?: string | undefined },
+  desc: { code: string; label: string },
 ) => Promise<Result<ShaderModule, RhiError>>;
+
+function queryProgram<const Keys extends readonly string[]>(
+  slots: Keys,
+  label: string,
+  entryPoint: string,
+  disposed: string,
+  resourceLabel?: string,
+) {
+  const layout = {
+    entries: slots.map((key, binding) => ({
+      binding,
+      visibility: 4,
+      buffer: {
+        type:
+          key === 'settings'
+            ? ('uniform' as const)
+            : key === 'hits'
+              ? ('storage' as const)
+              : ('read-only-storage' as const),
+      },
+    })),
+  };
+  return { slots, label, entryPoint, disposed, resourceLabel, layout };
+}
+
+const QUERY_PROGRAMS = {
+  'ray-reference': queryProgram(
+    ['triangles', 'nodes', 'rays', 'hits'],
+    'ray-reference',
+    'queryTriangles',
+    'query batch is disposed',
+    'ray-reference',
+  ),
+  sdf: queryProgram(
+    ['instances', 'fields', 'rays', 'hits', 'settings'],
+    'sdf.trace',
+    'main',
+    'SDF query is disposed',
+  ),
+};
+type QueryKind = keyof typeof QUERY_PROGRAMS;
+type QuerySlot<Kind extends QueryKind> = (typeof QUERY_PROGRAMS)[Kind]['slots'][number];
+
+/** Both kernels consume ordered frozen buffers and dispatch once per 64 rays. */
+export async function createPackedRayQuery<Kind extends QueryKind>(
+  device: RhiDevice,
+  compile: CompileShader,
+  kind: Kind,
+  code: string,
+  data: Record<QuerySlot<Kind>, Uint8Array | number>,
+  rayCount: number,
+): Promise<Result<PackedRayQuery<Kind>, RhiError>> {
+  const program = QUERY_PROGRAMS[kind];
+  const keys: readonly QuerySlot<Kind>[] = program.slots;
+  const allocated = createRayBuffers(device, kind, data, undefined, keys);
+  if (!allocated.ok) return allocated;
+  const owner = allocated.value;
+  let published = false;
+  try {
+    const shader = await compile(device, { label: program.label, code });
+    if (!shader.ok) return shader;
+    const bindings = device.createBindGroupLayout(program.layout);
+    if (!bindings.ok) return bindings;
+    const layout = device.createPipelineLayout({ bindGroupLayouts: [bindings.value] });
+    if (!layout.ok) return layout;
+    const pipeline = device.createComputePipeline({
+      label: program.resourceLabel,
+      layout: layout.value,
+      compute: { module: shader.value, entryPoint: program.entryPoint },
+    });
+    if (!pipeline.ok) return pipeline;
+    const group = device.createBindGroup({
+      label: program.resourceLabel,
+      layout: bindings.value,
+      entries: keys.map((key, binding) => ({
+        binding,
+        resource: { kind: 'buffer', value: { buffer: owner.buffers[key] } },
+      })),
+    });
+    if (!group.ok) return group;
+    const groups = Math.ceil(rayCount / 64);
+    published = true;
+    return ok({
+      buffers: owner.buffers,
+      rayCount,
+      record(encoder) {
+        if (owner.disposed) return rayReferenceFailure(program.disposed);
+        const pass = encoder.beginComputePass({ label: program.label });
+        pass.setPipeline(pipeline.value);
+        pass.setBindGroup(0, group.value);
+        pass.dispatchWorkgroups(groups, 1, 1);
+        pass.end();
+        return ok(undefined);
+      },
+      dispose: owner.dispose,
+    });
+  } finally {
+    if (!published) owner.dispose();
+  }
+}
 
 /** One immutable scene/ray batch, one device owner. Rebuild to update; no hidden stale cache. */
 export async function createRayReferenceQuery(
@@ -46,107 +141,17 @@ export async function createRayReferenceQuery(
 ): Promise<Result<RayReferenceQuery, RayReferenceError | RhiError>> {
   const packed = packReferenceRays(rays);
   if (!packed.ok) return packed;
-  const owned: Buffer[] = [];
-  const dispose = () => {
-    for (const buffer of owned) device.destroyBuffer(buffer);
-    owned.length = 0;
-  };
-  const make = (label: string, bytes: Uint8Array): Result<Buffer, RhiError> => {
-    const buffer = device.createBuffer({
-      label,
-      size: bytes.byteLength,
-      usage: 0x80 | 0x08 | 0x04,
-    });
-    if (!buffer.ok) return buffer;
-    owned.push(buffer.value);
-    const wrote = device.queue.writeBuffer(buffer.value, 0, bytes);
-    return wrote.ok ? buffer : wrote;
-  };
-  const triangles = make('ray-reference.triangles', scene.triangles);
-  if (!triangles.ok) {
-    dispose();
-    return triangles;
-  }
-  const nodes = make('ray-reference.nodes', scene.nodes);
-  if (!nodes.ok) {
-    dispose();
-    return nodes;
-  }
-  const rayBuffer = make('ray-reference.rays', packed.value);
-  if (!rayBuffer.ok) {
-    dispose();
-    return rayBuffer;
-  }
-  const hits = make('ray-reference.hits', new Uint8Array(rays.length * RAY_HIT_STRIDE));
-  if (!hits.ok) {
-    dispose();
-    return hits;
-  }
-  const shader = await compile(device, { label: 'ray-reference', code: kernel });
-  if (!shader.ok) {
-    dispose();
-    return shader;
-  }
-  const layout = device.createBindGroupLayout({
-    entries: [0, 1, 2, 3].map((binding) => ({
-      binding,
-      visibility: 4,
-      buffer: { type: binding === 3 ? ('storage' as const) : ('read-only-storage' as const) },
-    })),
-  });
-  if (!layout.ok) {
-    dispose();
-    return layout;
-  }
-  const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout.value] });
-  if (!pipelineLayout.ok) {
-    dispose();
-    return pipelineLayout;
-  }
-  const pipeline: Result<ComputePipeline, RhiError> = device.createComputePipeline({
-    label: 'ray-reference',
-    layout: pipelineLayout.value,
-    compute: { module: shader.value, entryPoint: 'queryTriangles' },
-  });
-  if (!pipeline.ok) {
-    dispose();
-    return pipeline;
-  }
-  const bindings: Result<BindGroup, RhiError> = device.createBindGroup({
-    label: 'ray-reference',
-    layout: layout.value,
-    entries: [triangles.value, nodes.value, rayBuffer.value, hits.value].map((buffer, binding) => ({
-      binding,
-      resource: { kind: 'buffer' as const, value: { buffer } },
-    })),
-  });
-  if (!bindings.ok) {
-    dispose();
-    return bindings;
-  }
-  let disposed = false;
-  return ok({
-    buffers: {
-      triangles: triangles.value,
-      nodes: nodes.value,
-      rays: rayBuffer.value,
-      hits: hits.value,
+  return createPackedRayQuery(
+    device,
+    compile,
+    'ray-reference',
+    kernel,
+    {
+      triangles: scene.triangles,
+      nodes: scene.nodes,
+      rays: packed.value,
+      hits: rays.length * RAY_HIT_STRIDE,
     },
-    rayCount: rays.length,
-    record(encoder) {
-      if (disposed) return rayReferenceFailure('query batch is disposed');
-      const pass = encoder.beginComputePass({ label: 'ray-reference' });
-      pass.setPipeline(pipeline.value);
-      pass.setBindGroup(0, bindings.value);
-      pass.dispatchWorkgroups(Math.ceil(rays.length / 64), 1, 1);
-      pass.end();
-      return ok(undefined);
-    },
-    dispose() {
-      if (!disposed) {
-        disposed = true;
-        dispose();
-      }
-    },
-  });
+    rays.length,
+  );
 }

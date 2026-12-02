@@ -4,6 +4,7 @@
 
 import type { MeshAsset } from '@forgeax/engine-types';
 import { AssetError, err, ok, type Result } from '@forgeax/engine-types';
+import { cross } from './deformation-math';
 import { createPrimitiveAttributes, finishPrimitiveMesh } from './primitive-attributes';
 
 const PATCHES = new Uint16Array([
@@ -155,14 +156,7 @@ function evaluatePatch(
   return { point, ds, dt };
 }
 
-function cross(
-  a: readonly [number, number, number],
-  b: readonly [number, number, number],
-): [number, number, number] {
-  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-}
-
-function normalize(value: [number, number, number]): [number, number, number] {
+function normalize(value: readonly [number, number, number]): [number, number, number] {
   const length = Math.hypot(value[0], value[1], value[2]);
   return length > 0 ? [value[0] / length, value[1] / length, value[2] / length] : [0, 1, 0];
 }

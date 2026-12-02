@@ -6,6 +6,7 @@ import type {
   LodOcclusionReceiptViewObservation,
 } from '../inspection-types';
 import { MAX_INSPECTION_SAMPLES, MAX_RECEIPT_OBSERVATION_BYTES } from '../observation-budget';
+import type { RenderResourceScope } from '../publication/resource-scope';
 import type { FrameReceipt } from '../render-contract';
 import type { LodOcclusionInspectionCell } from '../render-system';
 import type { ViewSettlementOwner } from '../world/view-settlement';
@@ -20,7 +21,7 @@ export type LodObservationSourceCapture =
   | {
       readonly kind: 'publication';
       readonly worldIdentity: string;
-      readonly resources: import('../publication/resource-scope').RenderResourceScope;
+      readonly resources: RenderResourceScope;
       readonly revision: number;
     };
 
@@ -64,52 +65,77 @@ export function unavailableLodObservation(
   return fitReceiptObservation(result);
 }
 
+function inspectionMismatchReason(
+  view: LodObservationViewCapture,
+  capture: LodObservationCapture,
+  receipt: Pick<FrameReceipt, 'frameId' | 'deviceGeneration'>,
+  inspection: Pick<LodOcclusionInspection, 'submit' | 'view'>,
+): LodOcclusionReceiptUnavailableReason | undefined {
+  if (
+    inspection.submit.frameId !== receipt.frameId ||
+    inspection.submit.deviceGeneration !== receipt.deviceGeneration
+  )
+    return 'lod-readback-unavailable';
+  if (
+    inspection.view.cameraEntity !== view.entityKey ||
+    inspection.view.viewGeneration !== view.viewGeneration
+  )
+    return 'camera-generation-mismatch';
+  if (
+    inspection.view.attachmentId !== view.attachmentId ||
+    capture.source?.worldIdentity !== view.attachmentId
+  )
+    return 'attachment-unavailable';
+  return undefined;
+}
+
 export async function observeLodOcclusionCapture(
   receipt: Pick<FrameReceipt, 'frameId' | 'deviceGeneration'>,
   capture: LodObservationCapture | undefined,
   validity: LodObservationCaptureValidity,
 ): Promise<LodOcclusionReceiptObservation> {
-  if (capture === undefined) return unavailableLodObservation('not-captured');
-  if (capture.frameId !== receipt.frameId || capture.deviceGeneration !== receipt.deviceGeneration)
+  if (
+    capture === undefined ||
+    capture.frameId !== receipt.frameId ||
+    capture.deviceGeneration !== receipt.deviceGeneration
+  )
     return unavailableLodObservation('not-captured');
   if (capture.views.length === 0) return unavailableLodObservation('empty-display-roster');
+  const fail = (reason: LodOcclusionReceiptUnavailableReason) =>
+    unavailableLodObservation(reason, roster(capture.views));
 
   const cameraGenerations = new Map<number, number>();
   for (const view of capture.views) {
     const previous = cameraGenerations.get(view.entityKey);
     if (previous !== undefined && previous !== view.viewGeneration)
-      return unavailableLodObservation('camera-generation-mismatch', roster(capture.views));
+      return fail('camera-generation-mismatch');
     cameraGenerations.set(view.entityKey, view.viewGeneration);
   }
 
   const initialReason = validateCapture(capture, validity);
-  if (initialReason !== undefined)
-    return unavailableLodObservation(initialReason, roster(capture.views));
+  if (initialReason !== undefined) return fail(initialReason);
 
   for (const view of capture.views) {
     if (view.state !== 'rendered') continue;
     const captureFailure = currentCaptureFailure(capture, validity);
-    if (captureFailure !== undefined)
-      return unavailableLodObservation(captureFailure, roster(capture.views));
+    if (captureFailure !== undefined) return fail(captureFailure);
     const cell = view.owner.lod.cell;
-    if (cell !== view.inspection)
-      return unavailableLodObservation('lod-readback-unavailable', roster(capture.views));
+    if (cell !== view.inspection) return fail('lod-readback-unavailable');
     const ownerInspection = await view.owner.lod.observe(
       view.owner.gpuDriven,
       view.owner.surfaceSubmission,
       { frameId: receipt.frameId, deviceGeneration: receipt.deviceGeneration },
     );
     const captureFailureAfterRead = currentCaptureFailure(capture, validity);
-    if (captureFailureAfterRead !== undefined)
-      return unavailableLodObservation(captureFailureAfterRead, roster(capture.views));
+    if (captureFailureAfterRead !== undefined) return fail(captureFailureAfterRead);
     const currentCell = view.owner.lod.cell;
     if (
       (ownerInspection === undefined && currentCell !== cell) ||
       (ownerInspection !== undefined &&
         (currentCell?.value() !== ownerInspection ||
-          !ownerInspectionMatchesCapture(view, capture, receipt, ownerInspection)))
+          inspectionMismatchReason(view, capture, receipt, ownerInspection) !== undefined))
     )
-      return unavailableLodObservation('lod-readback-unavailable', roster(capture.views));
+      return fail('lod-readback-unavailable');
   }
 
   const projected: LodOcclusionReceiptViewObservation[] = [];
@@ -124,32 +150,16 @@ export async function observeLodOcclusionCapture(
       unavailableReason ??= 'lod-readback-unavailable';
       continue;
     }
-    if (
-      currentInspection.submit.frameId !== receipt.frameId ||
-      currentInspection.submit.deviceGeneration !== receipt.deviceGeneration
-    ) {
-      unavailableReason ??= 'lod-readback-unavailable';
-      continue;
-    }
-    if (
-      currentInspection.view.cameraEntity !== view.entityKey ||
-      currentInspection.view.viewGeneration !== view.viewGeneration
-    ) {
-      unavailableReason ??= 'camera-generation-mismatch';
-      continue;
-    }
-    if (
-      currentInspection.view.attachmentId !== view.attachmentId ||
-      capture.source?.worldIdentity !== view.attachmentId
-    ) {
-      unavailableReason ??= 'attachment-unavailable';
+    const mismatch = inspectionMismatchReason(view, capture, receipt, currentInspection);
+    if (mismatch !== undefined) {
+      unavailableReason ??= mismatch;
       continue;
     }
     if (currentInspection.samples.length > MAX_INSPECTION_SAMPLES) {
       unavailableReason ??= 'snapshot-too-large';
       continue;
     }
-    const attribution = currentInspection.attribution;
+    const { attribution } = currentInspection;
     const attributed =
       attribution.status === 'same-submit' &&
       attribution.submit.frameId === receipt.frameId &&
@@ -224,22 +234,6 @@ export function cachedLodObservationMatchesCapture(
   });
 }
 
-function ownerInspectionMatchesCapture(
-  view: LodObservationViewCapture,
-  capture: LodObservationCapture,
-  receipt: Pick<FrameReceipt, 'frameId' | 'deviceGeneration'>,
-  inspection: LodOcclusionInspection,
-): boolean {
-  return (
-    inspection.submit.frameId === receipt.frameId &&
-    inspection.submit.deviceGeneration === receipt.deviceGeneration &&
-    inspection.view.cameraEntity === view.entityKey &&
-    inspection.view.viewGeneration === view.viewGeneration &&
-    inspection.view.attachmentId === view.attachmentId &&
-    capture.source?.worldIdentity === view.attachmentId
-  );
-}
-
 function gpuDrivenInspectionOf(owner: ViewSettlementOwner) {
   return owner.gpuDriven.inspect(owner.skin.paletteUploadBytes);
 }
@@ -259,25 +253,14 @@ function validateCapture(
 ): LodOcclusionReceiptUnavailableReason | undefined {
   const captureFailure = currentCaptureFailure(capture, validity);
   if (captureFailure !== undefined) return captureFailure;
-  if (capture.source === undefined || !validity.isSourceAttached(capture.source))
-    return 'lease-detached';
   for (const view of capture.views) {
     if (view.state === 'held') continue;
-    if (view.attachmentId === 'none') return 'attachment-unavailable';
-    if (capture.source?.worldIdentity !== view.attachmentId) return 'attachment-unavailable';
-    if (view.inspection === undefined) return 'lod-readback-unavailable';
-    if (view.owner.lod.cell !== view.inspection) return 'lod-readback-unavailable';
-    if (
-      view.inspection.submit.frameId !== capture.frameId ||
-      view.inspection.submit.deviceGeneration !== capture.deviceGeneration
-    )
+    if (view.attachmentId === 'none' || capture.source?.worldIdentity !== view.attachmentId)
+      return 'attachment-unavailable';
+    if (view.inspection === undefined || view.owner.lod.cell !== view.inspection)
       return 'lod-readback-unavailable';
-    if (
-      view.inspection.view.cameraEntity !== view.entityKey ||
-      view.inspection.view.viewGeneration !== view.viewGeneration
-    )
-      return 'camera-generation-mismatch';
-    if (view.inspection.view.attachmentId !== view.attachmentId) return 'attachment-unavailable';
+    const mismatch = inspectionMismatchReason(view, capture, capture, view.inspection);
+    if (mismatch !== undefined) return mismatch;
     if (!graphMatchesCapture(view)) return 'graph-generation-mismatch';
   }
   return undefined;
@@ -333,29 +316,21 @@ function projectView(
 function fitReceiptObservation(
   observation: LodOcclusionReceiptObservation,
 ): LodOcclusionReceiptObservation {
-  const size = new TextEncoder().encode(JSON.stringify(observation)).byteLength;
-  if (size <= MAX_RECEIPT_OBSERVATION_BYTES) return observation;
-  const views = observation.views.map((view) =>
-    Object.freeze({
-      viewKey: view.viewKey,
-      entityKey: view.entityKey,
-      ...('eye' in view ? { eye: view.eye } : {}),
-      attachmentId: view.attachmentId,
-      viewGeneration: view.viewGeneration,
-      graphGeneration: view.graphGeneration,
-      state: view.state,
-    }),
-  );
+  const fits = (value: LodOcclusionReceiptObservation) =>
+    new TextEncoder().encode(JSON.stringify(value)).byteLength <= MAX_RECEIPT_OBSERVATION_BYTES;
+  if (fits(observation)) return observation;
   const bounded: LodOcclusionReceiptObservation = Object.freeze({
     status: 'unavailable',
     reason: 'snapshot-too-large',
-    views: Object.freeze(views),
+    views: Object.freeze(
+      observation.views.map(({ lodOcclusion: _omit, ...rest }) => Object.freeze(rest)),
+    ),
   });
-  if (new TextEncoder().encode(JSON.stringify(bounded)).byteLength <= MAX_RECEIPT_OBSERVATION_BYTES)
-    return bounded;
-  return Object.freeze({
-    status: 'unavailable',
-    reason: 'snapshot-too-large',
-    views: Object.freeze([]),
-  });
+  return fits(bounded)
+    ? bounded
+    : Object.freeze({
+        status: 'unavailable',
+        reason: 'snapshot-too-large',
+        views: Object.freeze([]),
+      });
 }

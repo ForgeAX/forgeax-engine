@@ -1,10 +1,16 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { maxOf, minOf, replaceAll } from './arrays';
 import { segmentDistance2 } from './compute/mesh-query';
 import { CONTOUR_POINT_LIMIT, type ContourKind, contourPoints, signedArea } from './contour';
 import { mergeFlags } from './crease';
 import { cos, hypot2, sin } from './dmath';
-import { type ModelingError, modelingError } from './errors';
+import {
+  degenerateGeometry,
+  failedPrecondition,
+  invalidArgument,
+  type ModelingError,
+  modelingFailure,
+} from './errors';
 import {
   add,
   cross,
@@ -72,10 +78,11 @@ export type Segment2 = readonly [Point2, Point2];
  * in plane coordinates: after a plane cut they outline the section.
  */
 export function sectionSegments(mesh: EditMesh, frame: PlaneFrame, tolerance: number): Segment2[] {
+  const canonical = mesh.compact().mesh;
   const out: Segment2[] = [];
-  for (const e of mesh.edges()) {
-    if (!mesh.isBoundaryEdge(e)) continue;
-    const [a, b] = mesh.edgeVertices(e).map((v) => mesh.position(v)) as [Tuple3, Tuple3];
+  for (const e of canonical.edges()) {
+    if (!canonical.isBoundaryEdge(e)) continue;
+    const [a, b] = canonical.edgeVertices(e).map((v) => canonical.position(v)) as [Tuple3, Tuple3];
     if (Math.abs(dot(sub(a, frame.origin), frame.normal)) > tolerance) continue;
     if (Math.abs(dot(sub(b, frame.origin), frame.normal)) > tolerance) continue;
     const project = (p: Tuple3): Point2 => {
@@ -100,15 +107,13 @@ export function evenOddFill(segments: readonly Segment2[]): Result<Point2[], Mod
   const ys = [...new Set(segments.flatMap(([a, b]) => [a[1], b[1]]))].sort((p, q) => p - q);
   const spanning = segments.filter(([a, b]) => a[1] !== b[1]);
   if ((ys.length - 1) * spanning.length > FILL_WORK_LIMIT) {
-    return err(
-      modelingError(
-        'model-work-budget',
-        `the section fill stays within ${FILL_WORK_LIMIT} slab crossings`,
-        {
-          slabs: ys.length - 1,
-          segments: spanning.length,
-        },
-      ),
+    return modelingFailure(
+      'model-work-budget',
+      `the section fill stays within ${FILL_WORK_LIMIT} slab crossings`,
+      {
+        slabs: ys.length - 1,
+        segments: spanning.length,
+      },
     );
   }
   const xAt = ([a, b]: Segment2, y: number) => a[0] + ((b[0] - a[0]) * (y - a[1])) / (b[1] - a[1]);
@@ -161,12 +166,10 @@ export function evenOddHatch(
   const lo = Math.ceil(minOf(ys) / spacing);
   const hi = Math.floor(maxOf(ys) / spacing);
   if ((hi - lo + 1) * turned.length > FILL_WORK_LIMIT) {
-    return err(
-      modelingError('model-work-budget', 'the hatch stays within the fill work bound', {
-        lines: hi - lo + 1,
-        segments: turned.length,
-      }),
-    );
+    return modelingFailure('model-work-budget', 'the hatch stays within the fill work bound', {
+      lines: hi - lo + 1,
+      segments: turned.length,
+    });
   }
   const out: Segment2[] = [];
   for (let k = lo; k <= hi; k++) {
@@ -274,11 +277,9 @@ function explodeSteps(
         return invalidDrawing('explode.order names parts by string', { step: k + 1 });
       }
       if (!groups.has(name)) {
-        return err(
-          modelingError('model-selection-empty', `explode order '${name}' names a part`, {
-            parts: [...groups.keys()],
-          }),
-        );
+        return modelingFailure('model-selection-empty', `explode order '${name}' names a part`, {
+          parts: [...groups.keys()],
+        });
       }
       if (steps.has(name)) {
         return invalidDrawing(`explode order lists part '${name}' in two steps`, {
@@ -298,22 +299,14 @@ export function explodeInner(
   options: ExplodeOptions,
 ): Result<ExplodeInner, ModelingError> {
   if (!['tag', 'label', 'material', 'island'].includes(options.by)) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        "explode.by is 'tag', 'label', 'material' or 'island'",
-        {
-          by: options.by,
-        },
-      ),
-    );
+    return invalidArgument("explode.by is 'tag', 'label', 'material' or 'island'", {
+      by: options.by,
+    });
   }
   if (!Number.isFinite(options.distance) || options.distance < 0) {
-    return err(
-      modelingError('model-invalid-argument', 'explode.distance is a finite length >= 0', {
-        distance: options.distance,
-      }),
-    );
+    return invalidArgument('explode.distance is a finite length >= 0', {
+      distance: options.distance,
+    });
   }
   const names = partNames(mesh, options.by);
   const groups = new Map<string, number[]>();
@@ -332,18 +325,14 @@ export function explodeInner(
   const center = weighted(mesh.faces());
   for (const [name, direction] of Object.entries(options.directions ?? {})) {
     if (!groups.has(name)) {
-      return err(
-        modelingError('model-selection-empty', `explode direction '${name}' names a part`, {
-          parts: [...groups.keys()],
-        }),
-      );
+      return modelingFailure('model-selection-empty', `explode direction '${name}' names a part`, {
+        parts: [...groups.keys()],
+      });
     }
     if (!direction.every(Number.isFinite) || length(direction as Tuple3) === 0) {
-      return err(
-        modelingError('model-invalid-argument', 'explode directions are finite and non-zero', {
-          name,
-        }),
-      );
+      return invalidArgument('explode directions are finite and non-zero', {
+        name,
+      });
     }
   }
   const steps = explodeSteps(options.order, groups);
@@ -727,7 +716,7 @@ export function invalidDrawing(
   detail: Record<string, unknown>,
   hint?: string,
 ): Result<never, ModelingError> {
-  return err(modelingError('model-invalid-argument', expected, detail, hint));
+  return invalidArgument(expected, detail, hint);
 }
 
 /** Views and items share one id namespace: the error names the first holder of `id`. */
@@ -861,14 +850,12 @@ export function resolveCurveSpec(
         });
       }
       if (spec.points.length > CONTOUR_POINT_LIMIT) {
-        return err(
-          modelingError(
-            'model-work-budget',
-            `a curve has at most ${CONTOUR_POINT_LIMIT} input points`,
-            {
-              count: spec.points.length,
-            },
-          ),
+        return modelingFailure(
+          'model-work-budget',
+          `a curve has at most ${CONTOUR_POINT_LIMIT} input points`,
+          {
+            count: spec.points.length,
+          },
         );
       }
       const input: Point2[] = [];
@@ -892,11 +879,9 @@ export function resolveCurveSpec(
         return invalidDrawing('the fitted curve keeps enough points', {});
       }
       if (deviation > tol) {
-        return err(
-          modelingError('model-degenerate', `the fitted curve stays within ${tol} of its points`, {
-            deviation,
-          }),
-        );
+        return degenerateGeometry(`the fitted curve stays within ${tol} of its points`, {
+          deviation,
+        });
       }
       break;
     }
@@ -936,8 +921,7 @@ export function resolveCurveSpec(
   }
   if (closed) {
     const area = signedArea(points);
-    if (area === 0)
-      return err(modelingError('model-degenerate', 'a closed curve has non-zero area', {}));
+    if (area === 0) return degenerateGeometry('a closed curve has non-zero area', {});
     if (area < 0) points = [...points].reverse();
   }
   const us = points.map((p) => p[0]);
@@ -1061,12 +1045,9 @@ export function resolveDrawing(d: Drawing): Result<ResolvedDrawing, ModelingErro
       const up = view.up === undefined ? ok(undefined) : finiteVector(view.up, `${at}.up`);
       if (!up.ok) return up;
       if (lookFrame(toward.value, up.value) === undefined) {
-        return err(
-          modelingError(
-            'model-degenerate',
-            'a toward view has a non-zero direction that is not along its up',
-            { at, toward: view.toward, ...(view.up === undefined ? {} : { up: view.up }) },
-          ),
+        return degenerateGeometry(
+          'a toward view has a non-zero direction that is not along its up',
+          { at, toward: view.toward, ...(view.up === undefined ? {} : { up: view.up }) },
         );
       }
     } else {
@@ -1154,12 +1135,10 @@ export function resolveDrawing(d: Drawing): Result<ResolvedDrawing, ModelingErro
         if (!points.ok) return points;
         total += points.value.length;
         if (total > DRAWING_POINT_LIMIT) {
-          return err(
-            modelingError(
-              'model-work-budget',
-              `a drawing samples at most ${DRAWING_POINT_LIMIT} curve points`,
-              { points: total },
-            ),
+          return modelingFailure(
+            'model-work-budget',
+            `a drawing samples at most ${DRAWING_POINT_LIMIT} curve points`,
+            { points: total },
           );
         }
         const circle = fullCircle(item.curve);
@@ -1212,12 +1191,10 @@ export function resolveDrawing(d: Drawing): Result<ResolvedDrawing, ModelingErro
         if (!cells.ok) return cells;
         tableCells += cells.value;
         if (tableCells > TABLE_CELL_LIMIT) {
-          return err(
-            modelingError(
-              'model-work-budget',
-              `a drawing holds at most ${TABLE_CELL_LIMIT} table cells`,
-              { cells: tableCells },
-            ),
+          return modelingFailure(
+            'model-work-budget',
+            `a drawing holds at most ${TABLE_CELL_LIMIT} table cells`,
+            { cells: tableCells },
           );
         }
         break;
@@ -1254,11 +1231,9 @@ export function resolveDrawing(d: Drawing): Result<ResolvedDrawing, ModelingErro
         Point2,
       ];
       if (hypot2(a[0] - v[0], a[1] - v[1]) === 0 || hypot2(b[0] - v[0], b[1] - v[1]) === 0) {
-        return err(
-          modelingError('model-degenerate', 'an angle has two rays of non-zero length', {
-            at: `items[${i}]`,
-          }),
-        );
+        return degenerateGeometry('an angle has two rays of non-zero length', {
+          at: `items[${i}]`,
+        });
       }
     }
     if (item.kind === 'dimension')
@@ -1509,27 +1484,15 @@ export function drawingCurve3(
   const fa = along(a);
   const fb = along(b);
   if (fa === undefined || fb === undefined) {
-    return err(
-      modelingError(
-        'model-precondition',
-        'each view of the link is single-valued along the shared axis',
-        {
-          link,
-          items: [a.item.id, b.item.id],
-        },
-      ),
-    );
+    return failedPrecondition('each view of the link is single-valued along the shared axis', {
+      link,
+      items: [a.item.id, b.item.id],
+    });
   }
   const lo = Math.max(fa.s[0] as number, fb.s[0] as number);
   const hi = Math.min(fa.s.at(-1) as number, fb.s.at(-1) as number);
   if (!(hi > lo)) {
-    return err(
-      modelingError(
-        'model-precondition',
-        'the two views of the link overlap along the shared axis',
-        { link },
-      ),
-    );
+    return failedPrecondition('the two views of the link overlap along the shared axis', { link });
   }
   const read = (f: { readonly s: number[]; readonly v: number[] }, x: number): number => {
     let i = 1;
@@ -1582,12 +1545,8 @@ export function drawingCurve3(
     if (worst <= tolerance) return fit;
   }
   return options.controlPoints === undefined
-    ? err(
-        modelingError(
-          'model-precondition',
-          `a cubic of at most 32 control points fits the link within ${tolerance}`,
-          { link },
-        ),
-      )
+    ? failedPrecondition(`a cubic of at most 32 control points fits the link within ${tolerance}`, {
+        link,
+      })
     : (last as Result<NurbsCurve, ModelingError>);
 }

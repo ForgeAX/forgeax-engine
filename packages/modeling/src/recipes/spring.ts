@@ -4,14 +4,7 @@ import type { ModelingError } from '../errors';
 import { cross, dot, length, sub, type Tuple3 } from '../geom';
 import { model } from '../model';
 import { sel } from '../selectors';
-import {
-  checkAll,
-  finishPart,
-  inRange,
-  type Range,
-  type RecipeNaming,
-  type RecipePart,
-} from './common';
+import { checkRanges, finishPart, type Range, type RecipeNaming, type RecipePart } from './common';
 
 export interface CoilSpringOptions extends RecipeNaming {
   /** Mean coil radius (meters), to the wire centre. */
@@ -59,13 +52,13 @@ export function coilSpring(options: CoilSpringOptions): Result<RecipePart, Model
   const { radius, wire, pitch, turns } = options;
   const segments = options.segments ?? 16;
   const wireSegments = options.wireSegments ?? 8;
-  const checked = checkAll([
-    () => inRange('radius', radius, COIL_SPRING_RANGES.radius),
-    () => inRange('wire', wire, [radius * 0.05, radius * 0.4]),
-    () => inRange('pitch', pitch, [wire * 1.15, wire * 6]),
-    () => inRange('turns', turns, COIL_SPRING_RANGES.turns),
-    () => inRange('segments', segments, COIL_SPRING_RANGES.segments, true),
-    () => inRange('wireSegments', wireSegments, COIL_SPRING_RANGES.wireSegments, true),
+  const checked = checkRanges([
+    ['radius', radius, COIL_SPRING_RANGES.radius],
+    ['wire', wire, [radius * 0.05, radius * 0.4]],
+    ['pitch', pitch, [wire * 1.15, wire * 6]],
+    ['turns', turns, COIL_SPRING_RANGES.turns],
+    ['segments', segments, COIL_SPRING_RANGES.segments, true],
+    ['wireSegments', wireSegments, COIL_SPRING_RANGES.wireSegments, true],
   ]);
   if (!checked.ok) return checked;
   const stations = Math.max(1, Math.round(turns * segments));

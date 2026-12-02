@@ -2,12 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { must } from '../../../examples/brep-heal/damage';
 import { bore, PATTERN_CASES } from '../../../examples/brep-pattern/render';
 import { holeBoundaryMetrics } from '../../../examples/qf-curved-baseline/metrics';
-import { boxWithThroughHole } from '../boolean-hole';
 import { box } from '../build';
 import { applyPattern, linearPattern } from '../pattern';
 import { quadrangulate } from '../quad';
-import { discGrid } from '../quad-iso-disc';
+import { discGrid } from '../quad-iso-quadric';
 import type { Shape } from '../types';
+import { boxWithThroughHole } from './boolean-hole-support';
 
 // The summary run meshes the full 12-hole grid3x4 (building it alone takes ~100 s); the unit gate uses two holes
 // (build ~1.5 s, each mesh run under 0.1 s).

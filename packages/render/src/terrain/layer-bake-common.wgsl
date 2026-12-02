@@ -5,6 +5,9 @@ struct Bake {
   destination: vec4<u32>,
 }
 @group(0) @binding(0) var<uniform> bake: Bake;
+// One small record per baked level: (array plane, level width, level height, mip level).
+struct BakeLevel { destination: vec4<u32> }
+@group(0) @binding(7) var<uniform> level: BakeLevel;
 @group(0) @binding(1) var images: texture_2d_array<f32>;
 @group(0) @binding(2) var imageSampler: sampler;
 fn srgbToLinear(value: vec4<f32>) -> vec4<f32> {
@@ -37,8 +40,7 @@ struct BakeOutput {
   @location(2) orm: vec4<f32>,
   @location(3) emission: vec4<f32>,
 }
-fn bakeLayer(pixel: vec2<u32>) -> BakeOutput {
-  let uv = (vec2<f32>(pixel) + 0.5) / vec2<f32>(bake.destination.yz);
+fn bakeSample(uv: vec2<f32>) -> BakeOutput {
   let color = sampleImage(0u, uv) * bake.material[0];
   let normal = sampleImage(1u, uv).xy * 2.0 - 1.0;
   let normalOrm = bake.material[2];
@@ -51,4 +53,24 @@ fn bakeLayer(pixel: vec2<u32>) -> BakeOutput {
   var height = 0.0;
   if (bake.height.z != 0.0) { height = (sampleImage(5u, uv).x - bake.height.x) / (bake.height.y - bake.height.x); }
   return BakeOutput(color, vec4<f32>(n, height), vec4<f32>(orm, 0.0), vec4<f32>(emission, 0.0));
+}
+// Each level integrates the layer over its own texel footprint, so a minified layer converges to its mean
+// instead of aliasing. Eight taps per axis bound the cost of the smallest levels.
+fn bakeLayer(pixel: vec2<u32>) -> BakeOutput {
+  let taps = min(1u << level.destination.w, 8u);
+  let size = vec2<f32>(level.destination.yz);
+  var sum = BakeOutput(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+  for (var y = 0u; y < taps; y++) {
+    for (var x = 0u; x < taps; x++) {
+      let tap = bakeSample((vec2<f32>(pixel) + (vec2<f32>(f32(x), f32(y)) + 0.5) / f32(taps)) / size);
+      sum.color += tap.color;
+      sum.normalHeight += tap.normalHeight;
+      sum.orm += tap.orm;
+      sum.emission += tap.emission;
+    }
+  }
+  let scale = 1.0 / f32(taps * taps);
+  let normal = sum.normalHeight.xyz;
+  let n = select(vec3<f32>(0.0, 0.0, 1.0), normalize(normal), dot(normal, normal) > 0.0);
+  return BakeOutput(sum.color * scale, vec4<f32>(n, sum.normalHeight.w * scale), sum.orm * scale, sum.emission * scale);
 }

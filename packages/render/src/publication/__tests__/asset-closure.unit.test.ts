@@ -3,8 +3,8 @@ import type { AssetHandle } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { MaterialResource } from '../../material-resource';
 import { defaultMaterialSnapshot, type RenderableSnapshot } from '../../render-system-extract';
-import { PublishedAssetClosure } from '../asset-closure';
 import { publicationDependencies, renderableAssetRoots } from '../dependencies';
+import { PublishedAssetClosure } from '../publisher';
 
 const texture = () =>
   ({

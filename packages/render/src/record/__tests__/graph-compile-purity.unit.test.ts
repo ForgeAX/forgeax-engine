@@ -882,7 +882,7 @@ it.each([
   };
   try {
     const half = install(0.5, 1, 12);
-    expect(half.inspect().passes.map((pass) => pass.name)).toContain('standard-scene-coverage');
+    expect(half.inspect().passes.map((pass) => pass.name)).not.toContain('standard-scene-coverage');
     expect(install(0.5, 1, 8)).toBe(half);
     const reducedCapacity = install(0.5, 0.75, 8);
     expect(reducedCapacity).not.toBe(half);

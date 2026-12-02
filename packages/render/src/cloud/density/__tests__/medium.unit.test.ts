@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import type { MediumSample } from '../../contracts';
 import {
   cloudAdvectedModelPosition,
   cloudDistanceFade,
@@ -8,8 +7,9 @@ import {
   cloudRelativePosition,
   evaluateUniformConservative,
   evaluateUniformMedium,
-} from '../medium';
-import { uniformTransmittance } from '../reference-model';
+} from '../../__tests__/helpers/medium';
+import { uniformTransmittance } from '../../__tests__/helpers/reference-model';
+import type { MediumSample } from '../../contracts';
 
 const uniform: MediumSample = {
   extinctionPerMeter: Math.LN2 / 1000,

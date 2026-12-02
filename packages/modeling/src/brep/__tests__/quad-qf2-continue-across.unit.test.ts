@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { filletBox } from '../fillet-box';
+import { filletBox } from '../fillet';
 import { quadrangulate } from '../quad';
-import { g1RowContinuity } from '../quad-g1-metric';
+import { g1RowContinuity } from './quad-g1-metric-support';
 
 // Diagnosis gate for continue-across (see knowledge/notes/qf2-continue-across-diagnosis.md).
 // No generator consumes the constraint yet; these pin the measured baseline and the open target.

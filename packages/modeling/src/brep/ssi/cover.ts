@@ -1,4 +1,4 @@
-import { dist3, dot3, madd3, type P3, sub3 } from '../vec';
+import { type P3, pointSegmentDist3 } from '../vec';
 
 /**
  * Traced polylines indexed on a uniform spatial hash, to tell whether a new seed lies on a branch
@@ -55,15 +55,9 @@ export class Cover {
       ),
     );
     if (list === undefined) return false;
-    for (const [a, b] of list) if (segmentDistance(p, a, b) <= this.radius) return true;
+    for (const [a, b] of list) if (pointSegmentDist3(p, a, b) <= this.radius) return true;
     return false;
   }
 }
 
-export function segmentDistance(p: P3, a: P3, b: P3): number {
-  const d = sub3(b, a);
-  const l2 = dot3(d, d);
-  if (!(l2 > 0)) return dist3(p, a);
-  const s = Math.max(0, Math.min(1, dot3(sub3(p, a), d) / l2));
-  return dist3(p, madd3(a, d, s));
-}
+export { pointSegmentDist3 as segmentDistance } from '../vec';

@@ -49,6 +49,7 @@ const expectedCodes = [
   'barrel-distortion-invalid-parameter',
   'lens-effects-invalid-parameter',
   'lens-flare-invalid-parameter',
+  'light-shafts-invalid-parameter',
   'outline-invalid-parameter',
   'motion-blur-invalid-params',
 
@@ -98,7 +99,7 @@ const expectedCodes = [
   'framebuffer-snapshot-failed',
   'reflection-probe-budget-exceeded',
   'render-intent-invalid',
-  'volume-owner-conflict',
+  'volume-owner-budget-exceeded',
   'volume-density-shape-mismatch',
   'volume-invalid-bounds',
   'volume-invalid-parameters',

@@ -6,10 +6,9 @@ import { type NurbsSurface, surfaceDomain as nurbsDomain } from '../nurbs';
 import { surfaceNormalize, surfaceSplit } from '../nurbs-surface';
 import type { Point2 } from '../primitives';
 import { pcurvePoint } from './curves';
-import { tan } from './dmath-explog';
 import { structureError } from './structure';
 import type { Face, PCurve, Shape, Surface } from './types';
-import type { P2 } from './vec';
+import { type P2, tan } from './vec';
 
 /**
  * One face patch. It has the shape of the kernel's `NamedSurface`, so the list goes straight into

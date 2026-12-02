@@ -1,22 +1,27 @@
 import { ok, type Result } from '@forgeax/engine-types';
 import { pushAll } from '../arrays';
 import type { ModelingError } from '../errors';
+import { groupMembers } from './adjacency';
 import { ShapeAssembler } from './assembler';
 import { Copier } from './copier';
-import { type CarriedHoles, carriedHoles, clearOfFaces, holdsCircle } from './planar-cross-circles';
-import { cutHolesIntoPolygons } from './planar-cross-holes';
-import { type KeptCell, mergeCoplanarCells } from './planar-cross-merge';
 import {
+  type CarriedHoles,
+  carriedHoles,
+  clearOfFaces,
   componentCount,
   containingFaces,
+  cutHolesIntoPolygons,
+  holdsCircle,
   interiorPoint,
+  type KeptCell,
   locateByRay,
+  mergeCoplanarCells,
   type RayFace,
-} from './planar-cross-nonconvex';
+} from './planar-cross-merge';
 import { sectionPolygon } from './planar-section';
 import type { Face, Shape, Surface } from './types';
 import { brepFail } from './types';
-import { cross3, dist3, dot3, len3, type P3, sub3, unit3 } from './vec';
+import { centroid, cross3, dist3, dot3, len3, type P3, sub3, unit3 } from './vec';
 
 interface FacePolygon {
   readonly index: number;
@@ -143,16 +148,6 @@ function locate(point: P3, faces: readonly FacePolygon[], tol: number): Location
   }
   if (maximum > tol) return 'outside';
   return maximum >= -tol ? 'on' : 'inside';
-}
-
-function centroid(points: readonly P3[]): P3 {
-  const sum: [number, number, number] = [0, 0, 0];
-  for (const p of points) {
-    sum[0] += p[0];
-    sum[1] += p[1];
-    sum[2] += p[2];
-  }
-  return [sum[0] / points.length, sum[1] / points.length, sum[2] / points.length];
 }
 
 function nonDegenerate(points: readonly P3[], tol: number): boolean {
@@ -430,8 +425,7 @@ function crossPolygons(
     }
     carried.holes.forEach((hole, h) => {
       const home = placed[h];
-      if (home !== null && home !== undefined)
-        circleLoops.set(home, [...(circleLoops.get(home) ?? []), hole.loop]);
+      if (home !== null && home !== undefined) groupMembers(circleLoops, home).push(hole.loop);
     });
   }
   for (let r = 0; r < regions.length; r++) {

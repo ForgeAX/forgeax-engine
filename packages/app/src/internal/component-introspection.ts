@@ -76,7 +76,7 @@ function projectField(reflection: FieldReflection): ComponentIntrospectionField 
   if (defaultValue !== undefined) Object.assign(field, { default: defaultValue });
   if (reflection.shape !== undefined) Object.assign(field, { shape: reflection.shape });
   if (reflection.transient !== undefined) Object.assign(field, { transient: reflection.transient });
-  if (reflection.arrayMeta !== undefined) {
+  if (reflection.arrayMeta !== undefined)
     Object.assign(field, {
       arrayMeta: {
         elementType: reflection.arrayMeta.elementType,
@@ -85,7 +85,6 @@ function projectField(reflection: FieldReflection): ComponentIntrospectionField 
           : {}),
       },
     });
-  }
   if (reflection.labels !== undefined) Object.assign(field, { labels: { ...reflection.labels } });
   return Object.freeze(field);
 }
@@ -93,9 +92,8 @@ function projectField(reflection: FieldReflection): ComponentIntrospectionField 
 function projectComponent(component: Component): ComponentIntrospectionDescriptor {
   const definition = componentDefinition(component);
   const fields: Record<string, ComponentIntrospectionField> = {};
-  for (const [name, reflection] of Object.entries(definition.fields)) {
+  for (const [name, reflection] of Object.entries(definition.fields))
     fields[name] = projectField(reflection);
-  }
   return Object.freeze({
     name: component.name,
     schema: Object.freeze({ ...componentSchema(component) }),

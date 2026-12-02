@@ -114,8 +114,8 @@
   {
    "id": "perf-vertex-weld-one-bucket",
    "file": "src/brep/assembler.ts",
-   "old": "    const cx = Math.floor(p[0] / this.tol);\n    const cy = Math.floor(p[1] / this.tol);\n    const cz = Math.floor(p[2] / this.tol);\n    for",
-   "new": "    const cx = 0;\n    const cy = 0;\n    const cz = 0;\n    for"
+   "old": "    const cx = Math.floor(p[0] / this.tol);\n    const cy = Math.floor(p[1] / this.tol);\n    const cz = Math.floor(p[2] / this.tol);",
+   "new": "    const cx = 0;\n    const cy = 0;\n    const cz = 0;"
   }
  ]
 }

@@ -9,8 +9,8 @@ import { MaterialResource } from '../material-resource';
 import { cleanPerFrameCaches } from '../record/fold-buckets';
 import { instanceCollectionCacheKey } from '../record/frame-snapshot';
 import {
+  resolveChunkedInstanceDraws,
   resolveGeometryInstanceBuffer,
-  resolveStorageInstanceChunks,
 } from '../record/main-pass-geometry';
 import type { _InternalRenderPipelineContext } from '../record/render-context';
 import type { RenderableSnapshot } from '../render-system-extract';
@@ -72,13 +72,12 @@ async function fixture(storage = true) {
     return { source };
   };
   const resolve = (row: ReturnType<typeof makeRow>, capacity = 8) => {
-    const draws = resolveStorageInstanceChunks(
+    const draws = resolveChunkedInstanceDraws(
       context,
       row as never,
       row.source.instances,
-      capacity * 128,
       undefined,
-      -1,
+      capacity * 128,
     );
     if (draws === null) throw Error('chunks unavailable');
     return draws;
@@ -404,4 +403,50 @@ it('retries an instance upload after scratch admission fails without publishing 
   admission.mockRestore();
   expect(resolve(row)).toHaveLength(4);
   expect(write).toHaveBeenCalledTimes(4);
+});
+
+it.each([
+  { storage: false, count: 32 },
+  { storage: false, count: 300 },
+  { storage: true, count: 32 },
+  { storage: true, count: 300 },
+])('retries a rejected unversioned instance replacement on storage=$storage count=$count', async ({
+  storage,
+  count,
+}) => {
+  const { context, device, makeRow, owners } = await fixture(storage);
+  const row = makeRow();
+  Object.assign(row.source.instances, {
+    instanceCount: count,
+    transforms: new Float32Array(count * 16),
+  });
+  Reflect.deleteProperty(row.source.instances, 'revision');
+  if (storage && count > 128)
+    Object.defineProperty(device, 'limits', {
+      value: { ...device.limits, maxStorageBufferBindingSize: 128 * 128 },
+    });
+  const fired = vi.spyOn(context.runtime.errorRegistry, 'fire').mockImplementation(() => {});
+  const draw = () => resolveGeometryInstanceBuffer(context, row as never, [], false);
+  const previous = draw()?.map((d) => d.instanceBuffer);
+  expect(previous?.length).toBe(count > 128 ? 3 : 1);
+  Object.assign(row.source.instances, { archVersion: 2 });
+  const error = new RhiError({
+    code: 'queue-write-buffer-failed',
+    expected: 'the instance upload succeeds',
+    hint: 'injected queue failure',
+  });
+  const created = vi.spyOn(device, 'createBuffer');
+  const destroyed = vi.spyOn(device, 'destroyBuffer');
+  const written = vi.spyOn(device.queue, 'writeBuffer').mockReturnValueOnce(err(error));
+  expect(draw()).toBeNull();
+  expect(fired).toHaveBeenCalledWith(error);
+  written.mockRestore();
+  const retry = vi.spyOn(device.queue, 'writeBuffer');
+  const rejected = created.mock.results[0]?.value;
+  if (!rejected?.ok) throw Error('rejected buffer was not allocated');
+  expect(destroyed.mock.calls).toEqual([[rejected.value]]);
+  expect(draw()?.map((d) => d.instanceBuffer)).not.toEqual(previous);
+  expect(retry).toHaveBeenCalledTimes(previous?.length ?? 0);
+  for (const old of previous ?? []) expect(destroyed).toHaveBeenCalledWith(old);
+  disposeInstanceBufferChunks(owners);
 });

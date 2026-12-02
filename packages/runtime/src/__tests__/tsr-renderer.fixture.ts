@@ -298,7 +298,8 @@ export async function verifyTsrRenderer(
       expect(renderer.inspect().bloom).toMatchObject({
         graphStatus: 'valid',
         levelCount: quality,
-        passCount: raster ? 3 * quality : 2 * quality + 1,
+        // Native Grade combines the portable Bloom result with the scene.
+        passCount: raster ? 3 * quality - 1 : 2 * quality + 1,
       });
     }
     scene.world.set(camera, Camera, { bloom: BLOOM_DISABLED }).unwrap();

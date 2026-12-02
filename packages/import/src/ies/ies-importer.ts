@@ -13,12 +13,9 @@ import {
   ImportError,
   ok,
 } from '@forgeax/engine-types';
+import { isRecord } from '../pack-value.js';
 import { parseLm63TypeC } from './parse-lm63.js';
 import { readFloat16LE, resampleTypeC } from './resample-type-c.js';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
 
 export function validateIesProfilePayload(value: unknown): Result<IesProfileAsset, Error> {
   if (!isRecord(value) || value.kind !== 'ies-profile') {

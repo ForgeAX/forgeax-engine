@@ -97,6 +97,14 @@ function sceneProducers(
 }
 
 /** Ordinary Renderer, real cooked materials, production passes only. */
+/** A Ready record with every program sibling exceeds the maximum string length: serialize only a failure. */
+function readyRecord<T extends { readonly status: string }>(
+  ready: T,
+): Extract<T, { status: 'Ready' }>['record'] {
+  if (ready.status !== 'Ready') assert.fail(JSON.stringify(ready));
+  return (ready as Extract<T, { status: 'Ready' }>).record;
+}
+
 export async function verifyRendererReflections(
   fixture: RayPublicationSet,
   save: Save,
@@ -179,8 +187,10 @@ export async function verifyRendererReflections(
         ),
       }),
     }).load({ guid: record.guid, specializationKey: record.specializationKey ?? '' });
-    assert(ready.status === 'Ready', JSON.stringify(ready));
-    materials.set(material.name, (await loadMaterialFixture(assets, ready.record)).unwrap().handle);
+    materials.set(
+      material.name,
+      (await loadMaterialFixture(assets, readyRecord(ready))).unwrap().handle,
+    );
   }
   const use = (name: string) => {
     const handle = materials.get(name);

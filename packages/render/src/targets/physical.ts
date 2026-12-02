@@ -1,9 +1,6 @@
-import type { RhiDevice, RhiError, Texture, TextureView } from '@forgeax/engine-rhi';
+import type { RhiDevice, Texture, TextureView } from '@forgeax/engine-rhi';
 import type { RenderError } from '../errors/render';
-import {
-  RenderTargetDescriptorInvalidError,
-  RenderTargetOperationFailedError,
-} from '../errors/render';
+import { RenderTargetOperationFailedError } from '../errors/render';
 import {
   GPU_TEXTURE_USAGE_COPY_DST,
   GPU_TEXTURE_USAGE_COPY_SRC,
@@ -12,12 +9,14 @@ import {
 } from '../gpu-texture-usage';
 import type { RenderResult } from '../render-contract';
 import {
+  invalidTargetDescriptor,
   RENDER_TARGET_DEPTH_ATTACHMENT,
   RENDER_TARGET_FORMAT_BYTES,
   type RenderTargetDescriptor,
   renderTargetAllocationBytes,
   renderTargetLayerCount,
   renderTargetMipCount,
+  targetOperationFailed,
 } from './contracts';
 import { RESOLVED_DEPTH_FORMAT } from './depth-resolve';
 
@@ -70,71 +69,117 @@ function renderTargetTextureUsage(descriptor: RenderTargetDescriptor): number {
   );
 }
 
-type Created<T> =
-  | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly error: RhiError };
+type AllocTex2d = (
+  label: string,
+  width: number,
+  height: number,
+  format: RenderTargetDescriptor['format'] | typeof RESOLVED_DEPTH_FORMAT | 'depth32float-stencil8',
+  sampleCount: 1 | 4,
+  usage: number,
+) => Texture;
 
-/**
- * The depth a material samples: a depth-only view of the attachment, or for a
- * multisampled target that declared `sampledDepth`, its single-sample resolve.
- */
+function runTargetAllocation<T>(
+  device: RhiDevice,
+  generation: number,
+  build: (track: (tex: Texture) => Texture, alloc2d: AllocTex2d) => T,
+): RenderResult<T, RenderError> {
+  const allocations: Texture[] = [];
+  const track = (tex: Texture): Texture => {
+    allocations.push(tex);
+    return tex;
+  };
+  const alloc2d: AllocTex2d = (label, width, height, format, sampleCount, usage) =>
+    track(
+      device
+        .createTexture({
+          label,
+          size: { width, height, depthOrArrayLayers: 1 },
+          mipLevelCount: 1,
+          sampleCount,
+          dimension: '2d',
+          format,
+          usage,
+        })
+        .unwrap(),
+    );
+  try {
+    return { ok: true, value: build(track, alloc2d) };
+  } catch (cause) {
+    const failures = destroyTextures(device, allocations);
+    return targetOperationFailed({
+      operation: 'create',
+      stage: 'allocation',
+      generation,
+      cause:
+        failures.length === 0
+          ? cause
+          : new AggregateError([cause, ...failures], 'Render target allocation failed'),
+      recovery: 'retry',
+    });
+  }
+}
+
+function viewSlice(
+  device: RhiDevice,
+  texture: Texture,
+  dimension: RenderTargetDescriptor['shape'] = '2d',
+  baseMipLevel = 0,
+  mipLevelCount = 1,
+  baseArrayLayer = 0,
+  arrayLayerCount = 1,
+): TextureView {
+  return device
+    .createTextureView(texture, {
+      dimension,
+      baseMipLevel,
+      mipLevelCount,
+      baseArrayLayer,
+      arrayLayerCount,
+    })
+    .unwrap();
+}
+
 function createSampledDepthViews(
   device: RhiDevice,
   descriptor: RenderTargetDescriptor,
   generation: number,
   depth: Texture,
-  allocations: Texture[],
-): Created<Pick<RenderTargetPhysical, 'depthSampleView' | 'depthResolve'>> {
-  const depthOnly = device.createTextureView(depth, {
-    dimension: '2d',
-    aspect: 'depth-only',
-    baseArrayLayer: 0,
-    arrayLayerCount: 1,
-  });
-  if (!depthOnly.ok) return depthOnly;
+  alloc2d: AllocTex2d,
+): Pick<RenderTargetPhysical, 'depthSampleView' | 'depthResolve'> {
+  const depthOnly = device
+    .createTextureView(depth, {
+      dimension: '2d',
+      aspect: 'depth-only',
+      baseArrayLayer: 0,
+      arrayLayerCount: 1,
+    })
+    .unwrap();
   if (descriptor.sampleCount !== 4 || descriptor.sampledDepth !== true)
-    return { ok: true, value: { depthSampleView: depthOnly.value } };
-  const resolved = device.createTexture({
-    label: `render-target.${generation}.depth-resolve`,
-    size: { width: descriptor.width, height: descriptor.height, depthOrArrayLayers: 1 },
-    mipLevelCount: 1,
-    sampleCount: 1,
-    dimension: '2d',
-    format: RESOLVED_DEPTH_FORMAT,
-    usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT | GPU_TEXTURE_USAGE_TEXTURE_BINDING,
-    viewFormats: undefined,
-    textureBindingViewDimension: undefined,
-  });
-  if (!resolved.ok) return resolved;
-  allocations.push(resolved.value);
-  const attachment = device.createTextureView(resolved.value, { dimension: '2d' });
-  if (!attachment.ok) return attachment;
+    return { depthSampleView: depthOnly };
+  const resolved = alloc2d(
+    `render-target.${generation}.depth-resolve`,
+    descriptor.width,
+    descriptor.height,
+    RESOLVED_DEPTH_FORMAT,
+    1,
+    GPU_TEXTURE_USAGE_RENDER_ATTACHMENT | GPU_TEXTURE_USAGE_TEXTURE_BINDING,
+  );
+  const attachment = device.createTextureView(resolved, { dimension: '2d' }).unwrap();
   return {
-    ok: true,
-    value: {
-      depthSampleView: attachment.value,
-      depthResolve: {
-        source: depthOnly.value,
-        texture: resolved.value,
-        attachment: attachment.value,
-      },
-    },
+    depthSampleView: attachment,
+    depthResolve: { source: depthOnly, texture: resolved, attachment },
   };
 }
 
-/**
- * The color each layer renders into: a per-layer multisampled texture that
- * resolves into the layered target, or the target's own layer view.
- */
 function createLayerColorAttachments(
   device: RhiDevice,
   descriptor: RenderTargetDescriptor,
-  generation: number,
+  labelPrefix: string,
   texture: Texture,
   resolveLayerViews: readonly TextureView[],
   fallback: TextureView,
-  allocations: Texture[],
-): Created<Pick<RenderTargetPhysical, 'colorTextures' | 'layerViews'>> {
+  alloc2d: AllocTex2d,
+): Pick<RenderTargetPhysical, 'colorTextures' | 'layerViews'> {
   const layers = renderTargetLayerCount(descriptor);
   const colorTextures: Texture[] = [];
   const layerViews: TextureView[] = [];
@@ -144,31 +189,18 @@ function createLayerColorAttachments(
       layerViews.push(resolveLayerViews[layer] ?? fallback);
       continue;
     }
-    const msaa = device.createTexture({
-      label: `render-target.${generation}.msaa.${layer}`,
-      size: { width: descriptor.width, height: descriptor.height, depthOrArrayLayers: 1 },
-      format: descriptor.format,
-      mipLevelCount: 1,
-      sampleCount: 4,
-      dimension: '2d',
-      usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
-      viewFormats: undefined,
-      textureBindingViewDimension: undefined,
-    });
-    if (!msaa.ok) return msaa;
-    allocations.push(msaa.value);
-    const msaaView = device.createTextureView(msaa.value, {
-      dimension: '2d',
-      baseMipLevel: 0,
-      mipLevelCount: 1,
-      baseArrayLayer: 0,
-      arrayLayerCount: 1,
-    });
-    if (!msaaView.ok) return msaaView;
-    colorTextures.push(msaa.value);
-    layerViews.push(msaaView.value);
+    const msaa = alloc2d(
+      `${labelPrefix}.${layer}`,
+      descriptor.width,
+      descriptor.height,
+      descriptor.format,
+      4,
+      GPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
+    );
+    colorTextures.push(msaa);
+    layerViews.push(viewSlice(device, msaa));
   }
-  return { ok: true, value: { colorTextures, layerViews } };
+  return { colorTextures, layerViews };
 }
 
 export function createRenderTargetPhysical(
@@ -178,118 +210,58 @@ export function createRenderTargetPhysical(
   sampledDepth = false,
   maxBytes = 256 * 1024 * 1024,
 ): RenderResult<RenderTargetPhysical, RenderError> {
-  const allocations: Texture[] = [];
-  const failed = (cause: RhiError): RenderResult<never, RenderError> => {
-    const failures = destroyTextures(device, allocations);
-    return {
-      ok: false,
-      error: new RenderTargetOperationFailedError({
-        operation: 'create',
-        stage: 'allocation',
-        generation,
-        cause:
-          failures.length === 0
-            ? cause
-            : new AggregateError([cause, ...failures], 'Render target allocation failed'),
-        recovery: 'retry',
-      }),
-    };
-  };
-  const layers = renderTargetLayerCount(descriptor);
-  const volume = descriptor.shape === '3d';
-  const arrayLayers = volume ? 1 : layers;
-  const usage = renderTargetTextureUsage(descriptor);
-  const created = device.createTexture({
-    label: `render-target.${generation}`,
-    size: { width: descriptor.width, height: descriptor.height, depthOrArrayLayers: layers },
-    format: descriptor.format,
-    mipLevelCount: renderTargetMipCount(descriptor),
-    // WebGPU forbids multisampled array textures. The layered texture is
-    // always the single-sample resolve destination; MSAA capture uses one
-    // depth=1 color texture per layer below.
-    sampleCount: 1,
-    dimension: volume ? '3d' : '2d',
-    usage,
-    viewFormats: undefined,
-    textureBindingViewDimension: descriptor.shape === '2d' ? undefined : descriptor.shape,
-  });
-  if (!created.ok) return failed(created.error);
-  const texture = created.value;
-  allocations.push(texture);
-  const view = device.createTextureView(texture, {
-    dimension: descriptor.shape,
-    baseMipLevel: 0,
-    mipLevelCount: renderTargetMipCount(descriptor),
-    baseArrayLayer: 0,
-    arrayLayerCount: arrayLayers,
-  });
-  if (!view.ok) return failed(view.error);
-  const mipViews: TextureView[] = [];
-  for (let mip = 0; mip < renderTargetMipCount(descriptor); mip += 1) {
-    const mipView = device.createTextureView(texture, {
-      dimension: descriptor.shape,
-      baseMipLevel: mip,
-      mipLevelCount: 1,
-      baseArrayLayer: 0,
-      arrayLayerCount: arrayLayers,
-    });
-    if (!mipView.ok) return failed(mipView.error);
-    mipViews.push(mipView.value);
-  }
-  const resolveLayerViews: TextureView[] = [];
-  if (volume) {
-    const sliceView = mipViews[0] ?? view.value;
-    for (let slice = 0; slice < layers; slice += 1) resolveLayerViews.push(sliceView);
-  } else {
-    for (let layer = 0; layer < layers; layer += 1) {
-      const layerView = device.createTextureView(texture, {
-        dimension: '2d',
-        baseMipLevel: 0,
-        mipLevelCount: 1,
-        baseArrayLayer: layer,
-        arrayLayerCount: 1,
-      });
-      if (!layerView.ok) return failed(layerView.error);
-      resolveLayerViews.push(layerView.value);
-    }
-  }
-  const depth = device.createTexture({
-    label: `render-target.${generation}.depth`,
-    size: { width: descriptor.width, height: descriptor.height, depthOrArrayLayers: 1 },
-    mipLevelCount: 1,
-    sampleCount: descriptor.sampleCount,
-    dimension: '2d',
-    format: RENDER_TARGET_DEPTH_ATTACHMENT.format,
-    usage:
+  return runTargetAllocation(device, generation, (track, alloc2d) => {
+    const layers = renderTargetLayerCount(descriptor);
+    const mipCount = renderTargetMipCount(descriptor);
+    const volume = descriptor.shape === '3d';
+    const arrayLayers = volume ? 1 : layers;
+    const texture = track(
+      device
+        .createTexture({
+          label: `render-target.${generation}`,
+          size: { width: descriptor.width, height: descriptor.height, depthOrArrayLayers: layers },
+          format: descriptor.format,
+          mipLevelCount: mipCount,
+          // WebGPU forbids multisampled array textures; MSAA capture uses one
+          // depth=1 color texture per layer below.
+          sampleCount: 1,
+          dimension: volume ? '3d' : '2d',
+          usage: renderTargetTextureUsage(descriptor),
+          textureBindingViewDimension: descriptor.shape === '2d' ? undefined : descriptor.shape,
+        })
+        .unwrap(),
+    );
+    const view = viewSlice(device, texture, descriptor.shape, 0, mipCount, 0, arrayLayers);
+    const mipViews = Array.from({ length: mipCount }, (_, mip) =>
+      viewSlice(device, texture, descriptor.shape, mip, 1, 0, arrayLayers),
+    );
+    const resolveLayerViews = volume
+      ? Array.from({ length: layers }, () => mipViews[0] ?? view)
+      : Array.from({ length: layers }, (_, layer) => viewSlice(device, texture, '2d', 0, 1, layer));
+    const depth = alloc2d(
+      `render-target.${generation}.depth`,
+      descriptor.width,
+      descriptor.height,
+      RENDER_TARGET_DEPTH_ATTACHMENT.format,
+      descriptor.sampleCount,
       GPU_TEXTURE_USAGE_RENDER_ATTACHMENT | (sampledDepth ? GPU_TEXTURE_USAGE_TEXTURE_BINDING : 0),
-    viewFormats: undefined,
-    textureBindingViewDimension: undefined,
-  });
-  if (!depth.ok) return failed(depth.error);
-  allocations.push(depth.value);
-  const depthView = device.createTextureView(depth.value, {
-    dimension: '2d',
-    baseArrayLayer: 0,
-    arrayLayerCount: 1,
-  });
-  if (!depthView.ok) return failed(depthView.error);
-  const sampled = sampledDepth
-    ? createSampledDepthViews(device, descriptor, generation, depth.value, allocations)
-    : undefined;
-  if (sampled?.ok === false) return failed(sampled.error);
-  const attachments = createLayerColorAttachments(
-    device,
-    descriptor,
-    generation,
-    texture,
-    resolveLayerViews,
-    view.value,
-    allocations,
-  );
-  if (!attachments.ok) return failed(attachments.error);
-  return {
-    ok: true,
-    value: {
+    );
+    const depthView = device
+      .createTextureView(depth, { dimension: '2d', baseArrayLayer: 0, arrayLayerCount: 1 })
+      .unwrap();
+    const sampled = sampledDepth
+      ? createSampledDepthViews(device, descriptor, generation, depth, alloc2d)
+      : undefined;
+    const attachments = createLayerColorAttachments(
+      device,
+      descriptor,
+      `render-target.${generation}.msaa`,
+      texture,
+      resolveLayerViews,
+      view,
+      alloc2d,
+    );
+    return {
       device,
       mipAttachments: new Map(),
       allocation: { bytes: renderTargetAllocationBytes(descriptor), limit: maxBytes },
@@ -297,17 +269,17 @@ export function createRenderTargetPhysical(
       generation,
       descriptor,
       texture,
-      view: view.value,
+      view,
       mipViews,
-      ...attachments.value,
-      depthTexture: depth.value,
-      depthView: depthView.value,
-      ...sampled?.value,
+      ...attachments,
+      depthTexture: depth,
+      depthView,
+      ...sampled,
       ...(descriptor.sampleCount === 4 ? { resolveTexture: texture } : {}),
-      resolveView: view.value,
+      resolveView: view,
       resolveLayerViews,
-    },
-  };
+    };
+  });
 }
 
 export function destroyRenderTargetPhysical(
@@ -330,16 +302,13 @@ export function destroyRenderTargetPhysical(
   const failures = destroyTextures(device, textures);
   return failures.length === 0
     ? { ok: true, value: undefined }
-    : {
-        ok: false,
-        error: new RenderTargetOperationFailedError({
-          operation: 'destroy',
-          stage: 'retire',
-          generation: physical.generation,
-          cause: new AggregateError(failures, 'Render target retirement failed'),
-          recovery: 'recover',
-        }),
-      };
+    : targetOperationFailed({
+        operation: 'destroy',
+        stage: 'retire',
+        generation: physical.generation,
+        cause: new AggregateError(failures, 'Render target retirement failed'),
+        recovery: 'recover',
+      });
 }
 
 /** Retire on the allocation queue and route asynchronous failures to its owner. */
@@ -385,21 +354,13 @@ export function renderTargetMipPhysical(
   physical: RenderTargetPhysical,
   mip: number,
 ): RenderResult<RenderTargetPhysical, RenderError> {
-  const invalid = (
-    field: string,
-    value: unknown,
-    expected: string,
-  ): RenderResult<never, RenderError> => ({
-    ok: false,
-    error: new RenderTargetDescriptorInvalidError({ field, value, expected }),
-  });
   if (
     !Number.isSafeInteger(mip) ||
     mip < 0 ||
     mip >= renderTargetMipCount(physical.descriptor) ||
     (mip !== 0 && physical.descriptor.shape === '3d')
   )
-    return invalid('mipLevel', mip, 'an admitted 2D or cube target mip');
+    return invalidTargetDescriptor('mipLevel', mip, 'an admitted 2D or cube target mip');
   if (mip === 0) return { ok: true, value: physical };
   const previous = physical.mipAttachments?.get(mip);
   if (previous !== undefined) return { ok: true, value: previous };
@@ -417,84 +378,48 @@ export function renderTargetMipPhysical(
     descriptor.height *
     (8 * descriptor.sampleCount +
       (msaa ? layers * 4 * RENDER_TARGET_FORMAT_BYTES[descriptor.format] : 0));
-  if (physical.allocation === undefined || physical.mipAttachments === undefined)
-    return invalid('allocation', undefined, 'a renderer-owned physical target');
-  if (physical.allocation.bytes + extraBytes > physical.allocation.limit)
-    return invalid(
+  const { allocation, mipAttachments } = physical;
+  if (allocation === undefined || mipAttachments === undefined)
+    return invalidTargetDescriptor('allocation', undefined, 'a renderer-owned physical target');
+  if (allocation.bytes + extraBytes > allocation.limit)
+    return invalidTargetDescriptor(
       'bytes',
-      physical.allocation.bytes + extraBytes,
-      `target allocation <= ${physical.allocation.limit}`,
+      allocation.bytes + extraBytes,
+      `target allocation <= ${allocation.limit}`,
     );
-  const allocations: Texture[] = [];
-  const get = <T>(result: { ok: true; value: T } | { ok: false; error: unknown }): T => {
-    if (!result.ok) throw result.error;
-    return result.value;
-  };
-  const texture = (
-    label: string,
-    format: RenderTargetDescriptor['format'] | 'depth32float-stencil8',
-  ) => {
-    const value = get(
-      device.createTexture({
-        label,
-        format,
-        size: { width: descriptor.width, height: descriptor.height, depthOrArrayLayers: 1 },
-        mipLevelCount: 1,
-        sampleCount: descriptor.sampleCount,
-        dimension: '2d',
-        usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
-      }),
+  return runTargetAllocation(device, physical.generation, (_track, alloc2d) => {
+    const depthTexture = alloc2d(
+      `target-mip-${mip}-depth`,
+      descriptor.width,
+      descriptor.height,
+      'depth32float-stencil8',
+      descriptor.sampleCount,
+      GPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
     );
-    allocations.push(value);
-    return value;
-  };
-  try {
-    const depthTexture = texture(`target-mip-${mip}-depth`, 'depth32float-stencil8');
-    const depthView = get(device.createTextureView(depthTexture, { dimension: '2d' }));
-    const colorTextures: Texture[] = [],
-      layerViews: TextureView[] = [],
-      resolveLayerViews: TextureView[] = [];
-    for (let layer = 0; layer < layers; layer++) {
-      const view = get(
-        device.createTextureView(physical.texture, {
-          dimension: '2d',
-          baseMipLevel: mip,
-          mipLevelCount: 1,
-          baseArrayLayer: layer,
-          arrayLayerCount: 1,
-        }),
-      );
-      resolveLayerViews.push(view);
-      const color = msaa
-        ? texture(`target-mip-${mip}-msaa-${layer}`, descriptor.format)
-        : physical.texture;
-      colorTextures.push(color);
-      layerViews.push(msaa ? get(device.createTextureView(color, { dimension: '2d' })) : view);
-    }
+    const depthView = device.createTextureView(depthTexture, { dimension: '2d' }).unwrap();
+    const resolveLayerViews = Array.from({ length: layers }, (_, layer) =>
+      viewSlice(device, physical.texture, '2d', mip, 1, layer),
+    );
+    const attachments = createLayerColorAttachments(
+      device,
+      descriptor,
+      `target-mip-${mip}-msaa`,
+      physical.texture,
+      resolveLayerViews,
+      physical.view,
+      alloc2d,
+    );
     const selected: RenderTargetPhysical = {
       ...physical,
       descriptor,
       depthTexture,
       depthView,
-      colorTextures,
-      layerViews,
+      ...attachments,
       resolveLayerViews,
       resolveTexture: physical.texture,
     };
-    physical.allocation.bytes += extraBytes;
-    physical.mipAttachments.set(mip, selected);
-    return { ok: true, value: selected };
-  } catch (cause) {
-    const failures = destroyTextures(device, allocations);
-    return {
-      ok: false,
-      error: new RenderTargetOperationFailedError({
-        operation: 'create',
-        stage: 'allocation',
-        generation: physical.generation,
-        cause: failures.length === 0 ? cause : new AggregateError([cause, ...failures]),
-        recovery: 'retry',
-      }),
-    };
-  }
+    allocation.bytes += extraBytes;
+    mipAttachments.set(mip, selected);
+    return selected;
+  });
 }

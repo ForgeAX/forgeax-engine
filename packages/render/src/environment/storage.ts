@@ -138,23 +138,38 @@ function sameCoefficients(a: readonly [number, number, number], b: typeof a): bo
   return a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
 }
 
+const MEDIUM_SCALAR_KEYS = [
+  'planetRadius',
+  'atmosphereHeight',
+  'rayleighScaleHeight',
+  'mieScattering',
+  'mieAbsorption',
+  'mieScaleHeight',
+  'mieAnisotropy',
+  'absorptionPeakHeight',
+  'absorptionHalfWidth',
+  'transmittanceMinLightElevationDegrees',
+] as const;
+
+const MEDIUM_VEC3_KEYS = ['rayleighScattering', 'absorption', 'groundAlbedo'] as const;
+
 /** Only the optical properties read by the medium tables affect their physical contents. */
 function sameAtmosphereMedium(a: AtmosphereParameters, b: AtmosphereParameters): boolean {
   return (
-    a.planetRadius === b.planetRadius &&
-    a.atmosphereHeight === b.atmosphereHeight &&
-    a.rayleighScaleHeight === b.rayleighScaleHeight &&
-    a.mieScattering === b.mieScattering &&
-    a.mieAbsorption === b.mieAbsorption &&
-    a.mieScaleHeight === b.mieScaleHeight &&
-    a.mieAnisotropy === b.mieAnisotropy &&
-    a.absorptionPeakHeight === b.absorptionPeakHeight &&
-    a.absorptionHalfWidth === b.absorptionHalfWidth &&
-    a.transmittanceMinLightElevationDegrees === b.transmittanceMinLightElevationDegrees &&
-    sameCoefficients(a.rayleighScattering, b.rayleighScattering) &&
-    sameCoefficients(a.absorption, b.absorption) &&
-    sameCoefficients(a.groundAlbedo, b.groundAlbedo)
+    MEDIUM_SCALAR_KEYS.every((k) => a[k] === b[k]) &&
+    MEDIUM_VEC3_KEYS.every((k) => sameCoefficients(a[k], b[k]))
   );
+}
+
+function lazy<T>(create: () => T): () => T {
+  let value: T | undefined;
+  return () => (value ??= create());
+}
+
+function defineLazyProps<T extends object>(target: T, entries: Record<string, () => unknown>): T {
+  for (const [key, get] of Object.entries(entries))
+    Object.defineProperty(target, key, { get, enumerable: true });
+  return target;
 }
 
 function retire(runtime: Runtime, generation: Generation): void {
@@ -194,11 +209,10 @@ function createOwner(runtime: Runtime): Owner {
 
 function select(runtime: Runtime, environment: SelectedEnvironmentFrame): Generation {
   if (environment.source.kind !== 'atmosphere')
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'selected atmosphere source',
-      hint: 'rebuild the graph after environment selection changes',
-    });
+    throw RhiError.unavailable(
+      'selected atmosphere source',
+      'rebuild the graph after environment selection changes',
+    );
   let owner = owners.get(recordContext(runtime).deviceScope);
   if (owner === undefined) {
     owner = createOwner(runtime);
@@ -223,70 +237,25 @@ function select(runtime: Runtime, environment: SelectedEnvironmentFrame): Genera
   if (medium === undefined) {
     const scope = owner.scope.createChild('medium');
     try {
-      let transmittance: Texture | undefined;
-      let multipleScattering: Texture | undefined;
-      let ue5Transmittance: Texture | undefined;
-      let ue5MultipleScattering: Texture | undefined;
-      medium = {
-        parameters,
-        revision: 0,
-        references: 0,
-        scope,
-        get transmittance() {
-          transmittance ??= texture(
-            runtime,
-            scope,
-            'atmosphere-transmittance',
-            256,
-            64,
-            1,
-            1,
-            0x1c,
-          );
-          return transmittance;
-        },
-        get multipleScattering() {
-          multipleScattering ??= texture(
-            runtime,
-            scope,
-            'atmosphere-multiple-scattering',
-            32,
-            32,
-            1,
-            1,
-            0x1c,
-          );
-          return multipleScattering;
-        },
-        get ue5Transmittance() {
-          ue5Transmittance ??= texture(
-            runtime,
-            scope,
-            'atmosphere-ue5-transmittance',
-            256,
-            64,
-            1,
-            1,
-            0x15,
-            'rg11b10ufloat',
-          );
-          return ue5Transmittance;
-        },
-        get ue5MultipleScattering() {
-          ue5MultipleScattering ??= texture(
-            runtime,
-            scope,
-            'atmosphere-ue5-multiple-scattering',
-            32,
-            32,
-            1,
-            1,
-            0x15,
-            'rg11b10ufloat',
-          );
-          return ue5MultipleScattering;
-        },
-      };
+      const lazyTex = (
+        label: string,
+        w: number,
+        h: number,
+        usage: number,
+        format: 'rgba16float' | 'rg11b10ufloat' = 'rgba16float',
+      ) => lazy(() => texture(runtime, scope, label, w, h, 1, 1, usage, format));
+      medium = defineLazyProps({ parameters, revision: 0, references: 0, scope } as MediumTables, {
+        transmittance: lazyTex('atmosphere-transmittance', 256, 64, 0x1c),
+        multipleScattering: lazyTex('atmosphere-multiple-scattering', 32, 32, 0x1c),
+        ue5Transmittance: lazyTex('atmosphere-ue5-transmittance', 256, 64, 0x15, 'rg11b10ufloat'),
+        ue5MultipleScattering: lazyTex(
+          'atmosphere-ue5-multiple-scattering',
+          32,
+          32,
+          0x15,
+          'rg11b10ufloat',
+        ),
+      });
     } catch (error) {
       scope.retire();
       throw error;
@@ -299,10 +268,6 @@ function select(runtime: Runtime, environment: SelectedEnvironmentFrame): Genera
   }
   const scope = owner.scope.createChild('sky');
   let created: Generation;
-  let captureSky: Texture | undefined;
-  let ue5CaptureSky: Texture | undefined;
-  let distantSkyLight: Texture | undefined;
-  let distantSkyBuffer: Buffer | undefined;
   try {
     const size = pmremExtent(ATMOSPHERE_PREFILTER_SIZE);
     const prefilter = texture(
@@ -316,119 +281,101 @@ function select(runtime: Runtime, environment: SelectedEnvironmentFrame): Genera
       0x17,
     );
     const prefilterView = runtime.device.createTextureView(prefilter, { dimension: '2d' }).unwrap();
-    created = {
-      environment,
-      retain: () => lease(runtime, created),
-      pins: 0,
-      scope,
-      medium,
-      sky: texture(runtime, scope, 'atmosphere-sky', 128, 128, 6),
-      skySh: buffer(
-        runtime,
+    const m = medium;
+    created = defineLazyProps(
+      {
+        environment,
+        retain: () => lease(runtime, created),
+        pins: 0,
         scope,
-        'atmosphere-sky-sh',
-        SKY_SH_BYTES,
-        GPU_BUFFER_USAGE_COPY_DST |
-          GPU_BUFFER_USAGE_UNIFORM |
-          (runtime.device.caps.storageBuffer ? GPU_BUFFER_USAGE_STORAGE : 0),
-      ),
-      prefilter,
-      prefilterView,
-      prefilterScratch: texture(
-        runtime,
-        scope,
-        'atmosphere-prefilter-scratch',
-        pmremExtent(ATMOSPHERE_PREFILTER_SIZE).width,
-        pmremExtent(ATMOSPHERE_PREFILTER_SIZE).height,
-        1,
-        1,
-        0x17,
-      ),
-      get captureSky() {
-        captureSky ??= texture(runtime, scope, 'atmosphere-capture-sky', 192, 208, 1, 1, 0x1c);
-        return captureSky;
-      },
-      get ue5CaptureSky() {
-        ue5CaptureSky ??= texture(
+        medium: m,
+        sky: texture(runtime, scope, 'atmosphere-sky', 128, 128, 6),
+        skySh: buffer(
           runtime,
           scope,
-          'atmosphere-ue5-capture-sky',
-          192,
-          104,
-          1,
-          1,
-          0x15,
-          'rg11b10ufloat',
-        );
-        return ue5CaptureSky;
-      },
-      get distantSkyLight() {
-        distantSkyLight ??= texture(
+          'atmosphere-sky-sh',
+          SKY_SH_BYTES,
+          GPU_BUFFER_USAGE_COPY_DST |
+            GPU_BUFFER_USAGE_UNIFORM |
+            (runtime.device.caps.storageBuffer ? GPU_BUFFER_USAGE_STORAGE : 0),
+        ),
+        prefilter,
+        prefilterView,
+        prefilterScratch: texture(
           runtime,
           scope,
-          'atmosphere-distant-sky-light',
+          'atmosphere-prefilter-scratch',
+          size.width,
+          size.height,
           1,
           1,
-          1,
-          1,
-          0x1c,
-        );
-        return distantSkyLight;
+          0x17,
+        ),
+        params: buffer(runtime, scope, 'atmosphere-params', VIEW_UNIFORM_BYTES, 0x48),
+        vertices: owner.vertices,
+        iblParams: owner.iblParams,
+        get ue5RecordedMediumEncoder() {
+          return m.ue5RecordedEncoder;
+        },
+        set ue5RecordedMediumEncoder(value) {
+          m.ue5RecordedEncoder = value;
+        },
+        get ue5SubmittedMedium() {
+          return m.ue5SubmittedKey;
+        },
+        set ue5SubmittedMedium(value) {
+          m.ue5SubmittedKey = value;
+        },
+        get recordedMediumEncoder() {
+          return m.recordedEncoder;
+        },
+        set recordedMediumEncoder(value) {
+          m.recordedEncoder = value;
+        },
+        get submittedMedium() {
+          return m.submittedRevision;
+        },
+        set submittedMedium(value) {
+          if (value === undefined) delete m.submittedRevision;
+          else m.submittedRevision = value;
+        },
+      } as Generation,
+      {
+        captureSky: lazy(() =>
+          texture(runtime, scope, 'atmosphere-capture-sky', 192, 208, 1, 1, 0x1c),
+        ),
+        ue5CaptureSky: lazy(() =>
+          texture(
+            runtime,
+            scope,
+            'atmosphere-ue5-capture-sky',
+            192,
+            104,
+            1,
+            1,
+            0x15,
+            'rg11b10ufloat',
+          ),
+        ),
+        distantSkyLight: lazy(() =>
+          texture(runtime, scope, 'atmosphere-distant-sky-light', 1, 1, 1, 1, 0x1c),
+        ),
+        distantSkyBuffer: lazy(() =>
+          buffer(
+            runtime,
+            scope,
+            'atmosphere-ue5-distant-sky-light',
+            16,
+            GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_SRC,
+          ),
+        ),
+        ue5Transmittance: () => m.ue5Transmittance,
+        ue5MultipleScattering: () => m.ue5MultipleScattering,
+        transmittance: () => m.transmittance,
+        multipleScattering: () => m.multipleScattering,
+        mediumRevision: () => m.revision,
       },
-      get distantSkyBuffer() {
-        distantSkyBuffer ??= buffer(
-          runtime,
-          scope,
-          'atmosphere-ue5-distant-sky-light',
-          16,
-          GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_SRC,
-        );
-        return distantSkyBuffer;
-      },
-      get ue5Transmittance() {
-        return this.medium.ue5Transmittance;
-      },
-      get ue5MultipleScattering() {
-        return this.medium.ue5MultipleScattering;
-      },
-      get ue5RecordedMediumEncoder() {
-        return this.medium.ue5RecordedEncoder;
-      },
-      set ue5RecordedMediumEncoder(value) {
-        this.medium.ue5RecordedEncoder = value;
-      },
-      get ue5SubmittedMedium() {
-        return this.medium.ue5SubmittedKey;
-      },
-      set ue5SubmittedMedium(value) {
-        this.medium.ue5SubmittedKey = value;
-      },
-      params: buffer(runtime, scope, 'atmosphere-params', VIEW_UNIFORM_BYTES, 0x48),
-      vertices: owner.vertices,
-      iblParams: owner.iblParams,
-      get transmittance() {
-        return this.medium.transmittance;
-      },
-      get multipleScattering() {
-        return this.medium.multipleScattering;
-      },
-      get recordedMediumEncoder() {
-        return this.medium.recordedEncoder;
-      },
-      set recordedMediumEncoder(value) {
-        this.medium.recordedEncoder = value;
-      },
-      get mediumRevision() {
-        return this.medium.revision;
-      },
-      get submittedMedium() {
-        return this.medium.submittedRevision;
-      },
-      set submittedMedium(value) {
-        if (value === undefined) delete this.medium.submittedRevision;
-        else this.medium.submittedRevision = value;
-      },
-    };
+    );
   } catch (error) {
     scope.retire();
     if (medium.references === 0) medium.scope.retire();
@@ -451,13 +398,38 @@ export function atmosphereStorage(frame: RenderPipelineFrame): AtmosphereStorage
   if (context.capturedAtmosphere !== undefined) return context.capturedAtmosphere;
   const environment = context.frameState.environmentFrame;
   if (environment === undefined)
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'validated atmosphere frame',
-      hint: 'select the environment before recording',
-    });
+    throw RhiError.unavailable(
+      'validated atmosphere frame',
+      'select the environment before recording',
+    );
   return select(context.runtime, environment);
 }
+
+/** Only the aerial volume depends on the full projection. The prefix is already serialized. */
+export function atmosphereViewKey(frame: RenderPipelineFrame, table: 'sky' | 'aerial'): string {
+  const environment = atmosphereStorage(frame).environment.environmentSignature;
+  const camera = frame.camera;
+  const view =
+    table === 'sky'
+      ? Array.from(camera.position)
+      : [
+          Array.from(camera.world),
+          camera.captureProjection === undefined ? null : Array.from(camera.captureProjection),
+          camera.fov,
+          camera.aspect,
+          ...(camera.projectionOffset ?? [0, 0]),
+          camera.near,
+          camera.far,
+          camera.projection,
+          camera.orthoLeft,
+          camera.orthoRight,
+          camera.orthoBottom,
+          camera.orthoTop,
+          camera.temporal?.currentJitterUv,
+        ];
+  return `${environment}\n${JSON.stringify(view)}`;
+}
+
 export function atmosphereMediumDirty(frame: RenderPipelineFrame): boolean {
   const storage = atmosphereStorage(frame);
   return (
@@ -484,11 +456,10 @@ export function retainAtmosphere(
   environment: SelectedEnvironmentFrame,
 ): AtmosphereLease {
   if (environment.source.kind === 'atmosphere' && environment.source.atmosphere.backgroundOnly)
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'full Atmosphere for environment, cube and planar captures',
-      hint: 'backgroundOnly supplies display sky only; remove captures or select full Atmosphere on a capable device',
-    });
+    throw RhiError.unavailable(
+      'full Atmosphere for environment, cube and planar captures',
+      'backgroundOnly supplies display sky only; remove captures or select full Atmosphere on a capable device',
+    );
   return select(runtime, environment).retain();
 }
 function lease(runtime: Runtime, storage: Generation): AtmosphereLease {

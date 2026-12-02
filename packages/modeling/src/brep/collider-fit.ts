@@ -3,8 +3,8 @@ import type { ModelingError } from '../errors';
 import type { EditMesh } from '../mesh';
 import { measure } from './measure';
 import { tessellateSampled } from './tessellate';
-import { brepError, type Shape } from './types';
-import { cross3, len3, type P3, sub3 } from './vec';
+import { brepFail, type Shape } from './types';
+import { boundsOf, cross3, dot3 as dot, len3, neg3 as negate, type P3, sub3 } from './vec';
 
 /**
  * Data-only fit of a B-rep shape by simple collider primitives. Nothing here
@@ -73,7 +73,7 @@ export function colliderFit(
   if (!m.ok) return err(m.error);
   const shapeVolume = m.value.volume;
   if (!(shapeVolume > 0)) {
-    return err(brepError('brep-bad-argument', 'a solid with positive volume'));
+    return brepFail('brep-bad-argument', 'a solid with positive volume');
   }
   const sampled = tessellateSampled(shape, {
     angle: options.angle ?? Math.PI / 64,
@@ -134,24 +134,6 @@ function surfaceSamples(mesh: EditMesh): P3[] {
     }
   }
   return out;
-}
-
-function boundsOf(pts: readonly P3[]): { lo: P3; hi: P3 } {
-  let lx = Infinity;
-  let ly = Infinity;
-  let lz = Infinity;
-  let hx = -Infinity;
-  let hy = -Infinity;
-  let hz = -Infinity;
-  for (const [x, y, z] of pts) {
-    lx = Math.min(lx, x);
-    ly = Math.min(ly, y);
-    lz = Math.min(lz, z);
-    hx = Math.max(hx, x);
-    hy = Math.max(hy, y);
-    hz = Math.max(hz, z);
-  }
-  return { lo: [lx, ly, lz], hi: [hx, hy, hz] };
 }
 
 function fitBox(pts: readonly P3[], lo: P3, hi: P3, shapeVolume: number): ColliderCandidate {
@@ -263,7 +245,7 @@ function signedDistance(f: HullFace, pts: readonly P3[], p: P3): number {
 /** Incremental 3D hull; returns its volume measured from an interior point. */
 function hullOf(pts: readonly P3[]): Result<{ volume: number; faces: number }, ModelingError> {
   const degenerate = (): Result<never, ModelingError> =>
-    err(brepError('brep-bad-argument', 'surface samples spanning a non-degenerate hull'));
+    brepFail('brep-bad-argument', 'surface samples spanning a non-degenerate hull');
   const { lo, hi } = boundsOf(pts);
   const scale = Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
   if (!(scale > 0)) return degenerate();
@@ -338,14 +320,6 @@ function hullOf(pts: readonly P3[]): Result<{ volume: number; faces: number }, M
     volume += dot(pa, cross3(pb, pc)) / 6;
   }
   return ok({ volume, faces: faces.length });
-}
-
-function dot(a: P3, b: P3): number {
-  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-
-function negate(v: P3): P3 {
-  return [-v[0], -v[1], -v[2]];
 }
 
 function indexOfExtreme(pts: readonly P3[], score: (p: P3) => number): number {

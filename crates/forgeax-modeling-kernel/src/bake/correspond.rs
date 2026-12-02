@@ -7,9 +7,7 @@ use crate::mesh::bvh::TriSoupBvh;
 use crate::mesh::geom::{cross, dot, length, normalize, sub, Vec3};
 use crate::mesh::NONE;
 
-use super::cage::{
-    build_base_averaged_normals, BakeDirection, BaseTriData, HardEdgeGrid, FACING_MIN,
-};
+use super::cage::{BakeDirection, BaseTriData, HardEdgeGrid, FACING_MIN};
 
 pub const OWN_SIDE_COS: f64 = 0.5;
 pub const FACES_BASE_MIN: f64 = 0.0;
@@ -239,80 +237,44 @@ pub fn bake_correspond(
         ));
     }
 
-    // Build BaseTriData fields
-    let averaged = build_base_averaged_normals(
-        &input.base_positions,
-        &input.base_indices,
-        &input.base_tri_group,
+    let base_data = BaseTriData::prepare(
+        input.base_positions,
+        input.base_indices,
+        input.base_tri_group,
+        input.base_tri_tagged,
+        &input.base_normals,
+        input.groups.iter().map(|g| g.direction),
     );
-    let mut shading = vec![0.0f64; base_tris * 9];
-    let mut face_n = vec![0.0f64; base_tris * 3];
-    for t in 0..base_tris {
-        let i0 = (input.base_indices[t * 3] as usize) * 3;
-        let i1 = (input.base_indices[t * 3 + 1] as usize) * 3;
-        let i2 = (input.base_indices[t * 3 + 2] as usize) * 3;
-        let p0 = [
-            input.base_positions[i0],
-            input.base_positions[i0 + 1],
-            input.base_positions[i0 + 2],
-        ];
-        let p1 = [
-            input.base_positions[i1],
-            input.base_positions[i1 + 1],
-            input.base_positions[i1 + 2],
-        ];
-        let p2 = [
-            input.base_positions[i2],
-            input.base_positions[i2 + 1],
-            input.base_positions[i2 + 2],
-        ];
-        let fn_v = normalize(cross(sub(p1, p0), sub(p2, p0)));
-        face_n[t * 3] = fn_v[0];
-        face_n[t * 3 + 1] = fn_v[1];
-        face_n[t * 3 + 2] = fn_v[2];
-        for k in 0..3 {
-            let vi = (input.base_indices[t * 3 + k] as usize) * 3;
-            shading[t * 9 + k * 3] = input.base_normals[vi];
-            shading[t * 9 + k * 3 + 1] = input.base_normals[vi + 1];
-            shading[t * 9 + k * 3 + 2] = input.base_normals[vi + 2];
-        }
-    }
-    let base_data = BaseTriData {
-        positions: input.base_positions,
-        indices: input.base_indices,
-        group: input.base_tri_group,
-        averaged,
-        shading,
-        face: face_n,
-        tagged: input.base_tri_tagged,
-    };
 
     // Build per-group detail BVHs (all + solid non-floater)
     let ng = input.groups.len().max(1);
     let mut g_all: Vec<Vec<usize>> = vec![Vec::new(); ng];
-    let mut g_solid: Vec<Vec<usize>> = vec![Vec::new(); ng];
-    let d_tris = input.detail.indices.len() / 3;
-    for t in 0..d_tris {
+    let mut has_floater = vec![false; ng];
+    for t in 0..input.detail.indices.len() / 3 {
         let g =
             (input.detail.tri_group.get(t).copied().unwrap_or(0)).clamp(0, ng as i32 - 1) as usize;
         g_all[g].push(t);
-        if input.detail.floater.get(t).copied().unwrap_or(0) == 0 {
-            g_solid[g].push(t);
-        }
+        has_floater[g] |= input.detail.floater.get(t).copied().unwrap_or(0) != 0;
     }
+    let build = |ids: &[usize]| {
+        TriSoupBvh::build(&input.detail.positions, &input.detail.indices, Some(ids))
+    };
     let mut detail_bvhs = Vec::with_capacity(ng);
     let mut detail_solid_bvhs = Vec::with_capacity(ng);
-    for g in 0..ng {
-        detail_bvhs.push(TriSoupBvh::build(
-            &input.detail.positions,
-            &input.detail.indices,
-            Some(&g_all[g]),
-        ));
-        detail_solid_bvhs.push(TriSoupBvh::build(
-            &input.detail.positions,
-            &input.detail.indices,
-            Some(&g_solid[g]),
-        ));
+    for (ids, has_floater) in g_all.iter().zip(has_floater) {
+        let all = build(ids);
+        let solid = if has_floater {
+            let solid: Vec<_> = ids
+                .iter()
+                .copied()
+                .filter(|&t| input.detail.floater.get(t).copied().unwrap_or(0) == 0)
+                .collect();
+            build(&solid)
+        } else {
+            all.clone()
+        };
+        detail_bvhs.push(all);
+        detail_solid_bvhs.push(solid);
     }
 
     // Tile-bin base triangles (32x32 tiles matching BAKE_TILE)

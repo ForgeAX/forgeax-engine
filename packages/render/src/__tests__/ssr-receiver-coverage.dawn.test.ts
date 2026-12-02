@@ -33,6 +33,7 @@ async function composePixels(
   normals: number[],
   radiance: number[],
   options: {
+    packedScene?: boolean;
     mips?: number[][];
     enabled?: number;
     temporal?: boolean;
@@ -43,7 +44,17 @@ async function composePixels(
   } = {},
 ) {
   const height = options.height ?? 2;
-  const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
+  const format = options.packedScene ? 'rg11b10ufloat' : 'rgba32float';
+  const device = (
+    await (
+      await rhi.requestAdapter()
+    )
+      .unwrap()
+      .requestDevice(
+        options.packedScene ? { requiredFeatures: ['rg11b10ufloat-renderable'] } : undefined,
+      )
+  ).unwrap();
+  const environment = options.packedScene ? 0.25 : 0.1;
   const common = readFileSync(resolve(process.cwd(), 'packages/shader/src/common.wgsl'), 'utf8');
   const compiler = await import(
     /* @vite-ignore */ new URL('../../../shader-compiler/dist/index.mjs', import.meta.url).href
@@ -110,7 +121,7 @@ async function composePixels(
   writePackedNormals(device, packed, width, height, normals);
   const views = [
     upload(width, height, radiance, options.mips),
-    upload(width, height, repeat([0.1, 0.1, 0.1, options.coverage ?? 1])),
+    upload(width, height, repeat([environment, environment, environment, options.coverage ?? 1])),
     upload(width, height, repeat([1, 1, 1, 1])),
     device.createTextureView(packed, {}).unwrap(),
   ];
@@ -128,7 +139,7 @@ async function composePixels(
   const output = device
     .createTexture({
       size: { width, height, depthOrArrayLayers: 1 },
-      format: 'rgba32float',
+      format,
       textureBindingViewDimension: '2d',
       usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT | GPU_TEXTURE_USAGE_COPY_SRC,
     })
@@ -185,7 +196,23 @@ async function composePixels(
       .createRenderPipeline({
         layout,
         vertex: { module, entryPoint: 'vs_ssr_compose', buffers: [] },
-        fragment: { module, entryPoint: 'fs_ssr_compose', targets: [{ format: 'rgba32float' }] },
+        fragment: {
+          module,
+          entryPoint: 'fs_ssr_compose',
+          targets: [
+            {
+              format,
+              ...(options.packedScene
+                ? {
+                    blend: {
+                      color: { operation: 'add', srcFactor: 'one', dstFactor: 'one' },
+                      alpha: { operation: 'add', srcFactor: 'zero', dstFactor: 'one' },
+                    },
+                  }
+                : {}),
+            },
+          ],
+        },
         primitive: { topology: 'triangle-list' },
       })
       .unwrap();
@@ -209,7 +236,7 @@ async function composePixels(
           view: device.createTextureView(output, {}).unwrap(),
           loadOp: 'clear',
           storeOp: 'store',
-          clearValue: [0, 0, 0, 0],
+          clearValue: options.packedScene ? [0.75, 0.75, 0.75, 1] : [0, 0, 0, 0],
         },
       ],
     });
@@ -312,4 +339,18 @@ it('samples the roughness pyramid at pixel centers without a half-pixel drift', 
     Math.abs((wrong[68] ?? 0) - expected),
     'old extra half-pixel is observable',
   ).toBeGreaterThan(0.05);
+});
+
+it('replaces a bright environment with a black SSR hit on packed Forward scene color', async (ctx) => {
+  if (!(await rhi.requestAdapter()).unwrap().features.has('rg11b10ufloat-renderable'))
+    return ctx.skip('The adapter has no packed HDR attachment');
+  const normals = Array.from({ length: 4 }, () => [0.5, 1, 0.5, 0.08]).flat();
+  const rays = [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+  const pixels = new Uint32Array(
+    (await composePixels(2, normals, rays, { packedScene: true, temporal: false })).buffer,
+  );
+  // The hit subtracts 0.25 from 0.75. The miss retains the original 0.75.
+  const half = (14 << 6) | ((14 << 6) << 11) | ((14 << 5) << 22);
+  const threeQuarters = half | 32 | (32 << 11) | (16 << 22);
+  expect(Array.from(pixels.subarray(0, 2))).toEqual([half >>> 0, threeQuarters >>> 0]);
 });

@@ -19,8 +19,9 @@ import {
   LIGHT_TEXTURE_RESAMPLE_COMPUTE_IDENTIFIER,
   LIGHT_TEXTURE_RESAMPLE_FRAGMENT_IDENTIFIER,
 } from '@forgeax/engine-shader';
-import type { AssetHandle, ManifestEntry } from '@forgeax/engine-types';
+import type { AssetHandle, ManifestEntry, TextureAsset } from '@forgeax/engine-types';
 import { err, fnv1a32, ok, type Result } from '@forgeax/engine-types';
+import { bgBuf, bgView, getOrInit } from '../assembly/bgl-helpers';
 import { meshSsboBuffer } from '../assembly/mesh-ssbo-grow';
 import { standardBloomAdmitted } from '../bloom-admission';
 import { hasCapsuleShadowDemand } from '../capsule-shadow/inspection';
@@ -32,9 +33,7 @@ import {
   atmosphereBindings,
   DIRECT_DFG_VIEW_SLOT,
   directDfgViewBinding,
-  FORWARD_HIZ_VIEW_SLOT,
   FORWARD_SCREEN_SURFACE_VIEW_SLOT,
-  FORWARD_SSR_COLOR_VIEW_SLOT,
   pushAtmosphereBindingResources,
   retainViewGroup,
   skyViewBindings,
@@ -57,9 +56,11 @@ import {
   hdrpBuffersCurrent,
   packClusterUniform,
 } from '../hdrp-buffers';
-import type {
-  ReflectedDirectLightSlotLayout,
-  StandardClusterReflectedAbi,
+import {
+  DirectLightSlotWriter,
+  type DirectLightSnapshot,
+  type ReflectedDirectLightSlotLayout,
+  type StandardClusterReflectedAbi,
 } from '../light-buffer-layout';
 import { forwardPunctualShadowPlan } from '../pipeline/forward-punctual-shadow-plan';
 import { currentForwardShadowReceiver } from '../pipeline/forward-shadow-admission';
@@ -82,11 +83,16 @@ import {
   type StandardClusterTransport,
   selectStandardClusterTransport,
 } from '../pipeline/standard-lighting/transport';
-import { DEFAULT_CLUSTER_GRID, DEFAULT_STANDARD_PROFILE } from '../pipeline/standard-profile';
+import {
+  DEFAULT_CLUSTER_GRID,
+  DEFAULT_STANDARD_PROFILE,
+  forwardPrepassDisabled,
+} from '../pipeline/standard-profile';
 import { prepareLightTextureSliceResample } from '../prepare/extended-lighting/light-texture-resample';
 import {
-  COOKIE_MATRIX_BYTES,
+  COOKIE_SLICE_CAPACITY,
   COOKIE_SLICE_MIP_CHAIN_BYTES,
+  IES_SLICE_CAPACITY,
   IES_SLICE_HEIGHT,
   IES_SLICE_WIDTH,
   writeCookieSliceMipChain,
@@ -94,7 +100,7 @@ import {
 import type { LightTextureSource } from '../prepare/extended-lighting/spot-modifiers';
 import type { RenderResourceScope } from '../publication/resource-scope';
 import { createPrimitiveBindGroup } from '../reflection/primitive-bindings';
-import type { CameraSnapshot, RenderHdrpClusterPhase } from '../render-contract';
+import type { CameraSnapshot } from '../render-contract';
 import type {
   DirectionalLightSnapshot,
   IesProfileSnapshot,
@@ -122,8 +128,12 @@ import { captureClusterWorkSample } from './cluster-work-conformance';
 // path; no additional render pass or submit owner is introduced.
 import type { BindGroupCounts, RenderFrameState } from './frame-snapshot';
 import { makeZeroCameraFallbackSnapshot } from './frame-snapshot';
-import { computeProjectionMatrix, computeViewMatrix, isLitMaterialSnapshot } from './helpers';
-import { LightTable } from './light-table';
+import {
+  computeProjectionMatrix,
+  computeViewMatrix,
+  isLitMaterialSnapshot,
+  unwrapRhi,
+} from './helpers';
 import {
   bindGroupChainLeaf2,
   findFromChain,
@@ -132,9 +142,15 @@ import {
   MESH_UBO_FULL_ARRAY_BYTES,
   rememberBindGroup,
 } from './mesh-ssbo';
-import type { PipelineState, RecordProfileRunner, RenderSystemInternals } from './render-context';
+import {
+  type PipelineState,
+  type RecordProfileRunner,
+  type RenderSystemInternals,
+  runRecordProfilePhase,
+} from './render-context';
+import { appendViewLightingEntries, extendedViewLightingResources } from './shadow-view-resources';
 import { standardLightingPipelineDemand } from './view-pipeline-demand';
-import { SHADOW_PARAMS_BYTES, VIEW_UNIFORM_BYTES } from './view-ubo';
+import { SHADOW_PARAMS_BYTES } from './view-ubo';
 
 export function projectDeviceOwnedBindGroup<T>(
   state:
@@ -151,14 +167,6 @@ export function projectDeviceOwnedBindGroup<T>(
   return state !== null && state !== undefined && state.device === device && state.layout === layout
     ? state.bindGroup
     : null;
-}
-
-function runHdrpClusterProfilePhase<T>(
-  runner: RecordProfileRunner | undefined,
-  phase: RenderHdrpClusterPhase,
-  action: () => T,
-): T {
-  return runner === undefined ? action() : runner(phase, action);
 }
 
 function mapClusterUploadFailure(
@@ -187,26 +195,20 @@ function publishedFeatureShaderEntry(
 ): ManifestEntry | undefined {
   const source = internals.getFeatureShaderSource?.(identifier);
   if (source === undefined) return undefined;
-  for (const entry of internals.shaderRegistry?.entries() ?? []) {
+  for (const entry of internals.shaderRegistry?.entries() ?? [])
     if (entry.wgsl === source) return entry;
-  }
   return undefined;
 }
 
-/** Retained View bind-group chain key; filled and consumed synchronously. */
-const viewChainKeys: object[] = [];
-/** Neutral binner origin for infinite-range directional members. */
-
-/** Only the closed stock pipeline/grid qualifies; borrowed declarations stay live. */
-function stockClusterMembership(
+const stockClusterMembership = (
   frameState: RenderFrameState,
   grid: PreparedStandardLighting['layout']['grid'],
-) {
-  return standardViewRecording(frameState.activePipeline) && grid === DEFAULT_CLUSTER_GRID
+) =>
+  standardViewRecording(frameState.activePipeline) && grid === DEFAULT_CLUSTER_GRID
     ? frameState.standardClusterMembership
     : undefined;
-}
 
+const viewChainKeys: object[] = [];
 const forwardSurfaceBindingKey = {};
 const planarBindingKey = {};
 const transmissionBindingKey = {};
@@ -233,38 +235,13 @@ export interface ViewBindGroupTargets {
   readonly projectorSampler?: import('@forgeax/engine-rhi').Sampler | undefined;
 }
 
-/** Read the admitted extended View resources once, in the original eager order. */
-function extendedViewLightingResources(pipelineState: PipelineState, extendedLighting: boolean) {
-  const iesProfileTextureView = pipelineState.iesProfileTextureView;
-  const cookieTextureView = pipelineState.cookieTextureView;
-  const cookieMatrixBuffer = pipelineState.cookieMatrixBuffer;
-  const ltcLambertTextureView = pipelineState.ltcLambertTextureView;
-  const ltcGgxTextureView = pipelineState.ltcGgxTextureView;
-  return extendedLighting &&
-    iesProfileTextureView !== undefined &&
-    cookieTextureView !== undefined &&
-    cookieMatrixBuffer !== undefined &&
-    ltcLambertTextureView !== undefined &&
-    ltcGgxTextureView !== undefined
-    ? {
-        sampler: pipelineState.defaultSampler,
-        iesProfileTextureView,
-        cookieTextureView,
-        ltcLambertTextureView,
-        ltcGgxTextureView,
-        cookieMatrixBuffer,
-      }
-    : undefined;
-}
-
 /** Resolve only the current View resources used by a fullscreen lighting receiver. */
 function requireViewBindingCurrent(current: (() => boolean) | undefined): void {
   if (current?.() === false)
-    throw new RhiError({
-      code: 'rhi-descriptor-invalid',
-      expected: 'current View binding inputs before and after native creation',
-      hint: 'discard the stale preparation and retry from its actual owners',
-    });
+    throw RhiError.invalidDescriptor(
+      'current View binding inputs before and after native creation',
+      'discard the stale preparation and retry from its actual owners',
+    );
 }
 
 /** A physical View can survive its recording context through retained GPU bindings. */
@@ -277,7 +254,7 @@ function directDfgViewReader(
     const current = owner?.deref();
     if (current === undefined || !current.isAlive())
       throw new Error('View direct DFG requires a live device scope');
-    return getOrCreateDirectDfgLut(device, current).unwrap().view;
+    return unwrapRhi(getOrCreateDirectDfgLut(device, current)).view;
   };
 }
 
@@ -288,7 +265,7 @@ function resolveSceneDepthView(
   const depth = targets?.sceneDepthTexture;
   return depth === undefined
     ? targets?.sceneDepth
-    : device.createTextureView(depth, { aspect: 'depth-only', dimension: '2d' }).unwrap();
+    : unwrapRhi(device.createTextureView(depth, { aspect: 'depth-only', dimension: '2d' }));
 }
 
 export function buildViewBindGroup(
@@ -304,25 +281,14 @@ export function buildViewBindGroup(
   if (shadowSampler === null) {
     return null;
   }
-  const graphShadowView = graphTargets?.directionalShadow;
-  const b3View =
-    graphShadowView !== undefined ? graphShadowView : pipelineState.shadowArrayFallbackTextureView;
-  // feat-20260612-point-light-shadows-urp-hdrp Round-2 F-1: bind the real
-  // ShadowAtlas cube_array view when point shadows are active in this
-  // frame; otherwise the 1x1x6 fallback (cleared to 1.0 = fully lit).
-  const pointShadowAtlas = frameState.pointShadowAtlas;
-  const atlasViewMaybe = pointShadowAtlas?.isAllocated() ? pointShadowAtlas.getAtlasView() : null;
-  const b5View =
-    atlasViewMaybe !== null ? atlasViewMaybe : pipelineState.shadowAtlasFallbackTextureView;
-  // feat-20260625-spot-light-shadow-mapping M2 / w21 (D-1 fragment side +
-  // D-5): bind the real spot shadow array view (graph-owned) when spot
-  // shadows run this frame; otherwise the depth-array fallback cleared to
-  // 1.0 (fully lit), the same `texture_depth_2d_array` shape as binding 3.
-  const graphSpotShadowView = graphTargets?.spotShadow;
-  const b8View =
-    graphSpotShadowView !== undefined
-      ? graphSpotShadowView
-      : pipelineState.shadowArrayFallbackTextureView;
+  // Missing shadow maps bind the matching Reverse-Z depth view cleared to zero.
+  const directional =
+    graphTargets?.directionalShadow ?? pipelineState.shadowArrayFallbackTextureView;
+  const atlas = frameState.pointShadowAtlas;
+  const point =
+    (atlas?.isAllocated() ? atlas.getAtlasView() : null) ??
+    pipelineState.shadowAtlasFallbackTextureView;
+  const spot = graphTargets?.spotShadow ?? pipelineState.shadowArrayFallbackTextureView;
   const cloudShadowView = graphTargets?.cloudShadow ?? pipelineState.defaultWhiteTextureView;
   const extendedLighting = pipelineState.extendedLightingAvailable ?? true;
   const extendedLightingResources = extendedViewLightingResources(pipelineState, extendedLighting);
@@ -353,9 +319,14 @@ export function buildViewBindGroup(
         keys.push(cluster.lightDataBuffer, cluster.clusterGridBuffer, cluster.lightIndexListBuffer);
     }
     const viewLayout = graphTargets?.viewBindGroupLayout ?? pipelineState.viewBindGroupLayout;
-    keys.push(...(graphTargets?.viewLayoutIdentity ?? [viewLayout]));
-    if (graphTargets?.hiZ !== undefined && graphTargets.ssrColor !== undefined)
-      keys.push(graphTargets.hiZ, graphTargets.ssrColor);
+    const layoutIdentity = graphTargets?.viewLayoutIdentity;
+    if (layoutIdentity === undefined) keys.push(viewLayout);
+    else keys.push(...layoutIdentity);
+    if (graphTargets?.hiZ !== undefined || graphTargets?.ssrColor !== undefined)
+      keys.push(
+        graphTargets.hiZ ?? pipelineState.defaultWhiteTextureView,
+        graphTargets.ssrColor ?? pipelineState.defaultWhiteTextureView,
+      );
     if (graphTargets?.sceneDepthTexture !== undefined) keys.push(graphTargets.sceneDepthTexture);
     else if (graphTargets?.sceneDepth !== undefined) keys.push(graphTargets.sceneDepth);
     pushAtmosphereBindingResources(keys, pipelineState, graphTargets?.atmosphere, viewLayout);
@@ -370,11 +341,11 @@ export function buildViewBindGroup(
     const pushTexture = (binding: number, texture: TextureView) => {
       if (slots === undefined || slots.has(binding)) keys.push(texture);
     };
-    pushTexture(3, b3View);
+    pushTexture(3, directional);
     keys.push(shadowSampler);
-    pushTexture(5, b5View);
+    pushTexture(5, point);
     keys.push(pipelineState.shadowParamsBuffer);
-    pushTexture(8, b8View);
+    pushTexture(8, spot);
     if (extendedLightingResources !== undefined) {
       keys.push(extendedLightingResources.sampler, extendedLightingResources.cookieMatrixBuffer);
       pushTexture(11, extendedLightingResources.iesProfileTextureView);
@@ -398,226 +369,59 @@ export function buildViewBindGroup(
     'view-main',
     () => {
       const sceneDepth = resolveSceneDepthView(internals.device, graphTargets);
-      const entries: BindGroupEntry[] = [
-        ...atmosphereBindings(pipelineState, graphTargets?.atmosphere, viewLayout),
-        ...(sceneDepth === undefined
-          ? []
-          : [
-              {
-                binding: 1,
-                resource: { kind: 'textureView' as const, value: sceneDepth },
-              },
-            ]),
-        {
-          binding: 0,
-          resource: {
-            kind: 'buffer',
-            value: { buffer: pipelineState.viewUniformBuffer, size: VIEW_UNIFORM_BYTES },
-          },
-        },
-        {
-          binding: 3,
-          resource: {
-            kind: 'textureView',
-            value: b3View,
-          },
-        },
-        {
-          binding: 4,
-          resource: {
-            kind: 'sampler',
-            value: shadowSampler,
-          },
-        },
-        ...(internals.device.caps.storageBuffer
-          ? [
-              {
-                binding: 5,
-                resource: { kind: 'textureView' as const, value: b5View },
-              },
-              {
-                binding: 6,
-                resource: {
-                  kind: 'buffer' as const,
-                  value: { buffer: pipelineState.shadowParamsBuffer },
-                },
-              },
-            ]
-          : []),
-        // feat-20260613-csm-cascaded-shadow-maps M5 / w28 (rebased to
-        // binding 7 on 2026-06-13 to make room for point-shadow 5/6):
-        // forward shaders declare binding 7 in common.wgsl (shared
-        // view BGL) but never reference it; only shadow_caster.wgsl
-        // reads it. Host writes a stable singleton buffer so every
-        // forward bind group entry stays populated.
-        {
-          binding: 7,
-          resource: {
-            kind: 'buffer',
-            value: { buffer: pipelineState.shadowCasterCascadeBuffer },
-          },
-        },
-        // feat-20260625-spot-light-shadow-mapping M3 / w21 (D-5):
-        // spot shadow 2D atlas (real spotShadowDepth view when spot
-        // shadows run this frame, else the 1x1 depth fallback). Always-on.
-        {
-          binding: 8,
-          resource: {
-            kind: 'textureView',
-            value: b8View,
-          },
-        },
-        ...(extendedLightingResources === undefined && projectorAvailable
-          ? [
-              {
-                binding: 11,
-                resource: {
-                  kind: 'textureView' as const,
-                  value: b11View,
-                },
-              },
-              {
-                binding: 12,
-                resource: {
-                  kind: 'sampler' as const,
-                  value: b12Sampler,
-                },
-              },
-            ]
-          : []),
-        ...(extendedLightingResources !== undefined
-          ? [
-              {
-                binding: FORWARD_HIZ_VIEW_SLOT,
-                resource: {
-                  kind: 'textureView' as const,
-                  value: graphTargets?.hiZ ?? pipelineState.defaultWhiteTextureView,
-                },
-              },
-              {
-                binding: FORWARD_SSR_COLOR_VIEW_SLOT,
-                resource: {
-                  kind: 'textureView' as const,
-                  value: graphTargets?.ssrColor ?? pipelineState.defaultWhiteTextureView,
-                },
-              },
-              {
-                binding: 9,
-                resource: {
-                  kind: 'sampler' as const,
-                  value: extendedLightingResources.sampler,
-                },
-              },
-              {
-                binding: 11,
-                resource: {
-                  kind: 'textureView' as const,
-                  value: extendedLightingResources.iesProfileTextureView,
-                },
-              },
-              {
-                binding: 12,
-                resource: {
-                  kind: 'textureView' as const,
-                  value: extendedLightingResources.cookieTextureView,
-                },
-              },
-              {
-                binding: 13,
-                resource: {
-                  kind: 'textureView' as const,
-                  value: extendedLightingResources.ltcLambertTextureView,
-                },
-              },
-              {
-                binding: 14,
-                resource: {
-                  kind: 'textureView' as const,
-                  value: extendedLightingResources.ltcGgxTextureView,
-                },
-              },
-              {
-                binding: 15,
-                resource: {
-                  kind: 'buffer' as const,
-                  value: {
-                    buffer: extendedLightingResources.cookieMatrixBuffer,
-                    size: COOKIE_MATRIX_BYTES,
-                  },
-                },
-              },
-            ]
-          : []),
-        ...(lowLimitCloudBindings
-          ? []
-          : [
-              {
-                binding: 16,
-                resource: {
-                  kind: 'textureView' as const,
-                  value: cloudShadowView,
-                },
-              },
-            ]),
-        {
-          binding: 17,
-          resource: {
-            kind: 'sampler' as const,
-            value: pipelineState.viewLinearSampler ?? pipelineState.defaultSampler,
-          },
-        },
-        // feat-20260625-spot-light-shadow-mapping w25: the per-spot
-        // fragment-read lightViewProj matrices fold into the View UBO
-        // (binding 0, `view.spotLightViewProj`) — no standalone binding 9
-        // (WebGL2 fragment uniform-buffer budget). binding 10 is the
-        // dedicated vertex-only Points/Lines viewport UBO.
-      ];
+      const entries = atmosphereBindings(pipelineState, graphTargets?.atmosphere, viewLayout);
+      if (sceneDepth !== undefined) entries.push(bgView(1, sceneDepth));
+      const slots = viewLayoutSlots(viewLayout);
+      appendViewLightingEntries(entries, pipelineState, {
+        storage: internals.device.caps.storageBuffer,
+        extended: extendedLightingResources,
+        projectorAvailable,
+        shadowSampler,
+        directional,
+        point,
+        spot,
+        cloud: cloudShadowView,
+        projector: b11View,
+        projectorSampler: b12Sampler,
+        linearSampler: pipelineState.viewLinearSampler ?? pipelineState.defaultSampler,
+        forwardReflections: slots !== undefined,
+        hiZ: graphTargets?.hiZ,
+        ssrColor: graphTargets?.ssrColor,
+      });
       const retainedEntries: BindGroupEntry[] = [
         ...entries,
         ...(sky == null ? [] : skyViewBindings(sky)),
-        {
-          binding: TRANSMISSION_BACKDROP_VIEW_SLOT,
-          resource: {
-            kind: 'textureView',
-            value: graphTargets?.transmissionBackdrop ?? pipelineState.defaultWhiteTextureView,
-          },
-        },
+        bgView(
+          TRANSMISSION_BACKDROP_VIEW_SLOT,
+          graphTargets?.transmissionBackdrop ?? pipelineState.defaultWhiteTextureView,
+        ),
         ...planarReflectionViewEntries(
           pipelineState.viewUniformBuffer,
           graphTargets?.planarReflection,
           pipelineState.defaultWhiteTextureView,
         ),
         ...(graphTargets?.cluster === undefined ? [] : clusterViewBindings(graphTargets.cluster)),
-        {
-          binding: FORWARD_SCREEN_SURFACE_VIEW_SLOT,
-          resource: {
-            kind: 'textureView',
-            value: graphTargets?.forwardScreenSurface ?? pipelineState.defaultWhiteTextureView,
-          },
-        },
+        bgView(
+          FORWARD_SCREEN_SURFACE_VIEW_SLOT,
+          graphTargets?.forwardScreenSurface ?? pipelineState.defaultWhiteTextureView,
+        ),
       ];
       const loadDirectDfg = directDfgViewReader(internals.device, internals.deviceScope);
-      const slots = viewLayoutSlots(viewLayout);
       if (slots?.has(DIRECT_DFG_VIEW_SLOT))
         retainedEntries.push(directDfgViewBinding(loadDirectDfg()));
-      const viewBindGroupResult = internals.device.createBindGroup({
-        label: 'pbr-view-bg',
-        layout: viewLayout,
-        entries:
-          slots === undefined
-            ? entries
-            : retainedEntries.filter(({ binding }) => slots.has(binding)),
-      });
-      if (!viewBindGroupResult.ok) throw viewBindGroupResult.error;
-      requireViewBindingCurrent(current);
-      retainViewGroup(
-        viewBindGroupResult.value,
-        viewLayout,
-        retainedEntries,
-        sky ?? undefined,
-        loadDirectDfg,
+      const viewBindGroup = unwrapRhi(
+        internals.device.createBindGroup({
+          label: 'pbr-view-bg',
+          layout: viewLayout,
+          entries:
+            slots === undefined
+              ? entries
+              : retainedEntries.filter(({ binding }) => slots.has(binding)),
+        }),
       );
-      return viewBindGroupResult.value;
+      requireViewBindingCurrent(current);
+      retainViewGroup(viewBindGroup, viewLayout, retainedEntries, sky ?? undefined, loadDirectDfg);
+      return viewBindGroup;
     },
     bindGroupCounts,
   );
@@ -653,49 +457,27 @@ export function buildPerFrameBindGroups(
   hdrpClusterMembershipBindGroup: BindGroup | null;
 } {
   requireViewBindingCurrent(current);
-  // View main (#1) chain = b0(viewUniformBuffer), b3(graph shadowDepth view or
-  // shadowArrayFallbackTextureView), b4(shadowSampler), b5(atlas view), b6
-  // (shadowParams); variant 'view-main'. Cluster entries are projected with the View.
-  // Mesh (#2) chain = inner b0 buffer (meshStorageBuffer.buffer); variant 'mesh'.
-  let viewBindGroup: BindGroup | null = null;
-  let meshBindGroup: BindGroup | null = null;
-  // The prepared Standard topology supplies the Cluster View resources.
-  // A missing declaration is the prewarm /
-  // non-Standard path and must not allocate or bind the Cluster bundle based
-  // on the install-time pipeline identity alone.
-  const clusteredLighting = standardLighting?.kind === 'clustered';
   const membershipLayout = pipelineState.hdrpClusterMembershipBindGroupLayout;
   const membership = frameState.hdrpClusterMembership;
   // The graph's Cluster producer also serves RenderFeature consumers and
   // warmup frames with no ordinary meshes. Its lifetime follows the accepted
   // lighting topology, not the ordinary raster validation count.
-  const expectedHdrpBuffers = clusteredLighting
-    ? getOrCreateHdrpBuffers(
-        internals,
-        frameState.installedPipelineConfig?.clusterGrid,
-        frameState.standardClusterTextureExtent,
-      )
-    : null;
-  const currentMembership =
-    expectedHdrpBuffers !== null &&
-    expectedHdrpBuffers.kind === 'storage' &&
+  const expectedHdrpBuffers =
+    standardLighting?.kind === 'clustered'
+      ? getOrCreateHdrpBuffers(
+          internals,
+          frameState.installedPipelineConfig?.clusterGrid,
+          frameState.standardClusterTextureExtent,
+        )
+      : null;
+  const hdrpClusterMembershipBindGroup =
+    expectedHdrpBuffers?.kind === 'storage' &&
     membership?.clusterGridBuffer === expectedHdrpBuffers.clusterGridBuffer
       ? projectDeviceOwnedBindGroup(membership, internals.device, membershipLayout)
       : null;
-  // Selection may run before lighting preparation. Only the writer retires a
-  // membership binding when its device, layout or buffers actually change.
-  const hdrpClusterMembershipBindGroup: BindGroup | null = clusteredLighting
-    ? currentMembership
-    : null;
-  if (hasValidated) {
-    // Shadow atlas view comes from the typed graph target.
-    // Graph owns the texture lifecycle; record-stage reads the resolved
-    // view each frame (D-2 SSOT). When the graph has not allocated the
-    // target (castShadow:false or shadowMapSize=0),
-    // `getColorTargetView` returns undefined and we fall through to the
-    // 1x1 fallback view that keeps the BGL satisfied.
-    if (includeView) {
-      viewBindGroup = buildViewBindGroup(
+  const needsView = hasValidated && includeView;
+  const viewBindGroup = needsView
+    ? buildViewBindGroup(
         internals,
         frameState,
         pipelineState,
@@ -703,35 +485,18 @@ export function buildPerFrameBindGroups(
         { ...graphTargets, cluster: expectedHdrpBuffers ?? undefined },
         false,
         current,
-      );
-      if (viewBindGroup === null) {
-        return {
-          viewBindGroup: null,
-          meshBindGroup: null,
-          clusterViewReady: false,
-          hdrpClusterMembershipBindGroup,
-        };
-      }
-    }
-
-    // M3 / w10 (D-3 hard constraint): use the inner `.buffer` as the
-    // WeakMap chain key so the cache tracks the underlying GPU buffer
-    // identity. The wrapper object's identity is stable across grow
-    // events; using the wrapper would defeat AC-07 cache invalidation.
-    meshBindGroup = meshSlotBindGroup(
-      internals.device,
-      frameState,
-      pipelineState,
-      bindGroupCounts,
-      0,
-      current,
-    );
-  }
-  requireViewBindingCurrent(current);
+      )
+    : null;
+  const viewReady = !needsView || viewBindGroup !== null;
+  const meshBindGroup =
+    hasValidated && viewReady
+      ? meshSlotBindGroup(internals.device, frameState, pipelineState, bindGroupCounts, 0, current)
+      : null;
+  if (viewReady) requireViewBindingCurrent(current);
   return {
     viewBindGroup,
     meshBindGroup,
-    clusterViewReady: expectedHdrpBuffers !== null,
+    clusterViewReady: viewReady && expectedHdrpBuffers !== null,
     hdrpClusterMembershipBindGroup,
   };
 }
@@ -1121,18 +886,98 @@ function prepareStandardLightingTopology(
   return ok({ kind: 'clustered', prepared: prepared.value, transport: transport.value });
 }
 
-const MODIFIER_DIGESTS = new WeakMap<Uint8Array, number>();
+type ModifierPayload = Uint8Array | TextureAsset;
 
-// Prepared light-texture chains are cached per immutable asset, so memoizing
-// by payload identity keeps the steady-state frame from rehashing ~350 KiB
-// per textured light while a changed payload still re-uploads.
-function modifierDigest(data: Uint8Array): number {
-  const cached = MODIFIER_DIGESTS.get(data);
-  if (cached !== undefined) return cached;
-  const hash = fnv1a32(data);
-  const digest = hash >>> 0;
-  MODIFIER_DIGESTS.set(data, digest);
-  return digest;
+function sameModifierBytes(left: Uint8Array, right: Uint8Array): boolean {
+  if (left.byteLength !== right.byteLength) return false;
+  if (left.buffer === right.buffer && left.byteOffset === right.byteOffset) return true;
+  for (let i = 0; i < left.length; i++) if (left[i] !== right[i]) return false;
+  return true;
+}
+
+function sameModifierPayload(left: ModifierPayload, right: ModifierPayload): boolean {
+  if (!('kind' in left)) return !('kind' in right) && sameModifierBytes(left, right);
+  if (!('kind' in right)) return false;
+  return (
+    left.format === right.format &&
+    left.colorSpace === right.colorSpace &&
+    left.encoding === right.encoding &&
+    left.shape.viewDimension === '2d' &&
+    right.shape.viewDimension === '2d' &&
+    left.shape.extent.width === right.shape.extent.width &&
+    left.shape.extent.height === right.shape.extent.height &&
+    left.mips.kind === right.mips.kind &&
+    (left.mips.kind !== 'packed' ||
+      (right.mips.kind === 'packed' && left.mips.levelCount === right.mips.levelCount)) &&
+    sameModifierBytes(left.data, right.data)
+  );
+}
+
+// Byte-identical immutable revisions share the resident upload without keeping their data alive.
+export type { LightModifierVersion };
+
+class LightModifierVersion extends WeakRef<ModifierPayload> {
+  private digest?: number;
+
+  contentDigest(payload: ModifierPayload): number {
+    this.digest ??= fnv1a32('kind' in payload ? payload.data : payload);
+    return this.digest;
+  }
+
+  constructor(
+    payload: ModifierPayload,
+    readonly id: number,
+    readonly sample: number,
+  ) {
+    super(payload);
+  }
+}
+
+const modifierIds = new WeakMap<ModifierPayload, number>();
+let nextModifierId = 0;
+// Keep a changing pair per physical IES/cookie lane available without retaining source bytes.
+const RECENT_MODIFIERS = 2 * (COOKIE_SLICE_CAPACITY + IES_SLICE_CAPACITY);
+function modifierVersion(
+  recent: LightModifierVersion[],
+  previous: LightModifierVersion | undefined,
+  payload: ModifierPayload,
+): LightModifierVersion {
+  const id = modifierIds.get(payload);
+  if (id !== undefined && previous?.id === id) return previous;
+  return changedModifierVersion(recent, previous, payload, id);
+}
+
+function changedModifierVersion(
+  recent: LightModifierVersion[],
+  previous: LightModifierVersion | undefined,
+  payload: ModifierPayload,
+  id: number | undefined,
+): LightModifierVersion {
+  const cached = id === undefined ? undefined : recent[id % RECENT_MODIFIERS];
+  const reusable = cached?.id === id ? cached : undefined;
+  const bytes = 'kind' in payload ? payload.data : payload;
+  const sample =
+    reusable?.sample ??
+    ((bytes[0] ?? 0) << 24) |
+      ((bytes[Math.floor(bytes.length / 4)] ?? 0) << 16) |
+      ((bytes[Math.floor(bytes.length / 2)] ?? 0) << 8) |
+      (bytes[bytes.length - 1] ?? 0);
+  const resident = previous?.sample === sample ? previous.deref() : undefined;
+  if (
+    previous !== undefined &&
+    resident !== undefined &&
+    (reusable === undefined ||
+      reusable.contentDigest(payload) === previous.contentDigest(resident)) &&
+    sameModifierPayload(resident, payload)
+  ) {
+    modifierIds.set(payload, previous.id);
+    return previous;
+  }
+  if (reusable !== undefined) return reusable;
+  const version = new LightModifierVersion(payload, id ?? ++nextModifierId, sample);
+  if (id === undefined) modifierIds.set(payload, version.id);
+  recent[version.id % RECENT_MODIFIERS] = version;
+  return version;
 }
 
 /** Compare the submitted float values, including the sign of zero. NaNs are rewritten. */
@@ -1145,7 +990,7 @@ function sameModifierMatrix(written: Float32Array | undefined, matrix: Float32Ar
   return true;
 }
 
-const WHITE_LIGHT_TEXTURE_CHAIN = new Uint8Array(COOKIE_SLICE_MIP_CHAIN_BYTES).fill(255);
+let whiteLightTextureChain: Uint8Array | undefined;
 
 /**
  * Upload authored light modifier payloads into the renderer-owned array
@@ -1175,116 +1020,118 @@ export function writeLightModifierTextures(
     pipelineState.spotModifierUploadState = state;
   }
   const uploadState = state;
-  const writeChain = (slice: number, chain: Uint8Array): void => {
-    if (cookieTexture === undefined) return;
-    const result = writeCookieSliceMipChain(internals.device, cookieTexture, slice, chain);
-    if (!result.ok) throw result.error;
+  uploadState.recent ??= [];
+  const recent = uploadState.recent;
+  const uploadSource = (slice: number, source: LightTextureSource, texture: Texture): void => {
+    const payload = source.kind === 'mip-chain' ? source.data : source.asset;
+    const previous = uploadState.cookie.get(slice);
+    const version = modifierVersion(recent, previous, payload);
+    if (
+      version === previous ||
+      frameState?.pendingLightTextureResamples?.some((pending) => pending.slice === slice)
+    )
+      return;
+    let chain: Uint8Array;
+    if (source.kind === 'mip-chain') {
+      if (source.data.byteLength !== COOKIE_SLICE_MIP_CHAIN_BYTES) return;
+      chain = source.data;
+    } else {
+      const resampled = prepareLightTextureSliceResample({
+        device: internals.device,
+        factory: internals.immediateShaderModuleFactory ?? internals.shaderModuleFactory,
+        programs: {
+          compute: publishedFeatureShaderEntry(
+            internals,
+            LIGHT_TEXTURE_RESAMPLE_COMPUTE_IDENTIFIER,
+          ),
+          fragment: publishedFeatureShaderEntry(
+            internals,
+            LIGHT_TEXTURE_RESAMPLE_FRAGMENT_IDENTIFIER,
+          ),
+        },
+        target: texture,
+        slice,
+        asset: source.asset,
+      });
+      if (resampled.ok && frameState !== undefined) {
+        frameState.pendingLightTextureResamples ??= [];
+        frameState.pendingLightTextureResamples.push({
+          slice,
+          work: resampled.value,
+          onSubmitted: () => uploadState.cookie.set(slice, version),
+        });
+        return;
+      }
+      if (resampled.ok) resampled.value.discard();
+      internals.errorRegistry.fire(
+        resampled.ok
+          ? RhiError.runtimeFailure(
+              'GPU resampling work is attached to a Renderer-owned frame graph',
+              'queue the prepared result on the active RenderFrameState before recording',
+            )
+          : resampled.error,
+      );
+      whiteLightTextureChain ??= new Uint8Array(COOKIE_SLICE_MIP_CHAIN_BYTES).fill(255);
+      chain = whiteLightTextureChain;
+    }
+    unwrapRhi(writeCookieSliceMipChain(internals.device, texture, slice, chain));
+    uploadState.cookie.set(slice, version);
   };
   const uploadLightTexture = (
     slice: number | undefined,
     source: LightTextureSource | undefined,
     matrix?: Float32Array,
   ): void => {
-    if (slice !== undefined && source !== undefined && cookieTexture) {
-      const payload = source.kind === 'mip-chain' ? source.data : source.asset.data;
-      const digest = modifierDigest(payload);
-      const alreadyQueued =
-        frameState?.pendingLightTextureResamples?.some((pending) => pending.slice === slice) ===
-        true;
-      if (uploadState.cookie.get(slice) !== digest && !alreadyQueued) {
-        if (source.kind === 'mip-chain') {
-          if (source.data.byteLength === COOKIE_SLICE_MIP_CHAIN_BYTES) {
-            writeChain(slice, source.data);
-            uploadState.cookie.set(slice, digest);
-          }
-        } else {
-          const resamplePrograms = {
-            compute: publishedFeatureShaderEntry(
-              internals,
-              LIGHT_TEXTURE_RESAMPLE_COMPUTE_IDENTIFIER,
-            ),
-            fragment: publishedFeatureShaderEntry(
-              internals,
-              LIGHT_TEXTURE_RESAMPLE_FRAGMENT_IDENTIFIER,
-            ),
-          };
-          const resampled = prepareLightTextureSliceResample({
-            device: internals.device,
-            factory: internals.immediateShaderModuleFactory ?? internals.shaderModuleFactory,
-            programs: resamplePrograms,
-            target: cookieTexture,
-            slice: slice,
-            asset: source.asset,
-          });
-          if (!resampled.ok) {
-            internals.errorRegistry.fire(resampled.error);
-            writeChain(slice, WHITE_LIGHT_TEXTURE_CHAIN);
-            uploadState.cookie.set(slice, digest);
-          } else if (frameState === undefined) {
-            resampled.value.discard();
-            internals.errorRegistry.fire(
-              new RhiError({
-                code: 'webgpu-runtime-error',
-                expected: 'GPU resampling work is attached to a Renderer-owned frame graph',
-                hint: 'queue the prepared result on the active RenderFrameState before recording',
-              }),
-            );
-            writeChain(slice, WHITE_LIGHT_TEXTURE_CHAIN);
-            uploadState.cookie.set(slice, digest);
-          } else {
-            const pending = frameState.pendingLightTextureResamples ?? [];
-            pending.push({
-              slice: slice,
-              work: resampled.value,
-              onSubmitted: () => uploadState.cookie.set(slice as number, digest),
-            });
-            frameState.pendingLightTextureResamples = pending;
-          }
-        }
-      }
-    }
+    if (slice !== undefined && source !== undefined && cookieTexture)
+      uploadSource(slice, source, cookieTexture);
     if (slice !== undefined && matrix !== undefined && cookieMatrixBuffer) {
       const written = uploadState.cookieMatrix.get(slice);
       if (!sameModifierMatrix(written, matrix)) {
-        const result = internals.device.queue.writeBuffer(
-          cookieMatrixBuffer,
-          slice * 16 * Float32Array.BYTES_PER_ELEMENT,
-          matrix,
+        unwrapRhi(
+          internals.device.queue.writeBuffer(
+            cookieMatrixBuffer,
+            slice * 16 * Float32Array.BYTES_PER_ELEMENT,
+            matrix,
+          ),
         );
-        if (!result.ok) throw result.error;
         if (written?.length === matrix.length) written.set(matrix);
         else uploadState.cookieMatrix.set(slice, matrix.slice());
       }
     }
   };
-  let uploadedIesSlices: Set<number> | undefined;
-  const uploadIes = (profile: IesProfileSnapshot): void => {
-    if (
-      profile.iesProfileSlice !== undefined &&
-      profile.iesProfileData !== undefined &&
-      iesTexture
-    ) {
-      uploadedIesSlices ??= new Set();
-      if (uploadedIesSlices.has(profile.iesProfileSlice)) return;
-      uploadedIesSlices.add(profile.iesProfileSlice);
-      if (profile.iesProfileData.byteLength === IES_SLICE_WIDTH * IES_SLICE_HEIGHT * 2) {
-        const digest = modifierDigest(profile.iesProfileData);
-        if (uploadState.ies.get(profile.iesProfileSlice) !== digest) {
-          const result = internals.device.queue.writeTexture(
-            {
-              texture: iesTexture,
-              mipLevel: 0,
-              origin: { x: 0, y: 0, z: profile.iesProfileSlice },
-            },
-            profile.iesProfileData,
-            { offset: 0, bytesPerRow: IES_SLICE_WIDTH * 2, rowsPerImage: IES_SLICE_HEIGHT },
-            { width: IES_SLICE_WIDTH, height: IES_SLICE_HEIGHT, depthOrArrayLayers: 1 },
-          );
-          if (!result.ok) throw result.error;
-          uploadState.ies.set(profile.iesProfileSlice, digest);
-        }
-      }
+  let uploadedIesSlices = 0;
+  let otherIesSlices: Set<number> | undefined;
+  const uploadIes = ({
+    iesProfileSlice: slice,
+    iesProfileData: data,
+  }: IesProfileSnapshot): void => {
+    if (slice === undefined || data === undefined || !iesTexture) return;
+    // Extracted IES slices occupy 32 lanes. Out-of-range input still reaches device validation.
+    const bit =
+      Number.isInteger(slice) && slice >= 0 && slice < Math.min(32, IES_SLICE_CAPACITY)
+        ? 1 << slice
+        : 0;
+    if (bit === 0) {
+      otherIesSlices ??= new Set();
+      if (otherIesSlices.has(slice)) return;
+      otherIesSlices.add(slice);
+    } else {
+      if ((uploadedIesSlices & bit) !== 0) return;
+      uploadedIesSlices |= bit;
     }
+    if (data.byteLength !== IES_SLICE_WIDTH * IES_SLICE_HEIGHT * 2) return;
+    const previous = uploadState.ies.get(slice);
+    const version = modifierVersion(recent, previous, data);
+    if (version === previous) return;
+    unwrapRhi(
+      internals.device.queue.writeTexture(
+        { texture: iesTexture, mipLevel: 0, origin: { x: 0, y: 0, z: slice } },
+        data,
+        { offset: 0, bytesPerRow: IES_SLICE_WIDTH * 2, rowsPerImage: IES_SLICE_HEIGHT },
+        { width: IES_SLICE_WIDTH, height: IES_SLICE_HEIGHT, depthOrArrayLayers: 1 },
+      ),
+    );
+    uploadState.ies.set(slice, version);
   };
   for (const point of lights.point) uploadIes(point);
   for (const spot of lights.spot) {
@@ -1301,20 +1148,11 @@ export function writeLightModifierTextures(
   }
 }
 
-/**
- * feat-20260704 M3/w18: write the point-shadow params UBO (bound at viewBg
- * binding 6), extracted verbatim from `recordFrame`.
- *
- * feat-20260612-point-light-shadows-urp-hdrp Round-2 F-1: 4 lanes x vec4<f32>;
- * lane[shadowAtlasLayer] = (near, far, depthBias, normalBias). Lanes for non-shadow
- * slots stay zero (the WGSL sample path is gated by PointLight.shadowAtlasLayer
- * >= 0). Always writes the complete Point/Spot block so stale non-zero lanes from a previous
- * frame's allocation cannot poison the current frame. The Render World light
- * roster keeps its arrays until a light changes, so a buffer already holding
- * this roster's block is not rewritten.
- *
- * @internal
- */
+const SHADOW_PARAMS_SCRATCH = new Float32Array(
+  SHADOW_PARAMS_BYTES / Float32Array.BYTES_PER_ELEMENT,
+);
+
+/** Write a complete point/spot shadow block when its buffer or extracted light roster changes. */
 export function writeShadowParamsBuffer(
   internals: RenderSystemInternals,
   frameState: RenderFrameState,
@@ -1328,19 +1166,15 @@ export function writeShadowParamsBuffer(
     written.spot === frameState.spotShadowSnapshots
   )
     return;
-  const SHADOW_PARAMS_LANE_COUNT = 4;
-  const SHADOW_PARAMS_FLOATS_PER_LANE = 4;
-  const shadowParamsArr = new Float32Array(SHADOW_PARAMS_BYTES / Float32Array.BYTES_PER_ELEMENT);
-  for (let i = 0; i < frameState.pointShadowSnapshots.length; i++) {
-    const ps = frameState.pointShadowSnapshots[i];
+  const shadowParamsArr = SHADOW_PARAMS_SCRATCH;
+  shadowParamsArr.fill(0);
+  for (const ps of frameState.pointShadowSnapshots) {
     if (ps === undefined) continue;
     const layer = ps.shadowAtlasLayer;
-    if (layer < 0 || layer >= SHADOW_PARAMS_LANE_COUNT) continue;
-    const base = layer * SHADOW_PARAMS_FLOATS_PER_LANE;
-    const near = ps.nearPlane;
-    const far = ps.farPlane;
-    shadowParamsArr[base] = near;
-    shadowParamsArr[base + 1] = far;
+    if (layer < 0 || layer >= 4) continue;
+    const base = layer * 4;
+    shadowParamsArr[base] = ps.nearPlane;
+    shadowParamsArr[base + 1] = ps.farPlane;
     shadowParamsArr[base + 2] = ps.depthBias;
     // normalBias is authored in cube texels; one texel of a 90-degree face
     // spans 2 / mapSize world units per unit of light distance.
@@ -1348,28 +1182,19 @@ export function writeShadowParamsBuffer(
       ps.shadowBiasMode === 1 ? ps.normalBias : (ps.normalBias * 2) / Math.max(ps.mapSize, 1);
     shadowParamsArr.set(ps.position, 48 + base);
     shadowParamsArr[51 + base] = 0;
-    shadowParamsArr.set(
-      [
-        ps.pcfKernelSize ?? 3,
-        ps.shadowBiasMode ?? 0,
-        ps.shadowIntensity ?? 1,
-        ps.shadowFilter ?? 6,
-      ],
-      16 + base,
-    );
+    shadowParamsArr[16 + base] = ps.pcfKernelSize ?? 3;
+    shadowParamsArr[17 + base] = ps.shadowBiasMode ?? 0;
+    shadowParamsArr[18 + base] = ps.shadowIntensity ?? 1;
+    shadowParamsArr[19 + base] = ps.shadowFilter ?? 6;
   }
   for (const spot of frameState.spotShadowSnapshots) {
     const layer = spot.shadowAtlasTile;
     if (layer < 0 || layer >= 4) continue;
-    shadowParamsArr.set(
-      [
-        spot.pcfKernelSize ?? 3,
-        spot.shadowBiasMode ?? 0,
-        spot.shadowFilter ?? 6,
-        spot.shadowMapAspect ?? 1,
-      ],
-      32 + layer * 4,
-    );
+    const base = 32 + layer * 4;
+    shadowParamsArr[base] = spot.pcfKernelSize ?? 3;
+    shadowParamsArr[base + 1] = spot.shadowBiasMode ?? 0;
+    shadowParamsArr[base + 2] = spot.shadowFilter ?? 6;
+    shadowParamsArr[base + 3] = spot.shadowMapAspect ?? 1;
   }
   const shadowParamsWriteRes = internals.device.queue.writeBuffer(
     pipelineState.shadowParamsBuffer,
@@ -1423,6 +1248,114 @@ function hasLitRasterDemand(renderables: FrameList<RenderableSnapshot>): boolean
   return false;
 }
 
+/** A failed slot-range write: the RHI cause, or the slot range the queue rejected. */
+export interface LightTableWriteFailure {
+  readonly code: string;
+  readonly expected: string;
+  readonly hint: string;
+  readonly detail?: unknown;
+}
+
+/** Packed DirectLightSlot records for a storage Cluster bundle; uploads changed slot runs only. */
+export class LightTable {
+  private readonly sources: (DirectLightSnapshot | undefined)[] = [];
+  private readonly projector: (boolean | undefined)[] = [];
+  private readonly channelMappings: Uint32Array;
+  private readonly projectedShadows: Uint8Array;
+  private readonly written: Uint8Array;
+  private readonly words: Uint32Array;
+  private readonly writer: DirectLightSlotWriter;
+  private packedSlots = 0;
+  uploadedBytes = 0;
+
+  constructor(
+    private readonly device: RhiDevice,
+    private readonly buffer: Buffer,
+    private readonly layout: ReflectedDirectLightSlotLayout,
+  ) {
+    this.written = new Uint8Array(layout.capacity);
+    this.channelMappings = new Uint32Array(layout.capacity);
+    this.projectedShadows = new Uint8Array(layout.capacity);
+    this.words = new Uint32Array(layout.capacity * layout.floatCount);
+    this.writer = new DirectLightSlotWriter(layout);
+  }
+
+  write(
+    local: readonly { readonly source?: DirectLightSnapshot | undefined }[],
+    projectorSlot: number | undefined,
+    channelMapping = 0,
+    projectedShadows?: Uint8Array,
+  ): Result<void, LightTableWriteFailure> {
+    this.uploadedBytes = 0;
+    this.packedSlots = 0;
+    if (local.length > this.layout.capacity)
+      return err({
+        code: 'limit-exceeded',
+        expected: 'local lights fit the reflected storage table',
+        hint: 'admit lights within the reflected direct light capacity',
+        detail: { count: local.length, capacity: this.layout.capacity },
+      });
+    if (this.sources.length > local.length) this.sources.length = local.length;
+    let first = -1;
+    for (let slot = 0; slot < local.length; slot += 1) {
+      const source = local[slot]?.source;
+      const selected = projectorSlot === undefined ? undefined : projectorSlot === slot;
+      const projectedChannel = projectedShadows?.[slot] ?? 0;
+      if (source === undefined) {
+        this.sources[slot] = undefined;
+      } else if (
+        this.sources[slot] !== source ||
+        this.projector[slot] !== selected ||
+        this.channelMappings[slot] !== channelMapping ||
+        this.projectedShadows[slot] !== projectedChannel
+      ) {
+        this.writer.write(source, selected, channelMapping, projectedChannel);
+        this.packedSlots++;
+        if (this.writer.copyChanged(this.words, slot * this.layout.floatCount))
+          this.written[slot] = 0;
+        this.sources[slot] = source;
+        this.projector[slot] = selected;
+        this.channelMappings[slot] = channelMapping;
+        this.projectedShadows[slot] = projectedChannel;
+      }
+      if (source !== undefined && this.written[slot] !== 1) {
+        if (first < 0) first = slot;
+        continue;
+      }
+      if (first >= 0) {
+        const written = this.upload(first, slot);
+        if (!written.ok) return written;
+        first = -1;
+      }
+    }
+    return first >= 0 ? this.upload(first, local.length) : ok(undefined);
+  }
+
+  inspect(): { readonly packedSlots: number; readonly uploadedBytes: number } {
+    return Object.freeze({ packedSlots: this.packedSlots, uploadedBytes: this.uploadedBytes });
+  }
+
+  private upload(first: number, end: number): Result<void, LightTableWriteFailure> {
+    const written = this.device.queue.writeBuffer(
+      this.buffer,
+      first * this.layout.byteSize,
+      this.words,
+      first * this.layout.floatCount,
+      (end - first) * this.layout.floatCount,
+    );
+    if (!written.ok) {
+      for (let slot = first; slot < end; slot += 1) {
+        this.sources[slot] = undefined;
+        this.written[slot] = 0;
+      }
+      return err(written.error);
+    }
+    this.written.fill(1, first, end);
+    this.uploadedBytes += (end - first) * this.layout.byteSize;
+    return ok(undefined);
+  }
+}
+
 const LIGHT_TABLES = new WeakMap<object, LightTable>();
 
 /** The light table of a storage bundle; a replaced bundle starts a fresh table. */
@@ -1431,12 +1364,11 @@ export function lightTableOf(
   buffers: Extract<NonNullable<ReturnType<typeof getOrCreateHdrpBuffers>>, { kind: 'storage' }>,
   layout: ReflectedDirectLightSlotLayout,
 ): LightTable {
-  let table = LIGHT_TABLES.get(buffers);
-  if (table === undefined) {
-    table = new LightTable(internals.device, buffers.lightDataBuffer, layout);
-    LIGHT_TABLES.set(buffers, table);
-  }
-  return table;
+  return getOrInit(
+    LIGHT_TABLES,
+    buffers,
+    () => new LightTable(internals.device, buffers.lightDataBuffer, layout),
+  );
 }
 
 function captureClusterTableWork(
@@ -1473,6 +1405,13 @@ interface ClusterWriteResources {
   readonly gpuMembership: boolean;
 }
 
+function clusterUnavailable(
+  lightCount: number,
+  reason: string,
+): Result<never, StandardClusterTransportUnavailableError> {
+  return err(new StandardClusterTransportUnavailableError(lightCount, reason));
+}
+
 function resolveClusterWriteResources(
   internals: RenderSystemInternals,
   frameState: RenderFrameState,
@@ -1482,37 +1421,29 @@ function resolveClusterWriteResources(
   membershipBindGroupLayout: BindGroupLayout | null,
   pipelineState: PipelineState | undefined,
 ): Result<ClusterWriteResources, RenderError> {
+  const lightCount = prepared.local.length;
   const reflectedAbi = pipelineState?.standardClusterAbi ?? internals.standardClusterAbi;
-  if (reflectedAbi === undefined) {
-    return err(
-      new StandardClusterTransportUnavailableError(
-        prepared.local.length,
-        'the published Standard PBR variant is missing compatible Cluster reflection',
-      ),
+  if (reflectedAbi === undefined)
+    return clusterUnavailable(
+      lightCount,
+      'the published Standard PBR variant is missing compatible Cluster reflection',
     );
-  }
   const gpuMembership = transport.producer === 'gpu';
-  if (gpuMembership && (!gpuMembershipPipelineReady || membershipBindGroupLayout === null)) {
-    return err(
-      new StandardClusterTransportUnavailableError(
-        prepared.local.length,
-        'the selected GPU Cluster producer requires a ready membership pipeline and bind-group layout',
-      ),
+  if (gpuMembership && (!gpuMembershipPipelineReady || membershipBindGroupLayout === null))
+    return clusterUnavailable(
+      lightCount,
+      'the selected GPU Cluster producer requires a ready membership pipeline and bind-group layout',
     );
-  }
   const hdrpBuffers = getOrCreateHdrpBuffers(
     internals,
     prepared.layout.grid,
     frameState.standardClusterTextureExtent,
   );
-  if (hdrpBuffers === null) {
-    return err(
-      new StandardClusterTransportUnavailableError(
-        prepared.local.length,
-        'the selected Standard Cluster transport could not allocate its persistent buffers',
-      ),
+  if (hdrpBuffers === null)
+    return clusterUnavailable(
+      lightCount,
+      'the selected Standard Cluster transport could not allocate its persistent buffers',
     );
-  }
   const existingMembership = projectDeviceOwnedBindGroup(
     frameState.hdrpClusterMembership,
     internals.device,
@@ -1534,14 +1465,11 @@ function resolveClusterWriteResources(
       hdrpBuffers,
       membershipBindGroupLayout,
     );
-    if (bindGroup === null) {
-      return err(
-        new StandardClusterTransportUnavailableError(
-          prepared.local.length,
-          'the selected GPU Cluster producer could not create its membership bind group',
-        ),
+    if (bindGroup === null)
+      return clusterUnavailable(
+        lightCount,
+        'the selected GPU Cluster producer could not create its membership bind group',
       );
-    }
     frameState.hdrpClusterMembership = {
       device: internals.device,
       layout: membershipBindGroupLayout,
@@ -1554,15 +1482,18 @@ function resolveClusterWriteResources(
 
 function buildClusterUniformPayload(
   frameState: RenderFrameState,
+  internals: RenderSystemInternals,
   camera: CameraSnapshot,
   prepared: PreparedStandardLighting,
   hdrpBuffers: HdrpBuffers,
   reflectedAbi: StandardClusterReflectedAbi,
 ): Uint8Array {
   const clusterSsaoConfig = frameState.installedPipelineConfig?.ambientOcclusion;
-  const clusterSsaoIntensity = ssaoUsesLighting(clusterSsaoConfig)
-    ? (clusterSsaoConfig?.intensity ?? 1.0)
-    : 0;
+  const clusterSsaoIntensity =
+    !forwardPrepassDisabled(frameState.cameraStandardProfile ?? internals.standardProfile) &&
+    ssaoUsesLighting(clusterSsaoConfig)
+      ? (clusterSsaoConfig?.intensity ?? 1.0)
+      : 0;
   return new Uint8Array(
     packClusterUniform({
       grid: prepared.layout.grid,
@@ -1619,6 +1550,8 @@ export function writeHdrpClusterAndSsaoBuffers(
   projectorLightSlotIndex?: number,
   pipelineState?: PipelineState,
 ): Result<void, RenderError> {
+  const clusterUnavailable = (reason: string) =>
+    err(new StandardClusterTransportUnavailableError(prepared.local.length, reason));
   const resources = resolveClusterWriteResources(
     internals,
     frameState,
@@ -1630,36 +1563,21 @@ export function writeHdrpClusterAndSsaoBuffers(
   );
   if (!resources.ok) return resources;
   const { hdrpBuffers, reflectedAbi, gpuMembership } = resources.value;
-
   const work = lightSlotWorkOf(prepared);
   if (pipelineState !== undefined && (work.point.length || work.spot.length || work.rect.length))
     writeLightModifierTextures(internals, pipelineState, work, frameState);
-
+  if (!work.complete)
+    return clusterUnavailable('the prepared Standard Cluster payload could not be materialized');
   const channelMapping = (prepared.deferredChannelProjection ?? 0) & DEFERRED_CHANNEL_MAPPING_MASK;
-
-  if (!work.complete) {
-    return err(
-      new StandardClusterTransportUnavailableError(
-        prepared.local.length,
-        'the prepared Standard Cluster payload could not be materialized',
-      ),
-    );
-  }
-
-  // scope-amend-webgl2-ubo: SSAO intensity is folded into the cluster_uniform
-  // .w lane (formerly pad), removing the dedicated @binding(9) UBO that pushed
-  // fragment-stage UBO count past WebGL2's max_uniform_buffers_per_shader_stage=11.
-  // Disabled-SSAO path writes 0, which lighting reads as "no screen AO" (no PSO
-  // recompile across enable/disable).
   const clusterUniformPayload = buildClusterUniformPayload(
     frameState,
+    internals,
     camera,
     prepared,
     hdrpBuffers,
     reflectedAbi,
   );
-
-  const bufferUpload = runHdrpClusterProfilePhase(
+  return runRecordProfilePhase(
     profilePhase,
     'record/scene-state/hdrp-cluster/buffer-upload',
     (): Result<void, RenderError> => {
@@ -1713,7 +1631,6 @@ export function writeHdrpClusterAndSsaoBuffers(
         }
         if (!lightDataUpload.ok)
           return err(mapClusterUploadFailure('light-data', lightDataUpload.error));
-
         const membership = hdrpBuffers.membership.write(
           internals.device.queue,
           hdrpBuffers,
@@ -1723,21 +1640,16 @@ export function writeHdrpClusterAndSsaoBuffers(
         if (!membership.ok)
           return err(mapClusterUploadFailure(membership.error.product, membership.error.error));
       }
-
       const clusterUniformUpload = internals.device.queue.writeBuffer(
         hdrpBuffers.clusterUniformBuffer,
         0,
         clusterUniformPayload,
       );
-      if (!clusterUniformUpload.ok) {
-        return err(mapClusterUploadFailure('cluster-uniform', clusterUniformUpload.error));
-      }
-      return ok(undefined);
+      return clusterUniformUpload.ok
+        ? ok(undefined)
+        : err(mapClusterUploadFailure('cluster-uniform', clusterUniformUpload.error));
     },
   );
-  if (!bufferUpload.ok) return bufferUpload;
-
-  return ok(undefined);
 }
 
 /**
@@ -1844,24 +1756,20 @@ export function meshBufferBindGroup(
   );
   const cached = bindings.get('mesh');
   if (cached !== undefined) return cached;
-  const result = createPrimitiveBindGroup(device, {
-    label: 'pbr-mesh-bg',
-    layout: pipelineState.meshBindGroupLayout,
-    entries: [
-      {
-        binding: 0,
-        resource: {
-          kind: 'buffer',
-          value: {
-            buffer,
-            offset: 0,
-            size: device.caps.storageBuffer ? MESH_PER_ENTITY_STRIDE : MESH_UBO_FULL_ARRAY_BYTES,
-          },
-        },
-      },
-    ],
-  });
-  if (!result.ok) throw result.error;
+  const group = unwrapRhi(
+    createPrimitiveBindGroup(device, {
+      label: 'pbr-mesh-bg',
+      layout: pipelineState.meshBindGroupLayout,
+      entries: [
+        bgBuf(
+          0,
+          buffer,
+          0,
+          device.caps.storageBuffer ? MESH_PER_ENTITY_STRIDE : MESH_UBO_FULL_ARRAY_BYTES,
+        ),
+      ],
+    }),
+  );
   requireViewBindingCurrent(current);
-  return rememberBindGroup(bindings, 'mesh', result.value, bindGroupCounts);
+  return rememberBindGroup(bindings, 'mesh', group, bindGroupCounts);
 }

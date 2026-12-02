@@ -20,22 +20,9 @@ import {
 type Element = DefaultTreeAdapterTypes.Element;
 type ParentNode = DefaultTreeAdapterTypes.ParentNode;
 
-const voidElements = new Set([
-  'area',
-  'base',
-  'br',
-  'col',
-  'embed',
-  'hr',
-  'img',
-  'input',
-  'link',
-  'meta',
-  'param',
-  'source',
-  'track',
-  'wbr',
-]);
+const voidElements = new Set(
+  'area base br col embed hr img input link meta param source track wbr'.split(' '),
+);
 const allowedHookNames = new Set(UI_AUTHORING_PROFILE.html.hooks);
 const urlAttributes = new Set(UI_AUTHORING_PROFILE.html.urlAttributes);
 
@@ -90,26 +77,9 @@ export interface HtmlAuthoringOptions {
 
 // HTML permits these end tags to be omitted. All other implicit closes in the
 // parse5 tree are recoveries, and are reported at the original opening tag.
-const optionalEndTags = new Set([
-  'html',
-  'head',
-  'body',
-  'p',
-  'li',
-  'dt',
-  'dd',
-  'rt',
-  'rp',
-  'optgroup',
-  'option',
-  'colgroup',
-  'thead',
-  'tbody',
-  'tfoot',
-  'tr',
-  'td',
-  'th',
-]);
+const optionalEndTags = new Set(
+  'html head body p li dt dd rt rp optgroup option colgroup thead tbody tfoot tr td th'.split(' '),
+);
 
 export function parseHtmlAuthoring(
   source: string,

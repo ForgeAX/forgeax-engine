@@ -37,11 +37,11 @@ export interface InstanceBufferCacheEntry {
   readonly capacityBytes?: number;
   readonly uploadedArchVersion: number;
   /** Accepted instance-projection revision uploaded into this buffer. */
-  readonly uploadedRevision?: number;
+  uploadedRevision?: number | undefined;
   /** See `InstanceResidentUpload.uploadedMotionRows`. */
-  readonly uploadedMotionRows?: readonly { readonly start: number; readonly end: number }[];
+  uploadedMotionRows?: readonly { readonly start: number; readonly end: number }[] | undefined;
   /** Last record using a view-local CPU LOD permutation of a uniform page. */
-  readonly usedFrame?: number;
+  usedFrame?: number;
 }
 
 /** Renderer-local entity, collection, WaterMesh, and fold cache owner key. */

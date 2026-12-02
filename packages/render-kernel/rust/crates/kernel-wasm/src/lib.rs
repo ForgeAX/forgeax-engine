@@ -11,53 +11,7 @@ use forgeax_render_kernel_core::{KernelCoreError, RenderKernelCore};
 use wasm_bindgen::prelude::*;
 
 fn map_err(e: KernelCoreError) -> JsValue {
-    let code = match e {
-        KernelCoreError::Handle(h) => match h {
-            forgeax_render_kernel_core::handles::HandleError::Invalid => "kernel-handle-invalid",
-            forgeax_render_kernel_core::handles::HandleError::StaleGeneration => {
-                "kernel-handle-stale-generation"
-            }
-            forgeax_render_kernel_core::handles::HandleError::AlreadyDestroyed => {
-                "kernel-handle-already-destroyed"
-            }
-            forgeax_render_kernel_core::handles::HandleError::CapacityExceeded => {
-                "kernel-budget-exceeded"
-            }
-        },
-        KernelCoreError::Delta(d) => match d {
-            forgeax_render_kernel_core::scene::DeltaError::MalformedHeader
-            | forgeax_render_kernel_core::scene::DeltaError::MalformedPayload => {
-                "kernel-delta-malformed"
-            }
-            forgeax_render_kernel_core::scene::DeltaError::VersionMismatch => {
-                "kernel-protocol-version-mismatch"
-            }
-            forgeax_render_kernel_core::scene::DeltaError::BaseMismatch => {
-                "kernel-delta-base-mismatch"
-            }
-            forgeax_render_kernel_core::scene::DeltaError::InvalidHandle(_) => {
-                "kernel-handle-invalid"
-            }
-        },
-        KernelCoreError::Plan(p) => match p {
-            forgeax_render_kernel_core::planner::PlanError::MalformedStream => {
-                "kernel-command-stream-malformed"
-            }
-            forgeax_render_kernel_core::planner::PlanError::PassResourceConflict => {
-                "kernel-pass-resource-conflict"
-            }
-            forgeax_render_kernel_core::planner::PlanError::TempTextureOutOfScope => {
-                "kernel-temp-texture-out-of-scope"
-            }
-            forgeax_render_kernel_core::planner::PlanError::InvalidCullHandle => {
-                "kernel-handle-invalid"
-            }
-        },
-        KernelCoreError::FrameNotActive | KernelCoreError::FrameAlreadyActive => {
-            "kernel-command-stream-malformed"
-        }
-    };
-    JsValue::from_str(code)
+    JsValue::from_str(e.code())
 }
 
 #[wasm_bindgen]
@@ -201,12 +155,30 @@ impl WasmRenderKernel {
             .map_err(map_err)
     }
 
+    /// 3-state DynamicTexture update: `0` = unchanged revision, `1` = same-size in-place, `2` = reallocated.
+    pub fn update_dynamic_texture_status(
+        &mut self,
+        id: u32,
+        revision: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<u8, JsValue> {
+        self.core
+            .update_dynamic_texture_outcome(id, revision, width, height)
+            .map(|outcome| outcome as u8)
+            .map_err(map_err)
+    }
+
     pub fn destroy_dynamic_texture(&mut self, id: u32) -> Result<(), JsValue> {
         self.core.destroy_dynamic_texture(id).map_err(map_err)
     }
 
     pub fn register_buffer(&mut self, byte_size: u32) -> Result<u32, JsValue> {
         self.core.register_buffer(byte_size).map_err(map_err)
+    }
+
+    pub fn validate_buffer(&self, id: u32) -> Result<(), JsValue> {
+        self.core.validate_buffer(id).map_err(map_err)
     }
 
     pub fn destroy_buffer(&mut self, id: u32) -> Result<(), JsValue> {
@@ -310,31 +282,7 @@ impl WasmRenderKernel {
             lod_bias,
         };
         let rec = self.core.cull(&params).map_err(map_err)?;
-        self.cull_summary_words[0] = rec.cull_id;
-        self.cull_summary_words[1] = rec.candidate_count;
-        self.cull_summary_words[2] = rec.visible_opaque_count;
-        self.cull_summary_words[3] = rec.visible_masked_count;
-        self.cull_summary_words[4] = rec.visible_transparent_count;
-        self.cull_summary_words[5] = rec.visible_shadow_caster_count;
-        self.cull_summary_words[6] = rec.visible_bounds_min[0].to_bits();
-        self.cull_summary_words[7] = rec.visible_bounds_min[1].to_bits();
-        self.cull_summary_words[8] = rec.visible_bounds_min[2].to_bits();
-        self.cull_summary_words[9] = rec.visible_bounds_max[0].to_bits();
-        self.cull_summary_words[10] = rec.visible_bounds_max[1].to_bits();
-        self.cull_summary_words[11] = rec.visible_bounds_max[2].to_bits();
-        self.cull_summary_words[12] = rec.visible_lights.len() as u32;
-        self.cull_summary_words[13] = rec.visible_rows_len as u32;
-
-        self.cull_lights_words.clear();
-        for l in &rec.visible_lights {
-            self.cull_lights_words.push(l.light_id);
-            self.cull_lights_words.push(
-                (l.kind as u32)
-                    | ((u32::from(l.cast_shadow)) << 8)
-                    | ((l.cascade_count as u32) << 16),
-            );
-            self.cull_lights_words.push(l.screen_coverage.to_bits());
-        }
+        rec.write_summary(&mut self.cull_summary_words, &mut self.cull_lights_words);
         Ok(rec.cull_id)
     }
 
@@ -364,16 +312,7 @@ impl WasmRenderKernel {
             .core
             .submit_frame(&self.cmd_buf[..len])
             .map_err(map_err)?;
-        self.receipt_words[0] = stats.submitted_pass_count;
-        self.receipt_words[1] = stats.merged_pass_count;
-        self.receipt_words[2] = stats.submitted_draw_count;
-        self.receipt_words[3] = stats.submitted_indirect_count;
-        self.receipt_words[4] = stats.pending_pipeline_count;
-        self.receipt_words[5] = stats.first_missing_object_id;
-        self.receipt_words[6] = stats.first_missing_submesh;
-        self.receipt_words[7] = stats.pool_texture_count;
-        self.receipt_words[8] = stats.pool_allocations;
-        self.receipt_words[9] = stats.pool_reuses;
+        self.receipt_words = stats.receipt_words();
         Ok(self.core.resolved_phys_cmds.len())
     }
 
@@ -422,6 +361,7 @@ impl WasmRenderKernel {
         for row in 0..count {
             pack_object_row_into(&self.core.scene, row, &mut self.scene_objects_gpu);
         }
+        self.core.scene.clear_dirty_rows();
         self.scene_objects_gpu.len()
     }
 
@@ -429,7 +369,7 @@ impl WasmRenderKernel {
         self.scene_objects_gpu.as_ptr()
     }
 
-    /// Packs only dirty scene object ranges from the latest `commit_scene_delta` into a compact
+    /// Packs only dirty scene object ranges from accumulated `commit_scene_delta` calls into a compact
     /// staging buffer. Returns the number of contiguous ranges; each range is encoded as 3 u32s
     /// `[dst_byte_offset, byte_len, src_byte_offset]` at `dirty_ranges_ptr()`.
     pub fn pack_dirty_scene_objects_gpu(&mut self) -> usize {
@@ -439,6 +379,7 @@ impl WasmRenderKernel {
         self.scene_objects_gpu_dirty.clear();
         self.dirty_ranges_words.clear();
         if self.dirty_ranges_scratch.is_empty() {
+            self.core.scene.clear_dirty_rows();
             return 0;
         }
         let mut total_rows = 0usize;
@@ -461,6 +402,7 @@ impl WasmRenderKernel {
             self.dirty_ranges_words.push(byte_len);
             self.dirty_ranges_words.push(src_off);
         }
+        self.core.scene.clear_dirty_rows();
         self.dirty_ranges_scratch.len()
     }
 
@@ -509,6 +451,7 @@ impl WasmRenderKernel {
                 self.scene_lights_gpu.extend_from_slice(&m.to_le_bytes());
             }
         }
+        self.core.scene.lights_dirty = false;
         self.scene_lights_gpu.len()
     }
 
@@ -582,10 +525,19 @@ impl WasmHotPathAccel {
         self.out_vis_bits.resize(vis_words, 0);
     }
 
+    pub fn capacity(&self) -> usize {
+        self.flags.len()
+    }
+
+    pub fn frustum_camera_capacity(&self) -> usize {
+        self.frustum_planes.len() / 24
+    }
+
     pub fn ensure_frustum_cameras(&mut self, camera_count: usize) {
-        let needed = camera_count.max(1) * 24;
+        let cam_cap = camera_count.max(1).next_power_of_two();
+        let needed = cam_cap * 24;
         if needed > self.frustum_planes.len() {
-            self.frustum_planes.resize(needed.next_power_of_two(), 0.0);
+            self.frustum_planes.resize(needed, 0.0);
         }
     }
 

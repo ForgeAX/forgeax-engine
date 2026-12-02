@@ -51,25 +51,27 @@ export class RenderPublicationTargetOwner {
   }
 }
 
+function shapeError(subject: string): never {
+  throw new RenderPublicationError({ reason: 'shape', subject });
+}
+
+function isNonTargetSource(
+  source: MaterialTextureSource,
+): source is Exclude<MaterialTextureSource, RenderTargetTextureSource> {
+  return (
+    source.source === 'feature' || isCanvasTextureSource(source) || isExternalTextureSource(source)
+  );
+}
+
 export function publicationTargetSources(
   materials: RenderPublication['materials'],
 ): readonly PublishedRenderTargetSource[] {
   const sources = new Map<string, PublishedRenderTargetSource>();
   for (const { value: material } of materials) {
     for (const source of material.textureSources?.values() ?? []) {
-      if (
-        source.source === 'feature' ||
-        isCanvasTextureSource(source) ||
-        isExternalTextureSource(source) ||
-        sources.has(renderTextureSourceKey(source))
-      )
-        continue;
+      if (isNonTargetSource(source) || sources.has(renderTextureSourceKey(source))) continue;
       const binding = resolveRenderTargetMaterialSource(source);
-      if (binding === undefined)
-        throw new RenderPublicationError({
-          reason: 'shape',
-          subject: 'unknown material target source',
-        });
+      if (binding === undefined) shapeError('unknown material target source');
       sources.set(renderTextureSourceKey(source), {
         token: source,
         target: binding.target,
@@ -139,17 +141,11 @@ export class RenderPublicationTargetReceiver {
       records.set(row.token, record);
       ids.set(row.token, row.id);
     }
-    const resolve = (token: RenderTarget): RenderTarget => {
-      const target = tokens.get(token);
-      if (target === undefined)
-        throw new RenderPublicationError({ reason: 'shape', subject: 'missing target descriptor' });
-      return target;
-    };
+    const resolve = (token: RenderTarget): RenderTarget =>
+      tokens.get(token) ?? shapeError('missing target descriptor');
     const sources = new Map<string, RenderTargetTextureSource>();
     for (const row of packet.targetSources) {
-      const record = records.get(row.target);
-      if (record === undefined)
-        throw new RenderPublicationError({ reason: 'shape', subject: 'missing material target' });
+      const record = records.get(row.target) ?? shapeError('missing material target');
       const key = JSON.stringify(row.options);
       let source = record.sources.get(key);
       if (source === undefined) {
@@ -170,19 +166,12 @@ export class RenderPublicationTargetReceiver {
       if (material.snapshot.textureSources === undefined) continue;
       const textureSources = new Map<string, MaterialTextureSource>(
         [...material.snapshot.textureSources].map(([name, token]) => {
-          if (
-            token.source === 'feature' ||
-            isCanvasTextureSource(token) ||
-            isExternalTextureSource(token)
-          )
-            return [name, token] as const;
+          if (isNonTargetSource(token)) return [name, token] as const;
           const key = renderTextureSourceKey(token);
-          const source = sources.get(key) ?? sources.get(this.originKey(key) ?? key);
-          if (source === undefined)
-            throw new RenderPublicationError({
-              reason: 'shape',
-              subject: 'missing material target source',
-            });
+          const source =
+            sources.get(key) ??
+            sources.get(this.originKey(key) ?? key) ??
+            shapeError('missing material target source');
           return [name, source] as const;
         }),
       );

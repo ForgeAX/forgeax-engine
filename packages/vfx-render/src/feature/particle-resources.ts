@@ -73,44 +73,48 @@ export interface TopologyResourceError {
   readonly detail: { readonly path: string };
 }
 
+function topologyError(
+  path: string,
+  expected: string,
+  hint: string,
+): Result<never, TopologyResourceError> {
+  return err({ code: 'vfx-topology-resource-invalid', expected, hint, detail: { path } });
+}
+
 export function createTopologyResourcePlan(
   renderer: unknown,
 ): Result<TopologyResourcePlan, TopologyResourceError> {
   if (renderer === null || typeof renderer !== 'object' || Array.isArray(renderer))
-    return err({
-      code: 'vfx-topology-resource-invalid',
-      expected: 'a topology renderer object',
-      hint: 'declare a ribbon, trail, or beam renderer',
-      detail: { path: 'renderer' },
-    });
+    return topologyError(
+      'renderer',
+      'a topology renderer object',
+      'declare a ribbon, trail, or beam renderer',
+    );
   const value = renderer as ParticleRendererSourceV3;
   if (!isParticleTopologyRenderer(value))
-    return err({
-      code: 'vfx-topology-resource-invalid',
-      expected: 'ribbon, trail, or beam',
-      hint: 'do not alias topology output to billboard or mesh',
-      detail: { path: 'renderer.kind' },
-    });
+    return topologyError(
+      'renderer.kind',
+      'ribbon, trail, or beam',
+      'do not alias topology output to billboard or mesh',
+    );
   if (
     typeof value.capacity !== 'number' ||
     !Number.isInteger(value.capacity) ||
     value.capacity <= 0 ||
     value.capacity > 65536
   )
-    return err({
-      code: 'vfx-topology-resource-invalid',
-      expected: 'capacity in the range 1..65536',
-      hint: 'bound topology resources before allocating them',
-      detail: { path: 'renderer.capacity' },
-    });
+    return topologyError(
+      'renderer.capacity',
+      'capacity in the range 1..65536',
+      'bound topology resources before allocating them',
+    );
   const capacity = value.capacity;
   if (value.kind === 'ribbon' && value.stripKey !== 'alive-index')
-    return err({
-      code: 'vfx-topology-resource-invalid',
-      expected: "stripKey 'alive-index'",
-      hint: 'use the managed alive-list order until a custom WGSL topology stage owns grouping',
-      detail: { path: 'renderer.stripKey' },
-    });
+    return topologyError(
+      'renderer.stripKey',
+      "stripKey 'alive-index'",
+      'use the managed alive-list order until a custom WGSL topology stage owns grouping',
+    );
   if (
     value.kind === 'trail' &&
     (typeof value.historyLength !== 'number' ||
@@ -118,19 +122,17 @@ export function createTopologyResourcePlan(
       value.historyLength <= 0 ||
       value.historyLength > 256)
   )
-    return err({
-      code: 'vfx-topology-resource-invalid',
-      expected: 'historyLength in the range 1..256',
-      hint: 'bound trail history storage',
-      detail: { path: 'renderer.historyLength' },
-    });
+    return topologyError(
+      'renderer.historyLength',
+      'historyLength in the range 1..256',
+      'bound trail history storage',
+    );
   if (value.kind === 'beam' && value.endpointField !== 'velocity')
-    return err({
-      code: 'vfx-topology-resource-invalid',
-      expected: "endpointField 'velocity'",
-      hint: 'use the managed velocity endpoint until a custom WGSL topology stage owns endpoints',
-      detail: { path: 'renderer.endpointField' },
-    });
+    return topologyError(
+      'renderer.endpointField',
+      "endpointField 'velocity'",
+      'use the managed velocity endpoint until a custom WGSL topology stage owns endpoints',
+    );
   const vertexStride = 12 * 4;
   const segments =
     value.kind === 'trail' ? capacity * Math.max(1, value.historyLength - 1) : capacity;
@@ -174,22 +176,12 @@ export interface ParticleMaterialPass {
 
 type ParticleBlendMode = Extract<ParticleRendererSourceV3, { readonly kind: 'billboard' }>['blend'];
 
-const PARTICLE_PREMULTIPLIED_ALPHA_BLEND: NonNullable<MaterialRenderState['blend']> = {
-  color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-  alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-};
+const ALPHA_BLEND_ALPHA = {
+  srcFactor: 'one',
+  dstFactor: 'one-minus-src-alpha',
+  operation: 'add',
+} as const;
 
-const PARTICLE_ADDITIVE_BLEND: NonNullable<MaterialRenderState['blend']> = {
-  color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
-  alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-};
-
-/**
- * Resolve the one material pass that is meaningful for a particle projection.
- * A regular Forward pass is intentionally ignored: VFX vertex layouts are a
- * different contract, so silently accepting it would compile the wrong input
- * shape and make authored particle shaders appear to work while never running.
- */
 export function particleMaterialPass(
   kind: ParticleRendererKind,
   material: MaterialAsset | undefined,
@@ -330,14 +322,6 @@ function sameParticleInput(left: MaterialParticleInput, right: MaterialParticleI
   );
 }
 
-/**
- * Validate and prepare the material-side particle-input bridge.
- *
- * The returned stride is added to the renderer-owned GPU instance stream; no
- * CPU mirror or per-frame upload is created. Reflection is required when the
- * renderer came from a cooked effect so an old material/program pair cannot
- * silently bind a different input layout.
- */
 export function prepareParticleMaterialInputs(
   renderer: ParticleRendererSourceV3,
   material: MaterialAsset | undefined,
@@ -425,17 +409,6 @@ export function prepareParticleMaterialInputs(
   });
 }
 
-/**
- * Resolve the default pipeline state for a particle renderer.
- *
- * The built-in particle shaders emit premultiplied RGB (`rgb * alpha`). The
- * renderer's explicit blend mode therefore has to become a matching fixed
- * function state; leaving the state undefined makes transparent billboard
- * corners overwrite the scene with their zero RGB (the visible black-box
- * failure). An authored particle pass remains authoritative and bypasses
- * these defaults. It is interned by exact content: a Worker-cloned state is a
- * new object every frame, but one content keeps one program descriptor.
- */
 export function particleRendererRenderState(
   kind: ParticleRendererKind,
   blend: ParticleBlendMode,
@@ -448,8 +421,6 @@ export function particleRendererRenderState(
   return mode === 'additive' ? PARTICLE_ADDITIVE_STATE : PARTICLE_ALPHA_STATE;
 }
 
-// Stock defaults are immutable shared values, so a graphics program descriptor
-// that references them can be reused and keyed once across frames.
 const PARTICLE_CUTOUT_STATE: MaterialRenderState = deepFreeze({
   cullMode: 'none',
   depthCompare: 'less-equal',
@@ -459,49 +430,47 @@ const PARTICLE_ALPHA_STATE: MaterialRenderState = deepFreeze({
   cullMode: 'none',
   depthCompare: 'less-equal',
   depthWriteEnabled: false,
-  blend: structuredClone(PARTICLE_PREMULTIPLIED_ALPHA_BLEND),
+  blend: { color: { ...ALPHA_BLEND_ALPHA }, alpha: { ...ALPHA_BLEND_ALPHA } },
 });
 const PARTICLE_ADDITIVE_STATE: MaterialRenderState = deepFreeze({
   cullMode: 'none',
   depthCompare: 'less-equal',
   depthWriteEnabled: false,
-  blend: structuredClone(PARTICLE_ADDITIVE_BLEND),
+  blend: {
+    color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+    alpha: { ...ALPHA_BLEND_ALPHA },
+  },
 });
 
-/** The selected shader contract owns group-1 demand, not unrelated authored material parameters. */
+const MATERIAL_BINDING_CONTRACTS = new Set<RenderFeatureMaterialShaderBindingContract>([
+  'render-material',
+  'render-material-with-scene-depth',
+  'render-material-and-scene-depth',
+  'render-lit-material-and-scene-depth',
+  'render-standard-material-and-scene-depth',
+]);
+
+const SCENE_DEPTH_BINDING_SLOTS: Partial<
+  Record<RenderFeatureMaterialShaderBindingContract, 0 | 1>
+> = {
+  'group-0-resource': 0,
+  'render-material-with-scene-depth': 0,
+  'view-and-scene-depth': 1,
+  'render-material-and-scene-depth': 1,
+  'render-lit-material-and-scene-depth': 1,
+  'render-standard-material-and-scene-depth': 1,
+};
+
 export function particleMaterialUsesBindings(
   contract: RenderFeatureMaterialShaderBindingContract | undefined,
 ): boolean {
-  return (
-    contract === 'render-material' ||
-    contract === 'render-material-with-scene-depth' ||
-    contract === 'render-material-and-scene-depth' ||
-    contract === 'render-lit-material-and-scene-depth' ||
-    contract === 'render-standard-material-and-scene-depth'
-  );
+  return contract !== undefined && MATERIAL_BINDING_CONTRACTS.has(contract);
 }
 
-/**
- * Return the scene-depth binding slot required by a particle material shader.
- *
- * Custom particle shaders may bind only the sampled depth resource at
- * group(0)/binding(0), while the built-in billboard shader consumes the View
- * (its translucent fog copy) at binding(0) and depth at binding(1). Keep this
- * choice derived from the shader contract instead of assuming every billboard
- * has the built-in layout.
- */
 export function particleMaterialSceneDepthBinding(
   contract: RenderFeatureMaterialShaderBindingContract | undefined,
 ): 0 | 1 | undefined {
-  if (contract === 'group-0-resource' || contract === 'render-material-with-scene-depth') return 0;
-  if (
-    contract === 'view-and-scene-depth' ||
-    contract === 'render-material-and-scene-depth' ||
-    contract === 'render-lit-material-and-scene-depth' ||
-    contract === 'render-standard-material-and-scene-depth'
-  )
-    return 1;
-  return undefined;
+  return contract === undefined ? undefined : SCENE_DEPTH_BINDING_SLOTS[contract];
 }
 
 function floatAttribute(value: ArrayBuffer | Float32Array | Uint16Array | undefined): Float32Array {
@@ -548,12 +517,6 @@ export function particleMeshIndices(mesh: MeshAsset): Uint16Array | Uint32Array 
   return aligned;
 }
 
-// Runtime asset publications are ordinary-object frozen snapshots. Keep the
-// derived particle vertex stream by that publication identity so a
-// VFX feature with several emitters does not rebuild the same mesh projection
-// on every frame. Mutable hand-authored meshes deliberately bypass this cache;
-// their attribute values remain observable on the next call instead of being
-// hidden behind an object-identity assumption.
 const particleMeshVertexCache = new WeakMap<MeshAsset, Float32Array>();
 
 export function particleMeshVerticesCached(mesh: MeshAsset): Float32Array {

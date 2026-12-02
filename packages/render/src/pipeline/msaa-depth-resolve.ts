@@ -6,7 +6,7 @@ import type {
 import type { BindGroup, BindGroupLayout, RenderPipeline, TextureView } from '@forgeax/engine-rhi';
 import { RhiError } from '@forgeax/engine-rhi';
 import { ok, type Result } from '@forgeax/engine-types';
-import { GPU_SHADER_STAGE_FRAGMENT } from '../gpu-stage';
+import { bglTex, bgView, createFullscreenRenderPipeline, STAGE_F } from '../assembly/bgl-helpers';
 import {
   createRenderPipelineTarget,
   type RenderPipelineFrame,
@@ -108,58 +108,34 @@ export function addMsaaNearestDepthResolve(
         const factory =
           frame.runtime.immediateShaderModuleFactory ?? frame.runtime.shaderModuleFactory;
         if (factory === undefined)
-          throw new RhiError({
-            code: 'rhi-not-available',
-            expected: 'a depth resolve shader module factory',
-            hint: 'construct the renderer through its backend pack',
-          });
+          throw RhiError.unavailable(
+            'a depth resolve shader module factory',
+            'construct the renderer through its backend pack',
+          );
         const module = factory
           .createShaderModule({ code: MSAA_NEAREST_DEPTH_WGSL, label: 'msaa_nearest_depth' })
           .unwrap();
         const layout = device
           .createBindGroupLayout({
             entries: [
-              {
-                binding: 0,
-                visibility: GPU_SHADER_STAGE_FRAGMENT,
-                texture: { sampleType: 'depth', viewDimension: '2d', multisampled: true },
-              },
+              bglTex(0, STAGE_F, 'depth', '2d', true),
               ...(sourceTemporal === undefined
                 ? []
-                : [
-                    {
-                      binding: 1,
-                      visibility: GPU_SHADER_STAGE_FRAGMENT,
-                      texture: {
-                        sampleType: 'unfilterable-float' as const,
-                        viewDimension: '2d' as const,
-                        multisampled: true,
-                      },
-                    },
-                  ]),
+                : [bglTex(1, STAGE_F, 'unfilterable-float', '2d', true)]),
             ],
           })
           .unwrap();
         state = {
           layout,
-          pipeline: device
-            .createRenderPipeline({
-              label: name,
-              layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }).unwrap(),
-              vertex: { module, entryPoint: 'vs_main', buffers: [] },
-              fragment: {
-                module,
-                entryPoint: temporal === undefined ? 'fs_resolve_depth' : 'fs_resolve_surface',
-                targets: temporal === undefined ? [] : [{ format: temporal.format }],
-              },
-              primitive: { topology: 'triangle-list' },
-              depthStencil: {
-                format,
-                depthWriteEnabled: true,
-                depthCompare: 'always',
-              },
-            })
-            .unwrap(),
+          pipeline: createFullscreenRenderPipeline(device, {
+            label: name,
+            layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }).unwrap(),
+            module,
+            vertexEntry: 'vs_main',
+            fragmentEntry: temporal === undefined ? 'fs_resolve_depth' : 'fs_resolve_surface',
+            targets: temporal === undefined ? [] : [{ format: temporal.format }],
+            depthStencil: { format, depthWriteEnabled: true, depthCompare: 'always' },
+          }).unwrap(),
         };
       }
       const view = resources.textureView(source.value).unwrap();
@@ -175,15 +151,8 @@ export function addMsaaNearestDepthResolve(
             .createBindGroup({
               layout: state.layout,
               entries: [
-                { binding: 0, resource: { kind: 'textureView', value: view } },
-                ...(temporalView === undefined
-                  ? []
-                  : [
-                      {
-                        binding: 1,
-                        resource: { kind: 'textureView' as const, value: temporalView },
-                      },
-                    ]),
+                bgView(0, view),
+                ...(temporalView === undefined ? [] : [bgView(1, temporalView)]),
               ],
             })
             .unwrap(),

@@ -146,6 +146,12 @@ function dispatchState(input: Event | UiEvent): UiEvent {
   return state;
 }
 
+export interface PointerCaptureController {
+  set(element: UiElement, pointerId: number): void;
+  release(element: UiElement, pointerId: number): void;
+  has(element: UiElement, pointerId: number): boolean;
+}
+
 /** The cache retains facade identity, never parent/child/value/layout state. */
 export class BlitzDocument {
   readonly nodes = new Map<bigint, WeakRef<UiNode>>();
@@ -156,6 +162,7 @@ export class BlitzDocument {
   readonly root: UiDocumentNode;
   readonly portableCheck: boolean;
   readonly nativeCanvas: NativeCanvas2DConstructor | undefined;
+  pointerCapture: PointerCaptureController | null = null;
   private disposed = false;
   get isDisposed(): boolean {
     return this.disposed;
@@ -1439,6 +1446,20 @@ export class UiElement extends UiNode {
   }
   blur(): void {
     if (this.realm.focused() === this) this.realm.focus(null);
+  }
+  setPointerCapture(pointerId: number): void {
+    if (!Number.isSafeInteger(pointerId))
+      throw new TypeError('Pointer capture id must be an integer');
+    this.realm.pointerCapture?.set(this, pointerId);
+  }
+  releasePointerCapture(pointerId: number): void {
+    if (!Number.isSafeInteger(pointerId))
+      throw new TypeError('Pointer capture id must be an integer');
+    this.realm.pointerCapture?.release(this, pointerId);
+  }
+  hasPointerCapture(pointerId: number): boolean {
+    if (!Number.isSafeInteger(pointerId)) return false;
+    return this.realm.pointerCapture?.has(this, pointerId) ?? false;
   }
   private scrollMetrics(): Float64Array {
     return this.read('scroll', (core) => core.scroll_metrics(this.coreId));

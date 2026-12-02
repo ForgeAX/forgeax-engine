@@ -1,4 +1,5 @@
 import { RhiError } from '@forgeax/engine-rhi';
+import { getOrInit } from '../assembly/bgl-helpers';
 import { type MaterialResource, materialUsesSpriteGeometry } from '../material-resource';
 import type { MaterialSnapshot } from '../render-system-extract';
 import type { FrameList } from '../scene/frame-list';
@@ -55,11 +56,10 @@ function requireAcceptedMaterial(
 ): AcceptedMaterial {
   const accepted = frame.get(material);
   if (accepted === undefined)
-    throw new RhiError({
-      code: 'rhi-descriptor-invalid',
-      expected: 'a fixed material version for every prepared binding',
-      hint: 'prepare materials and geometry from the same accepted Scene publication',
-      detail: {
+    throw RhiError.invalidDescriptor(
+      'a fixed material version for every prepared binding',
+      'prepare materials and geometry from the same accepted Scene publication',
+      {
         error: {
           code: 'material-binding-not-accepted',
           message: 'Prepared binding has no accepted material version',
@@ -80,7 +80,7 @@ function requireAcceptedMaterial(
           },
         },
       },
-    });
+    );
   return accepted;
 }
 
@@ -231,27 +231,18 @@ export class MaterialRelations {
   }
 
   private sprite(primary: MaterialResource): boolean {
-    let sprite = this.sprites.get(primary);
-    if (sprite === undefined) {
-      sprite = usesSubmittedSpriteGeometry(primary, this.materials);
-      this.sprites.set(primary, sprite);
-    }
-    return sprite;
+    return getOrInit(this.sprites, primary, () =>
+      usesSubmittedSpriteGeometry(primary, this.materials),
+    );
   }
 
   write(index: number, row: ValidatedRenderable): void {
     const source = row.source;
     const primary = source.material;
-    const sprite = this.sprite(primary);
-    let tuple = source.materials;
-    if (sprite || tuple.length === 0) {
-      const existing = this.singletons.get(primary);
-      if (existing !== undefined) tuple = existing;
-      else {
-        tuple = Object.freeze([primary]);
-        this.singletons.set(primary, tuple);
-      }
-    }
+    let tuple =
+      this.sprite(primary) || source.materials.length === 0
+        ? getOrInit(this.singletons, primary, () => Object.freeze([primary]))
+        : source.materials;
     tuple = this.capture(tuple);
     const key = Math.floor(index / PAGE_SIZE);
     if (this.pageKey !== key) {
@@ -466,12 +457,7 @@ export class MaterialBindingIndex {
   private adopt(next: Relations, rows: DrawRows, shadows: DrawRows): void {
     const edits = new Map<MaterialResource, Map<number, boolean>>();
     const edit = (resource: MaterialResource, index: number, present: boolean) => {
-      let keys = edits.get(resource);
-      if (keys === undefined) {
-        keys = new Map();
-        edits.set(resource, keys);
-      }
-      keys.set(index, present);
+      getOrInit(edits, resource, () => new Map<number, boolean>()).set(index, present);
     };
     const changed = (index: number, before: Tuple | undefined, after: Tuple | undefined) => {
       this.work.changedRows++;
@@ -565,18 +551,15 @@ export class MaterialBindingIndex {
           return singletons[slot];
         }
       }
-      let indices = tuples.get(row);
-      if (indices === undefined) {
-        indices = Object.freeze(
+      return getOrInit(tuples, row, () =>
+        Object.freeze(
           row.map((resource) => {
             const slot = slots.get(resource)?.get('');
             if (slot === undefined) throw new Error('Material tuple has no live slot');
             return slot;
           }),
-        );
-        tuples.set(row, indices);
-      }
-      return indices;
+        ),
+      );
     });
     this.relations = next;
     this.work.rebuilt++;

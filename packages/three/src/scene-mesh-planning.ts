@@ -284,7 +284,15 @@ export interface MeshPlan {
       ))
     | undefined;
 }
-/** These bindings persist while view-dependent visibility or ordering is evaluated. */
+const TRACKABLE_DRAW_PROTOS = new Set<object>([
+  Mesh.prototype,
+  Points.prototype,
+  Line.prototype,
+  LineSegments.prototype,
+  Sprite.prototype,
+  InstancedMesh.prototype,
+]);
+
 export function trackableViewDraw(
   frame: ScenePreparation,
   node: Renderable,
@@ -292,18 +300,7 @@ export function trackableViewDraw(
 ): boolean {
   if (frame.buffers.shadowMap?.enabled && node.castShadow) return false;
   const prototype = Object.getPrototypeOf(node);
-  if (
-    ![
-      Mesh.prototype,
-      Points.prototype,
-      Line.prototype,
-      LineSegments.prototype,
-      Sprite.prototype,
-      InstancedMesh.prototype,
-    ].includes(prototype) ||
-    frame.buffers.transparentSort
-  )
-    return false;
+  if (!TRACKABLE_DRAW_PROTOS.has(prototype) || frame.buffers.transparentSort) return false;
   const sources = Array.isArray(node.material) ? node.material : [node.material];
   return sources.every(
     (source) =>
@@ -505,11 +502,6 @@ export interface GeometryShape {
   readonly morphColor: boolean;
 }
 
-/**
- * Match upstream's cache update boundary, including frozen matrices and cameras
- * whose parent lives outside the submitted root. Do not walk/update external parents.
- */
-
 export function recordUpload(uploadedTextures: Set<Texture>, texture: Texture): void {
   const image = texture.image as { complete?: boolean } | null | undefined;
   if (texture.version > 0 && image != null && image.complete !== false)
@@ -630,25 +622,17 @@ function drawnCount(
   return last - first;
 }
 
-/**
- * The material a slot draws with: a scene override where the material allows
- * one, and r187's depth program for a MeshDepthMaterial when GLSL compiles.
- * Undefined until that depth program has loaded.
- */
 function drawnMaterial(frame: ScenePreparation, original: Material): Material | undefined {
   const scene = frame.scene;
   const authored =
     scene instanceof Scene && original.allowOverride
       ? (scene.overrideMaterial ?? original)
       : original;
-  // Only a renderer can compile GLSL; without one the material keeps its migration rejection.
-  // r187 draws a MeshDepthMaterial as ShaderLib's depth program; so does this.
   return frame.buffers.glsl !== undefined && isDepthMaterial(authored)
     ? depthStandIn(authored)
     : authored;
 }
 
-/** The use of a GLSL material, or undefined while its program compiles or its buffers skip it. */
 function glslMaterialUse(
   frame: ScenePreparation,
   object: Renderable,
@@ -657,15 +641,12 @@ function glslMaterialUse(
   coordinates: Map<Texture, ResolvedMaterialTextureCoordinates>,
   glsl: ThreeGlslMaterials,
 ): MaterialUse | undefined {
-  // As r187: a scene's GLSL override material draws every object that allows it.
   if (planes !== undefined || !(object instanceof Mesh) || object instanceof BatchedMesh)
     return unsupported(
       'A GLSL material draws a Mesh, SkinnedMesh or InstancedMesh without clipping planes',
       material.uuid,
     ).unwrap();
   const instanced = object instanceof InstancedMesh;
-  // A SkinnedMesh is skinned before its program runs, as r187's skinning chunks
-  // would skin it inside the program: those chunks must be there to stand in for.
   if (
     object instanceof SkinnedMesh &&
     isShaderMaterial(material) &&
@@ -676,14 +657,12 @@ function glslMaterialUse(
       'A ShaderMaterial on a SkinnedMesh skins through #include <skinning_vertex>',
       material.uuid,
     ).unwrap();
-  // Instances reach the program as r187 gives them: their own matrices, unbaked.
   if (instanced && (object.instanceColor !== null || object.morphTexture !== null))
     return unsupported(
       'A GLSL material on an InstancedMesh with instanceColor or a morph texture',
       material.uuid,
     ).unwrap();
   const instancedProgram = instanced && isShaderMaterial(material);
-  // Its program compiles off the frame; the object joins once it exists.
   if (glsl.program(material, instancedProgram) === undefined) return undefined;
   const blended = material.transparent || material.blending !== NormalBlending;
   if (blended ? !frame.buffers.transparent : !frame.buffers.opaque) return undefined;
@@ -697,10 +676,6 @@ function glslMaterialUse(
   };
 }
 
-/**
- * The source material's position node an override inherits, as r187 moves an
- * override's vertices with it; null when there is none.
- */
 function inheritedPositionInput(material: Material, original: Material) {
   const inherited = surfaceInput(original, 'positionNode');
   if (material === original) return inherited;
@@ -711,7 +686,6 @@ function inheritedPositionInput(material: Material, original: Material) {
   return inherited;
 }
 
-/** The validated material one slot draws with, or undefined when the requested buffers skip it. */
 function materialUse(
   frame: ScenePreparation,
   object: Renderable,

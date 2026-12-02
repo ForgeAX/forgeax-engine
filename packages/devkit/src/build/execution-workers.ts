@@ -8,8 +8,11 @@ import { moduleResolve } from 'import-meta-resolve';
 import MagicString from 'magic-string';
 import ts from 'typescript';
 import { normalizePath, type Plugin, type Rollup, searchForWorkspaceRoot } from 'vite';
-import { literalMarkerSpans, moduleSpecifierEdits } from './module-specifiers.js';
-import { moduleUrlResources } from './module-url-resources.js';
+import {
+  literalMarkerSpans,
+  moduleSpecifierEdits,
+  visitModuleSyntax,
+} from './module-specifiers.js';
 import { PACK_PROGRAM_ENGINE_IMPORTS, runtimeProgramIdentity } from './pack-program-imports.js';
 
 function emitRuntimeEntry(
@@ -82,34 +85,34 @@ export interface EngineCapabilityMeta {
 }
 
 /** Browser entrypoints of the Engine closure; Node-only exports never enter Vite's scan. */
-export async function runtimeDependencyEntries(
-  manifest: string,
-  entries = new Map<string, string | undefined>(),
-): Promise<string[]> {
-  if (entries.has(manifest)) return [...entries.values()].filter((entry) => entry !== undefined);
-  entries.set(manifest, undefined);
-  const { name, dependencies = {} } = JSON.parse(await readFile(manifest, 'utf8')) as {
-    readonly name: string;
-    readonly dependencies?: Readonly<Record<string, string>>;
-  };
-  try {
-    const entry = moduleResolve(
-      name,
-      pathToFileURL(manifest),
-      new Set(['browser', 'import', 'default']),
-    );
-    entries.set(manifest, normalizePath(fileURLToPath(entry)));
-  } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') throw cause;
+export async function runtimeDependencyEntries(manifest: string): Promise<string[]> {
+  const seen = new Set<string>();
+  const entries: string[] = [];
+  const conditions = new Set(['browser', 'import', 'default']);
+  async function visit(path: string): Promise<void> {
+    if (seen.has(path)) return;
+    seen.add(path);
+    const { name, dependencies = {} } = JSON.parse(await readFile(path, 'utf8')) as {
+      readonly name: string;
+      readonly dependencies?: Readonly<Record<string, string>>;
+    };
+    try {
+      entries.push(
+        normalizePath(fileURLToPath(moduleResolve(name, pathToFileURL(path), conditions))),
+      );
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') throw cause;
+    }
+    for (const dependency of Object.keys(dependencies))
+      if (dependency.startsWith('@forgeax/engine-'))
+        await visit(require.resolve(`${dependency}/package.json`, { paths: [dirname(path)] }));
   }
-  for (const dependency of Object.keys(dependencies)) {
-    if (!dependency.startsWith('@forgeax/engine-')) continue;
-    await runtimeDependencyEntries(
-      require.resolve(`${dependency}/package.json`, { paths: [dirname(manifest)] }),
-      entries,
-    );
-  }
-  return [...entries.values()].filter((entry) => entry !== undefined);
+  await visit(manifest);
+  return entries;
+}
+
+export async function browserDependencyScanEntries(manifest: string): Promise<string[]> {
+  return ['**/*.html', 'execution-bootstrap.ts', ...(await runtimeDependencyEntries(manifest))];
 }
 
 const staticPackTaskUrlPrefix = 'virtual:forgeax/static-pack-task-url:';
@@ -167,9 +170,8 @@ export function executionWorkerEntries(
     // URL-only runtime imports do not pass through Vite's static import
     // analysis. Admit only their resolved entry files, including installed
     // package realpaths outside the project; Vite owns subsequent imports.
-    if (allowedFiles && file && isAbsolute(file) && !allowedFiles.includes(normalizePath(file))) {
+    if (allowedFiles && file && isAbsolute(file) && !allowedFiles.includes(normalizePath(file)))
       allowedFiles.push(normalizePath(file));
-    }
   };
   const developmentModule = (specifier: string, id: string): string => {
     const key = externalPrefix + encodeURIComponent(specifier);
@@ -213,10 +215,22 @@ export function executionWorkerEntries(
     return name === '@forgeax/engine' || name?.startsWith('@forgeax/engine-') === true;
   };
   const admitModuleResources = async (code: string, id: string): Promise<void> => {
+    if (!code.includes('new URL(')) return;
     const filename = id.split('?')[0] ?? id;
     if (!isAbsolute(filename) || !(await engineOwner(dirname(filename)))) return;
-    for (const file of moduleUrlResources(code, filename))
-      admitDevelopmentModule(await canonicalModuleId(file));
+    const resources: string[] = [];
+    visitModuleSyntax(code, filename, (node, source) => {
+      if (!ts.isNewExpression(node) || node.expression.getText(source) !== 'URL') return;
+      const [path, base] = node.arguments ?? [];
+      if (
+        path &&
+        ts.isStringLiteralLike(path) &&
+        /^\.{1,2}\//.test(path.text) &&
+        base?.getText(source) === 'import.meta.url'
+      )
+        resources.push(resolve(dirname(filename), path.text.split(/[?#]/)[0] ?? path.text));
+    });
+    for (const path of resources) admitDevelopmentModule(await canonicalModuleId(path));
   };
   const disabledAppWorker = async (
     source: string,
@@ -494,11 +508,7 @@ export function loadImport(specifier) {
           exclude,
           // Excluded Engine modules keep their identity, but their dependencies
           // still need discovery before the first page starts using them.
-          entries: [
-            '**/*.html',
-            'execution-bootstrap.ts',
-            ...(await runtimeDependencyEntries(appManifest)),
-          ],
+          entries: await browserDependencyScanEntries(appManifest),
         },
         server: {
           fs: {

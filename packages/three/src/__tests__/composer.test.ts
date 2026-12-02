@@ -1,9 +1,9 @@
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { PerspectiveCamera, Scene, Vector2 } from 'three/src/Three.Core.js';
 import { expect, it, vi } from 'vitest';
 import { EffectComposer } from '../addons/postprocessing/EffectComposer';
-import { OutputPass } from '../addons/postprocessing/OutputPass';
-import { RenderPass } from '../addons/postprocessing/RenderPass';
-import { UnrealBloomPass } from '../addons/postprocessing/UnrealBloomPass';
 import { renderThreePostProcessing } from '../post-processing';
 import type { WebGPURenderer } from '../renderer';
 
@@ -42,7 +42,7 @@ it('maps the current Three r187 Bloom strength to native HDR gain', () => {
 });
 
 it('orders fullscreen passes on both sides of the output transform', async () => {
-  const { ShaderPass } = await import('../addons/postprocessing/ShaderPass');
+  const { ShaderPass } = await import('three/examples/jsm/postprocessing/ShaderPass.js');
   const render = vi.fn<WebGPURenderer[typeof renderThreePostProcessing]>();
   const renderer = {
     getSize: (size: Vector2) => size.set(32, 32),

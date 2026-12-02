@@ -126,12 +126,6 @@ function rowContentHash(source: Fields): number {
   return hash;
 }
 
-function arrayKey(field: string, value: readonly unknown[]): string {
-  let key = `${field}:${value.length}`;
-  for (const element of value) key += `,${token(element)}`;
-  return key;
-}
-
 /** Shared, immutable draw facts. Every strong binding is held by a live scene row. */
 export class RowContents {
   private readonly contents = new Map<number, ContentBinding>();
@@ -147,7 +141,8 @@ export class RowContents {
   private resolveArray(field: string, input: readonly unknown[]): ArrayBinding {
     const known = this.byArray.get(input);
     if (known?.field === field) return known;
-    const key = arrayKey(field, input);
+    let key = `${field}:${input.length}`;
+    for (const element of input) key += `,${token(element)}`;
     return (
       this.arrays.get(key) ?? {
         field,

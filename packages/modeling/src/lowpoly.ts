@@ -1,21 +1,16 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { maxOf, minOf } from './arrays';
 import { type BooleanContext, booleanOp, extractFaces } from './boolean';
-import { hausdorff, signedDeviation } from './compute/mesh-query';
+import { surfaceDeviation } from './compute/mesh-query';
 import { append } from './connect';
 import { hypot3 } from './dmath';
 import { silhouetteIoU } from './drawing-check';
-import { type ModelingError, modelingError } from './errors';
+import { failedPrecondition, invalidArgument, type ModelingError } from './errors';
+import { triangleCount, triangleSoup } from './face-triangles';
 import { encodeSnapshot } from './fxem';
-import { facesVolume, type Tuple3 } from './geom';
-import { EDGE_SEAM, EDGE_SHARP, type EditMesh, partRole } from './mesh';
-import {
-  type Attribution,
-  deleteFaces,
-  markEdges,
-  type OpDiagnostic,
-  type RoleCounts,
-} from './ops';
+import { faceBounds, facesVolume, type Tuple3, vertexBounds } from './geom';
+import { EDGE_SEAM, EDGE_SHARP, type EditMesh, partRole, takeMeshState } from './mesh';
+import { vertexComponents } from './mesh-topology';
+import { deleteFaces, markEdges, NO_ATTRIBUTION, type OpDiagnostic, type RoleCounts } from './ops';
 import { cleanupQuads, type QuadOptions, quadMetrics } from './planar';
 import { cleanupTiling, simplifyFaces } from './remesh';
 import { removeSlivers, sliverFaces } from './repair';
@@ -115,58 +110,6 @@ export interface LowpolyContext {
   readonly boolean: BooleanContext;
 }
 
-const NO_ATTRIBUTION: Attribution = { label: 0, material: 0, tag: -1 };
-
-/** Vertex-connected components of faces, each ascending, ordered by their smallest face. */
-export function vertexComponents(mesh: EditMesh, faces: readonly number[]): number[][] {
-  const parent = new Map<number, number>();
-  const find = (v: number): number => {
-    let r = v;
-    while ((parent.get(r) as number) !== r) r = parent.get(r) as number;
-    let c = v;
-    while (c !== r) {
-      const n = parent.get(c) as number;
-      parent.set(c, r);
-      c = n;
-    }
-    return r;
-  };
-  for (const f of faces) {
-    const vs = mesh.faceVertices(f);
-    for (const v of vs) if (!parent.has(v)) parent.set(v, v);
-    const a = find(vs[0] as number);
-    for (const v of vs) {
-      const b = find(v);
-      if (b !== a) parent.set(b, a);
-    }
-  }
-  const groups = new Map<number, number[]>();
-  for (const f of [...faces].sort((x, y) => x - y)) {
-    const r = find(mesh.faceVertices(f)[0] as number);
-    const g = groups.get(r);
-    if (g === undefined) groups.set(r, [f]);
-    else g.push(f);
-  }
-  return [...groups.values()];
-}
-
-function soup(mesh: EditMesh): { points: Float64Array; corners: Int32Array } {
-  const corners: number[] = [];
-  for (const f of mesh.faces()) {
-    const vs = mesh.faceVertices(f);
-    for (let i = 1; i + 1 < vs.length; i++) {
-      corners.push(vs[0] as number, vs[i] as number, vs[i + 1] as number);
-    }
-  }
-  return { points: mesh.pos, corners: Int32Array.from(corners) };
-}
-
-function exportTriangles(mesh: EditMesh): number {
-  let n = 0;
-  for (const f of mesh.faces()) n += mesh.faceVertices(f).length - 2;
-  return n;
-}
-
 function closed(mesh: EditMesh, faces: readonly number[]): boolean {
   const own = new Set(faces);
   for (const f of faces) {
@@ -178,22 +121,9 @@ function closed(mesh: EditMesh, faces: readonly number[]): boolean {
   return true;
 }
 
-function bounds(mesh: EditMesh): { longest: number; shortest: number; diagonal: number } {
-  const lo = [Infinity, Infinity, Infinity];
-  const hi = [-Infinity, -Infinity, -Infinity];
-  for (const v of mesh.vertices()) {
-    const p = mesh.position(v);
-    for (let i = 0; i < 3; i++) {
-      lo[i] = Math.min(lo[i] as number, p[i] as number);
-      hi[i] = Math.max(hi[i] as number, p[i] as number);
-    }
-  }
-  const d = [0, 1, 2].map((i) => (hi[i] as number) - (lo[i] as number));
-  return {
-    longest: maxOf(d),
-    shortest: minOf(d),
-    diagonal: hypot3(d[0] as number, d[1] as number, d[2] as number),
-  };
+function extents(mesh: EditMesh): Tuple3 {
+  const { min, max } = vertexBounds(mesh);
+  return [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
 }
 
 function info(diagnostics: readonly OpDiagnostic[], prefix: string): Record<string, unknown> {
@@ -212,10 +142,13 @@ function sortedRecord<T>(map: ReadonlyMap<string, T>): Record<string, T> {
 
 /** Two voxels across the thinnest part, within [longest / 64, longest / 16] of the set. */
 function defaultVoxelSize(mesh: EditMesh, parts: readonly number[][]): number {
-  const longest = bounds(mesh).longest;
+  const [x, y, z] = extents(mesh);
+  const longest = Math.max(x, y, z);
   let thinnest = Infinity;
-  for (const part of parts)
-    thinnest = Math.min(thinnest, bounds(extractFaces(mesh, part)).shortest);
+  for (const part of parts) {
+    const { min, max } = faceBounds(mesh, part);
+    thinnest = Math.min(thinnest, max[0] - min[0], max[1] - min[1], max[2] - min[2]);
+  }
   return Math.min(longest / 16, Math.max(longest / 64, thinnest / 2));
 }
 
@@ -345,21 +278,6 @@ const overlaps = (a: { min: Tuple3; max: Tuple3 }, b: { min: Tuple3; max: Tuple3
       (b.min[i] as number) - pad <= (a.max[i] as number),
   );
 
-function boxOf(mesh: EditMesh, faces: readonly number[]): { min: Tuple3; max: Tuple3 } {
-  const min: Tuple3 = [Infinity, Infinity, Infinity];
-  const max: Tuple3 = [-Infinity, -Infinity, -Infinity];
-  for (const f of faces) {
-    for (const v of mesh.faceVertices(f)) {
-      const p = mesh.position(v);
-      for (let i = 0; i < 3; i++) {
-        min[i] = Math.min(min[i] as number, p[i] as number);
-        max[i] = Math.max(max[i] as number, p[i] as number);
-      }
-    }
-  }
-  return { min, max };
-}
-
 /**
  * Union the parts of `work` in place. 'exact' joins part by part with the mesh boolean (BSP CSG over
  * the triangle meshes, `booleanOp` in boolean.ts), not the B-rep exact boolean in brep/boolean.ts.
@@ -420,7 +338,7 @@ function unionParts(
     }
     stuck = deferred.map((d) => d.part);
     if (stuck.length === 0) {
-      work.assign(running);
+      takeMeshState(work, running);
       return ok({ union: 'exact' });
     }
   }
@@ -428,13 +346,16 @@ function unionParts(
   let voxelSize: number | undefined;
   let clusters = 0;
   const rebuild = (cluster: EditMesh, size: number | undefined) => {
-    const parts = vertexComponents(cluster, cluster.faces());
-    const sized = size ?? options.union?.voxelSize ?? defaultVoxelSize(cluster, parts);
+    const faces = cluster.faces();
+    const sized =
+      size ??
+      options.union?.voxelSize ??
+      defaultVoxelSize(cluster, vertexComponents(cluster, faces));
     voxelSize = Math.max(voxelSize ?? 0, sized);
     const before = census(cluster);
     const rebuilt = voxelRebuild(
       cluster,
-      cluster.faces(),
+      faces,
       'union',
       { voxelSize: sized, radius: 0, sharp: true },
       NO_ATTRIBUTION,
@@ -453,27 +374,26 @@ function unionParts(
   const size = options.union?.voxelSize ?? defaultVoxelSize(work, parts);
   const pad = size;
   for (const part of stuck) {
-    const piece = extractFaces(work, part);
-    const box = boxOf(piece, piece.faces());
+    const box = faceBounds(work, part);
     const shells = vertexComponents(running, running.faces());
-    const touched = shells.filter((c) => overlaps(boxOf(running as EditMesh, c), box, pad));
+    const touched = shells.filter((c) => overlaps(faceBounds(running as EditMesh, c), box, pad));
     const rest = new Set(running.faces());
     const cluster = extractFaces(work, part);
     for (const c of touched) {
       for (const f of c) rest.delete(f);
     }
     const merged = extractFaces(running, touched.flat());
-    const join = append(cluster, merged, {}, NO_ATTRIBUTION);
+    const join = append(cluster, merged);
     if (!join.ok) return join;
     const rebuilt = rebuild(cluster, size);
     if (!rebuilt.ok) return rebuilt;
     const next = extractFaces(running, [...rest]);
-    const added = append(next, cluster, {}, NO_ATTRIBUTION);
+    const added = append(next, cluster);
     if (!added.ok) return added;
     running = next;
     clusters++;
   }
-  work.assign(running);
+  takeMeshState(work, running);
   return ok({
     union: 'mixed',
     ...(exactError === undefined ? {} : { exactError }),
@@ -559,26 +479,22 @@ function formParts(
 
 type UnionOutcome = Extract<ReturnType<typeof unionParts>, { ok: true }>['value'];
 
-function unionAndSimplifyShell(
+function simplifyShell(
   work: EditMesh,
-  parts: readonly number[][],
   targetFaces: number,
   hardAngle: number,
   weight: number,
   options: LowpolyOptions,
   context: LowpolyContext,
   inner: OpDiagnostic[],
-): Result<{ readonly joined: UnionOutcome; readonly slivers?: LowpolySlivers }, ModelingError> {
-  const joined = unionParts(work, parts, options, context, inner);
-  if (!joined.ok) return joined;
-
+): Result<LowpolySlivers | undefined, ModelingError> {
   // A smooth part (a dome, a sphere) has no hard edge; that is not an empty-selection error.
   const hard = sel.edges.dihedral('>', hardAngle).atLeast(0).resolve(work);
   if (!hard.ok) return hard;
   markEdges(work, hard.value, EDGE_SHARP, true);
 
-  const scale = bounds(work).diagonal;
-  const before = exportTriangles(work);
+  const scale = hypot3(...extents(work));
+  const before = triangleCount(work);
   if (before > targetFaces) {
     const simplified = simplifyFaces(
       work,
@@ -608,15 +524,9 @@ function unionAndSimplifyShell(
     const paired = cleanupQuads(work, work.faces(), options.quads ?? {}, inner);
     if (!paired.ok && paired.error.code !== 'model-op-no-effect') return paired;
   }
-  const slivers =
-    options.slivers === undefined
-      ? undefined
-      : clearSlivers(work, options.slivers, context.boolean.tolerance);
-  if (slivers !== undefined && !slivers.ok) return slivers;
-  return ok({
-    joined: joined.value,
-    ...(slivers === undefined ? {} : { slivers: slivers.value }),
-  });
+  return options.slivers === undefined
+    ? ok(undefined)
+    : clearSlivers(work, options.slivers, context.boolean.tolerance);
 }
 
 export function lowpolyFaces(
@@ -628,72 +538,60 @@ export function lowpolyFaces(
 ): Result<RoleCounts, ModelingError> {
   const hardAngle = options.hardAngle ?? 45;
   if (!(Number.isFinite(hardAngle) && hardAngle > 0 && hardAngle < 180)) {
-    return err(
-      modelingError('model-invalid-argument', 'hardAngle is in (0, 180) degrees', { hardAngle }),
-    );
+    return invalidArgument('hardAngle is in (0, 180) degrees', {
+      hardAngle,
+    });
   }
   if (!(Number.isInteger(options.targetFaces) && options.targetFaces >= 4)) {
-    return err(
-      modelingError('model-invalid-argument', 'targetFaces is an integer >= 4', {
-        targetFaces: options.targetFaces,
-      }),
-    );
+    return invalidArgument('targetFaces is an integer >= 4', {
+      targetFaces: options.targetFaces,
+    });
   }
   if (options.slivers !== undefined && !(Number.isFinite(options.slivers) && options.slivers > 0)) {
-    return err(
-      modelingError('model-invalid-argument', 'slivers is a finite width > 0', {
-        slivers: options.slivers,
-      }),
-    );
+    return invalidArgument('slivers is a finite width > 0', {
+      slivers: options.slivers,
+    });
   }
   const weight = options.silhouette?.weight ?? 1;
   if (options.silhouette !== undefined && !(Number.isFinite(weight) && weight >= 0)) {
-    return err(
-      modelingError('model-invalid-argument', 'silhouette.weight is finite and >= 0', { weight }),
-    );
+    return invalidArgument('silhouette.weight is finite and >= 0', {
+      weight,
+    });
   }
   const prefix = options.tags?.groupPrefix;
   if (prefix !== undefined && (typeof prefix !== 'string' || prefix.length === 0)) {
-    return err(
-      modelingError('model-invalid-argument', 'tags.groupPrefix is a non-empty string', {
-        groupPrefix: prefix,
-      }),
-    );
+    return invalidArgument('tags.groupPrefix is a non-empty string', {
+      groupPrefix: prefix,
+    });
   }
   if (options.roles !== undefined && options.roles !== 'form') {
-    return err(
-      modelingError('model-invalid-argument', "roles is 'form'", { roles: options.roles }),
-    );
+    return invalidArgument("roles is 'form'", { roles: options.roles });
   }
   const kept = options.roles === 'form' ? formParts(mesh, faces, diagnostics) : faces;
   if (kept.length === 0) {
-    return err(
-      modelingError(
-        'model-precondition',
-        "lowpoly({ roles: 'form' }) keeps at least one part with a form face",
-        { faces: faces.length },
-        "mark the body's faces 'form' (m.markRole), or omit roles",
-      ),
+    return failedPrecondition(
+      "lowpoly({ roles: 'form' }) keeps at least one part with a form face",
+      { faces: faces.length },
+      "mark the body's faces 'form' (m.markRole), or omit roles",
     );
   }
   const input = extractFaces(mesh, kept);
   const parts = vertexComponents(input, input.faces());
+  const partVolumes: number[] = [];
   for (const [index, part] of parts.entries()) {
     const volume = facesVolume(input, part);
-    if (!closed(input, part) || !(volume > 0)) {
-      return err(
-        modelingError(
-          'model-precondition',
-          'every part is a closed, outward-oriented shell (positive volume)',
-          { part: index, faces: part.length, volume, closed: closed(input, part) },
-          volume < 0
-            ? 'the part is inside-out: m.flip its faces or rebuild it, then rerun lowpoly'
-            : 'close the part first (m.fillHoles or voxel.fillHoles), then rerun lowpoly',
-        ),
+    const isClosed = closed(input, part);
+    if (!isClosed || !(volume > 0)) {
+      return failedPrecondition(
+        'every part is a closed, outward-oriented shell (positive volume)',
+        { part: index, faces: part.length, volume, closed: isClosed },
+        volume < 0
+          ? 'the part is inside-out: m.flip its faces or rebuild it, then rerun lowpoly'
+          : 'close the part first (m.fillHoles or voxel.fillHoles), then rerun lowpoly',
       );
     }
+    partVolumes.push(volume);
   }
-  const partVolumes = parts.map((p) => facesVolume(input, p));
   const inner: OpDiagnostic[] = [];
 
   // Optional group-preserving mode: union + simplify per existing `<prefix><id>` group
@@ -719,25 +617,17 @@ export function lowpolyFaces(
   const preserveTagged =
     preservedGroups.size > 0 && !(preservedGroups.size === 1 && preservedGroups.has(''));
 
+  const simplify = (group: EditMesh, target: number) =>
+    simplifyShell(group, target, hardAngle, weight, options, context, inner);
   if (!preserveTagged) {
-    work = input.clone();
-    const res = unionAndSimplifyShell(
-      work,
-      parts,
-      options.targetFaces,
-      hardAngle,
-      weight,
-      options,
-      context,
-      inner,
-    );
-    if (!res.ok) return res;
-    unionOutcome = res.value.joined;
-    sliversOutcome = res.value.slivers;
-    // Clone input before simplification for Hausdorff comparison? Wait: existing code compared against unioned shell!
-    shell = input.clone();
-    const shellUnion = unionParts(shell, parts, options, context, []);
-    if (!shellUnion.ok) shell = input.clone();
+    shell = parts.length < 2 ? input : input.clone();
+    const joined = unionParts(shell, parts, options, context, inner);
+    if (!joined.ok) return joined;
+    unionOutcome = joined.value;
+    work = shell.clone();
+    const reduced = simplify(work, options.targetFaces);
+    if (!reduced.ok) return reduced;
+    sliversOutcome = reduced.value;
   } else {
     shell = extractFaces(input, []);
     work = extractFaces(input, []);
@@ -751,10 +641,10 @@ export function lowpolyFaces(
     for (const [idx, [tagName, groupFaceIds]] of entries.entries()) {
       const sub = extractFaces(input, groupFaceIds);
       const subParts = vertexComponents(sub, sub.faces());
-      const subShell = sub.clone();
-      const su = unionParts(subShell, subParts, options, context, []);
-      if (su.ok) append(shell, subShell, {}, NO_ATTRIBUTION);
-      else append(shell, sub.clone(), {}, NO_ATTRIBUTION);
+      const joined = unionParts(sub, subParts, options, context, inner);
+      if (!joined.ok) return joined;
+      if (joined.value.union !== 'none') combinedUnion = joined.value;
+      append(shell, sub);
 
       const leftGroups = entries.length - idx - 1;
       const proportional = Math.max(
@@ -767,29 +657,19 @@ export function lowpolyFaces(
           : Math.min(proportional, Math.max(4, remainingBudget - leftGroups * 4));
       remainingBudget = Math.max(4 * leftGroups, remainingBudget - groupTarget);
 
-      const res = unionAndSimplifyShell(
-        sub,
-        subParts,
-        groupTarget,
-        hardAngle,
-        weight,
-        options,
-        context,
-        inner,
-      );
-      if (!res.ok) return res;
-      if (res.value.joined.union !== 'none') combinedUnion = res.value.joined;
+      const reduced = simplify(sub, groupTarget);
+      if (!reduced.ok) return reduced;
       if (tagName !== '') {
         const tagIdx = sub.tagIndex(tagName, true);
         for (const f of sub.faces()) sub.addTag(f, tagIdx);
       }
-      const appended = append(work, sub, {}, NO_ATTRIBUTION);
+      const appended = append(work, sub);
       if (!appended.ok) return appended;
     }
     unionOutcome = combinedUnion;
   }
 
-  const scale = bounds(shell).diagonal;
+  const scale = hypot3(...extents(shell));
   if (options.uv !== undefined) {
     const mapped = autoUv(
       work,
@@ -836,10 +716,9 @@ export function lowpolyFaces(
     });
   }
 
-  const tris = exportTriangles(work);
+  const tris = triangleCount(work);
   const quality = quadMetrics(work, work.faces());
-  const distance = hausdorff(soup(shell), soup(work));
-  const signed = signedDeviation(soup(work), soup(shell));
+  const { distance, signed } = surfaceDeviation(triangleSoup(shell), triangleSoup(work));
   const views: number[] = [];
   if (options.silhouette !== undefined) {
     const subject = encodeSnapshot(work);
@@ -906,7 +785,7 @@ export function lowpolyFaces(
 
   const removed = deleteFaces(mesh, faces);
   if (!removed.ok) return removed;
-  const added = append(mesh, work, {}, NO_ATTRIBUTION);
+  const added = append(mesh, work);
   if (!added.ok) return added;
   return ok({ lowpoly: work.faceCount });
 }

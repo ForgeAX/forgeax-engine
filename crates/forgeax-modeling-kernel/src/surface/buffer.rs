@@ -5,7 +5,8 @@
 use crate::error::KernelError;
 
 /// Internal high-precision f32 image buffer (1, 3, or 4 channels).
-#[derive(Debug, Clone)]
+/// Not `Clone`: copies go through [`ImageBuffer::try_clone`] so they can fail with a budget error.
+#[derive(Debug)]
 pub struct ImageBuffer {
     pub width: u32,
     pub height: u32,
@@ -21,6 +22,22 @@ pub fn linear_to_srgb(v: f32) -> f32 {
     } else {
         1.055 * x.powf(1.0 / 2.4) - 0.055
     }
+}
+
+/// `len` copies of `fill`, or a work-budget error when the kernel address space (4 GB on
+/// wasm32) cannot hold them. Image-sized storage is allocated only through this, so running out
+/// of memory is a structured error instead of an abort across the WASM boundary.
+pub fn try_filled<T: Clone>(len: usize, fill: T, what: &str) -> Result<Vec<T>, KernelError> {
+    let mut data = Vec::new();
+    if data.try_reserve_exact(len).is_err() {
+        let mb = (len as u64).saturating_mul(std::mem::size_of::<T>() as u64) >> 20;
+        return Err(KernelError::work_budget(
+            what,
+            format!("{mb} MB does not fit in the kernel address space; fewer or smaller images are alive at once"),
+        ));
+    }
+    data.resize(len, fill);
+    Ok(data)
 }
 
 #[inline]
@@ -47,8 +64,15 @@ impl ImageBuffer {
             width,
             height,
             channels,
-            data: vec![fill; len],
+            data: try_filled(len, fill, "image")?,
         })
+    }
+
+    /// A copy of this image, or a work-budget error when it does not fit.
+    pub fn try_clone(&self) -> Result<Self, KernelError> {
+        let mut data = try_filled(self.data.len(), 0.0, "image")?;
+        data.copy_from_slice(&self.data);
+        Ok(Self { width: self.width, height: self.height, channels: self.channels, data })
     }
 
     #[inline]
@@ -71,9 +95,9 @@ impl ImageBuffer {
     }
 
     /// Quantize linear RGB/RGBA/R buffer into standard 8-bit sRGB RGBA8.
-    pub fn to_rgba8_srgb(&self) -> Vec<u8> {
+    pub fn to_rgba8_srgb(&self) -> Result<Vec<u8>, KernelError> {
         let n = self.pixel_count();
-        let mut out = vec![255u8; n * 4];
+        let mut out = try_filled(n * 4, 255u8, "rgba8")?;
         match self.channels {
             1 => {
                 for i in 0..n {
@@ -101,13 +125,13 @@ impl ImageBuffer {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// Quantize linear buffer into standard 8-bit linear RGBA8.
-    pub fn to_rgba8_linear(&self) -> Vec<u8> {
+    pub fn to_rgba8_linear(&self) -> Result<Vec<u8>, KernelError> {
         let n = self.pixel_count();
-        let mut out = vec![255u8; n * 4];
+        let mut out = try_filled(n * 4, 255u8, "rgba8")?;
         match self.channels {
             1 => {
                 for i in 0..n {
@@ -135,7 +159,7 @@ impl ImageBuffer {
                 }
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -149,7 +173,7 @@ pub fn encode_normal_rgba8(normals: &ImageBuffer) -> Result<Vec<u8>, KernelError
     }
     let n = normals.pixel_count();
     let ch = normals.channels as usize;
-    let mut out = vec![255u8; n * 4];
+    let mut out = try_filled(n * 4, 255u8, "rgba8")?;
     for i in 0..n {
         let mut nx = normals.data[i * ch];
         let mut ny = normals.data[i * ch + 1];
@@ -192,7 +216,7 @@ pub fn pack_orm_rgba8(
     let ca = ao.channels as usize;
     let cr = roughness.channels as usize;
     let cm = metallic.channels as usize;
-    let mut out = vec![255u8; n * 4];
+    let mut out = try_filled(n * 4, 255u8, "rgba8")?;
     for i in 0..n {
         out[i * 4] = quantize_u8(ao.data[i * ca]);
         out[i * 4 + 1] = quantize_u8(roughness.data[i * cr]);
@@ -200,4 +224,19 @@ pub fn pack_orm_rgba8(
         out[i * 4 + 3] = 255;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::KernelErrorCode;
+
+    #[test]
+    fn storage_that_cannot_be_reserved_is_a_budget_error() {
+        let refused = try_filled(usize::MAX / 2, 0.0f32, "image").unwrap_err();
+        assert_eq!(refused.code, KernelErrorCode::WorkBudget);
+        assert_eq!(refused.field, "image");
+        let copy = ImageBuffer::new(4, 4, 1, 0.25).unwrap().try_clone().unwrap();
+        assert_eq!(copy.data, vec![0.25; 16]);
+    }
 }

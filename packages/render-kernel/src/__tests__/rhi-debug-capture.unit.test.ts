@@ -48,10 +48,7 @@ fn fs_main() -> @location(0) vec4<f32> {
 const IDENTITY_VP = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 
 describe('RenderKernel RHI Debug v7 capture integration', () => {
-  it.each([
-    'ts',
-    'wasm',
-  ] as const)('captures, decodes, and projects a valid v7 FrameModel for %s kernel', async (backend) => {
+  it('captures, decodes, and projects a valid v7 FrameModel for Rust WASM kernel', async () => {
     const attached = attachRecorder({
       rhi: nullRhi,
       createShaderModule,
@@ -63,7 +60,7 @@ describe('RenderKernel RHI Debug v7 capture integration', () => {
       await createRenderKernel({
         device,
         createShaderModuleImmediate: attached.backend.createShaderModuleImmediate,
-        backend,
+        backend: 'wasm',
       })
     ).unwrap();
 

@@ -5,7 +5,12 @@ import type {
   ShaderEntryPointReads,
 } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
-import { predepthCoversMaterial, predepthFragmentEntry } from '../predepth-coverage';
+import {
+  predepthCoversDraw,
+  predepthCoversMaterial,
+  predepthFragmentEntry,
+} from '../predepth-coverage';
+import type { RenderableSnapshot } from '../render-system-extract';
 
 const effects: ShaderEntryPointEffects = {
   mayDiscard: false,
@@ -39,6 +44,30 @@ it('requires native coverage and position facts before making a base writer dept
   ).toBe(false);
   expect(predepthCoversMaterial(program(), undefined)).toBe(true);
   expect(predepthCoversMaterial(program(), { depthCompare: 'less-equal' })).toBe(true);
+});
+
+it('makes a Terrain section an early-depth writer through its own invariant vertex entry', () => {
+  // The Terrain program displaces positions, so it carries no position-bounds proof.
+  const terrain = { program: program().program };
+  const section = { terrainSection: {} as NonNullable<RenderableSnapshot['terrainSection']> };
+  const mesh = { terrainSection: undefined };
+  expect(predepthCoversDraw(section, terrain, undefined)).toBe(true);
+  // Without it the depth pyramid that Forward reflections and AO trace has no Terrain.
+  expect(predepthCoversDraw(mesh, terrain, undefined)).toBe(false);
+  expect(predepthCoversDraw(mesh, program(), undefined)).toBe(true);
+  // The same depth, blend and coverage conditions still apply to a Terrain section.
+  expect(predepthCoversDraw(section, undefined, undefined)).toBe(false);
+  expect(predepthCoversDraw(section, terrain, { depthWriteEnabled: false })).toBe(false);
+  expect(
+    predepthCoversDraw(section, { program: { entryPoints: [entry('fs_main')] } }, undefined),
+  ).toBe(false);
+  expect(
+    predepthCoversDraw(
+      section,
+      { ...terrain, receipt: { sceneDepth: 'read-only' as const } },
+      undefined,
+    ),
+  ).toBe(false);
 });
 
 it('covers a Surface that deforms its vertices: its entries share one position', () => {

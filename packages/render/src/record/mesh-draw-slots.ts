@@ -1,3 +1,4 @@
+import { getOrInit } from '../assembly/bgl-helpers';
 import type { RenderSceneRecord } from '../scene/render-scene-types';
 import { StableRangeAllocator } from '../stable-range-allocator';
 import { NativeDrawRoster } from './native-draw-roster';
@@ -44,17 +45,14 @@ export class MeshDrawSlots {
           else this.releaseNative(row, change.key);
         });
       this.owned = draws;
+      for (const entry of this.unlisted) {
+        const row = this.rows[entry.record.slot];
+        if (row?.generation === entry.record.generation && !this.owned.has(entry))
+          this.releaseNative(row, entry.key);
+      }
     } else if (draws !== undefined) {
       this.owned = undefined;
       this.reconcileNativeDraws(draws);
-    }
-    if (NativeDrawRoster.is(draws)) {
-      for (const entry of this.unlisted) {
-        const row = this.rows[entry.record.slot];
-        if (row?.generation !== entry.record.generation || this.owned?.has(entry) === true)
-          continue;
-        this.releaseNative(row, entry.key);
-      }
     }
     if (draws !== undefined) this.unlisted.length = 0;
     for (const row of this.sourceRetirements) this.retireSource(row);
@@ -157,11 +155,7 @@ export class MeshDrawSlots {
       }
       return row[kind];
     }
-    let draws = this.nativeRows.get(row);
-    if (draws === undefined) {
-      draws = new Map();
-      this.nativeRows.set(row, draws);
-    }
+    const draws = getOrInit(this.nativeRows, row, () => new Map());
     let index = draws.get(kind.key);
     if (index === undefined) {
       index = this.allocateAddress();

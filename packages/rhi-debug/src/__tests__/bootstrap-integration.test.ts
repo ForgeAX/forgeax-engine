@@ -9,6 +9,7 @@
 import { createShaderModule } from '@forgeax/engine-rhi-null';
 import { describe, expect, it, vi } from 'vitest';
 import { type CreateShaderModuleFn, wrap, wrapCreateShaderModule } from '../recorder';
+import { recordedFrame } from './recorded-frame.fixture';
 
 // ---------------------------------------------------------------
 // Minimal Result helpers (same shape as recorder.ts internal)
@@ -152,7 +153,7 @@ describe('bootstrap integration (m3-3)', () => {
     expect(debugInst.getState()).toBe('idle'); // 1 frame complete -> idle
 
     // Check tape events
-    const tape = debugInst.getTape() as any;
+    const tape = recordedFrame(debugInst) as any;
     expect(tape).toBeDefined();
     expect(tape?.events).toHaveLength(1);
     expect(tape?.events[0]?.kind).toBe('frameMark');
@@ -186,7 +187,7 @@ describe('bootstrap integration (m3-3)', () => {
     // After frame-end, recorder should have transitioned
     expect(debugInst.getState()).toBe('idle');
 
-    const tape = debugInst.getTape() as any;
+    const tape = recordedFrame(debugInst) as any;
     expect(tape).toBeDefined();
     expect(tape?.events).toHaveLength(1);
     expect(tape?.events[0]?.kind).toBe('frameMark');
@@ -209,7 +210,7 @@ describe('bootstrap integration (m3-3)', () => {
     // For this test, we verify the frameMark behavior directly.
     debugInst.onFrameEnd();
 
-    const tape = debugInst.getTape() as any;
+    const tape = recordedFrame(debugInst) as any;
     expect(tape).toBeDefined();
 
     // frameMark should be the last event (or the only event if no RHI calls)
@@ -234,7 +235,7 @@ describe('bootstrap integration (m3-3)', () => {
     expect(debugInst.getState()).toBe('idle');
 
     // No tape should be produced (nothing recorded)
-    const tape = debugInst.getTape() as any;
+    const tape = recordedFrame(debugInst) as any;
     expect(tape).toBeUndefined();
   });
 
@@ -260,7 +261,7 @@ describe('bootstrap integration (m3-3)', () => {
     expect(result.ok).toBe(true);
 
     // The tape should contain a createShaderModule event
-    const tape = debugInst.getTape() as any;
+    const tape = recordedFrame(debugInst) as any;
     expect(tape).toBeDefined();
     const csmEvents = tape?.events.filter((e: any) => e.kind === 'createShaderModule');
     expect(csmEvents).toHaveLength(1);

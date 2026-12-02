@@ -1,25 +1,77 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import {
-  copyFile,
-  link,
-  lstat,
-  mkdir,
-  mkdtemp,
-  readFile,
-  rm,
-  stat,
-  writeFile,
-} from 'node:fs/promises';
+import { copyFile, link, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { sha256 } from '@forgeax/engine-types';
-import { nativeInstallerSource, nativeLauncherSource } from './build/native-installer-source.js';
 import { DIST_MANIFEST_FILE, type DistManifest, verifyDist, writeDistManifest } from './dist.js';
-import { isFilesystemPathWithin } from './filesystem-path.js';
+import { hashFile, isFilesystemPathWithin } from './filesystem-path.js';
 import type { CommandResult, PackageOptions, ProjectFacts } from './types.js';
 import { completeCommand, failCommand } from './types.js';
+
+function xmlEscape(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+export function nativeInstallerSource(options: {
+  readonly name: string;
+  readonly shortcutName: string;
+  readonly publisher: string;
+  readonly version: string;
+  readonly installKey: string;
+  readonly upgradeCode: string;
+  readonly productCode: string;
+}): string {
+  return `<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="${xmlEscape(options.name)}" Manufacturer="${xmlEscape(options.publisher)}" Version="${options.version}" Scope="perMachine" UpgradeCode="${options.upgradeCode}" ProductCode="${options.productCode}">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of this game is already installed." />
+    <MediaTemplate EmbedCab="yes" /><Property Id="DISABLEADVTSHORTCUTS" Value="1" />
+    <StandardDirectory Id="ProgramFiles64Folder"><Directory Id="INSTALLFOLDER" Name="${options.installKey}"><Directory Id="GameFolder" Name="game" /><Directory Id="RuntimeFolder" Name="runtime" /><Component Id="Launcher"><File Id="LauncherExe" Source="payload\\Game.exe" KeyPath="yes"><Shortcut Id="LaunchGame" Name="${xmlEscape(options.shortcutName)}" Advertise="yes" Directory="ProgramMenuFolder" WorkingDirectory="INSTALLFOLDER" /></File></Component></Directory></StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="Game" Title="${xmlEscape(options.name)}" Level="1"><ComponentRef Id="Launcher" /><ComponentGroupRef Id="GameFiles" /><ComponentGroupRef Id="RuntimeFiles" /></Feature>
+  </Package>
+  <Fragment><ComponentGroup Id="GameFiles" Directory="GameFolder"><Files Include="payload\\game\\**" /></ComponentGroup><ComponentGroup Id="RuntimeFiles" Directory="RuntimeFolder"><Files Include="payload\\runtime\\**" /></ComponentGroup></Fragment>
+</Wix>
+`;
+}
+
+function nativeLauncherSource(installKey: string): string {
+  return String.raw`using System; using System.Diagnostics; using System.Globalization; using System.IO; using System.Windows.Forms;
+internal static class ForgeaXLauncher {
+    [STAThread]
+    private static int Main() {
+        string logPath = null;
+        try {
+            string root = AppDomain.CurrentDomain.BaseDirectory;
+            string local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+            if (String.IsNullOrWhiteSpace(local)) local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string logs = Path.Combine(local, "ForgeaX", "${installKey}", "logs");
+            Directory.CreateDirectory(logs);
+            logPath = Path.Combine(logs, DateTime.UtcNow.ToString("yyyyMMddTHHmmssfff", CultureInfo.InvariantCulture) + "-" + Process.GetCurrentProcess().Id + ".log");
+            var game = new ProcessStartInfo { FileName = Path.Combine(Path.Combine(root, "runtime"), "node.exe"), WorkingDirectory = Path.Combine(root, "game"), Arguments = "game.mjs", UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+            using (var writer = new StreamWriter(new FileStream(logPath, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite)))
+            using (var process = new Process { StartInfo = game }) {
+                writer.AutoFlush = true; var writeLock = new object();
+                process.OutputDataReceived += (s, e) => { if (e.Data != null) lock (writeLock) writer.WriteLine(e.Data); };
+                process.ErrorDataReceived += (s, e) => { if (e.Data != null) lock (writeLock) writer.WriteLine("[stderr] " + e.Data); };
+                process.Start(); writer.WriteLine("GAME_PID=" + process.Id);
+                process.BeginOutputReadLine(); process.BeginErrorReadLine(); process.WaitForExit();
+                writer.WriteLine("GAME_EXIT=" + process.ExitCode);
+                if (process.ExitCode == 0) return 0;
+            }
+            MessageBox.Show("The game stopped with an error. Log: " + logPath, "ForgeaX game", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        } catch (Exception error) {
+            MessageBox.Show(error.Message + (logPath == null ? "" : "\nLog: " + logPath), "ForgeaX game", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        return 1;
+    }
+}
+`;
+}
 
 const run = promisify(execFile);
 
@@ -83,13 +135,12 @@ function planNativePackageSignature(
     (thumbprint === undefined &&
       (options.timestampUrl !== undefined || options.signStore !== undefined)) ||
     (thumbprint !== undefined && (!/^[0-9A-F]{40}$/.test(thumbprint) || timestamp === undefined))
-  ) {
+  )
     return failCommand(
       'native-package-signing-invalid',
       'a signing certificate thumbprint and RFC 3161 timestamp URL',
       'Use --sign-thumbprint and --timestamp-url together. The certificate store defaults to CurrentUser\\My.',
     );
-  }
   return completeCommand(
     thumbprint && timestamp
       ? { thumbprint, timestamp: timestamp.href, machine: options.signStore === 'machine' }
@@ -120,27 +171,24 @@ export function planNativePackage(
       (value) => value !== undefined,
     ) ||
     options.compress !== undefined
-  ) {
+  )
     return failCommand(
       'native-package-target-invalid',
       'a Windows x64 native MSI destination',
       'Use --platform windows --arch x64. Compression options belong to web-zip.',
     );
-  }
-  if (!isMsiVersion(version) || !publisher || !/^[a-z][a-z0-9-]{0,30}$/.test(channel)) {
+  if (!isMsiVersion(version) || !publisher || !/^[a-z][a-z0-9-]{0,30}$/.test(channel))
     return failCommand(
       'native-package-identity-invalid',
       'a publisher, an MSI version and a release channel',
       'Pass --publisher and use a major.minor.build version such as --version 1.0.0. Channel defaults to stable.',
     );
-  }
-  if (!options.nodeDist || !options.vcRuntime) {
+  if (!options.nodeDist || !options.vcRuntime)
     return failCommand(
       'native-package-runtime-missing',
       'explicit Node and Visual C++ redistribute directories',
       'Pass --node-dist for a Windows x64 Node distribution and --vc-runtime for its x64 Microsoft.VC143.CRT directory.',
     );
-  }
   const signature = planNativePackageSignature(options);
   if (!signature.ok) return signature;
   const upgradeCode = installerGuid([publisher, facts.id, channel]);
@@ -236,14 +284,13 @@ export async function verifyPackagedNode(
     !Number.isInteger(minor) ||
     major < 22 ||
     (major === 22 && minor < 13)
-  ) {
+  )
     return failCommand(
       'native-package-runtime-incompatible',
       target === 'win32' ? 'Windows x64 Node.js >=22.13.0' : 'macOS arm64 Node.js >=22.13.0',
       'Use the corresponding extracted official Node distribution for --node-dist.',
       { runtime, platform, arch, nodeVersion },
     );
-  }
   return { ok: true, value: nodeVersion };
 }
 
@@ -254,14 +301,13 @@ export function planNativeInstallerOutput(root: string, destination: string, kin
   if (
     !output.toLowerCase().endsWith(`.${kind}`) ||
     isFilesystemPathWithin(resolve(root, 'dist'), output)
-  ) {
+  )
     return failCommand(
       'native-package-output-invalid',
       `a${kind === 'msi' ? 'n' : ''} .${kind} output outside the project dist directory`,
       `Choose --output release/game.${kind}.`,
       { output },
     );
-  }
   return completeCommand(output);
 }
 
@@ -322,11 +368,9 @@ export async function buildNativeInstaller(
 }
 
 export async function publishNativeInstaller(installer: string, output: string) {
-  const hash = createHash('sha256');
-  for await (const bytes of createReadStream(installer)) hash.update(bytes);
-  const { size: bytes } = await stat(installer);
+  const receipt = await hashFile(installer);
   await link(installer, output);
-  return { bytes, sha256: hash.digest('hex') };
+  return receipt;
 }
 
 export function nativeNodeEnvironment(): NodeJS.ProcessEnv {
@@ -373,13 +417,12 @@ export async function buildNativePackageGame(
     verified.value.project.id !== facts.id ||
     !files.has('game.mjs') ||
     !target.addons.every((relative) => files.has(relative))
-  ) {
+  )
     return failCommand(
       'native-package-game-invalid',
       `a sealed ${target.platform} ${target.arch} game distribution`,
       'Rebuild the project with the matching native addon.',
     );
-  }
   return verified;
 }
 
@@ -398,13 +441,12 @@ export async function packageNativeProject(
   const plan = planNativePackage(facts, options);
   if (!plan.ok) return plan;
   const job = plan.value;
-  if (process.platform !== 'win32' || process.arch !== 'x64') {
+  if (process.platform !== 'win32' || process.arch !== 'x64')
     return failCommand(
       'native-package-host-unsupported',
       'an x64 Windows package producer',
       'Run the installer command on Windows x64 with WiX, .NET Framework and optional SignTool.',
     );
-  }
   return buildNativeInstaller(
     job.output,
     'msi',

@@ -1,5 +1,4 @@
 import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
-import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
 import type {
   ToolPreviewCaptureResult,
@@ -17,27 +16,22 @@ import {
   type ToolDomainFailure,
 } from '@forgeax/engine-tool-runtime';
 import { type Browser, chromium, type Frame, type Page, type Response } from 'playwright';
-import { createServer, type ViteDevServer } from 'vite';
 import {
+  acquireRequiredBrowserCarrier,
   type BrowserCaptureOpenOptions,
-  browserLaunchArgs,
   captureBrowserExecutionSurface,
-  classifyCaptureAdapter,
+  executionTargetFor,
   observeBrowserErrors,
-  resolveBrowserExecutable,
+  openProjectViteServer,
+  probeBrowserWebGpuAdapter,
+  resolveChromiumLaunchOptions,
 } from '../browser-capture.js';
-import { chromiumEnvironment, launchChromiumBrowserServer } from '../chromium-sandbox.js';
+import { launchChromiumBrowserServer } from '../chromium-sandbox.js';
 import { observeBrowserStartup, readStartupObservation } from '../host/startup-ui.js';
-import { createViteConfig } from '../host.js';
-import { materializeViteDevPort } from '../loopback.js';
 import { readProjectFacts } from '../project.js';
-import type { BootstrapRoot, CaptureBackend, CaptureBackendObserved } from '../types.js';
+import type { BootstrapRoot, CaptureBackend } from '../types.js';
 import { completeCommand, failCommand, rejectCommand } from '../types.js';
-import {
-  acquireBrowserCarrierPage,
-  type BrowserCarrierAttachment,
-  type BrowserExecutionTarget,
-} from './display-carrier.js';
+import type { BrowserCarrierAttachment, BrowserExecutionTarget } from './display-carrier.js';
 import {
   artifactDigest,
   decodeArtifactDataUri,
@@ -97,13 +91,12 @@ export async function waitForBrowserToolHost(
 }
 
 function transportCause(cause: unknown): JsonValue {
-  if (cause instanceof Error) {
+  if (cause instanceof Error)
     return {
       name: cause.name,
       message: cause.message,
       ...(cause.stack === undefined ? {} : { stack: cause.stack }),
     };
-  }
   if (cause === undefined) return 'undefined';
   try {
     return JSON.parse(JSON.stringify(cause)) as JsonValue;
@@ -125,39 +118,6 @@ export interface BrowserHostOptions
     'backend' | 'headless' | 'carrier' | 'carrierRun' | 'carrierGeneration'
   > {
   readonly publish?: boolean;
-}
-
-async function observeBrowserAdapter(realm: Page | Frame): Promise<{
-  readonly observed: CaptureBackendObserved;
-  readonly adapter: Record<string, unknown> | null;
-}> {
-  return realm
-    .evaluate(async () => {
-      try {
-        const gpuAdapter = await navigator.gpu?.requestAdapter();
-        if (gpuAdapter === null || gpuAdapter === undefined) return { adapter: null };
-        const info = gpuAdapter.info;
-        return {
-          adapter: {
-            vendor: info.vendor,
-            architecture: info.architecture,
-            device: info.device,
-            description: info.description,
-          },
-        };
-      } catch {
-        return { adapter: null };
-      }
-    })
-    .then((result) => {
-      const adapter =
-        result.adapter !== null &&
-        typeof result.adapter === 'object' &&
-        !Array.isArray(result.adapter)
-          ? result.adapter
-          : null;
-      return { observed: classifyCaptureAdapter(adapter), adapter };
-    });
 }
 
 async function publishPreviewDirectory(
@@ -211,11 +171,10 @@ export async function publishPreviewArtifacts(
   result: PreviewHostResult,
   reportInput?: ResourcePreviewReportInput,
 ): Promise<PreviewHostResult> {
-  if (result.manifest.identity.runId !== runId) {
+  if (result.manifest.identity.runId !== runId)
     throw new Error(
       `preview artifact run identity mismatch: manifest=${result.manifest.identity.runId} requested=${runId}`,
     );
-  }
   const published = toolRunDirectory(projectRoot, runId);
   const uri = (fileName: string) => projectArtifactUri(projectRoot, join(published, fileName));
   const parts = {
@@ -231,14 +190,11 @@ export async function publishPreviewArtifacts(
   const nonReportArtifacts = result.manifest.artifacts
     .filter((artifact) => artifact.role !== 'report')
     .map((artifact) => {
-      if (!(artifact.role in parts)) {
-        return artifact;
-      }
+      if (!(artifact.role in parts)) return artifact;
       const { name, bytes, mediaType } = parts[artifact.role as keyof typeof parts];
       const digest = artifactDigest(bytes);
-      if (artifact.digest !== digest) {
+      if (artifact.digest !== digest)
         throw new Error(`preview artifact digest mismatch for ${artifact.role}`);
-      }
       return {
         ...artifact,
         uri: uri(name),
@@ -247,19 +203,15 @@ export async function publishPreviewArtifacts(
         mediaType,
       };
     });
-  if (
-    requiredRoles.some((role) => !nonReportArtifacts.some((artifact) => artifact.role === role))
-  ) {
+  if (requiredRoles.some((role) => !nonReportArtifacts.some((artifact) => artifact.role === role)))
     throw new Error(
       'preview publication is missing capture, fresh-replay, tape, or profile artifact',
     );
-  }
   let report: ResourcePreviewReport | undefined;
   let reportBytes: Uint8Array | undefined;
   if (reportInput !== undefined) {
-    if (reportInput.snapshot.digest !== result.manifest.identity.snapshotDigest) {
+    if (reportInput.snapshot.digest !== result.manifest.identity.snapshotDigest)
       throw new Error('preview report snapshot identity does not match the artifact manifest');
-    }
     report = createResourcePreviewReport({
       runId,
       snapshot: reportInput.snapshot,
@@ -401,51 +353,16 @@ export async function runBrowserPreviewHost(
   const facts = await readProjectFacts(projectRoot);
   if (!facts.ok)
     return { ok: false, error: { ...facts.error, detail: facts.error.detail as never } };
-  if (signal.aborted) throw new Error('Browser Host aborted before configuration');
-  const config = await createViteConfig(facts.value, 'serve', '/', { bootstrapRoot });
-  // Configuration may load project cookers and execute Pack discovery before a
-  // Vite server exists. A timed-out caller must not continue into server
-  // creation after that work completes.
-  const requireServerCreation = () => {
-    if (signal.aborted) throw new Error('Browser Host aborted before server creation');
-  };
-  requireServerCreation();
-  // A Browser Host is a disposable Vite realm. A shared cache lets adjacent
-  // coverage groups observe a partially-written optimized dependency graph.
-  // Keep the cache inside the project lifecycle and remove it with the Host.
-  const cacheDir = await mkdtemp(join(facts.value.root, '.forgeax', '.browser-host-vite-'));
-  let server: ViteDevServer;
-  try {
-    requireServerCreation();
-    const port = await materializeViteDevPort();
-    requireServerCreation();
-    server = await createServer({
-      ...config,
-      cacheDir,
-      logLevel: 'silent',
-      optimizeDeps: {
-        ...config.optimizeDeps,
-        // Tool runs must observe the current workspace build, even when a
-        // persistent runner retains Vite's optimized-dependency cache.
-        force: true,
-      },
-      server: {
-        ...config.server,
-        host: '127.0.0.1',
-        port,
-        // Vite's port 0 means its default 5173. Bind the probed port exactly so
-        // another project or runner cannot be mistaken for this Browser Host.
-        strictPort: true,
-      },
-    });
-    if (signal.aborted) {
-      await server.close();
-      throw new Error('Browser Host aborted before server listen');
-    }
-  } catch (cause) {
-    await rm(cacheDir, { recursive: true, force: true });
-    throw cause;
-  }
+  const viteHandle = await openProjectViteServer(facts.value, {
+    bootstrapRoot,
+    tempCachePrefix: '.browser-host-vite-',
+    silent: true,
+    forceOptimizeDeps: true,
+    signal,
+    abortLabel: 'Browser Host',
+    listen: false,
+  });
+  const { server } = viteHandle;
   const hostStartedAtMs = performance.now();
   let phase = 'server-listen';
   let retirePrivateBrowser: (() => Promise<unknown>) | undefined;
@@ -481,24 +398,18 @@ export async function runBrowserPreviewHost(
   const requestedBackend = options.backend ?? 'auto';
   const launchBackend: CaptureBackend = requestedBackend === 'software' ? 'software' : 'hardware';
   const headless = options.headless ?? recipe.presentation === 'hidden';
-  const channel = process.env.FORGEAX_CHROME_CHANNEL;
-  let executablePath: string | undefined;
   const launchBrowser = async (
     headlessMode: boolean,
     backend: CaptureBackend,
   ): Promise<Browser> => {
-    // Keep the native process owner independently of the protocol connection.
-    // A crashed/disconnected client may close without terminating Chromium.
-    const owner = await launchChromiumBrowserServer({
-      ...(channel === undefined ? {} : { channel }),
-      ...(executablePath === undefined ? {} : { executablePath }),
-      headless: headlessMode,
-      args: [
-        ...browserLaunchArgs(backend, 'development', false),
-        '--autoplay-policy=no-user-gesture-required',
-      ],
-      env: chromiumEnvironment(backend === 'software'),
-    });
+    const owner = await launchChromiumBrowserServer(
+      await resolveChromiumLaunchOptions({
+        backend,
+        headless: headlessMode,
+        useChannelEnv: true,
+        extraArgs: ['--autoplay-policy=no-user-gesture-required'],
+      }),
+    );
     let browser: Browser | undefined;
     retirePrivateBrowser = () => Promise.allSettled([browser?.close(), owner.kill()]);
     try {
@@ -527,12 +438,7 @@ export async function runBrowserPreviewHost(
     );
     const onResponse = (response: Response) => {
       if (targetFrame !== undefined && response.frame() !== targetFrame) return;
-      if (response.status() >= 400) {
-        // A failed response is diagnostic evidence, not part of the Host
-        // lifecycle. Reading an error body through a live Vite/WebSocket
-        // response can remain pending and otherwise block a valid capture.
-        pageErrors.push(`HTTP ${response.status()}: ${response.url()}`);
-      }
+      if (response.status() >= 400) pageErrors.push(`HTTP ${response.status()}: ${response.url()}`);
     };
     ownerPage.on('response', onResponse);
     removePageListeners = () => {
@@ -553,11 +459,11 @@ export async function runBrowserPreviewHost(
       phase = `${mode}-browser-launch`;
       const browser = await launchBrowser(mode === 'replay' || headless, backend);
       phase = `${mode}-page-bootstrap`;
-      const page = await browser.newPage({ viewport: recipe.viewport, deviceScaleFactor: 1 });
-      execution = { kind: 'page', ownerPage: page, realm: page };
+      execution = executionTargetFor(
+        await browser.newPage({ viewport: recipe.viewport, deviceScaleFactor: 1 }),
+      );
     }
     observePage(execution);
-    // The Vite WebSocket can remain open after the generated Host is ready.
     await execution.realm.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 45_000 });
     await waitForBrowserToolHost(
       execution.realm,
@@ -585,19 +491,15 @@ export async function runBrowserPreviewHost(
   };
   signal.addEventListener('abort', abort, { once: true });
   try {
-    if (channel === undefined) executablePath = await resolveBrowserExecutable(undefined);
     if (signal.aborted) throw new Error('Browser Host aborted before launch');
     await server.listen();
-    const address = server.httpServer?.address() as AddressInfo | null | undefined;
-    if (address === null || address === undefined || typeof address === 'string') {
+    const address = server.httpServer?.address();
+    if (address === null || address === undefined || typeof address === 'string')
       throw new Error('Vite Browser Host did not expose a loopback TCP address');
-    }
 
     phase = 'server-transform';
-    const entryTransform = await server.transformRequest('/main.ts');
-    if (entryTransform === null) {
+    if ((await server.transformRequest('/main.ts')) === null)
       throw new Error('Vite Browser Host entry transform returned no module');
-    }
 
     const captureUrl = new URL(`http://127.0.0.1:${address.port}/`);
     captureUrl.searchParams.set('forgeax-tool-recipe', JSON.stringify(recipe));
@@ -606,24 +508,25 @@ export async function runBrowserPreviewHost(
     if (resource !== undefined)
       captureUrl.searchParams.set('forgeax-resource-preview', JSON.stringify(resource));
     if (!headless && recipe.presentation !== 'hidden' && options.carrier !== undefined) {
-      if (options.carrierRun === undefined || options.carrierGeneration === undefined) {
-        throw new Error(
-          'browser host carrier requires carrierRun and carrierGeneration for a visible page',
-        );
-      }
       phase = 'capture-carrier-select';
-      const acquired = await acquireBrowserCarrierPage(
-        options.carrier,
+      const acquired = await acquireRequiredBrowserCarrier(
+        options,
         {
-          run: options.carrierRun,
-          generation: options.carrierGeneration,
           headless: false,
           gpu: 'auto',
           width: recipe.viewport.width,
           height: recipe.viewport.height,
           url: captureUrl.href,
         },
-        { signal, releaseReason: 'tool-preview-attach-failed' },
+        {
+          signal,
+          releaseReason: 'tool-preview-attach-failed',
+          onMissingIdentity: () => {
+            throw new Error(
+              'browser host carrier requires carrierRun and carrierGeneration for a visible page',
+            );
+          },
+        },
       );
       carrierAttachment = acquired.attachment;
       carrierFallbackReason = acquired.fallbackReason;
@@ -645,21 +548,14 @@ export async function runBrowserPreviewHost(
       ...(Array.isArray(captured.result.appErrors) ? captured.result.appErrors : []),
       ...pageErrors,
     ]);
-    // The render system reports a known resource capability limit through the
-    // App error channel. That same error is also surfaced as a console error
-    // by the browser page, but it does not invalidate the capture: the RHI
-    // tape, profile, and canvas have already been produced and the replay
-    // phase can still make them durable. Keep unrelated page errors fatal;
-    // native-preview will return the capability failure after publishing the
-    // complete capture bundle without a success report.
     const unexpectedPageErrors =
       captureCapabilityFailure === undefined
         ? pageErrors
         : pageErrors.filter((error) => !isSkinCapabilityError(error));
     if (unexpectedPageErrors.length > 0)
       return browserFailure('capture-page-runtime', unexpectedPageErrors[0], unexpectedPageErrors);
-    const observedCapture = await observeBrowserAdapter(captureRealm);
-    if (requestedBackend !== 'auto' && observedCapture.observed !== requestedBackend) {
+    const observedCapture = await probeBrowserWebGpuAdapter(captureRealm);
+    if (requestedBackend !== 'auto' && observedCapture.observed !== requestedBackend)
       return failCommand(
         'tool-preview-backend-unavailable',
         `the explicitly requested ${requestedBackend} browser adapter`,
@@ -670,7 +566,6 @@ export async function runBrowserPreviewHost(
           adapter: observedCapture.adapter as JsonValue,
         },
       );
-    }
     const capturedResult =
       resource !== undefined && captured.result.capturePng?.uri?.startsWith(PNG_DATA_URI)
         ? captured.result
@@ -767,8 +662,7 @@ export async function runBrowserPreviewHost(
   } finally {
     signal.removeEventListener('abort', abort);
     await closeBrowserProcess(true);
-    await server.close().catch(() => undefined);
-    await rm(cacheDir, { recursive: true, force: true });
+    await viteHandle.close();
   }
 }
 

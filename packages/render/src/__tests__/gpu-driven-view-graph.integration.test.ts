@@ -812,9 +812,21 @@ describe('GpuDrivenView scene buffer growth', () => {
       // compute/raster graph generation.
       const compute = view.computeResourceGeneration;
       const current = view.currentResourceGeneration;
-      (view as unknown as { sceneMaterial: unknown }).sceneMaterial = device
-        .createBuffer({ size: 16, usage: 128 })
+      const oldMaterial = available.scene.materialBuffer;
+      const row = snapshot(1);
+      const replacement = new MaterialResource(material.snapshot);
+      available.scene
+        .sync(
+          projection.apply([
+            updateSnapshot({
+              ...row,
+              material: replacement,
+              materials: [replacement, material],
+            }),
+          ]),
+        )
         .unwrap();
+      expect(available.scene.materialBuffer).not.toBe(oldMaterial);
       update().unwrap();
       expect(view.computeResourceGeneration).toBe(compute);
       expect(view.currentResourceGeneration).toBe(current + 1);

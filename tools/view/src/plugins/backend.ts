@@ -47,6 +47,7 @@ export function createViewHostBinding({ backendHost, frontendAssembly }: { backe
     backend: backendHost,
     frontendAssembly,
     frontendModule: VIEW_FRONTEND_MODULE,
+    scenePreviewLighting: true as const,
   });
 }
 

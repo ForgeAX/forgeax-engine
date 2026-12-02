@@ -249,12 +249,7 @@ function ownMaterialReceipt(receipt: MaterialProgramAbi): MaterialProgramAbi {
   // key that references them; a private clone per key would only duplicate them.
   if (receipt !== null && typeof receipt === 'object' && isDeepFrozenJson(receipt)) return receipt;
   const owned = structuredClone(receipt);
-  const freeze = (value: unknown): void => {
-    if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return;
-    Object.freeze(value);
-    for (const child of Object.values(value)) freeze(child);
-  };
-  freeze(owned);
+  freezeTemplateProgramFacts(owned);
   return owned;
 }
 
@@ -734,17 +729,23 @@ export class ShaderRegistry {
         }),
       );
     }
-    for (const [id, template] of declaration.value.programs) {
+    const conflict = this.#checkTemplateConflicts(
+      declaration.value.programs,
+      'replace the owning publication atomically',
+    );
+    return conflict ?? declaration;
+  }
+
+  #checkTemplateConflicts(
+    entries: Iterable<readonly [string, AdmittedShaderProgramTemplate]>,
+    hint: string,
+  ): ShaderResult<never, ShaderError> | undefined {
+    for (const [id, template] of entries) {
       const previous = this.#templates.get(id);
       if (previous !== undefined && previous.identity !== template.identity)
-        return err(
-          manifestMalformed({
-            message: `Conflicting shader template: ${id}`,
-            hint: 'replace the owning publication atomically',
-          }),
-        );
+        return err(manifestMalformed({ message: `Conflicting shader template: ${id}`, hint }));
     }
-    return declaration;
+    return undefined;
   }
 
   async #admitCookedProjectShaders(
@@ -1070,16 +1071,12 @@ export class ShaderRegistry {
       );
     const admitted = admitShaderProgramTemplate(input);
     if (!admitted.ok) return admitted;
-    const previous = this.#templates.get(identifier);
-    if (previous !== undefined && previous.identity !== admitted.value.identity) {
-      return err(
-        manifestMalformed({
-          message: `Conflicting shader template: ${identifier}`,
-          hint: 'replace the publication atomically rather than overwriting a live program identity',
-        }),
-      );
-    }
-    this.#templates.set(identifier, previous ?? admitted.value);
+    const conflict = this.#checkTemplateConflicts(
+      [[identifier, admitted.value]],
+      'replace the publication atomically rather than overwriting a live program identity',
+    );
+    if (conflict !== undefined) return conflict;
+    this.#templates.set(identifier, this.#templates.get(identifier) ?? admitted.value);
     return ok(undefined);
   }
 
@@ -1087,16 +1084,11 @@ export class ShaderRegistry {
   installProgramTemplates(input: unknown): ShaderResult<void, ShaderError> {
     const declarations = readShaderProgramTemplates(input);
     if (!declarations.ok) return declarations;
-    for (const [identifier, template] of declarations.value) {
-      const previous = this.#templates.get(identifier);
-      if (previous !== undefined && previous.identity !== template.identity)
-        return err(
-          manifestMalformed({
-            message: `Conflicting shader template: ${identifier}`,
-            hint: 'replace the whole owning publication before installing new source',
-          }),
-        );
-    }
+    const conflict = this.#checkTemplateConflicts(
+      declarations.value,
+      'replace the whole owning publication before installing new source',
+    );
+    if (conflict !== undefined) return conflict;
     for (const [identifier, template] of declarations.value) {
       if (!this.#templates.has(identifier)) this.#templates.set(identifier, template);
     }
@@ -1216,14 +1208,11 @@ export class ShaderRegistry {
   }
 
   pendingTemplatePreparations(): Promise<ShaderResult<void, ShaderError>> | undefined {
-    const pending = [...this.#templatePreparations.values()]
-      .filter((entry) => entry.error === undefined)
-      .map((entry) => entry.completion);
-    return pending.length === 0
-      ? undefined
-      : Promise.all(pending).then(
-          (results) => results.find((result) => !result.ok) ?? ok(undefined),
-        );
+    return settlePendingPreparations(
+      [...this.#templatePreparations.values()]
+        .filter((entry) => entry.error === undefined)
+        .map((entry) => entry.completion),
+    );
   }
 
   /** Resolve only the requested feature set; uniforms and render state never enter this key. */
@@ -1245,16 +1234,10 @@ export class ShaderRegistry {
     const cached = this.#templatePrograms.get(key);
     if (cached !== undefined) {
       this.#templateCacheHits++;
-      this.shaderSource(cached.program.sourceReference);
-      const previous = this.#materialPrograms.get(cached.program.sourceReference.identity);
-      this.#materialPrograms.set(
-        cached.program.sourceReference.identity,
-        previous === undefined
-          ? cached.program
-          : withMaterialShaderForwardFog(
-              withMaterialShaderEntryPoints(previous, cached.program.entryPoints),
-              cached.program.forwardFog,
-            ),
+      this.#admitMaterialProgram(
+        cached.program,
+        cached.program.entryPoints,
+        cached.program.forwardFog,
       );
       return ok(cached);
     }
@@ -1427,6 +1410,25 @@ export class ShaderRegistry {
     return source;
   }
 
+  #admitMaterialProgram(
+    fallback: MaterialShaderProgram,
+    entryPoints?: readonly ShaderEntryPointReads[],
+    forwardFog?: 'height-vertex/1',
+  ): MaterialShaderProgram {
+    const source = this.shaderSource(fallback.sourceReference);
+    const cached = this.#materialPrograms.get(source.identity);
+    const base =
+      cached?.entryPoints === undefined && fallback.entryPoints !== undefined
+        ? fallback
+        : (cached ?? fallback);
+    const program = withMaterialShaderForwardFog(
+      withMaterialShaderEntryPoints(base, entryPoints),
+      forwardFog,
+    );
+    if (program !== cached) this.#materialPrograms.set(source.identity, program);
+    return program;
+  }
+
   materialProgram(
     input: string | ShaderSource,
     entryPoints?: readonly ShaderEntryPointReads[],
@@ -1434,14 +1436,11 @@ export class ShaderRegistry {
   ): MaterialShaderProgram {
     const source = this.shaderSource(input);
     const cached = this.#materialPrograms.get(source.identity);
-    const program = withMaterialShaderForwardFog(
-      cached === undefined
-        ? createMaterialShaderProgram(source, entryPoints)
-        : withMaterialShaderEntryPoints(cached, entryPoints),
+    return this.#admitMaterialProgram(
+      cached ?? createMaterialShaderProgram(source, entryPoints),
+      entryPoints,
       forwardFog,
     );
-    if (program !== cached) this.#materialPrograms.set(source.identity, program);
-    return program;
   }
 
   /**
@@ -1623,23 +1622,13 @@ export class ShaderRegistry {
     }
     this.shaderSource(program.sourceReference);
     this.#materialPrograms.set(sourceReference.identity, program);
-    return Object.freeze(
-      ok(
-        Object.freeze({
-          get source() {
-            return program.source;
-          },
-          program,
-          paramSchema: paramSchemaProjection.schema,
-          paramSchemaProjection,
-          ...(entry.variantReferences === undefined
-            ? {}
-            : { variantReferences: ownMaterialVariantReferences(entry.variantReferences) }),
-          ...(receipt === undefined ? {} : { receipt }),
-          ...(program.forwardFog === undefined ? {} : { forwardFog: program.forwardFog }),
-        }),
-      ),
-    );
+    return freezeMaterialPublication(program, paramSchemaProjection, {
+      ...(entry.variantReferences === undefined
+        ? {}
+        : { variantReferences: ownMaterialVariantReferences(entry.variantReferences) }),
+      ...(receipt === undefined ? {} : { receipt }),
+      ...(program.forwardFog === undefined ? {} : { forwardFog: program.forwardFog }),
+    });
   }
 
   #validateMaterialArtifactDependencies(
@@ -1648,13 +1637,7 @@ export class ShaderRegistry {
   ): void {
     const incoming = new Set(entries.map(([identifier]) => identifier));
     for (const [identifier] of entries) {
-      const registration = source.#materialShaders.get(identifier);
-      const references =
-        registration?.kind === 'bytes'
-          ? registration.variantReferences
-          : registration?.kind === 'ready'
-            ? registration.publication.value.variantReferences
-            : undefined;
+      const references = registrationVariantReferences(source.#materialShaders.get(identifier));
       for (const reference of references ?? [])
         if (!incoming.has(reference.identifier) && !this.#materialShaders.has(reference.identifier))
           throw new Error(
@@ -1673,10 +1656,7 @@ export class ShaderRegistry {
     identifier: string,
     registration: MaterialRegistration,
   ): void {
-    const schema =
-      registration.kind === 'ready'
-        ? registration.publication.value.paramSchema
-        : registration.paramSchemaProjection.schema;
+    const schema = registrationSchema(registration);
     const program =
       registration.kind === 'ready'
         ? registration.publication.value.program
@@ -1724,14 +1704,10 @@ export class ShaderRegistry {
       this.#validateMaterialArtifactRegistration(identifier, registration);
     }
     for (const [identifier, registration] of entries) {
-      const schema =
-        registration.kind === 'ready'
-          ? registration.publication.value.paramSchema
-          : registration.paramSchemaProjection.schema;
       const projection = this.#paramSchemaProjectionOwner.admit({
         ownerId: identifier,
         revision: 1,
-        schema,
+        schema: registrationSchema(registration),
       });
       if (registration.kind !== 'ready') {
         if (registration.kind === 'template') {
@@ -1746,17 +1722,11 @@ export class ShaderRegistry {
         continue;
       }
       const entry = registration.publication.value;
-      const cached = this.#materialPrograms.get(entry.program.sourceReference.identity);
-      const base =
-        cached?.entryPoints === undefined && entry.program.entryPoints !== undefined
-          ? entry.program
-          : (cached ?? entry.program);
-      const program = withMaterialShaderForwardFog(
-        withMaterialShaderEntryPoints(base, entry.program.entryPoints),
+      const program = this.#admitMaterialProgram(
+        entry.program,
+        entry.program.entryPoints,
         entry.program.forwardFog,
       );
-      this.shaderSource(program.sourceReference);
-      this.#materialPrograms.set(program.sourceReference.identity, program);
       this.#materialShaders.set(identifier, {
         kind: 'ready',
         ...(registration.digest === undefined ? {} : { digest: registration.digest }),
@@ -1765,19 +1735,7 @@ export class ShaderRegistry {
         ...(registration.templateVariants === undefined
           ? {}
           : { templateVariants: registration.templateVariants }),
-        publication: Object.freeze(
-          ok(
-            Object.freeze({
-              ...entry,
-              get source() {
-                return program.source;
-              },
-              program,
-              paramSchema: projection.schema,
-              paramSchemaProjection: projection,
-            }),
-          ),
-        ),
+        publication: freezeMaterialPublication(program, projection, entry),
       });
     }
   }
@@ -1966,11 +1924,7 @@ export class ShaderRegistry {
   }
 
   pendingMaterialPreparations(): Promise<ShaderResult<void, ShaderError>> | undefined {
-    return this.#pendingMaterialSources.size === 0
-      ? undefined
-      : Promise.all(this.#pendingMaterialSources).then(
-          (results) => results.find((result) => !result.ok) ?? ok(undefined),
-        );
+    return settlePendingPreparations(this.#pendingMaterialSources);
   }
 
   /** Attach the runtime selector to its admitted base material program. */
@@ -2093,14 +2047,7 @@ export class ShaderRegistry {
     purpose?: 'optional',
   ): ShaderResult<RegisteredMaterialShaderEntry, ShaderError> | undefined {
     const entry = this.#materialShaders.get(identifier);
-    if (
-      purpose === 'optional' &&
-      (entry === undefined ||
-        (entry.kind === 'bytes' &&
-          entry.owner.prepare !== undefined &&
-          entry.owner.bytes === undefined))
-    )
-      return undefined;
+    if (purpose === 'optional' && isUnpreparedMaterialRegistration(entry)) return undefined;
     if (entry === undefined) {
       return err(
         materialShaderNotFound({
@@ -2116,13 +2063,7 @@ export class ShaderRegistry {
   /** Optional immutable artifact lookup; normal misses do not construct diagnostics. */
   materialArtifact(identifier: string): RegisteredMaterialShaderEntry | undefined {
     const entry = this.#materialShaders.get(identifier);
-    if (
-      entry === undefined ||
-      (entry.kind === 'bytes' &&
-        entry.owner.prepare !== undefined &&
-        entry.owner.bytes === undefined)
-    )
-      return undefined;
+    if (isUnpreparedMaterialRegistration(entry)) return undefined;
     return this.#resolveMaterialArtifact(identifier, entry).unwrap();
   }
 
@@ -2155,13 +2096,7 @@ export class ShaderRegistry {
   materialVariantArtifactIdentifier(identifier: string, variantKey: string | undefined): string {
     if (variantKey === undefined || !this.isSourceBackedMaterialArtifact(identifier))
       return identifier;
-    const entry = this.#materialShaders.get(identifier);
-    const references =
-      entry?.kind === 'bytes'
-        ? entry.variantReferences
-        : entry?.kind === 'ready'
-          ? entry.publication.value.variantReferences
-          : undefined;
+    const references = registrationVariantReferences(this.#materialShaders.get(identifier));
     if (references === undefined) return identifier;
     const family = this.materialShaderManifestEntry(identifier);
     const selected = family === undefined ? undefined : findVariantByKey(family, variantKey);
@@ -2249,12 +2184,7 @@ export class ShaderRegistry {
     const registration = this.#materialShaders.get(identifier);
     if (registration?.kind !== 'template' && registration?.templateVariants !== undefined)
       return registration.templateVariants;
-    const references =
-      registration?.kind === 'bytes'
-        ? registration.variantReferences
-        : registration?.kind === 'ready'
-          ? registration.publication.value.variantReferences
-          : undefined;
+    const references = registrationVariantReferences(registration);
     if (references === undefined) return undefined;
     const row = materialVariantFamily(identifier, references, (key) =>
       this.#materialVariantSource(key),
@@ -2386,9 +2316,9 @@ function isValidManifestEntry(value: unknown): value is ManifestEntry {
   if (typeof value !== 'object' || value === null) return false;
   if (isShaderTemplateManifestRow(value)) return true;
   const v = value as Record<string, unknown>;
-  if (typeof v.hash !== 'string') return false;
-  if (!hasStringSource(v, 'wgsl')) return false;
   return (
+    typeof v.hash === 'string' &&
+    hasStringSource(v, 'wgsl') &&
     typeof v.bindings === 'string' &&
     isValidManifestEntryOptions(v) &&
     isValidOptionalShaderFacts(v)
@@ -2399,11 +2329,18 @@ function isValidMaterialShaderManifestEntry(value: unknown): value is MaterialSh
   if (typeof value !== 'object' || value === null) return false;
   if (isShaderTemplateManifestRow(value)) return true;
   const v = value as Record<string, unknown>;
-  if (!isValidMaterialManifestRoot(v)) return false;
-  if (!isValidOptionalNonEmptyHash(v.hash)) return false;
-  if (!isValidOptionalShaderFacts(v)) return false;
-  if (!Array.isArray(v.variants)) return false;
-  return v.variants.every(isValidMaterialShaderManifestVariant) && isValidOptionalMaterialFacts(v);
+  return (
+    typeof v.identifier === 'string' &&
+    typeof v.sourcePath === 'string' &&
+    hasStringSource(v, 'composedWgsl') &&
+    typeof v.paramSchema === 'string' &&
+    isValidOptionalNonEmptyHash(v.hash) &&
+    isValidOptionalShaderFacts(v) &&
+    Array.isArray(v.variants) &&
+    v.variants.every(isValidMaterialShaderManifestVariant) &&
+    (v.receipt === undefined || isMaterialProgramAbi(v.receipt)) &&
+    (v.uvSetCount === undefined || typeof v.uvSetCount === 'number')
+  );
 }
 
 function isValidMaterialShaderManifestVariant(value: unknown): boolean {
@@ -2420,13 +2357,10 @@ function isValidMaterialShaderManifestVariant(value: unknown): boolean {
 }
 
 function isValidManifestEntryOptions(v: Record<string, unknown>): boolean {
-  if (v.role !== undefined && !isShaderBuiltinRole(v.role)) return false;
-  // glsl allows string | undefined | null (manifest.json may serialize null as
-  // 'glsl: null').
-  if (v.glsl !== undefined && v.glsl !== null && typeof v.glsl !== 'string') return false;
-  if (v.identifier !== undefined && (typeof v.identifier !== 'string' || v.identifier.length === 0))
-    return false;
   return (
+    (v.role === undefined || isShaderBuiltinRole(v.role)) &&
+    (v.glsl === undefined || v.glsl === null || typeof v.glsl === 'string') &&
+    isValidOptionalNonEmptyHash(v.identifier) &&
     (v.defines === undefined || isValidBooleanDefines(v.defines)) &&
     (v.programContract === undefined || isShaderProgramContract(v.programContract))
   );
@@ -2438,55 +2372,70 @@ function isValidBooleanDefines(value: unknown): boolean {
 }
 
 function isValidOptionalShaderFacts(v: Record<string, unknown>): boolean {
-  return isValidOptionalEntryPoints(v.entryPoints) && isValidOptionalArtifactFacts(v);
-}
-
-function isValidOptionalEntryPoints(value: unknown): boolean {
-  return value === undefined || isShaderEntryPointReads(value);
-}
-
-function isValidOptionalArtifactFacts(v: Record<string, unknown>): boolean {
   return (
-    isValidOptionalHash(v.hash) &&
-    isValidOptionalSourceDigest(v.sourceDigest) &&
-    isValidOptionalCompilerProfile(v.compilerProfile) &&
-    (hasDeferredReflection(v) || isValidOptionalReflection(v.reflection))
+    (v.entryPoints === undefined || isShaderEntryPointReads(v.entryPoints)) &&
+    (v.hash === undefined || typeof v.hash === 'string') &&
+    (v.sourceDigest === undefined || /^[a-f0-9]{64}$/.test(String(v.sourceDigest))) &&
+    (v.compilerProfile === undefined || isShaderCompilerProfile(v.compilerProfile)) &&
+    (hasDeferredReflection(v) || v.reflection === undefined || isShaderReflection(v.reflection))
   );
-}
-
-function isValidOptionalHash(value: unknown): boolean {
-  return value === undefined || typeof value === 'string';
 }
 
 function isValidOptionalNonEmptyHash(value: unknown): boolean {
   return value === undefined || (typeof value === 'string' && value.length > 0);
 }
 
-function isValidOptionalSourceDigest(value: unknown): boolean {
-  return value === undefined || /^[a-f0-9]{64}$/.test(String(value));
+function settlePendingPreparations(
+  pending: Iterable<Promise<ShaderResult<void, ShaderError>>>,
+): Promise<ShaderResult<void, ShaderError>> | undefined {
+  const list = [...pending];
+  return list.length === 0
+    ? undefined
+    : Promise.all(list).then((results) => results.find((result) => !result.ok) ?? ok(undefined));
 }
 
-function isValidOptionalCompilerProfile(value: unknown): boolean {
-  return value === undefined || isShaderCompilerProfile(value);
+function registrationSchema(registration: MaterialRegistration): readonly ParamSchemaEntry[] {
+  return registration.kind === 'ready'
+    ? registration.publication.value.paramSchema
+    : registration.paramSchemaProjection.schema;
 }
 
-function isValidOptionalReflection(value: unknown): boolean {
-  return value === undefined || isShaderReflection(value);
+function registrationVariantReferences(
+  registration: MaterialRegistration | undefined,
+): readonly MaterialShaderVariantReference[] | undefined {
+  return registration?.kind === 'bytes'
+    ? registration.variantReferences
+    : registration?.kind === 'ready'
+      ? registration.publication.value.variantReferences
+      : undefined;
 }
 
-function isValidMaterialManifestRoot(v: Record<string, unknown>): boolean {
+function isUnpreparedMaterialRegistration(
+  entry: MaterialRegistration | undefined,
+): entry is undefined {
   return (
-    typeof v.identifier === 'string' &&
-    typeof v.sourcePath === 'string' &&
-    hasStringSource(v, 'composedWgsl') &&
-    typeof v.paramSchema === 'string'
+    entry === undefined ||
+    (entry.kind === 'bytes' && entry.owner.prepare !== undefined && entry.owner.bytes === undefined)
   );
 }
 
-function isValidOptionalMaterialFacts(v: Record<string, unknown>): boolean {
-  return (
-    (v.receipt === undefined || isMaterialProgramAbi(v.receipt)) &&
-    (v.uvSetCount === undefined || typeof v.uvSetCount === 'number')
+function freezeMaterialPublication(
+  program: MaterialShaderProgram,
+  paramSchemaProjection: ImmutableParamSchemaProjection,
+  extra: Partial<RegisteredMaterialShaderEntry>,
+): ResultOk<RegisteredMaterialShaderEntry> {
+  return Object.freeze(
+    ok(
+      Object.freeze({
+        ...extra,
+        get source() {
+          return program.source;
+        },
+        program,
+        paramSchema: paramSchemaProjection.schema,
+        paramSchemaProjection,
+      }),
+    ),
   );
 }
 
@@ -2538,24 +2487,21 @@ function materialMetadataConflict(
   registration: MaterialRegistration,
   entry: MaterialProgramAdmission,
 ): 'param-schema' | 'receipt' | undefined {
-  const prior = registration.kind === 'ready' ? registration.publication.value : undefined;
-  const schema =
-    prior?.paramSchema ??
-    (registration.kind !== 'ready'
-      ? registration.paramSchemaProjection.schema
-      : schemas.get(identifier, 1)?.schema);
+  const schema = registrationSchema(registration) ?? schemas.get(identifier, 1)?.schema;
   if (schema !== undefined && JSON.stringify(schema) !== JSON.stringify(entry.paramSchema))
     return 'param-schema';
-  const references =
-    prior?.variantReferences ??
-    (registration.kind === 'bytes' ? registration.variantReferences : undefined);
+  const references = registrationVariantReferences(registration);
   if (
     JSON.stringify(references) !==
     JSON.stringify(ownMaterialVariantReferences(entry.variantReferences))
   )
     return 'receipt';
   const receipt =
-    prior?.receipt ?? (registration.kind === 'bytes' ? registration.receipt : undefined);
+    registration.kind === 'ready'
+      ? registration.publication.value.receipt
+      : registration.kind === 'bytes'
+        ? registration.receipt
+        : undefined;
   if (
     !sameMaterialShaderEntryPoints(
       materialRegistrationReads(registration),

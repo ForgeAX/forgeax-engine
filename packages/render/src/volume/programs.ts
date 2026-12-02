@@ -11,6 +11,16 @@ import type {
 } from '@forgeax/engine-rhi';
 import { RhiError } from '@forgeax/engine-rhi';
 import { type ShaderSource, shaderSourceDescriptor } from '@forgeax/engine-types';
+import {
+  bglBuf,
+  bglSamp,
+  bglStorageTex,
+  bglTex,
+  createBglOrThrow,
+  createLayoutOrThrow,
+  STAGE_C,
+  STAGE_VF,
+} from '../assembly/bgl-helpers';
 import type { DeviceScope } from '../device/device-scope';
 import type { PipelineBuilderShaderModuleFactory } from '../pipeline-builder';
 import type { VolumetricFogShaderSources } from '../render-contract';
@@ -52,11 +62,10 @@ interface VolumePrograms {
 }
 const programs = new WeakMap<DeviceScope, WeakMap<RhiDevice, VolumePrograms>>();
 function unavailable(stage: string): RhiError {
-  return new RhiError({
-    code: 'rhi-not-available',
-    expected: `volumetric fog ${stage} preparation remains current`,
-    hint: 'await renderer initialization on the active device generation before drawing',
-  });
+  return RhiError.unavailable(
+    `volumetric fog ${stage} preparation remains current`,
+    'await renderer initialization on the active device generation before drawing',
+  );
 }
 function programsFor(context: VolumeProgramContext): VolumePrograms {
   const { deviceScope: scope, device } = context;
@@ -82,86 +91,52 @@ export function additionalVolumeDensityBinding(index: number): number {
 }
 const computeEntries: Readonly<Record<ComputeLabel, readonly BindGroupLayoutEntry[]>> = {
   volume_inject: [
-    { binding: 0, visibility: 4, buffer: { type: 'uniform' } },
-    { binding: 3, visibility: 4, texture: { sampleType: 'depth', viewDimension: '2d-array' } },
-    { binding: 4, visibility: 4, sampler: { type: 'comparison' } },
-    { binding: 5, visibility: 4, buffer: { type: 'uniform' } },
+    bglBuf(0, STAGE_C),
+    bglTex(3, STAGE_C, 'depth', '2d-array'),
+    bglSamp(4, STAGE_C, 'comparison'),
+    bglBuf(5, STAGE_C),
     {
       binding: 6,
-      visibility: 4,
+      visibility: STAGE_C,
       storageTexture: {
         access: 'write-only',
         format: VOLUME_FROXEL_FORMAT,
         viewDimension: '2d-array',
       },
     },
-    { binding: 7, visibility: 4, buffer: { type: 'read-only-storage' } },
-    { binding: 8, visibility: 4, buffer: { type: 'uniform' } },
-    { binding: 9, visibility: 4, texture: { sampleType: 'depth', viewDimension: '2d-array' } },
+    bglBuf(7, STAGE_C, 'read-only-storage'),
+    bglBuf(8, STAGE_C),
+    bglTex(9, STAGE_C, 'depth', '2d-array'),
   ],
   volume_integrate: [
-    { binding: 0, visibility: 4, texture: { sampleType: 'float', viewDimension: '2d-array' } },
-    { binding: 1, visibility: 4, texture: { sampleType: 'depth', viewDimension: '2d' } },
-    {
-      binding: 2,
-      visibility: 4,
-      storageTexture: {
-        access: 'write-only',
-        format: VOLUME_RESOLVED_FORMAT,
-        viewDimension: '2d',
-      },
-    },
-    { binding: 3, visibility: 4, buffer: { type: 'uniform' } },
-    { binding: 4, visibility: 4, buffer: { type: 'uniform' } },
-    { binding: 5, visibility: 4, sampler: { type: 'filtering' } },
-    { binding: 6, visibility: 4, texture: { sampleType: 'float', viewDimension: '3d' } },
-    { binding: 7, visibility: 4, sampler: { type: 'filtering' } },
-    {
-      binding: 8,
-      visibility: 4,
-      storageTexture: {
-        access: 'write-only',
-        format: VOLUME_HISTORY_FORMAT,
-        viewDimension: '2d',
-      },
-    },
-    {
-      binding: 9,
-      visibility: 4,
-      storageTexture: {
-        access: 'write-only',
-        format: VOLUME_HISTORY_FORMAT,
-        viewDimension: '2d',
-      },
-    },
-    { binding: 10, visibility: 4, buffer: { type: 'read-only-storage' } },
-    { binding: 11, visibility: 4, buffer: { type: 'uniform' } },
-    { binding: 12, visibility: 4, texture: { sampleType: 'float', viewDimension: '2d' } },
-    { binding: 13, visibility: 4, sampler: { type: 'filtering' } },
-    { binding: 16, visibility: 4, texture: { sampleType: 'float', viewDimension: '2d' } },
-    { binding: 17, visibility: 4, sampler: { type: 'filtering' } },
-    { binding: 25, visibility: 4, texture: { sampleType: 'float', viewDimension: '2d' } },
-    { binding: 26, visibility: 4, sampler: { type: 'filtering' } },
-    ...Array.from({ length: MAX_VOLUMETRIC_FOG_OWNERS - 1 }, (_, index) => ({
-      binding: additionalVolumeDensityBinding(index),
-      visibility: 4,
-      texture: { sampleType: 'float' as const, viewDimension: '3d' as const },
-    })),
+    bglTex(0, STAGE_C, 'float', '2d-array'),
+    bglTex(1, STAGE_C, 'depth'),
+    bglStorageTex(2, STAGE_C, VOLUME_RESOLVED_FORMAT),
+    bglBuf(3, STAGE_C),
+    bglBuf(4, STAGE_C),
+    bglSamp(5, STAGE_C),
+    bglTex(6, STAGE_C, 'float', '3d'),
+    bglSamp(7, STAGE_C),
+    bglStorageTex(8, STAGE_C, VOLUME_HISTORY_FORMAT),
+    bglStorageTex(9, STAGE_C, VOLUME_HISTORY_FORMAT),
+    bglBuf(10, STAGE_C, 'read-only-storage'),
+    bglBuf(11, STAGE_C),
+    bglTex(12, STAGE_C),
+    bglSamp(13, STAGE_C),
+    bglTex(16, STAGE_C),
+    bglSamp(17, STAGE_C),
+    bglTex(25, STAGE_C),
+    bglSamp(26, STAGE_C),
+    ...Array.from({ length: MAX_VOLUMETRIC_FOG_OWNERS - 1 }, (_, index) =>
+      bglTex(additionalVolumeDensityBinding(index), STAGE_C, 'float', '3d'),
+    ),
   ],
   volume_temporal: [
-    { binding: 0, visibility: 4, texture: { sampleType: 'float', viewDimension: '2d' } },
-    { binding: 1, visibility: 4, texture: { sampleType: 'float', viewDimension: '2d' } },
-    {
-      binding: 2,
-      visibility: 4,
-      storageTexture: {
-        access: 'write-only',
-        format: VOLUME_HISTORY_FORMAT,
-        viewDimension: '2d',
-      },
-    },
-    { binding: 3, visibility: 4, buffer: { type: 'uniform' } },
-    { binding: 4, visibility: 4, buffer: { type: 'uniform' } },
+    bglTex(0, STAGE_C),
+    bglTex(1, STAGE_C),
+    bglStorageTex(2, STAGE_C, VOLUME_HISTORY_FORMAT),
+    bglBuf(3, STAGE_C),
+    bglBuf(4, STAGE_C),
   ],
 };
 function witness(context: VolumeProgramContext, source: string | ShaderSource, label: string) {
@@ -217,17 +192,14 @@ function pipelineLayout(
   entries: readonly BindGroupLayoutEntry[],
   named = false,
 ): { layout: BindGroupLayout; pipelineLayout: PipelineLayout } {
-  const layout = context.device.createBindGroupLayout({
+  const layout = createBglOrThrow(context.device, {
     ...(named ? { label: `${label}.bind-group-layout` } : {}),
     entries,
   });
-  if (!layout.ok) throw layout.error;
-  const pipelineLayout = context.device.createPipelineLayout({
-    label: `${label}.layout`,
-    bindGroupLayouts: [layout.value],
-  });
-  if (!pipelineLayout.ok) throw pipelineLayout.error;
-  return { layout: layout.value, pipelineLayout: pipelineLayout.value };
+  return {
+    layout,
+    pipelineLayout: createLayoutOrThrow(context.device, `${label}.layout`, [layout]),
+  };
 }
 function computeDescriptor(
   context: VolumeProgramContext,
@@ -242,6 +214,11 @@ function computeDescriptor(
   };
   return { layout, descriptor };
 }
+const COMPOSITE_BLEND: GPUBlendComponent = {
+  srcFactor: 'one',
+  dstFactor: 'one-minus-src-alpha',
+  operation: 'add',
+};
 function compositeDescriptor(
   context: VolumeProgramContext,
   entry: CompositeProgram,
@@ -250,12 +227,7 @@ function compositeDescriptor(
   const { layout, pipelineLayout: value } = pipelineLayout(
     context,
     'volume_composite',
-    [
-      { binding: 0, visibility: 2 | 1, texture: { sampleType: 'float', viewDimension: '2d' } },
-      { binding: 1, visibility: 2 | 1, sampler: { type: 'filtering' } },
-      { binding: 2, visibility: 2 | 1, texture: { sampleType: 'depth', viewDimension: '2d' } },
-      { binding: 3, visibility: 2 | 1, buffer: { type: 'uniform' } },
-    ],
+    [bglTex(0, STAGE_VF), bglSamp(1, STAGE_VF), bglTex(2, STAGE_VF, 'depth'), bglBuf(3, STAGE_VF)],
     true,
   );
   const descriptor: RenderPipelineDescriptor = {
@@ -267,18 +239,18 @@ function compositeDescriptor(
       entryPoint: 'volume_fs',
       constants: { VOLUME_COMPOSITE_NEIGHBORS: neighbors },
       targets: [
-        {
-          format: entry.format,
-          blend: {
-            color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-            alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-          },
-        },
+        { format: entry.format, blend: { color: COMPOSITE_BLEND, alpha: COMPOSITE_BLEND } },
       ],
     },
     primitive: { topology: 'triangle-list' },
   };
   return { layout, descriptor };
+}
+function resolveState<T>(entry: Program<T>, label: string, create: () => T): T {
+  if (entry.state !== undefined) return entry.state;
+  if (entry.pending !== undefined) throw unavailable(`${label} pending`);
+  entry.state = create();
+  return entry.state;
 }
 export function volumeComputeState(
   context: VolumeProgramContext,
@@ -286,13 +258,10 @@ export function volumeComputeState(
   label: ComputeLabel,
 ): ComputeState {
   const entry = computeProgram(context, source, label);
-  if (entry.state !== undefined) return entry.state;
-  if (entry.pending !== undefined) throw unavailable(`${label} pending`);
-  const { layout, descriptor } = computeDescriptor(context, entry, label);
-  const created = context.device.createComputePipeline(descriptor);
-  if (!created.ok) throw created.error;
-  entry.state = { layout, pipeline: created.value };
-  return entry.state;
+  return resolveState(entry, label, () => {
+    const { layout, descriptor } = computeDescriptor(context, entry, label);
+    return { layout, pipeline: context.device.createComputePipeline(descriptor).unwrap() };
+  });
 }
 export function volumeCompositeState(
   context: VolumeProgramContext,
@@ -301,28 +270,24 @@ export function volumeCompositeState(
   neighbors: Neighbors,
 ): CompositeState {
   const entry = compositeProgram(context, source, format, neighbors);
-  if (entry.state !== undefined) return entry.state;
-  if (entry.pending !== undefined) throw unavailable('volume_composite pending');
-  const { layout, descriptor } = compositeDescriptor(context, entry, neighbors);
-  const created = context.device.createRenderPipeline(descriptor);
-  if (!created.ok) throw created.error;
-  entry.state = { layout, pipeline: created.value };
-  return entry.state;
+  return resolveState(entry, 'volume_composite', () => {
+    const { layout, descriptor } = compositeDescriptor(context, entry, neighbors);
+    return { layout, pipeline: context.device.createRenderPipeline(descriptor).unwrap() };
+  });
 }
 async function prepare<T>(
   context: VolumeProgramContext,
   entry: Program<T>,
   create: () => Promise<T>,
 ): Promise<void> {
-  if (!context.deviceScope.isAlive() || context.isCurrent?.() === false)
-    throw unavailable('retired device scope');
+  const alive = () => context.deviceScope.isAlive() && context.isCurrent?.() !== false;
+  if (!alive()) throw unavailable('retired device scope');
   if (entry.state !== undefined) return;
   entry.pending ??= create();
   const pending = entry.pending;
   try {
     const state = await pending;
-    if (!context.deviceScope.isAlive() || context.isCurrent?.() === false)
-      throw unavailable('retired device scope');
+    if (!alive()) throw unavailable('retired device scope');
     entry.state = state;
   } finally {
     if (entry.pending === pending) delete entry.pending;
@@ -334,6 +299,7 @@ export async function prepareVolumePrograms(
   sources: VolumetricFogShaderSources,
   format: RenderPipelineTarget['format'],
 ): Promise<void> {
+  const { device } = context;
   const prepared: Array<{ label: string; entry: Program<unknown> }> = [];
   const work: Array<() => Promise<void>> = [];
   for (const [stage, label] of [
@@ -346,12 +312,9 @@ export async function prepareVolumePrograms(
     work.push(() =>
       prepare(context, entry, async () => {
         const { layout, descriptor } = computeDescriptor(context, entry, label);
-        const result =
-          context.device.createComputePipelineAsync === undefined
-            ? context.device.createComputePipeline(descriptor)
-            : await context.device.createComputePipelineAsync(descriptor);
-        if (!result.ok) throw result.error;
-        return { layout, pipeline: result.value };
+        const result = await (device.createComputePipelineAsync?.(descriptor) ??
+          device.createComputePipeline(descriptor));
+        return { layout, pipeline: result.unwrap() };
       }),
     );
   }
@@ -361,18 +324,13 @@ export async function prepareVolumePrograms(
     work.push(() =>
       prepare(context, entry, async () => {
         const { layout, descriptor } = compositeDescriptor(context, entry, neighbors);
-        const result =
-          context.device.createRenderPipelineAsync === undefined
-            ? context.device.createRenderPipeline(descriptor)
-            : await context.device.createRenderPipelineAsync(descriptor);
-        if (!result.ok) throw result.error;
-        return { layout, pipeline: result.value };
+        const result = await (device.createRenderPipelineAsync?.(descriptor) ??
+          device.createRenderPipeline(descriptor));
+        return { layout, pipeline: result.unwrap() };
       }),
     );
   }
   await Promise.all(work.map((start) => start()));
-  // A module can be invalidated while native PSOs settle. Such a generation
-  // must not publish ready, even when the stale compilation succeeded.
   if (!context.deviceScope.isAlive() || context.isCurrent?.() === false)
     throw unavailable('retired device scope');
   for (const { label, entry } of prepared) {

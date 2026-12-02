@@ -292,3 +292,23 @@ it('keeps simultaneous draws distinct, reuses their slots after submission and r
   unregister();
   owner.dispose();
 });
+
+it('allocates one recovery buffer when a feature also declares a builtin effect', async () => {
+  const adapter = (await rhi.requestAdapter()).unwrap();
+  const device = (await adapter.requestDevice()).unwrap();
+  const replacement = (await adapter.requestDevice()).unwrap();
+  const owner = createPostProcessParamsOwner(
+    { device, errorRegistry: new RhiErrorListenerRegistry() },
+    vi.fn(),
+  );
+  const effect = { source: 'shared', params: { byteSize: 32, defaultValue: new Uint8Array(32) } };
+  owner.registerBuiltinPostProcess('shared', effect);
+  owner.featureEntries = new Map([['shared', effect]]);
+  const create = vi.spyOn(replacement, 'createBuffer');
+  const destroy = vi.spyOn(replacement, 'destroyBuffer');
+  const recovery = owner.prepareRecovery(replacement).unwrap();
+  owner.discardRecovery(recovery);
+  owner.dispose();
+  expect(create).toHaveBeenCalledTimes(1);
+  expect(destroy).toHaveBeenCalledExactlyOnceWith(create.mock.results[0]?.value.unwrap());
+});

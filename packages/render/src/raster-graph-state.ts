@@ -1,7 +1,15 @@
-import type { RenderGraphFrame } from '@forgeax/engine-render-graph';
-import type { RenderPipeline } from '@forgeax/engine-rhi';
+import type {
+  GraphTextureView,
+  RenderGraphBuilder,
+  RenderGraphFrame,
+} from '@forgeax/engine-render-graph';
+import type { RenderPipeline, Sampler } from '@forgeax/engine-rhi';
 import { type ShaderSource, shaderSourceDescriptor } from '@forgeax/engine-types';
-import { type ComputeState, computePipelineError } from './compute-graph-state';
+import {
+  type ComputeState,
+  computePipelineError,
+  type GraphPassBindings,
+} from './compute-graph-state';
 import type { RenderPipelineFrame } from './render-pipeline';
 
 /** Graph-owned fullscreen program; resource bindings share the ordinary cache. */
@@ -41,4 +49,27 @@ export function createRasterState(
     })
     .unwrap();
   return { label, layout, pipeline, bindGroups: new WeakMap() };
+}
+
+/** A graph-owned fullscreen draw with one binding group and cleared color targets. */
+export function addFullscreenRasterStage<Frame extends RenderGraphFrame>(
+  graph: RenderGraphBuilder<Frame>,
+  name: string,
+  bindings: GraphPassBindings,
+  outputs: readonly GraphTextureView[],
+  prepare: (frame: Frame) => RasterState & { readonly sampler?: Sampler },
+) {
+  return graph.addRasterPass(name, {
+    accesses: [
+      ...bindings.accesses(),
+      ...outputs.map((resource) => ({ resource, usage: 'color-attachment' as const })),
+    ],
+    colorAttachments: outputs.map((view) => ({ view, loadOp: 'clear', storeOp: 'store' })),
+    encodeDirect(pass, frame, resources) {
+      const state = prepare(frame);
+      pass.setPipeline(state.pipeline);
+      pass.setBindGroup(0, bindings.bind(frame, resources, state, state.sampler));
+      pass.draw(3);
+    },
+  });
 }

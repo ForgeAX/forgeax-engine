@@ -672,3 +672,49 @@ it('retires an isolated cooker that sends an invalid build packet', async () => 
   await session.dispose();
   expect(await readdir(resolve(facts.root, '.forgeax/build'))).toEqual([]);
 }, 30_000);
+
+it('initializes the Rust WASM modeling kernel for compiled build plugins', async () => {
+  const facts = await fixture(`
+    import { bakeMaps, model } from '@forgeax/engine/modeling';
+    export default {
+      inject: ['nativeCookers'],
+      apply(ctx) {
+        ctx.effect(() => ctx.nativeCookers.register({
+          key: 'rust-bake-probe',
+          cook(input) {
+            const base = model();
+            base.box({ size: [1, 1, 1], tag: 'bake:box' });
+            base.uv.auto({ resolution: 32, padding: 4, respectSharp: true });
+            const detail = model();
+            detail.box({ size: [1, 1, 1], tag: 'bake:box' });
+            const baked = bakeMaps({
+              base,
+              detail,
+              resolution: 32,
+              maps: ['normal'],
+              backend: 'rust',
+              tags: { groupPrefix: 'bake:' },
+              mips: false,
+            }).unwrap();
+            return {
+              guid: input.guid,
+              payload: { backendIdentity: baked.report.backendIdentity, pass: baked.pass },
+              refs: [],
+              artifacts: {},
+              inputFingerprint: 'rust-bake-probe',
+            };
+          },
+        }));
+      },
+    };
+  `);
+  const session = await loadProjectCookers(facts, [], {});
+  sessions.push(session);
+  const cooker = session.cookers.find((entry) => entry.key === 'rust-bake-probe');
+  if (cooker === undefined) throw new Error('rust-bake-probe cooker missing');
+  const cooked = await cooker.cook({ guid });
+  expect(cooked.payload).toMatchObject({
+    backendIdentity: expect.stringContaining('/rust-wasm/'),
+    pass: true,
+  });
+}, 30_000);

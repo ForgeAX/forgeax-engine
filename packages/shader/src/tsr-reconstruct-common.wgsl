@@ -157,7 +157,9 @@ fn tsrReconstruct(input: TsrReconstructionInput, size: vec2<u32>, inputOrigin: v
   let currentUv=input.currentUv;
   let sourcePixel=input.sourcePixel;
   let coveragePixel=input.coveragePixel;
-  let inputPixel = tsrPixel(uv, vec2<u32>(params.inputSize));
+  // UE 5.8.1 TemporalSuperResolution.cpp:3214: index all input-domain maps (decision, dilated,
+  // dilatedEdge, spatial) on the jittered InputPPCo = ViewportUV * InputSize + InputJitter lattice.
+  let inputPixel = tsrPixel(currentUv, vec2<u32>(params.inputSize));
   let exposure = tsrExposure(params.flicker.z);
   let ratio=vec2<f32>(textureDimensions(coverage))/params.inputSize;
   let coverageRadius=min(3,i32(ceil(max(ratio.x,ratio.y))));
@@ -211,8 +213,10 @@ fn tsrReconstruct(input: TsrReconstructionInput, size: vec2<u32>, inputOrigin: v
   let inputToHistory = f32(size.x)/params.inputSize.x;
   let analysed = params.analysisValid != 0u;
   let lfr = select(1.0, analysis.r, analysed);
-  let disableClamp = select(0.0, analysis.g, analysed);
-  let decreaseValidity = select(0.0, analysis.b, analysed);
+  // UE TSRRejectShading.usf:863-864: a parallax disocclusion that is not resurrected
+  // must clamp history and reset validity even when input-res decision did not see it.
+  let disableClamp = select(0.0, analysis.g, analysed && !disoccluded);
+  let decreaseValidity = select(select(0.0, analysis.b, analysed), 1.0, disoccluded);
   let historyKernel = tsrCatmull5Coords(previousUv, vec2<f32>(size));
   var prevValidity = 0.0;
   if (valid && resurrected) { prevValidity = tsrHistoryValidity(resurrectedMetadata, historyKernel); }

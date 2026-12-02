@@ -132,12 +132,8 @@ export class OwnedBuffers {
       let next: number | undefined;
       try {
         next = this.allocate(capacity, owned.logicalBytes);
-        new Uint8Array(this.store.bufferAt(next), extentByteOffset(next), owned.logicalBytes).set(
-          new Uint8Array(
-            this.store.bufferAt(owned.location),
-            extentByteOffset(owned.location),
-            owned.logicalBytes,
-          ),
+        this.byteSlice(next, owned.logicalBytes).set(
+          this.byteSlice(owned.location, owned.logicalBytes),
         );
       } catch {
         if (next !== undefined) this.store.releaseLocation(next, false);
@@ -148,11 +144,7 @@ export class OwnedBuffers {
       owned.location = next;
       this.liveCapacityBytes += capacity - oldCapacity;
     } else if (sized < owned.logicalBytes) {
-      new Uint8Array(
-        this.store.bufferAt(owned.location),
-        extentByteOffset(owned.location),
-        owned.logicalBytes,
-      ).fill(0, sized);
+      this.byteSlice(owned.location, owned.logicalBytes).fill(0, sized);
       this.zeroed += owned.logicalBytes - sized;
     }
     this.logicalBytes += sized - owned.logicalBytes;
@@ -259,16 +251,19 @@ export class OwnedBuffers {
     this.liveCapacityBytes -= capacity;
     this.maintain();
   }
+  private byteSlice(location: number, length: number, offset = 0): Uint8Array {
+    return new Uint8Array(
+      this.store.bufferAt(location),
+      extentByteOffset(location) + offset,
+      length,
+    );
+  }
   private allocate(capacity: number, overwrittenPrefix = 0): number {
     const location = this.store.allocate(capacity);
     try {
       if (this.store.reused) {
         const count = capacity - overwrittenPrefix;
-        new Uint8Array(
-          this.store.bufferAt(location),
-          extentByteOffset(location) + overwrittenPrefix,
-          count,
-        ).fill(0);
+        this.byteSlice(location, count, overwrittenPrefix).fill(0);
         this.zeroed += count;
       }
     } catch (cause) {

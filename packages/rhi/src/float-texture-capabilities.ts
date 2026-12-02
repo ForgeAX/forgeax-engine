@@ -16,7 +16,7 @@ const TEXTURE_BINDING = 0x04;
 const STORAGE_BINDING = 0x08;
 const RENDER_ATTACHMENT = 0x10;
 
-const FLOAT_TEXTURE_PROBES = [
+const SINGLE_LAYER_RGBA_PROBES = [
   {
     key: 'rgba16floatRenderable',
     format: 'rgba16float',
@@ -37,6 +37,10 @@ const FLOAT_TEXTURE_PROBES = [
     format: 'rgba32float',
     usage: TEXTURE_BINDING | STORAGE_BINDING,
   },
+] as const;
+
+const FLOAT_TEXTURE_PROBES = [
+  ...SINGLE_LAYER_RGBA_PROBES,
   {
     key: 'rgba16floatArrayRenderable',
     format: 'rgba16float',
@@ -69,6 +73,82 @@ export const UNVERIFIED_FLOAT_TEXTURE_CAPABILITIES: VerifiedFloatTextureCapabili
     rgba16floatStorage: false,
     rgba32floatStorage: false,
   });
+
+interface SynchronousProbeDevice {
+  createTexture?(desc: GPUTextureDescriptor): unknown;
+  createBindGroupLayout?(desc: GPUBindGroupLayoutDescriptor): unknown;
+  createSampler?(desc: GPUSamplerDescriptor): unknown;
+}
+
+function synchronousTextureUsage(
+  device: SynchronousProbeDevice,
+  format: GPUTextureFormat,
+  usage: number,
+  label: string,
+): boolean {
+  let texture: { destroy?(): void } | undefined;
+  try {
+    if (!device.createTexture) return false;
+    texture = device.createTexture({
+      label,
+      format,
+      usage,
+      size: { width: 1, height: 1, depthOrArrayLayers: 1 },
+    }) as typeof texture;
+    return true;
+  } catch {
+    return false;
+  } finally {
+    texture?.destroy?.();
+  }
+}
+
+/** Synchronous GL bindings report failures at creation; only the four base usages are qualified. */
+export function probeSynchronousFloatTextureCapabilities(
+  device: SynchronousProbeDevice,
+): VerifiedFloatTextureCapabilities {
+  const caps = { ...UNVERIFIED_FLOAT_TEXTURE_CAPABILITIES };
+  for (const probe of SINGLE_LAYER_RGBA_PROBES) {
+    caps[probe.key] = synchronousTextureUsage(
+      device,
+      probe.format,
+      probe.usage,
+      `forgeax-caps-probe-${probe.format}-${probe.usage === (RENDER_ATTACHMENT | TEXTURE_BINDING) ? 'renderable' : 'storage'}`,
+    );
+  }
+  return caps;
+}
+
+/** Feature-gated probes used by both native WebGPU and wgpu's translated binding. */
+export function probeOptionalFloatFormats(
+  device: SynchronousProbeDevice,
+  features: Pick<ReadonlySet<GPUFeatureName>, 'has'>,
+) {
+  const rg11b10ufloatRenderable =
+    features.has('rg11b10ufloat-renderable') &&
+    synchronousTextureUsage(
+      device,
+      'rg11b10ufloat',
+      RENDER_ATTACHMENT,
+      'forgeax-caps-probe-rg11b10ufloat-renderable',
+    );
+  let float32Filterable = false;
+  if (features.has('float32-filterable') && device.createBindGroupLayout && device.createSampler) {
+    try {
+      device.createBindGroupLayout({
+        entries: [
+          { binding: 0, visibility: 2, sampler: { type: 'filtering' } },
+          { binding: 1, visibility: 2, texture: { sampleType: 'float' } },
+        ],
+      });
+      device.createSampler({ minFilter: 'linear', magFilter: 'linear' });
+      float32Filterable = true;
+    } catch {
+      // Translated bindings can reject an advertised filterable texture.
+    }
+  }
+  return { rg11b10ufloatRenderable, float32Filterable };
+}
 
 /** Probe texture validation serially so each error scope owns exactly one descriptor. */
 export async function probeFloatTextureCapabilities(

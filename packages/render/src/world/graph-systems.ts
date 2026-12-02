@@ -1,4 +1,4 @@
-import { defineSystem, type World } from '@forgeax/engine-ecs';
+import type { World } from '@forgeax/engine-ecs';
 import { settleViewFeatures } from '../features/view-feature-work';
 import { settleClusterWorkConformanceFrame } from '../record/cluster-work-conformance';
 import { promoteGraphCandidate, rollbackGraphCandidate } from '../record/typed-frame-graph';
@@ -7,8 +7,8 @@ import { RenderGraphSettleOrder } from '../system-order';
 import { renderFrameEncoder } from './record-systems';
 import { ViewRecorder, ViewSubmission, viewAccepted } from './render-views';
 import { RenderCommit, renderSubmission } from './render-world';
-import { requireViewField } from './view-field';
-import { ownerOf, type ViewSettlementOwner } from './view-settlement';
+import { addViewEachSystem, requireViewField } from './view-field';
+import { requireViewOwner, type ViewSettlementOwner } from './view-settlement';
 
 export const RENDER_GRAPH_SETTLE_SYSTEM = 'render-graph-settle';
 
@@ -41,29 +41,19 @@ function settleViewGraph(
 
 /** Commit is the single owner of view history and graph retirement after submission. */
 export function registerGraphSystems(world: World): void {
-  world
-    .addSystem(
-      RenderCommit,
-      defineSystem({
-        sets: [RenderGraphSettleOrder],
-        commands: 'none',
-        name: RENDER_GRAPH_SETTLE_SYSTEM,
-        before: [RenderCommit],
-        queries: [{ read: [ViewRecorder, ViewSubmission] }],
-        fn: (world, [rows]) => {
-          const submission = renderSubmission(world);
-          rows.forEach(({ entity }) => {
-            if (requireViewField(world, entity, ViewSubmission, 'attempt') !== submission.frame)
-              return;
-            settleViewGraph(
-              ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state')),
-              viewAccepted(world, entity) &&
-                requireViewField(world, entity, ViewSubmission, 'scene'),
-              submission.completion !== undefined,
-            );
-          });
-        },
-      }),
-    )
-    .unwrap();
+  addViewEachSystem(world, RenderCommit, {
+    set: RenderGraphSettleOrder,
+    name: RENDER_GRAPH_SETTLE_SYSTEM,
+    before: [RenderCommit],
+    read: [ViewRecorder, ViewSubmission],
+    each: (w, entity) => {
+      const submission = renderSubmission(w);
+      if (requireViewField(w, entity, ViewSubmission, 'attempt') !== submission.frame) return;
+      settleViewGraph(
+        requireViewOwner(w, entity),
+        viewAccepted(w, entity) && requireViewField(w, entity, ViewSubmission, 'scene'),
+        submission.completion !== undefined,
+      );
+    },
+  });
 }

@@ -1,6 +1,6 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import type { AssetChange } from '@forgeax/engine-assets-runtime/internal';
-import type { EntityHandle, World } from '@forgeax/engine-ecs';
+import type { Component, EntityHandle, World } from '@forgeax/engine-ecs';
 import { buildGlyphMeshAsset, layoutGlyphText } from '@forgeax/engine-graphics-extras';
 import { GlobalTransform, readPresentationWorldMatrix, Transform } from '@forgeax/engine-scene';
 import {
@@ -32,6 +32,92 @@ import { slotContent } from './scene/mesh-draw';
 import type { RenderSceneApplyResult, RenderSceneSlot } from './scene/render-scene-types';
 import { projectViewSources } from './scene/render-scene-view';
 
+/** Shared placeholder material for derived sources whose concrete materials resolve per view. */
+export const EMPTY_ROOT_MATERIAL = MaterialResource.from({
+  ...defaultMaterialSnapshot(),
+  passes: [],
+});
+
+/** Shared placeholder RenderableSnapshot fields for derived render sources (glyph, tilemap, terrain). */
+export function derivedRenderableSnapshot(
+  entityKey: number,
+  matrix: ArrayLike<number>,
+  visible: boolean,
+  layer: number,
+  extra: Partial<RenderableSnapshot>,
+  shadowCaster = false,
+): RenderableSnapshot {
+  return {
+    transform: { world: new Float32Array(matrix) },
+    entityKey,
+    material: EMPTY_ROOT_MATERIAL,
+    materials: [EMPTY_ROOT_MATERIAL],
+    materialBindingSources: ['mesh-default'],
+    ...(shadowCaster ? {} : { shadowCaster: false as const }),
+    layer,
+    ...(visible ? {} : { authorVisible: false }),
+    ...extra,
+  };
+}
+
+/** Per-scope root map shared by derived render sources (glyphs, tilemaps, terrain). */
+export class ScopedRootCache<T> {
+  private source: RenderResourceScope | undefined;
+  protected readonly roots = new Map<number, T>();
+  protected rootsFor(source: RenderResourceScope): Map<number, T> {
+    if (this.source !== source) {
+      this.clear();
+      this.source = source;
+    }
+    return this.roots;
+  }
+  adopt(world: RenderResourceScope, changes: readonly AssetChange[]): void {
+    const roots = this.rootsFor(world);
+    for (const change of changes) roots.delete(change.handle);
+  }
+  detach(world: RenderResourceScope): void {
+    if (this.source === world) this.clear();
+  }
+  clear(): void {
+    this.roots.clear();
+    this.source = undefined;
+  }
+}
+
+/** Walk selected or queried entities carrying `component` + transforms, handling visibility. */
+export function visitDerivedSourceEntities(
+  world: World,
+  component: Component,
+  selected: ReadonlySet<number> | undefined,
+  visibility: { effective(entity: number): string } | undefined,
+  retainHidden: boolean,
+  hidden: Set<number> | undefined,
+  visit: (entity: EntityHandle, matrix: ArrayLike<number>, visible: boolean) => void,
+): void {
+  const step = (entity: EntityHandle) => {
+    const matrix = readPresentationWorldMatrix(world, entity);
+    if (matrix === undefined) return;
+    const visible = visibility?.effective(entity) !== 'hidden';
+    if (!visible) {
+      hidden?.add(entity);
+      if (!retainHidden) return;
+    }
+    visit(entity, matrix, visible);
+  };
+  if (selected !== undefined) {
+    // The changed set spans every renderable kind; a component miss would allocate an error per entity.
+    for (const entity of selected)
+      if (world.hasComponent(entity as EntityHandle, component)) step(entity as EntityHandle);
+  } else
+    for (const span of world
+      .query({ read: [component, Transform, GlobalTransform] })
+      .unwrap()
+      .spans()
+      .unwrap()) {
+      for (let i = 0; i < span.length; i++) step(span.entities[i] as EntityHandle);
+    }
+}
+
 /** Retained author facts; Font content and generated geometry remain shared owners. */
 export interface GlyphRenderSource {
   readonly font: AssetHandle<'font'>;
@@ -41,7 +127,6 @@ export interface GlyphRenderSource {
   readonly color: readonly [number, number, number, number];
 }
 
-const rootMaterial = MaterialResource.from({ ...defaultMaterialSnapshot(), passes: [] });
 const textPasses: NonNullable<MaterialAsset['passes']> = [
   {
     name: 'text',
@@ -175,17 +260,7 @@ function acquireGlyphInk(
   return { key, mode: source.worldOriented, color, material, users: 0 };
 }
 
-export class GlyphSources {
-  private source: RenderResourceScope | undefined;
-  private readonly roots = new Map<number, FontContent>();
-  private rootsFor(source: RenderResourceScope): Map<number, FontContent> {
-    if (this.source !== source) {
-      this.clear();
-      this.source = source;
-    }
-    return this.roots;
-  }
-
+export class GlyphSources extends ScopedRootCache<FontContent> {
   private content(world: RenderResourceScope, handle: AssetHandle<'font'>): FontContent {
     const roots = this.rootsFor(world);
     const current = roots.get(handle);
@@ -197,19 +272,13 @@ export class GlyphSources {
         expected: 'a managed Font with its complete atlas/sampler closure',
         hint: 'load or create the Font through its asset owner before binding GlyphText',
       });
-    const content: FontContent = {
+    return {
       font: structuredClone(font),
       labels: new Map(),
       layouts: new Map(),
       inks: new Map(),
       bases: [undefined, undefined],
     };
-    return content;
-  }
-
-  adopt(world: RenderResourceScope, changes: readonly AssetChange[]): void {
-    const roots = this.rootsFor(world);
-    for (const change of changes) roots.delete(change.handle);
   }
 
   /** Only the changed or retired authored rows can withdraw previously requested products. */
@@ -284,14 +353,6 @@ export class GlyphSources {
     if (font.labels.size === 1) this.roots.set(source.font, font);
     return label.draw;
   }
-
-  detach(world: RenderResourceScope): void {
-    if (this.source === world) this.clear();
-  }
-  clear(): void {
-    this.roots.clear();
-    this.source = undefined;
-  }
 }
 
 /** Snapshot changed component rows; layout is deferred until actual view consumption. */
@@ -303,62 +364,46 @@ export function extractGlyphSources(
   retainHidden = false,
   hidden?: Set<number>,
 ): void {
-  const append = (entity: EntityHandle) => {
-    const data = world.get(entity, GlyphText);
-    if (!data.ok || data.value.fontHandle === 0) return;
-    const matrix = readPresentationWorldMatrix(world, entity);
-    if (matrix === undefined) return;
-    const visible = visibility?.effective(entity) !== 'hidden';
-    if (!visible) {
-      hidden?.add(entity);
-      if (!retainHidden) return;
-    }
-    const glyph = data.value;
-    if (
-      !Number.isFinite(glyph.fontSize) ||
-      glyph.fontSize <= 0 ||
-      !Array.from(glyph.color).every(Number.isFinite)
-    )
-      throw new TextError({
-        code: 'glyph-layout-failed',
-        expected: 'a positive finite fontSize and finite RGBA color',
-        hint: 'repair the GlyphText component values',
-      });
-    const layer = world.get(entity, Layer);
-    renderables.push({
-      glyph: {
-        font: glyph.fontHandle,
-        text: glyph.text,
-        size: glyph.fontSize,
-        worldOriented: glyph.worldOriented,
-        color: [glyph.color[0] ?? 1, glyph.color[1] ?? 1, glyph.color[2] ?? 1, glyph.color[3] ?? 1],
-      },
-      transform: { world: new Float32Array(matrix) },
-      entityKey: entity,
-      material: rootMaterial,
-      materials: [rootMaterial],
-      materialBindingSources: ['mesh-default'],
-      shadowCaster: false,
-      layer: layer.ok ? layer.value.value : 0,
-      ...(visible ? {} : { authorVisible: false }),
-    });
-  };
-  if (selected !== undefined) {
-    // The changed set spans every renderable kind; a component miss would allocate an error per entity.
-    for (const entity of selected)
-      if (world.hasComponent(entity as EntityHandle, GlyphText)) append(entity as EntityHandle);
-  } else
-    for (const querySpan of world
-      .query({ read: [GlyphText, Transform, GlobalTransform] })
-      .unwrap()
-      .spans()
-      .unwrap()) {
-      const queryEntities = querySpan.entities;
-      for (let queryIndex = 0; queryIndex < querySpan.length; queryIndex++) {
-        const queriedEntity = queryEntities[queryIndex] as EntityHandle;
-        append(queriedEntity);
-      }
-    }
+  visitDerivedSourceEntities(
+    world,
+    GlyphText,
+    selected,
+    visibility,
+    retainHidden,
+    hidden,
+    (entity, matrix, visible) => {
+      const data = world.get(entity, GlyphText);
+      if (!data.ok || data.value.fontHandle === 0) return;
+      const glyph = data.value;
+      if (
+        !Number.isFinite(glyph.fontSize) ||
+        glyph.fontSize <= 0 ||
+        !Array.from(glyph.color).every(Number.isFinite)
+      )
+        throw new TextError({
+          code: 'glyph-layout-failed',
+          expected: 'a positive finite fontSize and finite RGBA color',
+          hint: 'repair the GlyphText component values',
+        });
+      const layer = world.get(entity, Layer);
+      renderables.push(
+        derivedRenderableSnapshot(entity, matrix, visible, layer.ok ? layer.value.value : 0, {
+          glyph: {
+            font: glyph.fontHandle,
+            text: glyph.text,
+            size: glyph.fontSize,
+            worldOriented: glyph.worldOriented,
+            color: [
+              glyph.color[0] ?? 1,
+              glyph.color[1] ?? 1,
+              glyph.color[2] ?? 1,
+              glyph.color[3] ?? 1,
+            ],
+          },
+        }),
+      );
+    },
+  );
 }
 
 /** Actual draw work may scale with labels; an asset update only replaces its shared Font root. */

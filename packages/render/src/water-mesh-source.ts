@@ -10,7 +10,7 @@ import {
 } from './render-system-extract';
 import type { MaterialFrame } from './scene/material-dispatch';
 import {
-  offsetWaterMeshAdmissionDraw,
+  offsetWaterMeshSource,
   ownWaterMaterialAdmissionSource,
   ownWaterMaterialOwner,
   projectWaterMeshAdmissionTiles,
@@ -18,8 +18,6 @@ import {
 
 const IDENTITY_MATRIX = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 const NO_WATER_MESH_ROWS: ReadonlyMap<number, RenderableSnapshot> = new Map();
-
-type WaterMeshSource = NonNullable<RenderableSnapshot['waterMeshSource']>;
 
 function hasOrdinaryGeometry(source: RenderableSnapshot): boolean {
   return (
@@ -31,24 +29,6 @@ function hasOrdinaryGeometry(source: RenderableSnapshot): boolean {
     source.terrainSection !== undefined ||
     source.nativeDraw !== undefined
   );
-}
-
-function offsetWaterMeshSource(source: WaterMeshSource, offset: number): WaterMeshSource {
-  if (offset === 0) return source;
-  return Object.freeze({
-    ...source,
-    materialStartIndex: source.materialStartIndex + offset,
-    views: Object.freeze(
-      source.views.map((view) =>
-        Object.freeze({
-          ...view,
-          draws: Object.freeze(
-            view.draws.map((draw) => offsetWaterMeshAdmissionDraw(draw, offset)),
-          ),
-        }),
-      ),
-    ),
-  });
 }
 
 function withoutWaterMeshSource(source: RenderableSnapshot): RenderableSnapshot {
@@ -172,23 +152,20 @@ function emitWaterMeshDrawRows(
     entries.push(entry);
     dispatchBySource.set(entry.renderableIndex, entries);
   }
+  const pushRetained = (sourceIndex: number, row: RenderableSnapshot) => {
+    const renderableIndex = renderables.length;
+    renderables.push(row);
+    for (const entry of dispatchBySource.get(sourceIndex) ?? [])
+      dispatch.push({ ...entry, renderableIndex });
+  };
   for (const [sourceIndex, snapshot] of frame.renderables.entries()) {
     const source = snapshot.waterMeshSource;
     if (source === undefined) {
-      const renderableIndex = renderables.length;
-      renderables.push(snapshot);
-      for (const entry of dispatchBySource.get(sourceIndex) ?? [])
-        dispatch.push({ ...entry, renderableIndex });
+      pushRetained(sourceIndex, snapshot);
       continue;
     }
-    const { waterMeshSource: _waterMeshSource, ...owner } = snapshot;
-    const ordinaryMaterialCount = source.materialStartIndex;
-    const ordinaryOwner = ownWaterMaterialAdmissionSource({
-      ...owner,
-      materials: owner.materials.slice(0, ordinaryMaterialCount),
-      materialBindingSources: owner.materialBindingSources.slice(0, ordinaryMaterialCount),
-    });
     const {
+      waterMeshSource: _waterMeshSource,
       assetHandle: _assetHandle,
       generatedMesh: _generatedMesh,
       localAabb: _localAabb,
@@ -209,13 +186,8 @@ function emitWaterMeshDrawRows(
       pipelinePreparation: _pipelinePreparation,
       temporal: _temporal,
       ...waterDrawOwner
-    } = owner;
-    if (hasOrdinaryGeometry(snapshot)) {
-      const renderableIndex = renderables.length;
-      renderables.push(ordinaryOwner);
-      for (const entry of dispatchBySource.get(sourceIndex) ?? [])
-        dispatch.push({ ...entry, renderableIndex });
-    }
+    } = snapshot;
+    if (hasOrdinaryGeometry(snapshot)) pushRetained(sourceIndex, withoutWaterMeshSource(snapshot));
     const view = source.views.find((candidate) => candidate.viewIdentity === viewIdentity);
     if (snapshot.authorVisible === false || view === undefined) continue;
     for (const draw of view.draws) {
@@ -227,17 +199,14 @@ function emitWaterMeshDrawRows(
       const renderableIndex = renderables.length;
       const layer = snapshot.layer ?? 0;
       const transforms = new Float32Array(draw.instanceCount * 16);
-      const initializeInstanceTransforms = () => {
-        for (let index = 0; index < draw.instanceCount; index++) {
-          const offset = index * 16;
-          transforms[offset] =
-            transforms[offset + 5] =
-            transforms[offset + 10] =
-            transforms[offset + 15] =
-              1;
-        }
-      };
-      initializeInstanceTransforms();
+      for (let index = 0; index < draw.instanceCount; index++) {
+        const offset = index * 16;
+        transforms[offset] =
+          transforms[offset + 5] =
+          transforms[offset + 10] =
+          transforms[offset + 15] =
+            1;
+      }
       renderables.push(
         ownWaterMaterialAdmissionSource({
           ...waterDrawOwner,

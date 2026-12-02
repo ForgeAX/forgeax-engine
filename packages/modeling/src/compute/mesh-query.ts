@@ -1,6 +1,5 @@
-import { maxOf } from '../arrays';
 import { atan2 } from '../dmath';
-import type { Tuple3 } from '../geom';
+import { cross, sub as sub3, type Tuple3 } from '../geom';
 
 const AXES = [0, 1, 2] as const;
 
@@ -10,12 +9,155 @@ const AXES = [0, 1, 2] as const;
  * symmetric pseudo-inverse solve. Pure IEEE arithmetic (+ - * / sqrt) and `dmath` only.
  */
 
+export interface MedianTriangleBvh {
+  /** Per node: min xyz, max xyz. */
+  readonly bounds: Float64Array;
+  /** Per node: right child (inner; the left child is the next node) or first triangle slot (leaf). */
+  readonly start: Int32Array;
+  /** Per node: 0 for inner nodes, else the leaf's triangle count. */
+  readonly count: Int32Array;
+  /** Triangle ids in leaf order. */
+  readonly order: Int32Array;
+}
+
+/** Tight, unpadded median bounds for exact part clearance and surface deviation queries. */
+export function buildMedianTriangleBvh(
+  positions: ArrayLike<number>,
+  indices: ArrayLike<number> | undefined,
+  leafSize: number,
+  splitCenter: 'centroid' | 'box',
+): MedianTriangleBvh {
+  const size = indices === undefined ? positions.length / 9 : indices.length / 3;
+  const order = new Int32Array(size);
+  const centers = new Float64Array(3 * size);
+  const vertex = (corner: number) =>
+    3 * (indices === undefined ? corner : (indices[corner] as number));
+  for (let t = 0; t < size; t++) {
+    order[t] = t;
+    const a = vertex(3 * t),
+      b = vertex(3 * t + 1),
+      c = vertex(3 * t + 2);
+    for (let k = 0; k < 3; k++) {
+      const x = positions[a + k] as number,
+        y = positions[b + k] as number,
+        z = positions[c + k] as number;
+      centers[3 * t + k] =
+        splitCenter === 'centroid' ? (x + y + z) / 3 : (Math.min(x, y, z) + Math.max(x, y, z)) / 2;
+    }
+  }
+  const bounds: number[] = [],
+    start: number[] = [],
+    count: number[] = [];
+  function build(lo: number, hi: number): number {
+    const node = start.length,
+      offset = 6 * node;
+    start.push(lo);
+    count.push(hi - lo);
+    bounds.push(Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity);
+    const centerBox = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+    for (let i = lo; i < hi; i++) {
+      const t = order[i] as number,
+        a = vertex(3 * t),
+        b = vertex(3 * t + 1),
+        c = vertex(3 * t + 2);
+      for (let k = 0; k < 3; k++) {
+        const x = positions[a + k] as number,
+          y = positions[b + k] as number,
+          z = positions[c + k] as number;
+        bounds[offset + k] = Math.min(bounds[offset + k] as number, x, y, z);
+        bounds[offset + 3 + k] = Math.max(bounds[offset + 3 + k] as number, x, y, z);
+        const center = centers[t * 3 + k] as number;
+        centerBox[k] = Math.min(centerBox[k] as number, center);
+        centerBox[k + 3] = Math.max(centerBox[k + 3] as number, center);
+      }
+    }
+    if (hi - lo > leafSize) {
+      const dx = (centerBox[3] as number) - (centerBox[0] as number),
+        dy = (centerBox[4] as number) - (centerBox[1] as number),
+        dz = (centerBox[5] as number) - (centerBox[2] as number);
+      const axis = dx >= dy && dx >= dz ? 0 : dy >= dz ? 1 : 2;
+      order
+        .subarray(lo, hi)
+        .sort(
+          (a, b) => (centers[3 * a + axis] as number) - (centers[3 * b + axis] as number) || a - b,
+        );
+      const middle = Math.floor((lo + hi) / 2);
+      count[node] = 0;
+      build(lo, middle);
+      start[node] = build(middle, hi);
+    }
+    return node;
+  }
+  if (size > 0) build(0, size);
+  return {
+    bounds: Float64Array.from(bounds),
+    start: Int32Array.from(start),
+    count: Int32Array.from(count),
+    order,
+  };
+}
+
+export function nodeDistance2(
+  bvh: MedianTriangleBvh,
+  node: number,
+  point: Readonly<[number, number, number]>,
+): number {
+  let sum = 0;
+  for (let k = 0; k < 3; k++) {
+    const lo = bvh.bounds[6 * node + k] as number,
+      hi = bvh.bounds[6 * node + 3 + k] as number,
+      v = point[k] as number;
+    const delta = v < lo ? lo - v : v > hi ? v - hi : 0;
+    sum += delta * delta;
+  }
+  return sum;
+}
+
+/** Equal-distance subtrees keep the first hit. Visit the nearer child first and break its tie to the left. */
+export function nearestMedianDistance2(
+  bvh: MedianTriangleBvh,
+  p: Readonly<[number, number, number]>,
+  distance2: (triangle: number, best: number) => number,
+): number {
+  const stack = bvh.order.length === 0 ? [] : [0];
+  let best = Infinity;
+  while (stack.length > 0) {
+    const node = stack.pop() as number;
+    if (nodeDistance2(bvh, node, p) >= best) continue;
+    const count = bvh.count[node] as number,
+      start = bvh.start[node] as number;
+    if (count > 0) {
+      for (let i = start; i < start + count; i++) {
+        const d = distance2(bvh.order[i] as number, best);
+        if (d < best) best = d;
+      }
+    } else if (nodeDistance2(bvh, start, p) < nodeDistance2(bvh, node + 1, p))
+      stack.push(node + 1, start);
+    else stack.push(start, node + 1);
+  }
+  return best;
+}
+
 export interface ClosestPoint {
   /** Squared distance from the query point. */
   readonly distance2: number;
   readonly point: Tuple3;
   /** Barycentric weights of the closest point for the triangle corners a, b, c. */
   readonly weights: Tuple3;
+}
+
+// Surface and clearance measurements resolve the local displacement from a triangle
+// corner. Compute jobs retain their original weighted position and associated tie order.
+function anchoredCoordinate(
+  a: number,
+  b: number,
+  c: number,
+  u: number,
+  v: number,
+  w: number,
+): number {
+  if (w === 1) return c;
+  return u === 0 ? b + w * (c - b) : a + v * (b - a) + w * (c - a);
 }
 
 function settle(
@@ -35,10 +177,11 @@ function settle(
   v: number,
   w: number,
   out: Float64Array | undefined,
+  anchored = false,
 ): number {
-  const qx = ax * u + bx * v + cx * w;
-  const qy = ay * u + by * v + cy * w;
-  const qz = az * u + bz * v + cz * w;
+  const qx = anchored ? anchoredCoordinate(ax, bx, cx, u, v, w) : ax * u + bx * v + cx * w;
+  const qy = anchored ? anchoredCoordinate(ay, by, cy, u, v, w) : ay * u + by * v + cy * w;
+  const qz = anchored ? anchoredCoordinate(az, bz, cz, u, v, w) : az * u + bz * v + cz * w;
   if (out !== undefined) {
     out[0] = qx;
     out[1] = qy;
@@ -72,6 +215,7 @@ export function triangleDistance2(
   cy: number,
   cz: number,
   out?: Float64Array,
+  anchored = false,
 ): number {
   const ab0 = bx - ax;
   const ab1 = by - ay;
@@ -85,18 +229,18 @@ export function triangleDistance2(
   const d1 = ab0 * ap0 + ab1 * ap1 + ab2 * ap2;
   const d2 = ac0 * ap0 + ac1 * ap1 + ac2 * ap2;
   if (d1 <= 0 && d2 <= 0)
-    return settle(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz, 1, 0, 0, out);
+    return settle(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz, 1, 0, 0, out, anchored);
   const bp0 = px - bx;
   const bp1 = py - by;
   const bp2 = pz - bz;
   const d3 = ab0 * bp0 + ab1 * bp1 + ab2 * bp2;
   const d4 = ac0 * bp0 + ac1 * bp1 + ac2 * bp2;
   if (d3 >= 0 && d4 <= d3)
-    return settle(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz, 0, 1, 0, out);
+    return settle(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz, 0, 1, 0, out, anchored);
   const vc = d1 * d4 - d3 * d2;
-  if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+  if (vc <= 0 && d1 >= 0 && d3 <= 0 && d1 !== d3) {
     const v = d1 / (d1 - d3);
-    return settle(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz, 1 - v, v, 0, out);
+    return settle(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz, 1 - v, v, 0, out, anchored);
   }
   const cp0 = px - cx;
   const cp1 = py - cy;
@@ -104,22 +248,22 @@ export function triangleDistance2(
   const d5 = ab0 * cp0 + ab1 * cp1 + ab2 * cp2;
   const d6 = ac0 * cp0 + ac1 * cp1 + ac2 * cp2;
   if (d6 >= 0 && d5 <= d6)
-    return settle(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz, 0, 0, 1, out);
+    return settle(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz, 0, 0, 1, out, anchored);
   const vb = d5 * d2 - d1 * d6;
-  if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+  if (vb <= 0 && d2 >= 0 && d6 <= 0 && d2 !== d6) {
     const w = d2 / (d2 - d6);
-    return settle(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz, 1 - w, 0, w, out);
+    return settle(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz, 1 - w, 0, w, out, anchored);
   }
   const va = d3 * d6 - d5 * d4;
-  if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
+  if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0 && (d4 !== d3 || d5 !== d6)) {
     const w = (d4 - d3) / (d4 - d3 + (d5 - d6));
-    return settle(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz, 0, 1 - w, w, out);
+    return settle(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz, 0, 1 - w, w, out, anchored);
   }
   const denom = 1 / (va + vb + vc);
   const v = vb * denom;
   const w = vc * denom;
   if (Number.isFinite(v) && Number.isFinite(w)) {
-    return settle(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz, 1 - v - w, v, w, out);
+    return settle(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz, 1 - v - w, v, w, out, anchored);
   }
   // Zero-area triangle: the closest of its edges.
   const scratch = new Float64Array(6);
@@ -144,6 +288,62 @@ export function triangleDistance2(
   return best;
 }
 
+/** Starts of three packed xyz vertices, already resolved by the caller's index or triangle soup. */
+export function packedTriangleDistance2(
+  pts: ArrayLike<number>,
+  a: number,
+  b: number,
+  c: number,
+  px: number,
+  py: number,
+  pz: number,
+  out?: Float64Array,
+  anchored = false,
+): number {
+  return triangleDistance2(
+    px,
+    py,
+    pz,
+    pts[a] as number,
+    pts[a + 1] as number,
+    pts[a + 2] as number,
+    pts[b] as number,
+    pts[b + 1] as number,
+    pts[b + 2] as number,
+    pts[c] as number,
+    pts[c + 1] as number,
+    pts[c + 2] as number,
+    out,
+    anchored,
+  );
+}
+
+/** The same query on the tuples used by editable surfaces and assembly audits. */
+export function pointTriangleDistance2(
+  p: readonly [number, number, number],
+  a: readonly [number, number, number],
+  b: readonly [number, number, number],
+  c: readonly [number, number, number],
+  out?: Float64Array,
+): number {
+  return triangleDistance2(
+    p[0],
+    p[1],
+    p[2],
+    a[0],
+    a[1],
+    a[2],
+    b[0],
+    b[1],
+    b[2],
+    c[0],
+    c[1],
+    c[2],
+    out,
+    true,
+  );
+}
+
 /** Squared distance from p to segment ef; `out` receives the closest point and weights [1 - t, t, 0]. */
 export function segmentDistance2(
   px: number,
@@ -164,31 +364,6 @@ export function segmentDistance2(
   let t = len2 > 0 ? ((px - ex) * d0 + (py - ey) * d1 + (pz - ez) * d2) / len2 : 0;
   t = t < 0 ? 0 : t > 1 ? 1 : t;
   return settle(px, py, pz, ex, ey, ez, fx, fy, fz, 0, 0, 0, 1 - t, t, 0, out);
-}
-
-/** Closest point of triangle abc to p. */
-export function closestOnTriangle(p: Tuple3, a: Tuple3, b: Tuple3, c: Tuple3): ClosestPoint {
-  const out = new Float64Array(6);
-  const distance2 = triangleDistance2(
-    p[0],
-    p[1],
-    p[2],
-    a[0],
-    a[1],
-    a[2],
-    b[0],
-    b[1],
-    b[2],
-    c[0],
-    c[1],
-    c[2],
-    out,
-  );
-  return {
-    distance2,
-    point: [out[0] as number, out[1] as number, out[2] as number],
-    weights: [out[3] as number, out[4] as number, out[5] as number],
-  };
 }
 
 export interface IndexHit extends ClosestPoint {
@@ -319,21 +494,7 @@ export class PrimitiveGrid {
         out,
       );
     }
-    return triangleDistance2(
-      px,
-      py,
-      pz,
-      pts[a] as number,
-      pts[a + 1] as number,
-      pts[a + 2] as number,
-      pts[b] as number,
-      pts[b + 1] as number,
-      pts[b + 2] as number,
-      pts[c] as number,
-      pts[c + 1] as number,
-      pts[c + 2] as number,
-      out,
-    );
+    return packedTriangleDistance2(pts, a, b, c, px, py, pz, out);
   }
 
   /** Primitives in the cells that the box around p with half-size `radius` overlaps, ascending. */
@@ -375,15 +536,20 @@ export class PrimitiveGrid {
     this.query++;
     const query = this.query;
     const h = this.cell;
-    const c = AXES.map((d) => Math.floor((p[d] - this.min[d]) / h)) as Tuple3;
+    // Project an unobserved search onto the finite grid. Distance to the projected point
+    // bounds distance to every unseen cell. Query the original point inside each cell.
+    const observed = visit !== undefined || accept !== undefined;
+    const c: Tuple3 = [0, 0, 0];
     let inner = Infinity;
+    let reach = 0;
     for (const d of AXES) {
+      const cell = Math.floor((p[d] - this.min[d]) / h);
+      c[d] = observed ? cell : this.clampCell(d, cell);
       const f = p[d] - (this.min[d] + c[d] * h);
       inner = Math.min(inner, f, h - f);
+      reach = Math.max(reach, Math.abs(c[d]), Math.abs(this.dims[d] - 1 - c[d]));
     }
-    const reach = maxOf(
-      AXES.map((d) => Math.max(Math.abs(c[d]), Math.abs(this.dims[d] - 1 - c[d]))),
-    );
+    if (!observed) inner = Math.max(0, inner);
     let bestD2 = Infinity;
     let bestT = -1;
     const scratch = this.scratch;
@@ -394,15 +560,12 @@ export class PrimitiveGrid {
         if (bound * bound > bestD2) break;
       }
       let tested = 0;
-      for (let z = c[2] - r; z <= c[2] + r; z++) {
-        if (z < 0 || z >= this.dims[2]) continue;
+      for (let z = Math.max(0, c[2] - r); z <= Math.min(this.dims[2] - 1, c[2] + r); z++) {
         const dz = Math.max(0, this.min[2] + z * h - p[2], p[2] - (this.min[2] + (z + 1) * h));
-        for (let y = c[1] - r; y <= c[1] + r; y++) {
-          if (y < 0 || y >= this.dims[1]) continue;
+        for (let y = Math.max(0, c[1] - r); y <= Math.min(this.dims[1] - 1, c[1] + r); y++) {
           const dy = Math.max(0, this.min[1] + y * h - p[1], p[1] - (this.min[1] + (y + 1) * h));
           const shellYZ = Math.abs(z - c[2]) === r || Math.abs(y - c[1]) === r;
-          for (let x = c[0] - r; x <= c[0] + r; x++) {
-            if (x < 0 || x >= this.dims[0]) continue;
+          for (let x = Math.max(0, c[0] - r); x <= Math.min(this.dims[0] - 1, c[0] + r); x++) {
             if (!shellYZ && Math.abs(x - c[0]) !== r) continue;
             const list = this.cells.get(this.key(x, y, z));
             if (list === undefined) continue;
@@ -471,64 +634,72 @@ export function segmentTriangle(
   return t >= 0 && t <= 1 ? t : undefined;
 }
 
-/** Area-weighted samples of a triangle soup: corners, edge midpoints and centroids. */
-export function surfaceSamples(points: Float64Array, corners: Int32Array): Tuple3[] {
-  const out: Tuple3[] = [];
+/** Both the distance and area streams enumerate each vertex once, then four sites per triangle. */
+function visitSurfaceSites(
+  corners: Int32Array,
+  vertex: (id: number) => void,
+  triangle: (a: number, b: number, c: number) => void,
+): void {
   const seen = new Set<number>();
+  for (let t = 0; t < corners.length; t += 3) {
+    for (let k = t; k < t + 3; k++) {
+      const v = corners[k] as number;
+      if (!seen.has(v)) {
+        seen.add(v);
+        vertex(v);
+      }
+    }
+    triangle(corners[t] as number, corners[t + 1] as number, corners[t + 2] as number);
+  }
+}
+
+function visitSurfacePoints(points: Float64Array, corners: Int32Array, emit: (p: Tuple3) => void) {
   const at = (i: number): Tuple3 => [
     points[i * 3] as number,
     points[i * 3 + 1] as number,
     points[i * 3 + 2] as number,
   ];
-  for (let t = 0; t < corners.length / 3; t++) {
-    const tri = [corners[t * 3], corners[t * 3 + 1], corners[t * 3 + 2]] as number[];
-    for (const v of tri) {
-      if (!seen.has(v)) {
-        seen.add(v);
-        out.push(at(v));
-      }
-    }
-    const [a, b, c] = tri.map(at) as [Tuple3, Tuple3, Tuple3];
-    out.push([(a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3, (a[2] + b[2] + c[2]) / 3]);
-    for (const [p, q] of [
-      [a, b],
-      [b, c],
-      [c, a],
-    ] as const) {
-      out.push([(p[0] + q[0]) / 2, (p[1] + q[1]) / 2, (p[2] + q[2]) / 2]);
-    }
-  }
+  const midpoint = (a: Tuple3, b: Tuple3) =>
+    emit([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2]);
+  visitSurfaceSites(
+    corners,
+    (i) => emit(at(i)),
+    (i, j, k) => {
+      const a = at(i),
+        b = at(j),
+        c = at(k);
+      emit([(a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3, (a[2] + b[2] + c[2]) / 3]);
+      midpoint(a, b);
+      midpoint(b, c);
+      midpoint(c, a);
+    },
+  );
+}
+
+/** Area-weighted samples of a triangle soup: corners, edge midpoints and centroids. */
+export function surfaceSamples(points: Float64Array, corners: Int32Array): Tuple3[] {
+  const out: Tuple3[] = [];
+  visitSurfacePoints(points, corners, (p) => out.push(p));
   return out;
 }
 
-/**
- * The surface area each `surfaceSamples` sample stands for, in its order: a quarter of its
- * triangle for the centroid and each edge midpoint, zero for corners.
- */
+/** Each centroid and edge midpoint stands for a quarter of the triangle's area. Vertices carry zero. */
 export function surfaceSampleAreas(points: Float64Array, corners: Int32Array): Float64Array {
   const out: number[] = [];
-  const seen = new Set<number>();
-  for (let t = 0; t < corners.length / 3; t++) {
-    const [a, b, c] = [corners[t * 3], corners[t * 3 + 1], corners[t * 3 + 2]] as number[] as [
-      number,
-      number,
-      number,
-    ];
-    for (const v of [a, b, c])
-      if (!seen.has(v)) {
-        seen.add(v);
-        out.push(0);
-      }
-    const e1 = [0, 1, 2].map((k) => (points[b * 3 + k] as number) - (points[a * 3 + k] as number));
-    const e2 = [0, 1, 2].map((k) => (points[c * 3 + k] as number) - (points[a * 3 + k] as number));
-    const n = [
-      (e1[1] as number) * (e2[2] as number) - (e1[2] as number) * (e2[1] as number),
-      (e1[2] as number) * (e2[0] as number) - (e1[0] as number) * (e2[2] as number),
-      (e1[0] as number) * (e2[1] as number) - (e1[1] as number) * (e2[0] as number),
-    ] as Tuple3;
-    const quarter = Math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) / 8;
-    out.push(quarter, quarter, quarter, quarter);
-  }
+  visitSurfaceSites(
+    corners,
+    () => out.push(0),
+    (a, b, c) => {
+      const edge = (v: number): Tuple3 => [
+        (points[v * 3] as number) - (points[a * 3] as number),
+        (points[v * 3 + 1] as number) - (points[a * 3 + 1] as number),
+        (points[v * 3 + 2] as number) - (points[a * 3 + 2] as number),
+      ];
+      const n = cross(edge(b), edge(c));
+      const quarter = Math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) / 8;
+      out.push(quarter, quarter, quarter, quarter);
+    },
+  );
   return Float64Array.from(out);
 }
 
@@ -625,18 +796,35 @@ export function hausdorff(
   b: Soup,
   visit?: (n: number) => void,
 ): { readonly max: number; readonly mean: number } {
-  let max = 0;
-  let sum = 0;
-  let n = 0;
-  for (const { distance } of [sampleDistances(a, b, visit), sampleDistances(b, a, visit)]) {
-    for (const d of distance) {
-      if (Number.isNaN(d)) continue;
-      if (d > max) max = d;
-      sum += d;
-      n++;
-    }
+  const summary = new DistanceSummary();
+  summary.sample(a, b, visit);
+  summary.sample(b, a, visit);
+  return summary.result();
+}
+
+class DistanceSummary {
+  private max = 0;
+  private sum = 0;
+  private count = 0;
+
+  add(d: number): void {
+    if (Number.isNaN(d)) return;
+    this.max = Math.max(this.max, d);
+    this.sum += d;
+    this.count++;
   }
-  return { max, mean: n === 0 ? 0 : sum / n };
+
+  sample(from: Soup, to: Soup, visit?: (n: number) => void): void {
+    const grid = new PrimitiveGrid(to.points, to.corners);
+    visitSurfacePoints(from.points, from.corners, (p) => {
+      const hit = grid.closest(p, undefined, visit);
+      if (hit) this.add(Math.sqrt(hit.distance2));
+    });
+  }
+
+  result() {
+    return { max: this.max, mean: this.count === 0 ? 0 : this.sum / this.count };
+  }
 }
 
 export interface SideDeviation {
@@ -657,31 +845,35 @@ export interface SideDeviation {
 export function signedDeviation(
   from: Soup,
   to: Soup,
+  summary?: DistanceSummary,
 ): { readonly inside: SideDeviation; readonly outside: SideDeviation } {
   const normals = new PseudoNormals(to);
-  const sampled = sampleDistances(from, to);
   const area = surfaceSampleAreas(from.points, from.corners);
-  const n = sampled.samples.length;
+  const n = area.length;
   const inside = new Float64Array(n);
   const outside = new Float64Array(n);
   const max = [0, 0];
-  for (let i = 0; i < n; i++) {
-    const d = sampled.distance[i] as number;
-    if (!(d > 0)) continue;
-    const s = sampled.samples[i] as Tuple3;
-    const q = [0, 1, 2].map((k) => sampled.point[i * 3 + k] as number) as Tuple3;
-    const w = [0, 1, 2].map((k) => sampled.weights[i * 3 + k] as number) as Tuple3;
-    const m = normals.at(sampled.closest[i] as number, w);
+  const grid = new PrimitiveGrid(to.points, to.corners);
+  let next = 0;
+  visitSurfacePoints(from.points, from.corners, (s) => {
+    const i = next++;
+    const hit = grid.closest(s);
+    if (!hit) return;
+    const d = Math.sqrt(hit.distance2);
+    summary?.add(d);
+    if (!(d > 0)) return;
+    const q = hit.point;
+    const m = normals.at(hit.index, hit.weights);
     const side = (s[0] - q[0]) * m[0] + (s[1] - q[1]) * m[1] + (s[2] - q[2]) * m[2] < 0 ? 0 : 1;
     (side === 0 ? inside : outside)[i] = d;
     if (d > (max[side] as number)) max[side] = d;
-  }
+  });
+  let total = 0;
+  for (const a of area) total += a;
   const p95 = (values: Float64Array) => {
     const order = Array.from({ length: n }, (_, i) => i).sort(
       (a, b) => (values[a] as number) - (values[b] as number) || a - b,
     );
-    let total = 0;
-    for (const a of area) total += a;
     let acc = 0;
     for (const i of order) {
       acc += area[i] as number;
@@ -693,6 +885,14 @@ export function signedDeviation(
     inside: { max: max[0] as number, p95: p95(inside) },
     outside: { max: max[1] as number, p95: p95(outside) },
   };
+}
+
+/** Low-poly quality uses the same subject-to-reference samples for unsigned and signed errors. */
+export function surfaceDeviation(reference: Soup, subject: Soup) {
+  const summary = new DistanceSummary();
+  summary.sample(reference, subject);
+  const signed = signedDeviation(subject, reference, summary);
+  return { distance: summary.result(), signed };
 }
 
 /** A barycentric weight at most this is zero: the closest point lies on the opposite edge. */
@@ -774,14 +974,6 @@ class PseudoNormals {
   private key(a: number, b: number): number {
     return a < b ? a * this.count + b : b * this.count + a;
   }
-}
-
-function sub3(a: Tuple3, b: Tuple3): Tuple3 {
-  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-}
-
-function cross(a: Tuple3, b: Tuple3): Tuple3 {
-  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 }
 
 function unit(a: Tuple3): Tuple3 {

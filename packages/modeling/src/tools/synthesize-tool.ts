@@ -1,13 +1,5 @@
-import {
-  defineCommand,
-  type JsonValue,
-  operationCommandPath,
-  type ToolContribution,
-  type ToolJsonSchema,
-  toolJsonSchema,
-} from '@forgeax/engine-tool-runtime';
+import type { JsonValue, ToolContribution } from '@forgeax/engine-tool-runtime';
 import type { SelectorSynthesis } from '../synthesize';
-import { environmentOf, type ToolEnvironment } from './environment';
 import {
   CAPTURE_HEAP_ARG,
   CAPTURE_TIMEOUT_ARG,
@@ -18,6 +10,14 @@ import {
   type OverlayPayload,
   type ParameterRange,
 } from './protocol';
+import {
+  CAPTURE_SIDE_PROPS,
+  defineModelingCommand,
+  environmentOf,
+  objSchema,
+  type ToolEnvironment,
+  toolFail,
+} from './report';
 
 /** Version tag of the `model.synthesize` report. */
 export const MODEL_SYNTHESIZE_REPORT = 'forgeax.model.synthesize/1';
@@ -76,98 +76,60 @@ export interface ModelSynthesizeReport extends SelectorSynthesis {
 const PICKED_ID_LIMIT = 256;
 const vec3 = { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 } as const;
 
-const argsSchema = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['source', 'pick'],
-  properties: {
-    timeoutMs: CAPTURE_TIMEOUT_ARG,
-    heapMb: CAPTURE_HEAP_ARG,
-    source: {
-      type: 'string',
-      description: 'Project-relative .pack.ts path whose build() uses model()',
-    },
-    values: {
-      type: 'object',
-      description: 'Parameter overrides; defaults come from the Pack declaration',
-    },
-    session: {
-      type: 'integer',
-      minimum: 0,
-      description:
-        'Captured model() session index; default is the session that produced the output',
-    },
-    checkpoint: {
-      type: 'string',
-      description: 'Name passed to m.checkpoint(); default is the final mesh',
-    },
-    step: {
-      type: 'integer',
-      minimum: 0,
-      description:
-        'State right after this operation (opIndex from model.history); excludes checkpoint',
-    },
-    pick: {
-      type: 'object',
-      additionalProperties: false,
-      description:
-        'Human picks, united: face ids (model.select / elementIds ids), rays (the first face each hits; model.render reports view cameras and pixel mappings) and box selects',
-      properties: {
-        faces: { type: 'array', items: { type: 'integer', minimum: 0 } },
-        rays: {
-          type: 'array',
-          items: {
-            type: 'object',
-            additionalProperties: false,
-            required: ['origin', 'direction'],
-            properties: { origin: vec3, direction: vec3 },
-          },
-        },
-        boxes: {
-          type: 'array',
-          items: {
-            type: 'object',
-            additionalProperties: false,
-            required: ['center', 'right', 'up', 'halfWidth', 'halfHeight', 'direction'],
-            properties: {
-              center: vec3,
-              right: vec3,
-              up: vec3,
-              halfWidth: { type: 'number', exclusiveMinimum: 0 },
-              halfHeight: { type: 'number', exclusiveMinimum: 0 },
-              direction: vec3,
-              visible: {
-                type: 'boolean',
-                description:
-                  'Only faces facing the viewer and unoccluded at their centroid (default true)',
-              },
-            },
-          },
-        },
-      },
-    },
-    maxAtoms: {
-      type: 'integer',
-      minimum: 1,
-      maximum: 4,
-      description: 'Most atoms combined with and/or/minus (default 4)',
-    },
-    stability: {
-      type: 'boolean',
-      description:
-        'Rebuild at every ranged parameter minimum and maximum and score the selector (default true)',
-    },
-    parameters: {
-      type: 'array',
-      items: { type: 'string' },
-      description: 'Ranged parameters the stability check rebuilds (default all)',
-    },
+const argsSchema = objSchema(['source', 'pick'], {
+  timeoutMs: CAPTURE_TIMEOUT_ARG,
+  heapMb: CAPTURE_HEAP_ARG,
+  ...CAPTURE_SIDE_PROPS,
+  step: {
+    type: 'integer',
+    minimum: 0,
+    description:
+      'State right after this operation (opIndex from model.history); excludes checkpoint',
   },
-} as const;
-
-function fail(error: CaptureFailure) {
-  return { ok: false, error: { ...error, detail: (error.detail ?? null) as JsonValue } } as never;
-}
+  pick: {
+    ...objSchema([], {
+      faces: { type: 'array', items: { type: 'integer', minimum: 0 } },
+      rays: {
+        type: 'array',
+        items: objSchema(['origin', 'direction'], { origin: vec3, direction: vec3 }),
+      },
+      boxes: {
+        type: 'array',
+        items: objSchema(['center', 'right', 'up', 'halfWidth', 'halfHeight', 'direction'], {
+          center: vec3,
+          right: vec3,
+          up: vec3,
+          halfWidth: { type: 'number', exclusiveMinimum: 0 },
+          halfHeight: { type: 'number', exclusiveMinimum: 0 },
+          direction: vec3,
+          visible: {
+            type: 'boolean',
+            description:
+              'Only faces facing the viewer and unoccluded at their centroid (default true)',
+          },
+        }),
+      },
+    }),
+    description:
+      'Human picks, united: face ids (model.select / elementIds ids), rays (the first face each hits; model.render reports view cameras and pixel mappings) and box selects',
+  },
+  maxAtoms: {
+    type: 'integer',
+    minimum: 1,
+    maximum: 4,
+    description: 'Most atoms combined with and/or/minus (default 4)',
+  },
+  stability: {
+    type: 'boolean',
+    description:
+      'Rebuild at every ranged parameter minimum and maximum and score the selector (default true)',
+  },
+  parameters: {
+    type: 'array',
+    items: { type: 'string' },
+    description: 'Ranged parameters the stability check rebuilds (default all)',
+  },
+});
 
 /** Run `tasks` with at most `limit` in flight, preserving order. */
 async function bounded<T>(tasks: readonly (() => Promise<T>)[], limit: number): Promise<T[]> {
@@ -195,18 +157,13 @@ export function modelSynthesizeTool(
   capture: (request: CaptureRequest) => Promise<CaptureResponse>,
   relative: <T>(value: T) => T,
 ): ToolContribution {
-  return defineCommand(
+  return defineModelingCommand(
     {
       id: 'model.synthesize',
-      path: operationCommandPath('model.synthesize'),
       title: 'Modeling selector synthesis',
       summary:
         "Turns human picks (face ids, rays or box selects) on a captured modeling state into the shortest sel.* expression with Jaccard J = 1: atoms from the picks' tags, createdBy roles, materials, direction extremes and sharp-bounded smooth regions, combined greedily with and/or/minus (at most 4); near(p, k) is the flagged positional fallback. It then rebuilds at each ranged parameter's minimum and maximum and labels the selector stable, unstable (a verified rebuild missed) or unchecked (no rebuild, or one that could not be verified). Returns forgeax.model.synthesize/1 with the expression, J, alternatives, per-rebuild checks and highlight overlay geometry.",
-      realm: 'build',
-      argsSchema: toolJsonSchema(argsSchema as unknown as ToolJsonSchema),
-      resultSchema: toolJsonSchema({ type: 'object' } as ToolJsonSchema),
-      evidence: [],
-      capabilities: [],
+      argsSchema,
       errors: [
         'tool-invalid-args',
         'model-invalid-argument',
@@ -214,12 +171,10 @@ export function modelSynthesizeTool(
         'model-work-budget',
         'model-capture-failed',
       ],
-      inputSchema: argsSchema as unknown as JsonValue,
     },
-    async (raw) => {
-      const args = raw as Record<string, unknown>;
+    async (args) => {
       const built = request(args);
-      if ('ok' in built) return built as never;
+      if ('ok' in built) return built;
       const pick = (args.pick ?? {}) as NonNullable<CaptureRequest['synthesize']>['pick'];
       const base = await capture({
         ...built,
@@ -228,10 +183,10 @@ export function modelSynthesizeTool(
           ...(typeof args.maxAtoms === 'number' ? { maxAtoms: args.maxAtoms } : {}),
         },
       });
-      if (!base.ok) return fail(base.error);
+      if (!base.ok) return toolFail(base.error);
       const payload = (base.value as CaptureReport).synthesis;
       if (payload === undefined) {
-        return fail({
+        return toolFail({
           code: 'model-capture-failed',
           expected: 'the capture returns the synthesis',
           hint: 'inspect the capture',
@@ -303,7 +258,7 @@ export function modelSynthesizeTool(
         parameters: payload.parameters,
         highlight: payload.highlight,
       };
-      return { ok: true, value: relative(report) as unknown as JsonValue } as never;
+      return { ok: true, value: relative(report) as unknown as JsonValue };
     },
-  ) as ToolContribution;
+  );
 }

@@ -1,4 +1,5 @@
 import type { MaterialRenderState } from '@forgeax/engine-types';
+import { definedProps } from './gpu-resource';
 
 /** Serialize current state at the existing signature boundary. */
 export function renderStateSignature(state: object): string {
@@ -45,15 +46,25 @@ function sameReflection(
   mirrored: MaterialRenderState,
   frontFace: 'cw' | 'ccw',
 ): boolean {
-  if (mirrored.frontFace !== frontFace) return false;
+  return mirrored.frontFace === frontFace && sameFields(state, mirrored, 'frontFace');
+}
+
+function sameFields(
+  state: MaterialRenderState | undefined,
+  copy: object | undefined,
+  skip?: string,
+): boolean {
+  if (state === undefined || copy === undefined) return state === undefined && copy === undefined;
   const source = state as Record<string, unknown>,
-    target = mirrored as Record<string, unknown>;
+    target = copy as Record<string, unknown>;
   let count = 0;
   for (const key in source) {
     count++;
-    if (key !== 'frontFace' && source[key] !== target[key]) return false;
+    if (key !== skip && source[key] !== target[key]) return false;
   }
-  return Object.keys(target).length === count + (source.frontFace === undefined ? 1 : 0);
+  let copied = 0;
+  for (const _ in target) copied++;
+  return copied === count + (skip !== undefined && source[skip] === undefined ? 1 : 0);
 }
 
 /**
@@ -101,32 +112,26 @@ export function materialColorTarget(
     state?.colorWriteMask === undefined
       ? output?.writeMask
       : state.colorWriteMask & (output?.writeMask ?? 15);
-  return {
-    format,
-    ...(blend === undefined ? {} : { blend }),
-    ...(writeMask === undefined ? {} : { writeMask }),
-  };
+  return definedProps({ format, blend, writeMask });
 }
 
 export function materialDepthStencil(
   format: GPUTextureFormat,
   state?: MaterialRenderState,
 ): GPUDepthStencilState {
-  return {
+  return definedProps({
     format,
     depthWriteEnabled: state?.depthWriteEnabled ?? true,
     depthCompare: REVERSED_DEPTH_COMPARE[state?.depthCompare ?? 'less'],
-    ...(state?.depthBias === undefined ? {} : { depthBias: -state.depthBias }),
-    ...(state?.depthBiasSlopeScale === undefined
-      ? {}
-      : { depthBiasSlopeScale: -state.depthBiasSlopeScale }),
-    ...(state?.depthBiasClamp === undefined ? {} : { depthBiasClamp: -state.depthBiasClamp }),
-    ...(state?.stencil === undefined
-      ? {}
-      : { stencilFront: state.stencil, stencilBack: state.stencil }),
-    ...(state?.stencilReadMask === undefined ? {} : { stencilReadMask: state.stencilReadMask }),
-    ...(state?.stencilWriteMask === undefined ? {} : { stencilWriteMask: state.stencilWriteMask }),
-  };
+    depthBias: state?.depthBias === undefined ? undefined : -state.depthBias,
+    depthBiasSlopeScale:
+      state?.depthBiasSlopeScale === undefined ? undefined : -state.depthBiasSlopeScale,
+    depthBiasClamp: state?.depthBiasClamp === undefined ? undefined : -state.depthBiasClamp,
+    stencilFront: state?.stencil,
+    stencilBack: state?.stencil,
+    stencilReadMask: state?.stencilReadMask,
+    stencilWriteMask: state?.stencilWriteMask,
+  });
 }
 
 /** Generated casters preserve the material's sidedness, as in UE's CSM path.
@@ -134,15 +139,13 @@ export function materialDepthStencil(
  * inside a solid near contact. Exit-face depth can report those taps as lit.
  * Explicit double-sided surfaces and custom passes retain their authored state. */
 export function shadowCasterRenderState(state: MaterialRenderState = {}): MaterialRenderState {
-  return {
+  return definedProps({
     cullMode: state.cullMode ?? 'back',
-    ...(state.frontFace === undefined ? {} : { frontFace: state.frontFace }),
-    ...(state.depthBias === undefined ? {} : { depthBias: state.depthBias }),
-    ...(state.depthBiasSlopeScale === undefined
-      ? {}
-      : { depthBiasSlopeScale: state.depthBiasSlopeScale }),
-    ...(state.depthBiasClamp === undefined ? {} : { depthBiasClamp: state.depthBiasClamp }),
-  };
+    frontFace: state.frontFace,
+    depthBias: state.depthBias,
+    depthBiasSlopeScale: state.depthBiasSlopeScale,
+    depthBiasClamp: state.depthBiasClamp,
+  });
 }
 
 /** GPU shadow batches preserve the same raster-only state as generated casters.
@@ -162,22 +165,6 @@ type DerivedRenderStates = Map<
 const derivedStates = new WeakMap<object, DerivedRenderStates>();
 const UNDEFINED_STATE = {};
 
-function sameShallow(
-  state: MaterialRenderState | undefined,
-  copy: Readonly<Record<string, unknown>> | undefined,
-): boolean {
-  if (state === undefined || copy === undefined) return state === undefined && copy === undefined;
-  const source = state as Record<string, unknown>;
-  let count = 0;
-  for (const key in source) {
-    count++;
-    if (source[key] !== copy[key]) return false;
-  }
-  let copied = 0;
-  for (const _ in copy) copied++;
-  return copied === count;
-}
-
 /**
  * One stable derived state per authored state and derivation, so identity-keyed
  * pipeline caches hit instead of hashing a fresh object on every draw. In-place
@@ -195,7 +182,7 @@ export function derivedRenderState<T>(
     derivedStates.set(owner, states);
   }
   const cached = states.get(variant);
-  if (cached !== undefined && sameShallow(state, cached.base)) return cached.value as T;
+  if (cached !== undefined && sameFields(state, cached.base)) return cached.value as T;
   const value = derive(state);
   states.set(variant, { base: state === undefined ? undefined : { ...state }, value });
   return value;

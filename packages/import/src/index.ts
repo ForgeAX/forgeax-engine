@@ -77,7 +77,6 @@ export * from './lightmap-uv.js';
 export { projectMaterialPackTransport } from './material-pack-transport.js';
 export * from './mesh-card-cooker';
 export { cookMeshCollision } from './mesh-collision';
-export * from './mesh-distance-field-product';
 export * from './mesh-lod.js';
 export {
   importSourceKeys,
@@ -85,9 +84,7 @@ export {
   projectPackBuildCatalog,
   publishImportedCatalogRows,
 } from './pack-projection.js';
-export * from './plugin-asset-producer.js';
 export * from './runtime-pack.js';
-export type { RuntimePackPinnedAsset, RuntimePackRecipe } from './runtime-pack-snapshot.js';
 export {
   type AssetOutputInput,
   type AssetOutputPayload,
@@ -105,6 +102,8 @@ export {
   buildScriptablePack,
   buildScriptablePackWorklist,
   createStandardAssetOutputProducerRegistry,
+  pluginAssetOutputProducer,
+  resolvePluginProgram,
   type ScriptablePackBuildOptions,
   type ScriptablePackBuildProduct,
   type ScriptablePackBuildProductCache,
@@ -141,4 +140,3 @@ export {
 } from './source-package-build-product.js';
 export * from './source-package-errors.js';
 export * from './source-package-publication.js';
-export * from './source-path.js';

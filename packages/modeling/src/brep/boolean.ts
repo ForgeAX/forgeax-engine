@@ -1,7 +1,8 @@
 import { ok, type Result } from '@forgeax/engine-types';
-import { maxOf, minOf } from '../arrays';
+import { maxOf, minOf, pushAll } from '../arrays';
 import { hypot3 } from '../dmath';
 import type { ModelingError } from '../errors';
+import { groupMembers } from './adjacency';
 import { ShapeAssembler } from './assembler';
 import {
   booleanPlanarCross,
@@ -11,8 +12,7 @@ import {
 import { Copier } from './copier';
 import { curvePoint } from './curves';
 import { type IntersectionBranch, intersectSurfaces } from './intersect';
-import { closedHoleLoops } from './nurbs-chain';
-import { clipNurbsBranches } from './nurbs-clip';
+import { clipNurbsBranches, closedHoleLoops } from './nurbs-clip';
 import { type NurbsCylinderSection, unionNurbsCylinder } from './nurbs-cylinder-union';
 import { type NurbsSection, unionNurbsPlane } from './nurbs-plane-union';
 import { joinBranches } from './query/stitch';
@@ -22,7 +22,15 @@ import { classifyOnFace, faceTrim } from './trim-face';
 import { cutBranch } from './trim-span';
 import { brepFail, type Frame, type Shape, type Surface } from './types';
 import { validate } from './validate';
-import { dist3, type P3, TWO_PI } from './vec';
+import {
+  boundsOf as boundingBox,
+  centroid,
+  dist3,
+  dot3 as dot,
+  type P3,
+  sub3 as sub,
+  TWO_PI,
+} from './vec';
 
 /**
  * E1c slice 2: a boolean of two input solids. Each planar face is cut by the closed circles where it
@@ -71,85 +79,102 @@ interface Cut {
   readonly h: number;
 }
 
-interface Tri {
-  readonly a: P3;
-  readonly b: P3;
-  readonly c: P3;
+interface SolidTriangles {
+  readonly positions: Float64Array;
+  readonly corners: Uint32Array;
 }
 
-/** A fixed direction: ray parity avoids edges and vertices with probability one. */
-const RAY: P3 = [0.2672612419124244, 0.5345224838248488, 0.8017837257372732];
+/** Fixed directions for solid parity. Shared-edge crossings need a second direction. */
+const PARITY_RAYS: readonly P3[] = [
+  [0.2672612419124244, 0.5345224838248488, 0.8017837257372732],
+  [0.6, 0.48, 0.64],
+  [0.1, 0.9, 0.42],
+  [0.77, -0.21, 0.6],
+];
 const SAMPLES = 64;
-
-function sub(a: P3, b: P3): P3 {
-  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-}
-function dot(a: P3, b: P3): number {
-  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-function cross(a: P3, b: P3): P3 {
-  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-}
 
 function unsupported(why: string, ids: Record<string, unknown> = {}): Result<never, ModelingError> {
   return brepFail('brep-ssi-unsupported', why, ids);
 }
 
-function triangles(shape: Shape): Result<Tri[], ModelingError> {
-  const m = tessellate(shape, { angle: Math.PI / 32 });
-  if (!m.ok) return m;
-  const out: Tri[] = [];
-  for (const f of m.value.faces()) {
-    const vs = m.value.faceVertices(f).map((v) => m.value.position(v));
-    for (let i = 1; i + 1 < vs.length; i++)
-      out.push({ a: vs[0] as P3, b: vs[i] as P3, c: vs[i + 1] as P3 });
+/** Retain only the tessellated positions and the fan indices used by solid classification. */
+function triangles(shape: Shape): Result<SolidTriangles, ModelingError> {
+  const result = tessellate(shape, { angle: Math.PI / 32 });
+  if (!result.ok) return result;
+  const mesh = result.value;
+  let count = 0;
+  for (let f = 0; f < mesh.faceHighWater; f++)
+    if (mesh.isFaceAlive(f)) count += (mesh.fLen[f] as number) - 2;
+  const corners = new Uint32Array(3 * count);
+  let write = 0;
+  for (let f = 0; f < mesh.faceHighWater; f++) {
+    if (!mesh.isFaceAlive(f)) continue;
+    const first = mesh.fHalf[f] as number;
+    let b = mesh.hNext[first] as number;
+    for (let c = mesh.hNext[b] as number; c !== first; c = mesh.hNext[c] as number) {
+      corners[write++] = mesh.hVert[first] as number;
+      corners[write++] = mesh.hVert[b] as number;
+      corners[write++] = mesh.hVert[c] as number;
+      b = c;
+    }
   }
-  return ok(out);
+  return ok({ positions: mesh.pos, corners });
 }
 
-/**
- * Whether the ray from `o` along `dir` crosses triangle `t`. `ambiguous` is set when the crossing lies
- * within `EDGE_BAND` of a triangle edge: a ray through a shared edge is counted by both triangles or by
- * neither, so its parity is unreliable and the caller must cast another direction.
- */
 const EDGE_BAND = 1e-9;
-function rayHits(o: P3, t: Tri, dir: P3, flags: { ambiguous: boolean }): boolean {
-  const e1 = sub(t.b, t.a);
-  const e2 = sub(t.c, t.a);
-  const p = cross(dir, e2);
-  const det = dot(e1, p);
-  if (Math.abs(det) < 1e-14) return false;
-  const inv = 1 / det;
-  const s = sub(o, t.a);
-  const u = dot(s, p) * inv;
-  if (u < -EDGE_BAND || u > 1 + EDGE_BAND) return false;
-  const q = cross(s, e1);
-  const v = dot(dir, q) * inv;
-  if (v < -EDGE_BAND || u + v > 1 + EDGE_BAND) return false;
-  const hit = dot(e2, q) * inv;
-  if (hit <= 1e-12) return false;
-  if (Math.abs(u) < EDGE_BAND || Math.abs(v) < EDGE_BAND || Math.abs(1 - u - v) < EDGE_BAND) {
-    flags.ambiguous = true;
+
+/** Count Moller-Trumbore crossings, preserving edge-band ambiguity for a retry. */
+function rayParity(tris: SolidTriangles, origin: P3, direction: P3) {
+  const { positions, corners } = tris;
+  const [ox, oy, oz] = origin,
+    [dx, dy, dz] = direction;
+  let inside = false,
+    ambiguous = false;
+  for (let k = 0; k < corners.length; k += 3) {
+    const a = (corners[k] as number) * 3,
+      b = (corners[k + 1] as number) * 3,
+      c = (corners[k + 2] as number) * 3;
+    const ax = positions[a] as number,
+      ay = positions[a + 1] as number,
+      az = positions[a + 2] as number;
+    const e1x = (positions[b] as number) - ax,
+      e1y = (positions[b + 1] as number) - ay,
+      e1z = (positions[b + 2] as number) - az;
+    const e2x = (positions[c] as number) - ax,
+      e2y = (positions[c + 1] as number) - ay,
+      e2z = (positions[c + 2] as number) - az;
+    const px = dy * e2z - dz * e2y,
+      py = dz * e2x - dx * e2z,
+      pz = dx * e2y - dy * e2x;
+    const det = e1x * px + e1y * py + e1z * pz;
+    if (Math.abs(det) < 1e-14) continue;
+    const inv = 1 / det;
+    const sx = ox - ax,
+      sy = oy - ay,
+      sz = oz - az;
+    const u = (sx * px + sy * py + sz * pz) * inv;
+    if (u < -EDGE_BAND || u > 1 + EDGE_BAND) continue;
+    const qx = sy * e1z - sz * e1y,
+      qy = sz * e1x - sx * e1z,
+      qz = sx * e1y - sy * e1x;
+    const v = (dx * qx + dy * qy + dz * qz) * inv;
+    if (v < -EDGE_BAND || u + v > 1 + EDGE_BAND) continue;
+    if ((e2x * qx + e2y * qy + e2z * qz) * inv <= 1e-12) continue;
+    inside = !inside;
+    if (Math.abs(u) < EDGE_BAND || Math.abs(v) < EDGE_BAND || Math.abs(1 - u - v) < EDGE_BAND)
+      ambiguous = true;
   }
-  return true;
+  return { inside, ambiguous };
 }
 
-/** Parity of crossings with the solid, cast along a direction that crosses no shared edge. */
-const RAY_FALLBACKS: readonly P3[] = [
-  [0.6, 0.48, 0.64],
-  [0.1, 0.9, 0.42],
-  [0.77, -0.21, 0.6],
-];
-function insideSolid(tris: readonly Tri[], p: P3): boolean {
-  for (const dir of [RAY, ...RAY_FALLBACKS]) {
-    const flags = { ambiguous: false };
-    let n = 0;
-    for (const t of tris) if (rayHits(p, t, dir, flags)) n++;
-    if (!flags.ambiguous) return n % 2 === 1;
+function insideSolid(tris: SolidTriangles, p: P3): boolean {
+  let first = false;
+  for (let i = 0; i < PARITY_RAYS.length; i++) {
+    const { inside, ambiguous } = rayParity(tris, p, PARITY_RAYS[i] as P3);
+    if (!ambiguous) return inside;
+    if (i === 0) first = inside;
   }
-  let n = 0;
-  for (const t of tris) if (rayHits(p, t, RAY, { ambiguous: false })) n++;
-  return n % 2 === 1;
+  return first;
 }
 
 /** Sample points of a face's outer loop: edge end vertices, or circle samples for closed edges. */
@@ -158,34 +183,12 @@ function loopSamples(shape: Shape, f: number): P3[] {
   return loopPoints(shape, face?.loops[0] ?? -1);
 }
 
-/** Loop samples in traversal order, honouring each coedge's `reversed` flag (NURBS clipping needs it). */
-function orientedLoopSamples(shape: Shape, f: number): P3[] {
-  const loop = shape.loops[shape.faces[f]?.loops[0] ?? -1];
+function loopPoints(shape: Shape, l: number, oriented = false): P3[] {
+  const loop = shape.loops[l];
   const pts: P3[] = [];
   for (const c of loop?.coedges ?? []) {
     const co = shape.coedges[c];
     const e = shape.edges[co?.edge ?? -1];
-    if (co === undefined || e === undefined) continue;
-    if (e.curve < 0) {
-      const p = shape.vertices[e.v0]?.p;
-      if (p !== undefined) pts.push(p);
-      continue;
-    }
-    const curve = shape.curves[e.curve];
-    if (curve === undefined) continue;
-    for (let i = 0; i < 8; i++) {
-      const u = co.reversed ? 1 - i / 8 : i / 8;
-      pts.push(curvePoint(curve, e.t0 + (e.t1 - e.t0) * u));
-    }
-  }
-  return pts;
-}
-
-function loopPoints(shape: Shape, l: number): P3[] {
-  const loop = shape.loops[l];
-  const pts: P3[] = [];
-  for (const c of loop?.coedges ?? []) {
-    const e = shape.edges[shape.coedges[c]?.edge ?? -1];
     if (e === undefined) continue;
     if (e.curve < 0) {
       const p = shape.vertices[e.v0]?.p;
@@ -194,7 +197,11 @@ function loopPoints(shape: Shape, l: number): P3[] {
     }
     const curve = shape.curves[e.curve];
     if (curve === undefined) continue;
-    for (let i = 0; i < 8; i++) pts.push(curvePoint(curve, e.t0 + ((e.t1 - e.t0) * i) / 8));
+    for (let i = 0; i < 8; i++) {
+      const span = e.t1 - e.t0;
+      const offset = oriented ? span * (co?.reversed ? 1 - i / 8 : i / 8) : (span * i) / 8;
+      pts.push(curvePoint(curve, e.t0 + offset));
+    }
   }
   return pts;
 }
@@ -203,12 +210,7 @@ function loopPoints(shape: Shape, l: number): P3[] {
 function planarInterior(shape: Shape, f: number): Result<P3, ModelingError> {
   const pts = loopSamples(shape, f);
   if (pts.length === 0) return unsupported('a planar face with a loop', { face: f });
-  const n = pts.length;
-  const p: P3 = [
-    pts.reduce((acc, q) => acc + q[0], 0) / n,
-    pts.reduce((acc, q) => acc + q[1], 0) / n,
-    pts.reduce((acc, q) => acc + q[2], 0) / n,
-  ];
+  const p = centroid(pts);
   const trim = faceTrim(shape, f);
   if (classifyOnFace(trim, p) === 'in') return ok(p);
   // An annulus centroid lies in its hole. Probe rays from the outer-loop centre instead.
@@ -216,12 +218,7 @@ function planarInterior(shape: Shape, f: number): Result<P3, ModelingError> {
   const outer = face?.loops.find((l) => shape.loops[l]?.outer !== false) ?? -1;
   const ring = loopPoints(shape, outer);
   if (ring.length > 0) {
-    const m = ring.length;
-    const c: P3 = [
-      ring.reduce((acc, q) => acc + q[0], 0) / m,
-      ring.reduce((acc, q) => acc + q[1], 0) / m,
-      ring.reduce((acc, q) => acc + q[2], 0) / m,
-    ];
+    const c = centroid(ring);
     for (const q of ring) {
       for (const t of [0.5, 0.75, 0.9, 0.97]) {
         const s: P3 = [
@@ -247,18 +244,6 @@ function loopFirstPoint(shape: Shape, l: number): P3 {
   if (e.curve < 0) return shape.vertices[e.v0]?.p ?? [0, 0, 0];
   const curve = shape.curves[e.curve];
   return curve === undefined ? [0, 0, 0] : curvePoint(curve, e.t0);
-}
-
-function boundingBox(pts: readonly P3[]): { lo: P3; hi: P3 } {
-  const lo = [Infinity, Infinity, Infinity];
-  const hi = [-Infinity, -Infinity, -Infinity];
-  for (const p of pts) {
-    for (let k = 0; k < 3; k++) {
-      lo[k] = Math.min(lo[k] as number, p[k] as number);
-      hi[k] = Math.max(hi[k] as number, p[k] as number);
-    }
-  }
-  return { lo: lo as unknown as P3, hi: hi as unknown as P3 };
 }
 
 function boxesMeet(a: { lo: P3; hi: P3 }, b: { lo: P3; hi: P3 }, tol: number): boolean {
@@ -325,12 +310,6 @@ function collect(
     ids.push(r.value);
   }
   return ok(ids);
-}
-
-function pushTo(map: Map<string, number[]>, key: string, value: number): void {
-  const list = map.get(key);
-  if (list === undefined) map.set(key, [value]);
-  else list.push(value);
 }
 
 type Circle = { o: P3; z: P3; r: number };
@@ -420,7 +399,7 @@ function guestWithin(
  */
 function coaxialContacts(
   laterals: readonly Lateral[],
-  tris: readonly [Tri[], Tri[]],
+  tris: readonly [SolidTriangles, SolidTriangles],
   tol: number,
 ): Coaxial[] {
   const out: Coaxial[] = [];
@@ -670,12 +649,11 @@ export function booleanSolids(a: Shape, b: Shape, op: BooleanOp): Result<Shape, 
   const absorbed = new Set<string>();
   const nurbsSections: NurbsSectionRecord[] = [];
   const nurbsCylinderRecords: NurbsCylinderRecord[] = [];
-  const tris: [Tri[], Tri[]] = [[], []];
-  for (const side of [0, 1] as const) {
-    const t = triangles(solids[side]);
-    if (!t.ok) return t;
-    tris[side] = t.value;
-  }
+  const aTriangles = triangles(solids[0]);
+  if (!aTriangles.ok) return aTriangles;
+  const bTriangles = triangles(solids[1]);
+  if (!bTriangles.ok) return bTriangles;
+  const tris = [aTriangles.value, bTriangles.value] as const;
   // Each coaxial contact cuts its host lateral at the guest's ends; the guest bore and the overlapped band
   // are dropped by the strip emission, and the guest's end circles share the host's cut edges.
   const coaxial = coaxialContacts(laterals, tris, tol);
@@ -689,14 +667,14 @@ export function booleanSolids(a: Shape, b: Shape, op: BooleanOp): Result<Shape, 
     coaxialPairs.add(`${Math.min(c.host, c.guest)}:${Math.max(c.host, c.guest)}`);
     const cutIds: (number | null)[] = [];
     for (const h of [c.lo, c.hi]) {
-      coaxialSkip.set(c.host, [...(coaxialSkip.get(c.host) ?? []), h]);
+      groupMembers(coaxialSkip, c.host).push(h);
       if (h <= host.lo.h + tol || h >= host.hi.h - tol) {
         cutIds.push(null);
         continue;
       }
       const id = cuts.length;
       cuts.push({ lateral: c.host, h });
-      pushTo(lateralCuts, `${host.side}:${host.face}`, id);
+      groupMembers(lateralCuts, `${host.side}:${host.face}`).push(id);
       cutIds.push(id);
     }
     coaxialCuts.push({ ...c, cuts: cutIds });
@@ -878,7 +856,7 @@ export function booleanSolids(a: Shape, b: Shape, op: BooleanOp): Result<Shape, 
               if (hc !== null) circles.push(hc);
             }
             for (const key of [`${sa}:${fa}`, `${sb}:${fb}`]) {
-              contactCircles.set(key, [...(contactCircles.get(key) ?? []), ...circles]);
+              pushAll(groupMembers(contactCircles, key), circles);
             }
             continue;
           }
@@ -893,7 +871,11 @@ export function booleanSolids(a: Shape, b: Shape, op: BooleanOp): Result<Shape, 
             const planeFaceN = surfA.kind === 'plane' ? fa : fb;
             const clipped = clipNurbsBranches(
               r.value.branches,
-              orientedLoopSamples(solids[planeSideN], planeFaceN),
+              loopPoints(
+                solids[planeSideN],
+                solids[planeSideN].faces[planeFaceN]?.loops[0] ?? -1,
+                true,
+              ),
               outwardNormal(solids[planeSideN], planeFaceN),
               tol,
             );
@@ -968,8 +950,8 @@ export function booleanSolids(a: Shape, b: Shape, op: BooleanOp): Result<Shape, 
             if (dup) return unsupported('a circle reached by two faces');
             const id = cuts.length;
             cuts.push({ lateral: li, h: h.value });
-            pushTo(planarCuts, `${planeSide}:${planeFace}`, id);
-            pushTo(lateralCuts, `${lateralSide}:${lateralFace}`, id);
+            groupMembers(planarCuts, `${planeSide}:${planeFace}`).push(id);
+            groupMembers(lateralCuts, `${lateralSide}:${lateralFace}`).push(id);
           }
         }
       }
@@ -1135,7 +1117,7 @@ export function booleanSolids(a: Shape, b: Shape, op: BooleanOp): Result<Shape, 
   const guestFaces = new Set<string>();
   for (const c of contacts) {
     const key = `${c.host.side}:${c.host.face}`;
-    hostsOf.set(key, [...(hostsOf.get(key) ?? []), c]);
+    groupMembers(hostsOf, key).push(c);
     guestFaces.add(`${c.guest.side}:${c.guest.face}`);
   }
 
@@ -1201,11 +1183,9 @@ export function booleanSolids(a: Shape, b: Shape, op: BooleanOp): Result<Shape, 
           const p = planarInterior(shape, f);
           if (!p.ok) return p;
           if (!keep(side, insideSolid(tris[other], p.value))) continue;
-          const ids = collect(
-            face.loops.map((l) => out.loop(surf, cp.loopEdges(l), shape.loops[l]?.outer ?? true)),
-          );
-          if (!ids.ok) return ids;
-          faces.push(out.face(surf, ids.value, reversed, face.label, face.role));
+          const copy = cp.face(face, reversed);
+          if (!copy.ok) return copy;
+          faces.push(copy.value);
           continue;
         }
         const outers = face.loops.filter((l) => shape.loops[l]?.outer !== false);
@@ -1255,11 +1235,9 @@ export function booleanSolids(a: Shape, b: Shape, op: BooleanOp): Result<Shape, 
         const mid = seamPoint(lat.surface, (lat.lo.h + lat.hi.h) / 2);
         if (inCoaxialOverlap(li, mid)) continue;
         if (!keep(side, insideSolid(tris[other], mid))) continue;
-        const ids = collect(
-          face.loops.map((l) => out.loop(surf, cp.loopEdges(l), shape.loops[l]?.outer ?? true)),
-        );
-        if (!ids.ok) return ids;
-        faces.push(out.face(surf, ids.value, reversed, face.label, face.role));
+        const copy = cp.face(face, reversed);
+        if (!copy.ok) return copy;
+        faces.push(copy.value);
         continue;
       }
       const bounds: { h: number; edge: () => number }[] = [

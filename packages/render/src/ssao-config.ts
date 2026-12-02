@@ -8,7 +8,7 @@ import {
   type RenderPipelineAsset,
   type Result,
 } from '@forgeax/engine-types';
-import { PostProcessError } from './post-process-errors';
+import { PostProcessError } from './post-process-errors.js';
 
 export const SSAO_DEFAULT_RADIUS = 2;
 export const SSAO_DEFAULT_BIAS = 3;
@@ -106,17 +106,10 @@ export function writeGtaoHistoryParameters(
 }
 
 function getGtaoParameters(config: SsaoParameterConfig['gtao']): ResolvedSsaoParameters['gtao'] {
-  return {
-    useNormals: config?.useNormals ?? GTAO_DEFAULTS.useNormals,
-    downsample: config?.downsample ?? GTAO_DEFAULTS.downsample,
-    spatialFilter: config?.spatialFilter ?? GTAO_DEFAULTS.spatialFilter,
-    temporalFilter: config?.temporalFilter ?? GTAO_DEFAULTS.temporalFilter,
-    filterWidth: config?.filterWidth ?? GTAO_DEFAULTS.filterWidth,
-    numAngles: config?.numAngles ?? GTAO_DEFAULTS.numAngles,
-    thicknessBlend: config?.thicknessBlend ?? GTAO_DEFAULTS.thicknessBlend,
-    falloffEnd: config?.falloffEnd ?? GTAO_DEFAULTS.falloffEnd,
-    temporalBlendWeight: config?.temporalBlendWeight ?? GTAO_DEFAULTS.temporalBlendWeight,
-  };
+  const out: Record<string, unknown> = { ...GTAO_DEFAULTS };
+  if (config !== undefined)
+    for (const key of GTAO_PARAMETER_KEYS) if (config[key] !== undefined) out[key] = config[key];
+  return out as ResolvedSsaoParameters['gtao'];
 }
 
 function resolveLegacySampleCount(
@@ -160,14 +153,17 @@ export function getSsaoParameters(config: SsaoProgramConfig | undefined): Resolv
   };
 }
 
-function invalidSsaoMode(resolved: ResolvedSsaoParameters): PostProcessError | undefined {
-  if (resolved.method !== 'ssao' && resolved.method !== 'gtao') {
-    return new PostProcessError({
-      code: 'ssao-parameter-invalid',
-      detail: { paramName: 'method', value: resolved.method },
-    });
-  }
-  return undefined;
+function ssaoErr(
+  paramName: string,
+  value: unknown,
+  code:
+    | 'ssao-parameter-invalid'
+    | 'ssao-radius-non-positive'
+    | 'ssao-bias-negative' = 'ssao-parameter-invalid',
+): PostProcessError {
+  return code === 'ssao-parameter-invalid'
+    ? new PostProcessError({ code, detail: { paramName, value } })
+    : new PostProcessError({ code, detail: { paramName, value: value as number } });
 }
 
 function invalidSsaoSampling(resolved: ResolvedSsaoParameters): PostProcessError | undefined {
@@ -175,12 +171,8 @@ function invalidSsaoSampling(resolved: ResolvedSsaoParameters): PostProcessError
     !Number.isInteger(resolved.sampleCount) ||
     resolved.sampleCount < 1 ||
     resolved.sampleCount > 64
-  ) {
-    return new PostProcessError({
-      code: 'ssao-parameter-invalid',
-      detail: { paramName: 'sampleCount', value: resolved.sampleCount },
-    });
-  }
+  )
+    return ssaoErr('sampleCount', resolved.sampleCount);
   for (const [paramName, min, max] of [
     ['thickness', 0, Number.POSITIVE_INFINITY],
     ['distanceExponent', 0, Number.POSITIVE_INFINITY],
@@ -188,12 +180,7 @@ function invalidSsaoSampling(resolved: ResolvedSsaoParameters): PostProcessError
     ['resolutionScale', 0.25, 1],
   ] as const) {
     const value = resolved[paramName];
-    if (!Number.isFinite(value) || value < min || value > max) {
-      return new PostProcessError({
-        code: 'ssao-parameter-invalid',
-        detail: { paramName, value },
-      });
-    }
+    if (!Number.isFinite(value) || value < min || value > max) return ssaoErr(paramName, value);
   }
   return undefined;
 }
@@ -207,24 +194,12 @@ export function resolveSsaoParameters(
   config: SsaoProgramConfig | undefined,
 ): Result<ResolvedSsaoParameters, PostProcessError> {
   const resolved = getSsaoParameters(config);
-  const modeFailure = invalidSsaoMode(resolved);
-  if (modeFailure !== undefined) return err(modeFailure);
-  if (!Number.isFinite(resolved.radius) || resolved.radius <= 0) {
-    return err(
-      new PostProcessError({
-        code: 'ssao-radius-non-positive',
-        detail: { paramName: 'radius', value: resolved.radius },
-      }),
-    );
-  }
-  if (!Number.isFinite(resolved.bias) || resolved.bias < 0) {
-    return err(
-      new PostProcessError({
-        code: 'ssao-bias-negative',
-        detail: { paramName: 'bias', value: resolved.bias },
-      }),
-    );
-  }
+  if (resolved.method !== 'ssao' && resolved.method !== 'gtao')
+    return err(ssaoErr('method', resolved.method));
+  if (!Number.isFinite(resolved.radius) || resolved.radius <= 0)
+    return err(ssaoErr('radius', resolved.radius, 'ssao-radius-non-positive'));
+  if (!Number.isFinite(resolved.bias) || resolved.bias < 0)
+    return err(ssaoErr('bias', resolved.bias, 'ssao-bias-negative'));
   if (
     !Number.isFinite(resolved.intensity) ||
     resolved.intensity < 0 ||
@@ -234,20 +209,13 @@ export function resolveSsaoParameters(
   ) {
     const paramName =
       !Number.isFinite(resolved.intensity) || resolved.intensity < 0 ? 'intensity' : 'quality';
-    return err(
-      new PostProcessError({
-        code: 'ssao-parameter-invalid',
-        detail: { paramName, value: resolved[paramName] },
-      }),
-    );
+    return err(ssaoErr(paramName, resolved[paramName]));
   }
-  const parameterFailure = invalidSsaoFilterSettings(config);
-  if (parameterFailure !== undefined) return err(parameterFailure);
-  const gtaoFailure = config?.gtao === undefined ? undefined : invalidGtaoSettings(resolved.gtao);
-  if (gtaoFailure !== undefined) return err(gtaoFailure);
-  const samplingFailure = invalidSsaoSampling(resolved);
-  if (samplingFailure !== undefined) return err(samplingFailure);
-  return ok(resolved);
+  const failure =
+    invalidSsaoFilterSettings(config) ??
+    (config?.gtao === undefined ? undefined : invalidGtaoSettings(resolved.gtao)) ??
+    invalidSsaoSampling(resolved);
+  return failure === undefined ? ok(resolved) : err(failure);
 }
 
 function invalidSsaoFilterSettings(
@@ -264,28 +232,16 @@ function invalidSsaoFilterSettings(
   ] as const) {
     const value = config?.[name];
     if (value !== undefined && (!Number.isFinite(value) || value < min || value > max))
-      return new PostProcessError({
-        code: 'ssao-parameter-invalid',
-        detail: { paramName: name, value },
-      });
+      return ssaoErr(name, value);
   }
   const levels = config?.levels;
-  if (levels !== undefined && ![0, 1, 2, 3].includes(levels))
-    return new PostProcessError({
-      code: 'ssao-parameter-invalid',
-      detail: { paramName: 'levels', value: levels },
-    });
+  if (levels !== undefined && ![0, 1, 2, 3].includes(levels)) return ssaoErr('levels', levels);
   return undefined;
 }
 
 function invalidGtaoSettings(gtao: ResolvedSsaoParameters['gtao']): PostProcessError | undefined {
-  for (const name of ['useNormals', 'downsample', 'spatialFilter', 'temporalFilter'] as const) {
-    if (typeof gtao[name] !== 'boolean')
-      return new PostProcessError({
-        code: 'ssao-parameter-invalid',
-        detail: { paramName: `gtao.${name}`, value: gtao[name] },
-      });
-  }
+  for (const name of ['useNormals', 'downsample', 'spatialFilter', 'temporalFilter'] as const)
+    if (typeof gtao[name] !== 'boolean') return ssaoErr(`gtao.${name}`, gtao[name]);
   for (const [name, min, max] of [
     ['filterWidth', 4, 5],
     ['numAngles', 1, 16],
@@ -300,10 +256,7 @@ function invalidGtaoSettings(gtao: ResolvedSsaoParameters['gtao']): PostProcessE
       value > max ||
       ((name === 'filterWidth' || name === 'numAngles') && !Number.isInteger(value))
     )
-      return new PostProcessError({
-        code: 'ssao-parameter-invalid',
-        detail: { paramName: `gtao.${name}`, value },
-      });
+      return ssaoErr(`gtao.${name}`, value);
   }
   return undefined;
 }
@@ -361,23 +314,25 @@ const STANDARD_AO_FIELDS = [
 ] as const satisfies readonly (keyof AmbientOcclusionSettings)[];
 const STANDARD_AO_KEYS = new Set<string>(STANDARD_AO_FIELDS);
 
+function sameKeys<T extends object>(
+  a: T | undefined,
+  b: T | undefined,
+  keys: readonly (keyof T)[],
+): boolean {
+  if (a === b) return true;
+  return a !== undefined && b !== undefined && keys.every((key) => a[key] === b[key]);
+}
+
 export function sameAmbientOcclusionSettings(
   previous: AmbientOcclusionSettings | undefined,
   current: AmbientOcclusionSettings | undefined,
 ): boolean {
   if (previous === current) return true;
   if (previous === undefined || current === undefined) return false;
-  for (const key of STANDARD_AO_FIELDS) {
-    if (key !== 'gtao' && previous[key] !== current[key]) return false;
-  }
-  const before = previous.gtao;
-  const after = current.gtao;
-  if (before === after) return true;
-  if (before === undefined || after === undefined) return false;
-  for (const key of GTAO_PARAMETER_KEYS) {
-    if (before[key] !== after[key]) return false;
-  }
-  return true;
+  return (
+    STANDARD_AO_FIELDS.every((key) => key === 'gtao' || previous[key] === current[key]) &&
+    sameKeys(previous.gtao, current.gtao, GTAO_PARAMETER_KEYS)
+  );
 }
 
 const GTAO_KEYS = new Set<string>(GTAO_PARAMETER_KEYS);

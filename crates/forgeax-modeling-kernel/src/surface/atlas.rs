@@ -24,6 +24,11 @@ pub struct AtlasBufferMut<'a> {
     pub categorical: bool,
 }
 
+pub struct AtlasBufferF64Mut<'a> {
+    pub data: &'a mut [f64],
+    pub categorical: bool,
+}
+
 #[inline]
 pub fn atlas_neighbor(x: i32, y: i32, grid: AtlasGrid) -> i32 {
     let w = grid.width as i32;
@@ -285,5 +290,120 @@ pub fn atlas_bleed_report(
         protect_mip: pm,
         protected_bleed,
         pass: protected_bleed == 0,
+    }
+}
+
+/// Float64 version of `dilate_atlas` matching `bake-ts.ts` precision before f32 encoding.
+pub fn dilate_atlas_f64(
+    buffers: &mut [AtlasBufferF64Mut<'_>],
+    covered: &mut [u8],
+    owner: &mut [i32],
+    frame: &[i32],
+    grid: AtlasGrid,
+    gutter: u32,
+) {
+    let texels = (grid.width as usize) * (grid.height as usize);
+    if texels == 0 || gutter == 0 {
+        return;
+    }
+    let w = grid.width as i32;
+    let mut seen = vec![-1i32; texels];
+    let mut source = frame.to_vec();
+    let mut frontier = Vec::with_capacity(texels / 4);
+    for (i, &c) in covered.iter().enumerate().take(texels) {
+        if c == 1 {
+            frontier.push(i);
+        }
+    }
+
+    for pass in 0..(gutter as i32) {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut fresh = Vec::new();
+        for &i in &frontier {
+            let x = (i as i32) % w;
+            let y = (i as i32 - x) / w;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let j = atlas_neighbor(x + dx, y + dy, grid);
+                    if j < 0 {
+                        continue;
+                    }
+                    let ju = j as usize;
+                    if covered[ju] == 1 || seen[ju] == pass {
+                        continue;
+                    }
+                    seen[ju] = pass;
+                    fresh.push(ju);
+                }
+            }
+        }
+        fresh.sort_unstable();
+        for &i in &fresh {
+            let x = (i as i32) % w;
+            let y = (i as i32 - x) / w;
+            let mut chart = UNOWNED;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let j = atlas_neighbor(x + dx, y + dy, grid);
+                    if j < 0 || covered[j as usize] != 1 {
+                        continue;
+                    }
+                    let o = owner[j as usize];
+                    chart = if chart == UNOWNED {
+                        o
+                    } else if chart == o {
+                        chart
+                    } else {
+                        MIXED
+                    };
+                }
+            }
+            owner[i] = chart;
+        }
+        for &i in &fresh {
+            source[i] = dominant_source(i, covered, &source, grid);
+        }
+        for buf in buffers.iter_mut() {
+            let categorical = buf.categorical;
+            for &i in &fresh {
+                let x = (i as i32) % w;
+                let y = (i as i32 - x) / w;
+                let mut acc = [0.0f64; 4];
+                let mut n = 0u32;
+                let target_src = source[i];
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let j = atlas_neighbor(x + dx, y + dy, grid);
+                        if j < 0 {
+                            continue;
+                        }
+                        let ju = j as usize;
+                        if covered[ju] != 1 || source[ju] != target_src || (categorical && n > 0) {
+                            continue;
+                        }
+                        n += 1;
+                        let base = ju * 4;
+                        acc[0] += buf.data[base];
+                        acc[1] += buf.data[base + 1];
+                        acc[2] += buf.data[base + 2];
+                        acc[3] += buf.data[base + 3];
+                    }
+                }
+                if n > 0 {
+                    let inv = 1.0 / (n as f64);
+                    let dst = i * 4;
+                    buf.data[dst] = acc[0] * inv;
+                    buf.data[dst + 1] = acc[1] * inv;
+                    buf.data[dst + 2] = acc[2] * inv;
+                    buf.data[dst + 3] = acc[3] * inv;
+                }
+            }
+        }
+        for &i in &fresh {
+            covered[i] = 1;
+        }
+        frontier = fresh;
     }
 }

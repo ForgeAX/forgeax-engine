@@ -91,6 +91,27 @@ function requireAdoptableView(value: ArrayBufferView): void {
     throw new TypeError('asset content requires private binary storage');
 }
 
+function forEachPlainEntry(
+  value: object,
+  visit: (key: string, descriptor: PropertyDescriptor) => void,
+  overrideDescriptors?: PropertyDescriptorMap,
+): boolean {
+  const array = Array.isArray(value);
+  const prototype = Object.getPrototypeOf(value);
+  if (!array && prototype !== null && prototype !== Object.prototype)
+    throw new TypeError('asset content requires plain data objects');
+  const descriptors = overrideDescriptors ?? Object.getOwnPropertyDescriptors(value);
+  for (const key of Reflect.ownKeys(descriptors)) {
+    if (array && key === 'length') continue;
+    if (typeof key !== 'string') throw new TypeError('asset content contains a symbol property');
+    const descriptor = descriptors[key];
+    if (!descriptor?.enumerable || !Object.hasOwn(descriptor, 'value'))
+      throw new TypeError('asset content requires enumerable data properties');
+    visit(key, descriptor);
+  }
+  return array;
+}
+
 export function adoptAssetData<T>(input: T): T {
   const active = new Set<object>();
   const adopt = (value: unknown): void => {
@@ -106,20 +127,8 @@ export function adoptAssetData<T>(input: T): T {
     }
     if (Object.isFrozen(value)) return;
     if (active.has(value)) throw new TypeError('asset content contains a cycle');
-    const array = Array.isArray(value);
-    const prototype = Object.getPrototypeOf(value);
-    if (!array && prototype !== null && prototype !== Object.prototype)
-      throw new TypeError('asset content requires plain data objects');
     active.add(value);
-    const descriptors = Object.getOwnPropertyDescriptors(value);
-    for (const key of Reflect.ownKeys(descriptors)) {
-      if (array && key === 'length') continue;
-      if (typeof key !== 'string') throw new TypeError('asset content contains a symbol property');
-      const descriptor = descriptors[key];
-      if (!descriptor?.enumerable || !Object.hasOwn(descriptor, 'value'))
-        throw new TypeError('asset content requires enumerable data properties');
-      adopt(descriptor.value);
-    }
+    forEachPlainEntry(value, (_key, descriptor) => adopt(descriptor.value));
     active.delete(value);
     Object.freeze(value);
   };
@@ -214,39 +223,33 @@ function copyPlainNode(
   budget?: AssetCopyBudget,
   rootFields?: PropertyDescriptorMap,
 ): object {
-  const array = Array.isArray(value);
-  const prototype = Object.getPrototypeOf(value);
-  if (!array && prototype !== null && prototype !== Object.prototype)
-    throw new TypeError('asset content requires plain data objects');
+  const result = Array.isArray(value) ? [] : {};
+  let bytes = 16;
   budget?.charge(16);
   // Snapshot descriptors before descending. A child proxy can mutate later
   // siblings, and copying must never call an accessor on the input or target.
-  const descriptors = rootFields ?? Object.getOwnPropertyDescriptors(value);
-  const result = array ? [] : {};
-  let bytes = 16;
-  for (const key of Reflect.ownKeys(descriptors)) {
-    if (array && key === 'length') continue;
-    if (typeof key !== 'string') throw new TypeError('asset content contains a symbol property');
-    const descriptor = descriptors[key];
-    if (!descriptor?.enumerable || !Object.hasOwn(descriptor, 'value'))
-      throw new TypeError('asset content requires enumerable data properties');
-    budget?.charge(assetFieldBytes(key, 0));
-    const field = copy(descriptor.value);
-    descriptor.value = field;
-    descriptor.configurable = true;
-    descriptor.writable = true;
-    Object.defineProperty(result, key, descriptor);
-    if (allocation !== undefined) {
-      // Strings and nested objects carry their own storage.
-      const scalar =
-        typeof field === 'number' || typeof field === 'bigint'
-          ? 8
-          : typeof field === 'boolean'
-            ? 1
-            : 0;
-      bytes += assetFieldBytes(key, scalar);
-    }
-  }
+  forEachPlainEntry(
+    value,
+    (key, descriptor) => {
+      budget?.charge(assetFieldBytes(key, 0));
+      const field = copy(descriptor.value);
+      descriptor.value = field;
+      descriptor.configurable = true;
+      descriptor.writable = true;
+      Object.defineProperty(result, key, descriptor);
+      if (allocation !== undefined) {
+        // Strings and nested objects carry their own storage.
+        const scalar =
+          typeof field === 'number' || typeof field === 'bigint'
+            ? 8
+            : typeof field === 'boolean'
+              ? 1
+              : 0;
+        bytes += assetFieldBytes(key, scalar);
+      }
+    },
+    rootFields,
+  );
   if (allocation !== undefined) {
     allocation.bytes += bytes;
     allocation.nodes.set(result, bytes);
@@ -300,23 +303,13 @@ export function assetDataBytes(
       return binaryBytes(entry.buffer, entry.byteLength);
     }
     if (entry instanceof ArrayBuffer) return binaryBytes(entry);
-    const array = Array.isArray(entry);
-    const prototype = Object.getPrototypeOf(entry);
-    if (!array && prototype !== Object.prototype && prototype !== null)
-      throw new TypeError('asset content requires plain data objects');
     active.add(entry);
     let size = 16;
-    const descriptors = Object.getOwnPropertyDescriptors(entry);
-    for (const key of Reflect.ownKeys(descriptors)) {
-      if (array && key === 'length') continue;
-      if (typeof key !== 'string') throw new TypeError('asset content contains a symbol property');
-      const descriptor = descriptors[key];
-      if (!descriptor?.enumerable || !Object.hasOwn(descriptor, 'value'))
-        throw new TypeError('asset content requires enumerable data properties');
+    forEachPlainEntry(entry, (key, descriptor) => {
       const bytes = assetFieldBytes(key, measure(descriptor.value));
       size += bytes;
       fields?.set(key, bytes);
-    }
+    });
     active.delete(entry);
     if (!Number.isSafeInteger(size))
       throw new RangeError('asset content exceeds addressable storage');
@@ -378,4 +371,22 @@ export function copyAssetRows(
   const writeStride = targetStride / input.BYTES_PER_ELEMENT;
   for (let row = 0, from = 0, to = 0; row < rows; row++, from += readStride, to += writeStride)
     for (let lane = 0; lane < width; lane++) output[to + lane] = input[from + lane] as number;
+}
+
+/**
+ * Decoder output becomes an owner fact at this boundary. Freeze the ordinary
+ * POD graph so a caller cannot mutate the payload between loads. A frozen node
+ * is an adopted subtree and is not walked again; freezing a node before its
+ * children also lets a cyclic graph terminate.
+ * Typed-array storage is deliberately left as an opaque byte/vector carrier:
+ * JavaScript cannot freeze a non-empty typed array without changing its public
+ * engine type, so owners must treat those carriers as read-only by contract.
+ */
+export function freezeRuntimePayload<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value;
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return value;
+  if (Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  for (const child of Object.values(value as Record<string, unknown>)) freezeRuntimePayload(child);
+  return value;
 }

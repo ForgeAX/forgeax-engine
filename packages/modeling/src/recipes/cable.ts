@@ -1,12 +1,17 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { exp, log } from '../brep/dmath-explog';
+import { exp, log } from '../brep/vec';
 import { pathFrames } from '../curve';
 import { atan2, cos, hypot3, sin } from '../dmath';
-import { type ModelingError, modelingError } from '../errors';
+import {
+  degenerateGeometry,
+  failedPrecondition,
+  invalidArgument,
+  type ModelingError,
+} from '../errors';
 import { add, cross, dot, length, normalize, scale, sub, type Tuple3 } from '../geom';
 import { type Model, model, type OpReport } from '../model';
 import {
-  checkAll,
+  checkRanges,
   circle,
   finishPart,
   inRange,
@@ -53,11 +58,9 @@ export function catenary(
     ['b', b],
   ] as const) {
     if (!Array.isArray(point) || point.length !== 3 || !point.every(Number.isFinite)) {
-      return err(
-        modelingError('model-invalid-argument', `${name} is three finite coordinates`, {
-          [name]: point,
-        }),
-      );
+      return invalidArgument(`${name} is three finite coordinates`, {
+        [name]: point,
+      });
     }
   }
   const down = options.down ?? [0, -1, 0];
@@ -67,35 +70,29 @@ export function catenary(
     !down.every(Number.isFinite) ||
     length(down) === 0
   ) {
-    return err(
-      modelingError('model-invalid-argument', 'down is a non-zero vector of finite coordinates', {
-        down,
-      }),
-    );
+    return invalidArgument('down is a non-zero vector of finite coordinates', {
+      down,
+    });
   }
   if (typeof shape !== 'object' || shape === null || Array.isArray(shape)) {
-    return err(
-      modelingError('model-invalid-argument', 'shape has exactly one of sag or length', { shape }),
-    );
+    return invalidArgument('shape has exactly one of sag or length', {
+      shape,
+    });
   }
   const hasSag = Object.hasOwn(shape, 'sag');
   const hasLength = Object.hasOwn(shape, 'length');
   if (hasSag === hasLength) {
-    return err(
-      modelingError('model-invalid-argument', 'shape has exactly one of sag or length', { shape }),
-    );
+    return invalidArgument('shape has exactly one of sag or length', {
+      shape,
+    });
   }
   const magnitude = hasSag
     ? (shape as { readonly sag: number }).sag
     : (shape as { readonly length: number }).length;
   if (typeof magnitude !== 'number' || !Number.isFinite(magnitude) || magnitude <= 0) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        `${hasSag ? 'sag' : 'length'} is finite and greater than zero`,
-        { [hasSag ? 'sag' : 'length']: magnitude },
-      ),
-    );
+    return invalidArgument(`${hasSag ? 'sag' : 'length'} is finite and greater than zero`, {
+      [hasSag ? 'sag' : 'length']: magnitude,
+    });
   }
 
   // The kernel is Y-up; the local vertical is opposite the caller's down vector.
@@ -106,23 +103,17 @@ export function catenary(
   const span = length(horizontal);
   const chordLength = length(chord);
   if (!(chordLength > 0)) {
-    return err(
-      modelingError(
-        'model-precondition',
-        'catenary endpoints are distinct',
-        { a, b },
-        'separate the supports; a zero span has no cable path',
-      ),
+    return failedPrecondition(
+      'catenary endpoints are distinct',
+      { a, b },
+      'separate the supports; a zero span has no cable path',
     );
   }
   if (!(span > chordLength * 1e-12)) {
-    return err(
-      modelingError(
-        'model-precondition',
-        'supports have non-zero horizontal separation in the vertical plane',
-        { a, b, down },
-        'a vertical cable has no catenary; a slack vertical cable hangs as a loop',
-      ),
+    return failedPrecondition(
+      'supports have non-zero horizontal separation in the vertical plane',
+      { a, b, down },
+      'a vertical cable has no catenary; a slack vertical cable hangs as a loop',
     );
   }
   const horizontalUnit = scale(horizontal, 1 / span);
@@ -134,24 +125,18 @@ export function catenary(
 
   if (hasLength) {
     if (!(magnitude > chordLength)) {
-      return err(
-        modelingError(
-          'model-precondition',
-          'cable length exceeds the straight chord',
-          { length: magnitude, chord: chordLength },
-          'increase the cable length above the support distance',
-        ),
+      return failedPrecondition(
+        'cable length exceeds the straight chord',
+        { length: magnitude, chord: chordLength },
+        'increase the cable length above the support distance',
       );
     }
     for (let i = 0; i < 128 && arcForK(high, span, slope) < magnitude; i++) high *= 2;
     if (!(arcForK(high, span, slope) >= magnitude)) {
-      return err(
-        modelingError(
-          'model-precondition',
-          'a finite catenary parameter represents the requested length',
-          { length: magnitude, span, vertical },
-          'reduce the requested length or rescale the supports',
-        ),
+      return failedPrecondition(
+        'a finite catenary parameter represents the requested length',
+        { length: magnitude, span, vertical },
+        'reduce the requested length or rescale the supports',
       );
     }
     for (let i = 0; i < 100; i++) {
@@ -162,19 +147,16 @@ export function catenary(
     parameter = span / (low + high);
   } else {
     if (!(magnitude > 0)) {
-      return err(
-        modelingError('model-invalid-argument', 'sag is greater than zero', { sag: magnitude }),
-      );
+      return invalidArgument('sag is greater than zero', {
+        sag: magnitude,
+      });
     }
     for (let i = 0; i < 128 && sagForK(high, span, slope) < magnitude; i++) high *= 2;
     if (!(sagForK(high, span, slope) >= magnitude)) {
-      return err(
-        modelingError(
-          'model-precondition',
-          'a finite catenary parameter represents the requested sag',
-          { sag: magnitude, span, vertical },
-          'reduce the requested sag or rescale the supports',
-        ),
+      return failedPrecondition(
+        'a finite catenary parameter represents the requested sag',
+        { sag: magnitude, span, vertical },
+        'reduce the requested sag or rescale the supports',
       );
     }
     for (let i = 0; i < 100; i++) {
@@ -251,44 +233,35 @@ export interface CableFitting {
 export function cable(options: CableOptions): Result<RecipePart, ModelingError> {
   const name = options.name ?? 'cable';
   if (!Array.isArray(options.path) || options.path.length < 2) {
-    return err(
-      modelingError('model-invalid-argument', 'path has at least two finite points', {
-        count: options.path?.length,
-      }),
-    );
+    return invalidArgument('path has at least two finite points', {
+      count: options.path?.length,
+    });
   }
   for (const [index, point] of options.path.entries()) {
     if (!Array.isArray(point) || point.length !== 3 || !point.every(Number.isFinite)) {
-      return err(
-        modelingError('model-invalid-argument', 'every path point has three finite coordinates', {
-          index,
-          point,
-        }),
-      );
+      return invalidArgument('every path point has three finite coordinates', {
+        index,
+        point,
+      });
     }
   }
   const radius = options.radius;
   const segments = options.segments ?? 16;
   const count = options.strands?.count ?? 1;
   const pitch = options.strands?.pitch;
-  const checked = checkAll([
-    () => inRange('radius', radius, CABLE_RANGES.radius),
-    () => inRange('strands.count', count, CABLE_RANGES.strands, true),
-    () => inRange('segments', segments, CABLE_RANGES.segments, true),
-    ...(options.strands === undefined
-      ? []
-      : [() => inRange('strands.pitch', pitch as number, CABLE_RANGES.pitch)]),
+  const checked = checkRanges([
+    ['radius', radius, CABLE_RANGES.radius],
+    ['strands.count', count, CABLE_RANGES.strands, true],
+    ['segments', segments, CABLE_RANGES.segments, true],
+    options.strands !== undefined && ['strands.pitch', pitch as number, CABLE_RANGES.pitch],
   ]);
   if (!checked.ok) return checked as Result<never, ModelingError>;
   const tolerance = 1e-5;
   if (radius < 10 * tolerance) {
-    return err(
-      modelingError(
-        'model-precondition',
-        'radius is at least ten model tolerances',
-        { radius, tolerance },
-        'raise the bundle radius or use a model with finer tolerance',
-      ),
+    return failedPrecondition(
+      'radius is at least ten model tolerances',
+      { radius, tolerance },
+      'raise the bundle radius or use a model with finer tolerance',
     );
   }
   const path = options.path.map((point) => [...point] as Tuple3);
@@ -296,13 +269,10 @@ export function cable(options: CableOptions): Result<RecipePart, ModelingError> 
   for (let i = 1; i < path.length; i++) {
     const span = length(sub(path[i] as Tuple3, path[i - 1] as Tuple3));
     if (!(span > tolerance)) {
-      return err(
-        modelingError(
-          'model-degenerate',
-          'consecutive cable path points are distinct',
-          { span: i - 1, distance: span, tolerance },
-          'remove repeated or near-repeated path points',
-        ),
+      return degenerateGeometry(
+        'consecutive cable path points are distinct',
+        { span: i - 1, distance: span, tolerance },
+        'remove repeated or near-repeated path points',
       );
     }
     cumulative.push((cumulative.at(-1) as number) + span);
@@ -310,29 +280,23 @@ export function cable(options: CableOptions): Result<RecipePart, ModelingError> 
   const pathLength = cumulative.at(-1) as number;
   const minimumBend = minimumBendRadius(path);
   if (minimumBend !== undefined && minimumBend.radius < 2 * radius) {
-    return err(
-      modelingError(
-        'model-precondition',
-        'the cable path bend radius is at least twice the bundle radius',
-        {
-          vertex: minimumBend.vertex,
-          point: path[minimumBend.vertex],
-          radius: minimumBend.radius,
-          minimum: 2 * radius,
-        },
-        'widen the path bend or reduce cable radius',
-      ),
+    return failedPrecondition(
+      'the cable path bend radius is at least twice the bundle radius',
+      {
+        vertex: minimumBend.vertex,
+        point: path[minimumBend.vertex],
+        radius: minimumBend.radius,
+        minimum: 2 * radius,
+      },
+      'widen the path bend or reduce cable radius',
     );
   }
   const strandRadius = count === 1 ? radius : bundleStrandRadius(radius, count);
   if (count > 1 && (pitch as number) < 2 * strandRadius) {
-    return err(
-      modelingError(
-        'model-precondition',
-        'strand pitch is at least two strand radii',
-        { pitch, strandRadius, minimum: 2 * strandRadius },
-        'increase the twist pitch or reduce bundle radius',
-      ),
+    return failedPrecondition(
+      'strand pitch is at least two strand radii',
+      { pitch, strandRadius, minimum: 2 * strandRadius },
+      'increase the twist pitch or reduce bundle radius',
     );
   }
   const framePoints =
@@ -387,20 +351,17 @@ export function cable(options: CableOptions): Result<RecipePart, ModelingError> 
 
   if (options.wrap !== undefined) {
     const { width, pitch: wrapPitch, thickness } = options.wrap;
-    const wrapChecked = checkAll([
-      () => inRange('wrap.width', width, CABLE_RANGES.wrapWidth),
-      () => inRange('wrap.pitch', wrapPitch, CABLE_RANGES.wrapPitch),
-      () => inRange('wrap.thickness', thickness, CABLE_RANGES.wrapThickness),
+    const wrapChecked = checkRanges([
+      ['wrap.width', width, CABLE_RANGES.wrapWidth],
+      ['wrap.pitch', wrapPitch, CABLE_RANGES.wrapPitch],
+      ['wrap.thickness', thickness, CABLE_RANGES.wrapThickness],
     ]);
     if (!wrapChecked.ok) return wrapChecked as Result<never, ModelingError>;
     if (width > wrapPitch) {
-      return err(
-        modelingError(
-          'model-precondition',
-          'wrap width does not exceed its pitch',
-          { width, pitch: wrapPitch },
-          'increase wrap pitch or reduce tape width so adjacent turns do not overlap',
-        ),
+      return failedPrecondition(
+        'wrap width does not exceed its pitch',
+        { width, pitch: wrapPitch },
+        'increase wrap pitch or reduce tape width so adjacent turns do not overlap',
       );
     }
     const centerRadius = radius + (width + thickness) / 2 + 4 * tolerance;
@@ -534,12 +495,10 @@ function addFitting(
   cableRadius: number,
 ): Result<void, ModelingError> {
   if (fitting.kind !== 'ferrule' && fitting.kind !== 'boot') {
-    return err(
-      modelingError('model-invalid-argument', "fitting.kind is 'ferrule', 'boot' or 'none'", {
-        end,
-        kind: fitting.kind,
-      }),
-    );
+    return invalidArgument("fitting.kind is 'ferrule', 'boot' or 'none'", {
+      end,
+      kind: fitting.kind,
+    });
   }
   const label = `${name}-fitting-${end}`;
   const tag = `${name}-fitting`;
@@ -547,21 +506,18 @@ function addFitting(
     fitting.length ?? (fitting.kind === 'boot' ? 4 * cableRadius : 2 * cableRadius);
   const fittingRadius =
     fitting.radius ?? (fitting.kind === 'boot' ? 1.5 * cableRadius : 1.35 * cableRadius);
-  const checked = checkAll([
-    () => inRange(`fittings.${end}.length`, fittingLength, CABLE_RANGES.fittingLength),
-    () => inRange(`fittings.${end}.radius`, fittingRadius, CABLE_RANGES.fittingRadius),
+  const checked = checkRanges([
+    [`fittings.${end}.length`, fittingLength, CABLE_RANGES.fittingLength],
+    [`fittings.${end}.radius`, fittingRadius, CABLE_RANGES.fittingRadius],
   ]);
   if (!checked.ok) return checked as Result<never, ModelingError>;
   const clearance = Math.max(cableRadius * 1e-3, 2e-5);
   const inner = cableRadius + clearance;
   if (!(fittingRadius > inner + 2e-5)) {
-    return err(
-      modelingError(
-        'model-precondition',
-        'fitting outer radius exceeds the bundle and sleeve clearance',
-        { end, radius: fittingRadius, inner, cableRadius },
-        'increase the fitting radius or reduce the cable radius',
-      ),
+    return failedPrecondition(
+      'fitting outer radius exceeds the bundle and sleeve clearance',
+      { end, radius: fittingRadius, inner, cableRadius },
+      'increase the fitting radius or reduce the cable radius',
     );
   }
   const wall = Math.max((fittingRadius - inner) * 0.35, 2e-5);

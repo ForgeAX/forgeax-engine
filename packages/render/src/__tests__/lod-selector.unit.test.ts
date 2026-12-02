@@ -5,7 +5,7 @@ import {
   selectLod,
 } from '../scene/visibility/lod-selector';
 
-const levels = [{ screenCoverage: 0.5 }, { screenCoverage: 0.2 }, { screenCoverage: 0.08 }];
+const levels = [{ screenSize: 0.5 }, { screenSize: 0.2 }, { screenSize: 0.08 }];
 
 const input = (overrides: Partial<LodSelectorInput> = {}): LodSelectorInput => ({
   levels,
@@ -18,10 +18,12 @@ const input = (overrides: Partial<LodSelectorInput> = {}): LodSelectorInput => (
 });
 
 describe('LOD projected-height selector', () => {
-  it('uses perspective depth and scale without allocating a camera-specific state table', () => {
+  it('measures screen size as sphere diameter over view height in both projections', () => {
+    // A 2 m sphere 10 m out under a 90 degree field of view spans 2 of the 20 m
+    // view height (Unreal ScreenSize 0.1); an orthographic 10 m view, 2 of 10.
     expect(
       projectedHeight({ radius: 1, depth: 10, projection: 'perspective', fov: Math.PI / 2 }),
-    ).toBeCloseTo(0.2);
+    ).toBeCloseTo(0.1);
     expect(
       projectedHeight({ radius: 1, depth: 10, projection: 'orthographic', orthoHeight: 10 }),
     ).toBeCloseTo(0.2);

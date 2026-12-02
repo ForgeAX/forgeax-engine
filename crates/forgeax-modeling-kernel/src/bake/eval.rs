@@ -1,13 +1,13 @@
 //! Multi-map PBR evaluation from stored `BakeCorrespondenceData` records:
 //! computes normal, normalObject, ao, bent normal, thickness, height, position,
-//! curvature (vertex or texture-space Sobel), edgeWear, cavity, ormh, baseColor,
+//! curvature (vertex or texture-space normal differences), edgeWear, cavity, ormh, baseColor,
 //! emissive, materialId, opacity, crease-aware spline prefiltering, AO denoising,
 //! and chart-aware UV atlas gutter dilation.
 
 use crate::error::KernelError;
-use crate::mesh::geom::{cross, dot, normalize, sub, Vec3};
+use crate::mesh::geom::{add, cross, dot, normalize, scale, sub, Vec3};
 use crate::surface::atlas::{
-    atlas_bleed_report, dilate_atlas, AtlasBleedReport, AtlasBufferMut, AtlasGrid,
+    atlas_bleed_report, atlas_neighbor, dilate_atlas, AtlasBleedReport, AtlasBufferMut, AtlasGrid,
 };
 use crate::surface::buffer::ImageBuffer;
 
@@ -72,6 +72,7 @@ impl BakeMapKind {
 #[derive(Debug, Clone)]
 pub struct BakeSlotSpec {
     pub base_color: [f32; 4],
+    pub material_id: Option<[f32; 3]>,
     pub roughness: f32,
     pub metallic: f32,
     pub emissive: [f32; 3],
@@ -81,6 +82,7 @@ impl Default for BakeSlotSpec {
     fn default() -> Self {
         Self {
             base_color: [1.0, 1.0, 1.0, 1.0],
+            material_id: None,
             roughness: 0.5,
             metallic: 0.0,
             emissive: [0.0, 0.0, 0.0],
@@ -99,6 +101,7 @@ pub struct BakeEvalOptions {
     pub ao_distance: Option<f64>,
     pub ao_bias: f64,
     pub ao_denoise: bool,
+    pub ao_linear_attenuation: bool,
     pub texture_curvature: bool,
     pub spline_filter: bool,
     pub thickness_samples: u32,
@@ -109,6 +112,7 @@ pub struct BakeEvalOptions {
     pub edge_wear_noise_seed: u32,
     pub cavity_range: [f32; 2],
     pub height_range: Option<[f32; 2]>,
+    pub position_bounds: Option<([f32; 3], [f32; 3])>,
     pub wrap_u: bool,
     pub wrap_v: bool,
 }
@@ -125,6 +129,7 @@ impl Default for BakeEvalOptions {
             ao_distance: None,
             ao_bias: 1e-4,
             ao_denoise: false,
+            ao_linear_attenuation: false,
             texture_curvature: true,
             spline_filter: false,
             thickness_samples: 8,
@@ -135,13 +140,14 @@ impl Default for BakeEvalOptions {
             edge_wear_noise_seed: 1,
             cavity_range: [0.1, 0.5],
             height_range: None,
+            position_bounds: None,
             wrap_u: false,
             wrap_v: false,
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct EvaluatedBakeResult {
     pub buffers: Vec<(BakeMapKind, ImageBuffer)>,
     pub curvature_range: f32,
@@ -279,6 +285,7 @@ pub fn evaluate_bake_maps(
     let want_thick = opts.maps.contains(&BakeMapKind::Thickness);
     let want_curv = opts.maps.iter().any(|m| m.is_curvature_family());
     let need_tex_curv = want_curv && opts.texture_curvature;
+    let guided = need_tex_curv || opts.spline_filter;
     let opacity_idx = opts.maps.iter().position(|m| *m == BakeMapKind::Opacity);
 
     // Determine global position bounds & height range from correspondence hits
@@ -300,6 +307,7 @@ pub fn evaluate_bake_maps(
         pos_min = [0.0; 3];
         pos_max = [1.0; 3];
     }
+    let (pos_min, pos_max) = opts.position_bounds.unwrap_or((pos_min, pos_max));
     let height_range = opts.height_range.unwrap_or_else(|| {
         if !h_min.is_finite() || (h_max - h_min).abs() < 1e-6 {
             [-0.1, 0.1]
@@ -314,7 +322,7 @@ pub fn evaluate_bake_maps(
         Vec::new()
     };
     let thick_rays = if want_thick {
-        build_cone_rays(opts.thickness_samples.max(1), 0.2)
+        build_cone_rays(opts.thickness_samples.max(1), 0.0)
     } else {
         Vec::new()
     };
@@ -325,7 +333,7 @@ pub fn evaluate_bake_maps(
     } else {
         Vec::new()
     };
-    let mut normal_sum = if need_tex_curv {
+    let mut normal_sum = if guided {
         vec![0.0f64; texels * 3]
     } else {
         Vec::new()
@@ -396,7 +404,7 @@ pub fn evaluate_bake_maps(
             let rot = hash2(corr.sample_idx[k], 0) * std::f64::consts::TAU;
             let cr = rot.cos();
             let sr = rot.sin();
-            let mut occ = 0usize;
+            let mut occ = 0.0;
             for &lr in &ao_rays {
                 let rx = lr[0] * cr - lr[1] * sr;
                 let ry = lr[0] * sr + lr[1] * cr;
@@ -405,11 +413,17 @@ pub fn evaluate_bake_maps(
                     t_ax[1] * rx + b_ax[1] * ry + nd[1] * lr[2],
                     t_ax[2] * rx + b_ax[2] * ry + nd[2] * lr[2],
                 ]);
-                if bvh.is_occluded_filtered(origin, dir, bias, max_d, |dt| dt != tri) {
-                    occ += 1;
+                if opts.ao_linear_attenuation {
+                    if let Some(hit) =
+                        bvh.raycast_filtered(origin, dir, bias, max_d, |dt| dt != tri)
+                    {
+                        occ += 1.0 - hit.t / max_d;
+                    }
+                } else if bvh.is_occluded_filtered(origin, dir, bias, max_d, |dt| dt != tri) {
+                    occ += 1.0;
                 }
             }
-            1.0 - (occ as f64) / (ao_rays.len().max(1) as f64)
+            1.0 - occ / (ao_rays.len().max(1) as f64)
         } else {
             1.0
         };
@@ -426,24 +440,18 @@ pub fn evaluate_bake_maps(
                 q[2] + neg_nd[2] * bias,
             ];
             let (t_ax, b_ax) = ortho_basis(neg_nd);
-            let mut sum_t = 0.0f64;
-            let mut cnt = 0usize;
-            for &lr in &thick_rays {
-                let dir = normalize([
-                    t_ax[0] * lr[0] + b_ax[0] * lr[1] + neg_nd[0] * lr[2],
-                    t_ax[1] * lr[0] + b_ax[1] * lr[1] + neg_nd[1] * lr[2],
-                    t_ax[2] * lr[0] + b_ax[2] * lr[1] + neg_nd[2] * lr[2],
-                ]);
-                if let Some(rh) = bvh.raycast_filtered(origin, dir, bias, max_d, |dt| dt != tri) {
-                    sum_t += rh.t.min(max_d);
-                    cnt += 1;
-                }
+            let angle = hash2(corr.sample_idx[k], 7) * std::f64::consts::TAU;
+            let (sr, cr) = angle.sin_cos();
+            let mut sum = 0.0;
+            for &ray in &thick_rays {
+                let x = ray[0] * cr - ray[1] * sr;
+                let y = ray[0] * sr + ray[1] * cr;
+                let dir = add(add(scale(t_ax, x), scale(b_ax, y)), scale(neg_nd, ray[2]));
+                sum += bvh
+                    .raycast_filtered(origin, dir, 0.0, max_d, |dt| dt != tri)
+                    .map_or(1.0, |hit| hit.t / max_d);
             }
-            if cnt > 0 {
-                (sum_t / (cnt as f64)) / max_d
-            } else {
-                1.0
-            }
+            sum / thick_rays.len() as f64
         } else {
             1.0
         };
@@ -464,6 +472,8 @@ pub fn evaluate_bake_maps(
             point_sum[texel * 3] += q[0];
             point_sum[texel * 3 + 1] += q[1];
             point_sum[texel * 3 + 2] += q[2];
+        }
+        if guided && opaque {
             normal_sum[texel * 3] += nd[0];
             normal_sum[texel * 3 + 1] += nd[1];
             normal_sum[texel * 3 + 2] += nd[2];
@@ -549,7 +559,9 @@ pub fn evaluate_bake_maps(
                 BakeMapKind::MaterialId => {
                     if !mat_written[texel] {
                         mat_written[texel] = true;
-                        let pal = MATERIAL_ID_PALETTE[slot_idx % MATERIAL_ID_PALETTE.len()];
+                        let pal = slot
+                            .material_id
+                            .unwrap_or(MATERIAL_ID_PALETTE[slot_idx % MATERIAL_ID_PALETTE.len()]);
                         sum[o] = pal[0] as f64;
                         sum[o + 1] = pal[1] as f64;
                         sum[o + 2] = pal[2] as f64;
@@ -563,7 +575,11 @@ pub fn evaluate_bake_maps(
                     sum[o + 3] += 1.0;
                 }
                 BakeMapKind::Opacity => {
-                    let op = if is_hit { 1.0 } else { 0.0 };
+                    let op = if is_hit {
+                        slot.base_color[3] as f64
+                    } else {
+                        0.0
+                    };
                     sum[o] += op;
                     sum[o + 1] += op;
                     sum[o + 2] += op;
@@ -607,18 +623,16 @@ pub fn evaluate_bake_maps(
             point_sum[t * 3] *= inv;
             point_sum[t * 3 + 1] *= inv;
             point_sum[t * 3 + 2] *= inv;
-            let n = normalize([
-                normal_sum[t * 3],
-                normal_sum[t * 3 + 1],
-                normal_sum[t * 3 + 2],
-            ]);
+        }
+        if guided {
+            let n = normalize(point_at(&normal_sum, t));
             normal_sum[t * 3] = n[0];
             normal_sum[t * 3 + 1] = n[1];
             normal_sum[t * 3 + 2] = n[2];
         }
     }
 
-    // Texture-space Sobel finite-difference curvature when requested
+    // Mean signed normal curvature from the corresponding points in this chart.
     if need_tex_curv {
         let mut raw_curv = vec![0.0f64; texels];
         for y in 0..h {
@@ -658,7 +672,7 @@ pub fn evaluate_bake_maps(
                         let d = sub(pn, pc);
                         let d2 = dot(d, d);
                         if d2 > 1e-18 {
-                            acc += 2.0 * dot(sub(nn, nc), d) / d2;
+                            acc += dot(sub(nn, nc), d) / d2;
                             count += 1;
                         }
                     }
@@ -681,6 +695,23 @@ pub fn evaluate_bake_maps(
                 }
             }
         }
+    }
+
+    let grid = AtlasGrid {
+        width: corr.width,
+        height: corr.height,
+        wrap_u: opts.wrap_u,
+        wrap_v: opts.wrap_v,
+    };
+    if opts.spline_filter {
+        filter_spline(
+            &opts.maps,
+            &mut sums,
+            &tex_weight,
+            &corr.island,
+            &normal_sum,
+            grid,
+        );
     }
 
     // Curvature 95th-percentile normalization scale
@@ -797,7 +828,7 @@ pub fn evaluate_bake_maps(
                 }
                 BakeMapKind::Cavity => {
                     let k_neg = (-(sum[o] as f32) * inv_c_range).clamp(0.0, 1.0);
-                    let c = 1.0 - smoothstep(opts.cavity_range[0], opts.cavity_range[1], k_neg);
+                    let c = smoothstep(opts.cavity_range[0], opts.cavity_range[1], k_neg);
                     buf[o] = c;
                     buf[o + 1] = c;
                     buf[o + 2] = c;
@@ -834,12 +865,6 @@ pub fn evaluate_bake_maps(
     let chart_mask = covered.clone();
     let mut owner = corr.owner.clone();
     let frame = corr.island.clone();
-    let grid = AtlasGrid {
-        width: corr.width,
-        height: corr.height,
-        wrap_u: opts.wrap_u,
-        wrap_v: opts.wrap_v,
-    };
 
     if opts.gutter > 0 {
         let mut atlas_bufs: Vec<AtlasBufferMut<'_>> = out_imgs
@@ -883,4 +908,68 @@ pub fn evaluate_bake_maps(
         position_max: pos_max,
         bleed,
     })
+}
+fn filter_spline(
+    maps: &[BakeMapKind],
+    values: &mut [Vec<f64>],
+    weights: &[f64],
+    islands: &[i32],
+    normals: &[f64],
+    grid: AtlasGrid,
+) {
+    // Reuse one destination across maps. Material IDs are categorical.
+    let mut destination = vec![0.0; weights.len() * 4];
+    for (&kind, source) in maps.iter().zip(values) {
+        if kind == BakeMapKind::MaterialId {
+            continue;
+        }
+        for (i, &weight) in weights.iter().enumerate() {
+            if weight == 0.0 {
+                continue;
+            }
+            let x = (i % grid.width as usize) as i32;
+            let y = (i / grid.width as usize) as i32;
+            let normal = point_at(normals, i);
+            let mut total = 0.0;
+            let mut filtered = [0.0; 4];
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let j = atlas_neighbor(x + dx, y + dy, grid);
+                    if j < 0 {
+                        continue;
+                    }
+                    let j = j as usize;
+                    if weights[j] == 0.0 || islands[j] != islands[i] {
+                        continue;
+                    }
+                    let other = point_at(normals, j);
+                    // Normal-less texels have no crease. Guided texels only mix across
+                    // turns smaller than 20 degrees within their chart.
+                    if dot(normal, normal) > 0.5
+                        && dot(other, other) > 0.5
+                        && dot(normal, other) < 0.9396926207859084
+                    {
+                        continue;
+                    }
+                    let tap = [1., 4., 1.][(dx + 1) as usize] * [1., 4., 1.][(dy + 1) as usize];
+                    total += tap;
+                    for (c, value) in filtered.iter_mut().enumerate() {
+                        *value += tap * source[j * 4 + c];
+                    }
+                }
+            }
+            for (c, value) in filtered.into_iter().enumerate() {
+                destination[i * 4 + c] = value / total;
+            }
+        }
+        std::mem::swap(source, &mut destination);
+    }
+}
+
+fn point_at(values: &[f64], texel: usize) -> Vec3 {
+    [
+        values[texel * 3],
+        values[texel * 3 + 1],
+        values[texel * 3 + 2],
+    ]
 }

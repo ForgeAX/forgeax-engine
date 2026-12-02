@@ -7,7 +7,7 @@ use crate::error::KernelError;
 use crate::mesh::geom::{dot, face_normal, length, sub};
 use crate::mesh::rewrite::triangulate_loop;
 use crate::mesh::{CornerChannelKind, EditMesh, EDGE_SEAM, EDGE_SHARP, NONE};
-use crate::uv::{auto_uv, pack_uv_skyline, unwrap_uv_lscm, SeamSource};
+use crate::uv::{pack_uv_skyline, unwrap_uv_lscm, SeamSource};
 
 /// Mark UV seams along edges sharper than `max_angle_deg` (or existing sharp edges)
 /// and open up closed charts with longest-edge BFS paths if needed.
@@ -188,14 +188,25 @@ pub fn lightmap_uv(
     padding_texels: f64,
     channel: CornerChannelKind,
 ) -> Result<usize, KernelError> {
-    let all = mesh.faces();
-    auto_uv(
+    let faces = mesh.faces();
+    let mut corners = Vec::new();
+    for &f in &faces {
+        for h in mesh.face_halves(f) {
+            let source = mesh.corner(CornerChannelKind::Uv0, h).ok_or_else(|| {
+                KernelError::precondition("uv0", "every lightmapped face has uv0 islands")
+            })?;
+            corners.push((h, [source[0], source[1]]));
+        }
+    }
+    for (h, uv) in corners {
+        mesh.set_corner(channel, h, &uv);
+    }
+    pack_uv_skyline(
         mesh,
-        &all,
-        45.0,
-        true,
+        &faces,
         resolution,
         padding_texels,
+        true,
         true,
         channel,
     )
@@ -271,7 +282,6 @@ pub fn swatch_uv(
             written += 1;
         }
     }
-    let _ = pack_uv_skyline;
     Ok(written)
 }
 

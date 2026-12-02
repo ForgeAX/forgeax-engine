@@ -1,9 +1,9 @@
 import { ok, type Result, type TextureAsset } from '@forgeax/engine-types';
-import { buildGpuBakeBvhGroups } from '@forgeax/modeling-kernel';
+import { buildGpuBakeBvhGroups, getModelingKernelWasm } from '@forgeax/modeling-kernel';
 import { maxOf, minOf } from '../arrays';
-import { atan2, hypot3 } from '../dmath';
+import { atan2 } from '../dmath';
 import type { ModelingError } from '../errors';
-import { cross, dot, length, type Tuple3 } from '../geom';
+import { cross, dot, length } from '../geom';
 import { NONE } from '../mesh';
 import {
   type AtlasBleedReport,
@@ -15,26 +15,33 @@ import {
   prepareAtlasDilation,
   UNOWNED,
 } from './atlas-ts';
-import { averagedPart, FACING_MIN, rayDirection } from './bake-cage';
+import { FACING_MIN } from './bake-cage';
 import {
   BAKE_TILE,
+  baseSurfaceAt,
   encodeMaps,
   ensureGroupBvhs,
+  GROUP_COUNTERS as FINISH_GROUP_COUNTERS,
   finishBake,
+  type GroupBake,
   gridOf,
   guided,
   mapBackground,
   type PreparedBake,
+  STACK_ANGLE,
+  STACK_HEIGHT,
 } from './bake-ts';
-import { withBakeGpuBuffers } from './bake-webgpu';
-import type {
-  BackendOutput,
-  BakeDirection,
-  BakeHandedness,
-  BakeMapKind,
-  BakeStack,
-  WorkMeter,
-} from './job';
+import {
+  BAKE_BVH_WGSL,
+  BAKE_GUIDE_WGSL,
+  bakeBufferLayout,
+  bakeFilterShader,
+  bindBakeBuffers,
+  dispatchBakePass,
+  withBakeGpuBuffers,
+  writeBakeFilterConfig,
+} from './bake-webgpu';
+import type { BackendOutput, BakeHandedness, BakeMapKind, BakeStack, WorkMeter } from './job';
 
 const STORAGE = 0x80;
 const UNIFORM = 0x40;
@@ -45,8 +52,6 @@ const MAP_READ = 0x1;
 const WORKGROUP_1D = 64;
 const WORKGROUP_2D = 8;
 const OWN_SIDE_COS = 0.5;
-const STACK_ANGLE = 5;
-const STACK_HEIGHT = 0.02;
 const GROUP_COUNTERS = 5;
 
 const MAP_KIND_ID: Readonly<Partial<Record<BakeMapKind, number>>> = {
@@ -101,12 +106,7 @@ struct Config {
   mapKinds1: vec4<u32>,
 }
 
-struct Node {
-  low: vec3<f32>,
-  first: i32,
-  high: vec3<f32>,
-  endAndCount: u32,
-}
+${BAKE_BVH_WGSL}
 
 struct BakeTri {
   a: vec3<f32>,
@@ -133,12 +133,7 @@ struct ActiveTexel {
   info: vec4<u32>,        // x = texelIndex
 }
 
-struct Guide {
-  point: vec3<f32>,
-  weight: f32,
-  normal: vec3<f32>,
-  chart: i32,
-}
+${BAKE_GUIDE_WGSL}
 
 struct HitRecord {
   q_height: vec4<f32>,
@@ -162,22 +157,6 @@ fn mapKind(m: u32) -> u32 {
   return cfg.mapKinds1[m - 4u];
 }
 
-fn intersectBox(node: Node, o: vec3<f32>, d: vec3<f32>, limit: f32) -> bool {
-  var near = 0.0;
-  var far = limit + limit * 1e-5 + 1e-6;
-  for (var i = 0u; i < 3u; i++) {
-    if (abs(d[i]) <= 1e-20) {
-      if (o[i] < node.low[i] || o[i] > node.high[i]) { return false; }
-    } else {
-      let lo = (node.low[i] - o[i]) / d[i];
-      let hi = (node.high[i] - o[i]) / d[i];
-      near = max(near, min(lo, hi));
-      far = min(far, max(lo, hi));
-    }
-  }
-  return near <= far;
-}
-
 fn boxDistSq(node: Node, p: vec3<f32>) -> f32 {
   let d = max(max(node.low - p, p - node.high), vec3<f32>(0.0));
   return dot(d, d);
@@ -192,14 +171,23 @@ struct HitResult {
   v: f32,
 }
 
-fn raycastFacing(root: i32, o: vec3<f32>, d: vec3<f32>, maxT: f32, facingDir: vec3<f32>, anyHit: bool) -> HitResult {
+fn raycastBvh(
+  root: i32,
+  o: vec3<f32>,
+  d: vec3<f32>,
+  maxT: f32,
+  facingDir: vec3<f32>,
+  checkFacing: bool,
+  anyHit: bool,
+  slack: f32,
+) -> HitResult {
   var res = HitResult(false, 0u, 0xffffffffu, maxT, 0.0, 0.0);
   if (root < 0) { return res; }
   var i = u32(root);
   let end = nodes[i].endAndCount >> 4u;
   while (i < end) {
     let node = nodes[i];
-    if (!intersectBox(node, o, d, res.t)) {
+    if (!intersectBox(node, o, d, res.t, res.t * 1e-5 + 1e-6)) {
       i = node.endAndCount >> 4u;
       continue;
     }
@@ -209,19 +197,20 @@ fn raycastFacing(root: i32, o: vec3<f32>, d: vec3<f32>, maxT: f32, facingDir: ve
       for (var k = 0u; k < count; k++) {
         let ti = start + k;
         let tri = tris[ti];
-        if (dot(tri.faceN, facingDir) <= FACING_MIN) { continue; }
+        if (checkFacing && dot(tri.faceN, facingDir) <= FACING_MIN) { continue; }
         let p = cross(d, tri.e2);
         let det = dot(tri.e1, p);
         if (det == 0.0) { continue; }
         let inv = 1.0 / det;
         let s = o - tri.a;
         let u = dot(s, p) * inv;
-        if (u < -EDGE_SLACK || u > 1.0 + EDGE_SLACK) { continue; }
+        if (u < -slack || u > 1.0 + slack) { continue; }
         let q = cross(s, tri.e1);
         let v = dot(d, q) * inv;
-        if (v < -EDGE_SLACK || u + v > 1.0 + EDGE_SLACK) { continue; }
+        if (v < -slack || u + v > 1.0 + slack) { continue; }
         let t = dot(tri.e2, q) * inv;
-        if (t >= 0.0 && (t < res.t || (t == res.t && (!res.hit || tri.triId < res.triId)))) {
+        let closer = t < res.t || (checkFacing && t == res.t && (!res.hit || tri.triId < res.triId));
+        if (t >= 0.0 && closer) {
           let cu = clamp(u, 0.0, 1.0);
           let cv = clamp(v, 0.0, 1.0 - cu);
           res = HitResult(true, ti, tri.triId, t, cu, cv);
@@ -234,6 +223,15 @@ fn raycastFacing(root: i32, o: vec3<f32>, d: vec3<f32>, maxT: f32, facingDir: ve
   return res;
 }
 
+fn raycastFacing(root: i32, o: vec3<f32>, d: vec3<f32>, maxT: f32, facingDir: vec3<f32>, anyHit: bool) -> HitResult {
+  return raycastBvh(root, o, d, maxT, facingDir, true, anyHit, EDGE_SLACK);
+}
+
+fn triDist(tri: BakeTri, p: vec3<f32>, u: f32, v: f32) -> vec3<f32> {
+  let q = tri.a + u * tri.e1 + v * tri.e2 - p;
+  return vec3<f32>(u, v, dot(q, q));
+}
+
 fn closestOnTri(tri: BakeTri, p: vec3<f32>) -> vec3<f32> {
   let a = tri.a;
   let ab = tri.e1;
@@ -241,53 +239,27 @@ fn closestOnTri(tri: BakeTri, p: vec3<f32>) -> vec3<f32> {
   let ap = p - a;
   let d1 = dot(ab, ap);
   let d2 = dot(ac, ap);
-  if (d1 <= 0.0 && d2 <= 0.0) {
-    let q = a - p;
-    return vec3<f32>(0.0, 0.0, dot(q, q));
-  }
+  if (d1 <= 0.0 && d2 <= 0.0) { return triDist(tri, p, 0.0, 0.0); }
   let bp = p - (a + ab);
   let d3 = dot(ab, bp);
   let d4 = dot(ac, bp);
-  if (d3 >= 0.0 && d4 <= d3) {
-    let q = a + ab - p;
-    return vec3<f32>(1.0, 0.0, dot(q, q));
-  }
+  if (d3 >= 0.0 && d4 <= d3) { return triDist(tri, p, 1.0, 0.0); }
   let vc = d1 * d4 - d3 * d2;
-  if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
-    let u = d1 / (d1 - d3);
-    let q = a + u * ab - p;
-    return vec3<f32>(u, 0.0, dot(q, q));
-  }
+  if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) { return triDist(tri, p, d1 / (d1 - d3), 0.0); }
   let cp = p - (a + ac);
   let d5 = dot(ab, cp);
   let d6 = dot(ac, cp);
-  if (d6 >= 0.0 && d5 <= d6) {
-    let q = a + ac - p;
-    return vec3<f32>(0.0, 1.0, dot(q, q));
-  }
+  if (d6 >= 0.0 && d5 <= d6) { return triDist(tri, p, 0.0, 1.0); }
   let vb = d5 * d2 - d1 * d6;
-  if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
-    let v = d2 / (d2 - d6);
-    let q = a + v * ac - p;
-    return vec3<f32>(0.0, v, dot(q, q));
-  }
+  if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) { return triDist(tri, p, 0.0, d2 / (d2 - d6)); }
   let va = d3 * d6 - d5 * d4;
   if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
     let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-    let u = 1.0 - w;
-    let v = w;
-    let q = a + u * ab + v * ac - p;
-    return vec3<f32>(u, v, dot(q, q));
+    return triDist(tri, p, 1.0 - w, w);
   }
   let denom = va + vb + vc;
-  if (!(denom > 0.0)) {
-    let q = a - p;
-    return vec3<f32>(0.0, 0.0, dot(q, q));
-  }
-  let u = vb / denom;
-  let v = vc / denom;
-  let q = a + u * ab + v * ac - p;
-  return vec3<f32>(u, v, dot(q, q));
+  if (!(denom > 0.0)) { return triDist(tri, p, 0.0, 0.0); }
+  return triDist(tri, p, vb / denom, vc / denom);
 }
 
 fn nearestInBvh(root: i32, p: vec3<f32>, facingDir: vec3<f32>, checkFacing: bool) -> HitResult {
@@ -295,15 +267,13 @@ fn nearestInBvh(root: i32, p: vec3<f32>, facingDir: vec3<f32>, checkFacing: bool
   if (root < 0) { return res; }
   var stackNode: array<u32, 64>;
   var stackDist: array<f32, 64>;
-  var sp: i32 = 0;
+  var sp: i32 = 1;
   stackNode[0] = u32(root);
   stackDist[0] = boxDistSq(nodes[u32(root)], p);
-  sp = 1;
   while (sp > 0) {
     sp -= 1;
     let ni = stackNode[sp];
-    let nd = stackDist[sp];
-    if (res.hit && nd > res.t + res.t * 1e-5 + 1e-7) { continue; }
+    if (res.hit && stackDist[sp] > res.t + res.t * 1e-5 + 1e-7) { continue; }
     let node = nodes[ni];
     if (node.first < 0) {
       let start = u32(-1 - node.first);
@@ -317,59 +287,29 @@ fn nearestInBvh(root: i32, p: vec3<f32>, facingDir: vec3<f32>, checkFacing: bool
           res = HitResult(true, ti, tri.triId, uvD.z, uvD.x, uvD.y);
         }
       }
-    } else {
+    } else if (sp < 62) {
       let leftIdx = ni + 1u;
       let rightIdx = nodes[leftIdx].endAndCount >> 4u;
       let dl = boxDistSq(nodes[leftIdx], p);
       let dr = boxDistSq(nodes[rightIdx], p);
-      if (dl <= dr) {
-        if (sp < 62) {
-          stackNode[sp] = rightIdx; stackDist[sp] = dr; sp += 1;
-          stackNode[sp] = leftIdx;  stackDist[sp] = dl; sp += 1;
-        }
-      } else {
-        if (sp < 62) {
-          stackNode[sp] = leftIdx;  stackDist[sp] = dl; sp += 1;
-          stackNode[sp] = rightIdx; stackDist[sp] = dr; sp += 1;
-        }
-      }
+      let farIdx = select(leftIdx, rightIdx, dl <= dr);
+      let nearIdx = select(rightIdx, leftIdx, dl <= dr);
+      stackNode[sp] = farIdx;  stackDist[sp] = select(dl, dr, dl <= dr); sp += 1;
+      stackNode[sp] = nearIdx; stackDist[sp] = select(dr, dl, dl <= dr); sp += 1;
     }
   }
   return res;
 }
 
-fn traceAoDistance(root: i32, o: vec3<f32>, d: vec3<f32>, reach: f32) -> f32 {
-  var limit = reach;
-  var i = u32(root);
-  let end = nodes[i].endAndCount >> 4u;
-  while (i < end) {
-    let node = nodes[i];
-    if (!intersectBox(node, o, d, limit)) {
-      i = node.endAndCount >> 4u;
-      continue;
-    }
-    if (node.first < 0) {
-      let start = u32(-1 - node.first);
-      let count = node.endAndCount & 15u;
-      for (var k = 0u; k < count; k++) {
-        let tri = tris[start + k];
-        let p = cross(d, tri.e2);
-        let det = dot(tri.e1, p);
-        if (det == 0.0) { continue; }
-        let inv = 1.0 / det;
-        let s = o - tri.a;
-        let u = dot(s, p) * inv;
-        if (u < 0.0 || u > 1.0) { continue; }
-        let q = cross(s, tri.e1);
-        let v = dot(d, q) * inv;
-        if (v < 0.0 || u + v > 1.0) { continue; }
-        let t = dot(tri.e2, q) * inv;
-        if (t >= 0.0 && t < limit) { limit = t; }
-      }
-    }
-    i++;
-  }
-  return limit;
+fn nearestFallback(root: i32, p: vec3<f32>, c: vec3<f32>) -> HitResult {
+  let facing = nearestInBvh(root, p, c, true);
+  if (facing.hit) { return facing; }
+  return nearestInBvh(root, p, c, false);
+}
+
+fn triPoint(h: HitResult) -> vec3<f32> {
+  let tri = tris[h.triIdx];
+  return tri.a + tri.e1 * h.u + tri.e2 * h.v;
 }
 
 fn interpNormal(triIdx: u32, u: f32, v: f32) -> vec3<f32> {
@@ -378,16 +318,6 @@ fn interpNormal(triIdx: u32, u: f32, v: f32) -> vec3<f32> {
   let n = tn.n0.xyz * w0 + tn.n1.xyz * u + tn.n2.xyz * v;
   let len = length(n);
   return select(vec3<f32>(0.0, 0.0, 1.0), n / len, len > 0.0);
-}
-
-fn helperBasisX(n: vec3<f32>) -> vec3<f32> {
-  let a = abs(n);
-  let h = select(
-    select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 0.0), a.y <= a.z),
-    vec3<f32>(1.0, 0.0, 0.0),
-    a.x <= a.y && a.x <= a.z,
-  );
-  return normalize(cross(h, n));
 }
 
 fn tangentNormal(nd: vec3<f32>, n: vec3<f32>, tanHand: vec4<f32>) -> vec3<f32> {
@@ -436,13 +366,6 @@ fn valueNoise3(p: vec3<f32>, scale: f32, seed: i32) -> f32 {
   return mix(p0, p1, u.z);
 }
 
-fn turnAngle(texelIdx: u32) -> f32 {
-  var h = (texelIdx * 16u * 0x27d4eb2du) ^ 0x9c5cd5d7u;
-  h = (h ^ (h >> 15u)) * 0x85ebca6bu;
-  h = (h ^ (h >> 13u)) * 0xc2b2ae35u;
-  return f32(h ^ (h >> 16u)) * (6.283185307179586 / 4294967296.0);
-}
-
 fn resolveCorrespond(at: ActiveTexel) -> HitRecord {
   let p = at.posGroup.xyz;
   let g = bitcast<i32>(at.posGroup.w);
@@ -467,79 +390,47 @@ fn resolveCorrespond(at: ActiveTexel) -> HitRecord {
   if (found.hit) {
     q = origin - c * found.t;
   } else {
-    found = nearestInBvh(root, p, c, true);
-    if (!found.hit) {
-      found = nearestInBvh(root, p, c, false);
-    }
-    let tri = tris[found.triIdx];
-    q = tri.a + tri.e1 * found.u + tri.e2 * found.v;
+    found = nearestFallback(root, p, c);
+    q = triPoint(found);
   }
 
   if (averaged && rayHit && (cfg.flags & 1u) == 0u) {
-    let nd0 = interpNormal(found.triIdx, found.u, found.v);
-    let turned = dot(nd0, n);
+    let turned = dot(interpNormal(found.triIdx, found.u, found.v), n);
     if (turned < OWN_SIDE_COS) {
       let ownOrigin = p + n * offset;
       let own = raycastFacing(root, ownOrigin, -n, maxRay, n, false);
-      if (own.hit) {
-        let ndOwn = interpNormal(own.triIdx, own.u, own.v);
-        if (dot(ndOwn, n) > turned) {
-          found = own;
-          c = n;
-          q = ownOrigin - n * own.t;
-        }
+      if (own.hit && dot(interpNormal(own.triIdx, own.u, own.v), n) > turned) {
+        found = own;
+        c = n;
+        q = ownOrigin - n * own.t;
       }
     }
   }
-
-  if (rayHit) {
-    atomicAdd(&counters[cBase + 1u], 1u);
-  } else {
-    atomicAdd(&counters[cBase + 2u], 1u);
-  }
+  atomicAdd(&counters[cBase + select(2u, 1u, rayHit)], 1u);
 
   let cageOrigin = p + cage * offset;
-  let clipAbove = raycastFacing(root, cageOrigin, cage, maxRay, cage, true);
-  var isClipped = clipAbove.hit;
+  var isClipped = raycastFacing(root, cageOrigin, cage, maxRay, cage, true).hit;
   if (!isClipped && !rayHit) {
-    let cageEnd = cageOrigin - cage * maxRay;
-    let clipBelow = raycastFacing(root, cageEnd, -cage, maxRay, cage, true);
-    isClipped = clipBelow.hit;
+    isClipped = raycastFacing(root, cageOrigin - cage * maxRay, -cage, maxRay, cage, true).hit;
   }
-  if (isClipped) {
-    atomicAdd(&counters[cBase + 3u], 1u);
-  }
+  if (isClipped) { atomicAdd(&counters[cBase + 3u], 1u); }
 
   let tri = tris[found.triIdx];
-  if ((tri.flags & 2u) != 0u) {
-    atomicAdd(&counters[cBase + 4u], 1u);
-  }
+  if ((tri.flags & 2u) != 0u) { atomicAdd(&counters[cBase + 4u], 1u); }
 
   let nd = interpNormal(found.triIdx, found.u, found.v);
-
   var heightVal = dot(q - p, c);
   if ((tri.flags & 1u) != 0u) {
     let solidOrigin = p + c * offset;
-    var solidHit = raycastFacing(solidRoot, solidOrigin, -c, maxRay, c, false);
+    let solidHit = raycastFacing(solidRoot, solidOrigin, -c, maxRay, c, false);
     if (solidHit.hit) {
-      let sq = solidOrigin - c * solidHit.t;
-      heightVal = dot(sq - p, c);
+      heightVal = dot(solidOrigin - c * solidHit.t - p, c);
     } else {
-      solidHit = nearestInBvh(solidRoot, p, c, true);
-      if (!solidHit.hit) { solidHit = nearestInBvh(solidRoot, p, c, false); }
-      if (solidHit.hit) {
-        let stri = tris[solidHit.triIdx];
-        let sq = stri.a + stri.e1 * solidHit.u + stri.e2 * solidHit.v;
-        heightVal = dot(sq - p, c);
-      } else {
-        heightVal = 0.0;
-      }
+      let near = nearestFallback(solidRoot, p, c);
+      heightVal = select(0.0, dot(triPoint(near) - p, c), near.hit);
     }
   }
-  var hitFlags = 0u;
-  if (rayHit) { hitFlags |= 1u; }
-  if (isClipped) { hitFlags |= 2u; }
-  if ((tri.flags & 2u) != 0u) { hitFlags |= 4u; }
+  let hitFlags = select(0u, 1u, rayHit) | select(0u, 2u, isClipped) | select(0u, 4u, (tri.flags & 2u) != 0u);
   return HitRecord(
     vec4<f32>(q, heightVal),
     vec4<f32>(nd, bitcast<f32>(found.triIdx)),
@@ -551,18 +442,12 @@ fn evaluateHit(at: ActiveTexel, hr: HitRecord) {
   let texel = at.info.x;
   let n = at.nrmFlags.xyz;
   let island = bitcast<i32>(at.cageIsland.w);
-  let tanHand = at.tanHand;
   let q = hr.q_height.xyz;
   let heightVal = hr.q_height.w;
   let nd = hr.nd_tri.xyz;
-  let slotId = hr.slot_g_flags.x;
   let g = hr.slot_g_flags.y;
-
-  let gMeta0 = metaBuf[g * 2u];
-  let gMeta1 = metaBuf[g * 2u + 1u];
-  let solidRoot = bitcast<i32>(gMeta0.y);
-  let aoReach = gMeta1.x;
-
+  let solidRoot = bitcast<i32>(metaBuf[g * 2u].y);
+  let aoReach = metaBuf[g * 2u + 1u].x;
   guides[texel] = Guide(q, 1.0, nd, island);
 
   var aoVal = 1.0;
@@ -577,45 +462,33 @@ fn evaluateHit(at: ActiveTexel, hr: HitRecord) {
     for (var k = 0u; k < cfg.aoRays; k++) {
       let r = metaBuf[cfg.rayOffset + k];
       let d = e1 * (r.x * ca - r.y * sa) + e2 * (r.x * sa + r.y * ca) + nd * r.z;
-      sum += traceAoDistance(solidRoot, aoO, d, aoReach) / aoReach;
+      sum += raycastBvh(solidRoot, aoO, d, aoReach, nd, false, false, 0.0).t / aoReach;
     }
     aoVal = sum / f32(cfg.aoRays);
   }
 
-  let slotBase = cfg.slotOffset + slotId * 4u;
+  let slotBase = cfg.slotOffset + hr.slot_g_flags.x * 4u;
   let slotBaseColor = metaBuf[slotBase];
   let slotEmissive = metaBuf[slotBase + 1u];
   let slotRm = metaBuf[slotBase + 2u];
   let slotMatId = metaBuf[slotBase + 3u];
 
   for (var m = 0u; m < cfg.mapCount; m++) {
-    let kind = mapKind(m);
-    let outIdx = m * cfg.texels + texel;
     var val = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-    if (kind == 0u) {
-      let tn = tangentNormal(nd, n, tanHand);
-      val = vec4<f32>(tn, 1.0);
-    } else if (kind == 1u) {
-      val = vec4<f32>(nd, 1.0);
-    } else if (kind == 2u) {
-      val = vec4<f32>(heightVal, 0.0, 0.0, 1.0);
-    } else if (kind == 3u) {
-      val = vec4<f32>(q, 1.0);
-    } else if (kind == 4u) {
-      let nv = valueNoise3(q, cfg.noiseScale, cfg.noiseSeed);
-      val = vec4<f32>(0.0, nv, 0.0, 1.0);
-    } else if (kind == 5u) {
-      val = vec4<f32>(aoVal, slotRm.x, slotRm.y, heightVal);
-    } else if (kind == 6u) {
-      val = slotBaseColor;
-    } else if (kind == 7u) {
-      val = vec4<f32>(slotEmissive.xyz, 1.0);
-    } else if (kind == 8u) {
-      val = vec4<f32>(slotMatId.xyz, 1.0);
-    } else if (kind == 9u) {
-      val = vec4<f32>(aoVal, 0.0, 0.0, 1.0);
+    switch (mapKind(m)) {
+      case 0u: { val = vec4<f32>(tangentNormal(nd, n, at.tanHand), 1.0); }
+      case 1u: { val = vec4<f32>(nd, 1.0); }
+      case 2u: { val = vec4<f32>(heightVal, 0.0, 0.0, 1.0); }
+      case 3u: { val = vec4<f32>(q, 1.0); }
+      case 4u: { val = vec4<f32>(0.0, valueNoise3(q, cfg.noiseScale, cfg.noiseSeed), 0.0, 1.0); }
+      case 5u: { val = vec4<f32>(aoVal, slotRm.x, slotRm.y, heightVal); }
+      case 6u: { val = slotBaseColor; }
+      case 7u: { val = vec4<f32>(slotEmissive.xyz, 1.0); }
+      case 8u: { val = vec4<f32>(slotMatId.xyz, 1.0); }
+      case 9u: { val = vec4<f32>(aoVal, 0.0, 0.0, 1.0); }
+      default: {}
     }
-    sampled[outIdx] = val;
+    sampled[m * cfg.texels + texel] = val;
   }
 }
 
@@ -643,149 +516,7 @@ fn evalFromCorrespond(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
-const FILTER_WGSL = /* wgsl */ `
-struct FilterConfig {
-  width: u32,
-  height: u32,
-  texels: u32,
-  radius: i32,
-  spline: u32,
-  curvMap: i32,
-  curvOutOffset: u32,
-  pad1: u32,
-  kind: vec4<u32>,
-  rest: vec4<u32>,
-}
-
-struct Guide {
-  point: vec3<f32>,
-  weight: f32,
-  normal: vec3<f32>,
-  chart: i32,
-}
-
-@group(0) @binding(0) var<uniform> cfg: FilterConfig;
-@group(0) @binding(1) var<storage, read> guides: array<Guide>;
-@group(0) @binding(2) var<storage, read> sampled: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read_write> scratch: array<f32>;
-@group(0) @binding(4) var<storage, read_write> result: array<vec4<f32>>;
-
-fn neighbor(p: vec2<i32>, chart: i32) -> i32 {
-  if (any(p < vec2<i32>(0)) || p.x >= i32(cfg.width) || p.y >= i32(cfg.height)) {
-    return -1;
-  }
-  let j = p.y * i32(cfg.width) + p.x;
-  if (guides[j].weight <= 0.0 || guides[j].chart != chart) { return -1; }
-  return j;
-}
-
-fn tag(map: u32) -> u32 {
-  if (map < 4u) { return cfg.kind[map]; }
-  return cfg.rest[map - 4u];
-}
-
-fn curvature(p: vec2<i32>, g: Guide) -> f32 {
-  var sum = 0.0;
-  var count = 0.0;
-  let offsets = array(vec2(1, 0), vec2(-1, 0), vec2(0, 1), vec2(0, -1));
-  for (var n = 0u; n < 4u; n++) {
-    let j = neighbor(p + offsets[n], g.chart);
-    if (j < 0) { continue; }
-    let dq = guides[j].point - g.point;
-    let l2 = dot(dq, dq);
-    if (l2 > 0.0) {
-      sum += dot(guides[j].normal - g.normal, dq) / l2;
-      count += 1.0;
-    }
-  }
-  return sum / max(1.0, count);
-}
-
-fn denoise(p: vec2<i32>, g: Guide, base: u32, own: f32) -> f32 {
-  var sum = 0.0;
-  var total = 0.0;
-  let r = cfg.radius;
-  let reach = f32((r + 1) * (r + 1));
-  for (var y = -r; y <= r; y++) {
-    for (var x = -r; x <= r; x++) {
-      let j = neighbor(p + vec2(x, y), g.chart);
-      if (j < 0) { continue; }
-      let agree = dot(g.normal, guides[j].normal);
-      let fall = 1.0 - f32(x * x + y * y) / reach;
-      if (agree <= 0.0 || fall <= 0.0) { continue; }
-      let a2 = agree * agree;
-      let a4 = a2 * a2;
-      let w = fall * fall * a4 * a4;
-      sum += w * (sampled[base + u32(j)].x / guides[j].weight);
-      total += w;
-    }
-  }
-  if (total > 0.0) { return sum / total; }
-  return own;
-}
-
-@compute @workgroup_size(${WORKGROUP_2D}, ${WORKGROUP_2D})
-fn prefilter(@builtin(global_invocation_id) id: vec3<u32>) {
-  if (id.x >= cfg.width || id.y >= cfg.height) { return; }
-  let kind = tag(id.z);
-  if (kind != 1u && kind != 2u) { return; }
-  let i = id.y * cfg.width + id.x;
-  let g = guides[i];
-  if (g.weight <= 0.0) { return; }
-  let base = id.z * cfg.texels;
-  let p = vec2<i32>(id.xy);
-  if (kind == 1u) {
-    scratch[base + i] = curvature(p, g);
-  } else {
-    scratch[base + i] = denoise(p, g, base, sampled[base + i].x / g.weight);
-  }
-}
-
-fn filteredValue(i: u32, base: u32, kind: u32) -> vec4<f32> {
-  var channels = sampled[base + i] / guides[i].weight;
-  if (kind == 1u || kind == 2u) { channels.x = scratch[base + i]; }
-  return channels;
-}
-
-@compute @workgroup_size(${WORKGROUP_2D}, ${WORKGROUP_2D})
-fn splineFilter(@builtin(global_invocation_id) id: vec3<u32>) {
-  if (id.x >= cfg.width || id.y >= cfg.height) { return; }
-  let i = id.y * cfg.width + id.x;
-  let g = guides[i];
-  if (g.weight <= 0.0) { return; }
-  let base = id.z * cfg.texels;
-  let kind = tag(id.z);
-  if (kind == 3u) {
-    result[base + i] = sampled[base + i];
-    return;
-  }
-  var finalVal: vec4<f32>;
-  if (cfg.spline == 0u) {
-    finalVal = filteredValue(i, base, kind);
-  } else {
-    var sum = vec4<f32>(0.0);
-    var total = 0.0;
-    for (var y = -1; y <= 1; y++) {
-      for (var x = -1; x <= 1; x++) {
-        let j = neighbor(vec2<i32>(id.xy) + vec2(x, y), g.chart);
-        if (j < 0) { continue; }
-        let n = guides[j].normal;
-        if (u32(j) != i && dot(g.normal, g.normal) > 0.5 &&
-            dot(n, n) > 0.5 && dot(g.normal, n) < 0.9396926207859084) { continue; }
-        let w = select(1.0, 4.0, x == 0) * select(1.0, 4.0, y == 0);
-        sum += w * filteredValue(u32(j), base, kind);
-        total += w;
-      }
-    }
-    finalVal = sum / total;
-  }
-  result[base + i] = finalVal;
-  // Store |curvature| of the primary curvature map in scratch[curvOutOffset..+texels) for 4 MB readback
-  if (i32(id.z) == cfg.curvMap) {
-    scratch[cfg.curvOutOffset + i] = abs(finalVal.x);
-  }
-}
-`;
+const FILTER_WGSL = bakeFilterShader(true);
 
 const JFA_WGSL = /* wgsl */ `
 struct JfaConfig {
@@ -795,12 +526,7 @@ struct JfaConfig {
   gutter: u32,
 }
 
-struct Guide {
-  point: vec3<f32>,
-  weight: f32,
-  normal: vec3<f32>,
-  chart: i32,
-}
+${BAKE_GUIDE_WGSL}
 
 @group(0) @binding(0) var<uniform> cfg: JfaConfig;
 @group(0) @binding(1) var<storage, read> guides: array<Guide>;
@@ -862,8 +588,7 @@ fn jfaStep(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 `;
 
-const ENCODE_DILATE_U8_WGSL = /* wgsl */ `
-struct EncodeConfig {
+const ENCODE_CONFIG_WGSL = /* wgsl */ `struct EncodeConfig {
   width: u32,
   height: u32,
   texels: u32,
@@ -885,14 +610,29 @@ struct EncodeConfig {
   enc0: vec4<u32>,
   enc1: vec4<u32>,
   bg: array<vec4<f32>, 8>,
-}
+}`;
 
-struct Guide {
-  point: vec3<f32>,
-  weight: f32,
-  normal: vec3<f32>,
-  chart: i32,
+const ENCODE_FUNCTIONS_WGSL = /* wgsl */ `fn encKind(m: u32) -> u32 {
+  if (m < 4u) { return cfg.enc0[m]; }
+  return cfg.enc1[m - 4u];
 }
+fn srgbChannel(v: f32) -> f32 {
+  let c = clamp(v, 0.0, 1.0);
+  if (c <= 0.0031308) { return 12.92 * c; }
+  return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+fn bgColorFor(m: u32, kind: u32) -> vec4<f32> {
+  let bg = cfg.bg[m];
+  if (kind == 8u || kind == 10u) {
+    return vec4<f32>(srgbChannel(bg.x), srgbChannel(bg.y), srgbChannel(bg.z), bg.w);
+  }
+  return bg;
+}`;
+
+const ENCODE_DILATE_U8_WGSL = /* wgsl */ `
+${ENCODE_CONFIG_WGSL}
+
+${BAKE_GUIDE_WGSL}
 
 @group(0) @binding(0) var<uniform> cfg: EncodeConfig;
 @group(0) @binding(1) var<storage, read> guides: array<Guide>;
@@ -900,16 +640,7 @@ struct Guide {
 @group(0) @binding(3) var<storage, read_write> valOut: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> srcOut: array<i32>;
 
-fn encKind(m: u32) -> u32 {
-  if (m < 4u) { return cfg.enc0[m]; }
-  return cfg.enc1[m - 4u];
-}
-
-fn srgbChannel(v: f32) -> f32 {
-  let c = clamp(v, 0.0, 1.0);
-  if (c <= 0.0031308) { return 12.92 * c; }
-  return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
-}
+${ENCODE_FUNCTIONS_WGSL}
 
 fn smoothStepRange(a: f32, b: f32, x: f32) -> f32 {
   if (b <= a) { return select(0.0, 1.0, x >= b); }
@@ -917,49 +648,28 @@ fn smoothStepRange(a: f32, b: f32, x: f32) -> f32 {
   return t * t * (3.0 - 2.0 * t);
 }
 
+fn gray(c: f32) -> vec4<f32> { return vec4<f32>(c, c, c, 1.0); }
+
 fn encodePixel(v: vec4<f32>, kind: u32) -> vec4<f32> {
-  if (kind == 0u) {
-    let len = length(v.xyz);
-    let n = select(vec3<f32>(0.0, 0.0, 1.0), v.xyz / len, len > 0.0);
-    return vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0);
+  switch (kind) {
+    case 0u: {
+      let len = length(v.xyz);
+      return vec4<f32>(select(vec3<f32>(0.0, 0.0, 1.0), v.xyz / len, len > 0.0) * 0.5 + 0.5, 1.0);
+    }
+    case 1u: { return gray(clamp((v.x - cfg.heightMin) * cfg.invHeightSpan, 0.0, 1.0)); }
+    case 2u: {
+      let p = select(vec3<f32>(0.5), (v.xyz - cfg.posMin.xyz) / cfg.posExt.xyz, cfg.posExt.xyz > vec3<f32>(0.0));
+      return vec4<f32>(p, 1.0);
+    }
+    case 3u: { return gray(clamp(0.5 + 0.5 * v.x * cfg.invCurvRange, 0.0, 1.0)); }
+    case 4u: { return gray(smoothStepRange(cfg.ew0, cfg.ew1, v.x * cfg.invCurvRange) * (1.0 - cfg.ewNoiseAmt * v.y)); }
+    case 5u: { return gray(smoothStepRange(cfg.cav0, cfg.cav1, -v.x * cfg.invCurvRange)); }
+    case 6u: { return gray(v.x); }
+    case 7u: { return vec4<f32>(v.xyz, clamp((v.w - cfg.heightMin) * cfg.invHeightSpan, 0.0, 1.0)); }
+    case 8u: { return vec4<f32>(srgbChannel(v.x), srgbChannel(v.y), srgbChannel(v.z), clamp(v.w, 0.0, 1.0)); }
+    case 9u: { return vec4<f32>(v.xyz, 1.0); }
+    default: { return vec4<f32>(srgbChannel(v.x), srgbChannel(v.y), srgbChannel(v.z), 1.0); }
   }
-  if (kind == 1u) {
-    let h = clamp((v.x - cfg.heightMin) * cfg.invHeightSpan, 0.0, 1.0);
-    return vec4<f32>(h, h, h, 1.0);
-  }
-  if (kind == 2u) {
-    let px = select(0.5, (v.x - cfg.posMin.x) / cfg.posExt.x, cfg.posExt.x > 0.0);
-    let py = select(0.5, (v.y - cfg.posMin.y) / cfg.posExt.y, cfg.posExt.y > 0.0);
-    let pz = select(0.5, (v.z - cfg.posMin.z) / cfg.posExt.z, cfg.posExt.z > 0.0);
-    return vec4<f32>(px, py, pz, 1.0);
-  }
-  if (kind == 3u) {
-    let c = clamp(0.5 + 0.5 * v.x * cfg.invCurvRange, 0.0, 1.0);
-    return vec4<f32>(c, c, c, 1.0);
-  }
-  if (kind == 4u) {
-    let wear = smoothStepRange(cfg.ew0, cfg.ew1, v.x * cfg.invCurvRange) * (1.0 - cfg.ewNoiseAmt * v.y);
-    return vec4<f32>(wear, wear, wear, 1.0);
-  }
-  if (kind == 5u) {
-    let c = smoothStepRange(cfg.cav0, cfg.cav1, -v.x * cfg.invCurvRange);
-    return vec4<f32>(c, c, c, 1.0);
-  }
-  if (kind == 6u) {
-    return vec4<f32>(v.x, v.x, v.x, 1.0);
-  }
-  if (kind == 7u) {
-    let h = clamp((v.w - cfg.heightMin) * cfg.invHeightSpan, 0.0, 1.0);
-    return vec4<f32>(v.x, v.y, v.z, h);
-  }
-  if (kind == 8u) {
-    return vec4<f32>(srgbChannel(v.x), srgbChannel(v.y), srgbChannel(v.z), clamp(v.w, 0.0, 1.0));
-  }
-  if (kind == 9u) {
-    return vec4<f32>(v.x, v.y, v.z, 1.0);
-  }
-  // kind == 10u: materialId (sRGB)
-  return vec4<f32>(srgbChannel(v.x), srgbChannel(v.y), srgbChannel(v.z), 1.0);
 }
 
 @compute @workgroup_size(${WORKGROUP_2D}, ${WORKGROUP_2D})
@@ -973,15 +683,7 @@ fn encodeCovered(@builtin(global_invocation_id) id: vec3<u32>) {
   if (m == 0u) {
     srcOut[i] = select(-1, max(0, guides[i].chart), covered);
   }
-  if (covered) {
-    valOut[outIdx] = encodePixel(filtered[outIdx], kind);
-  } else {
-    var bgCol = cfg.bg[m];
-    if (kind == 8u || kind == 10u) {
-      bgCol = vec4<f32>(srgbChannel(bgCol.x), srgbChannel(bgCol.y), srgbChannel(bgCol.z), bgCol.w);
-    }
-    valOut[outIdx] = bgCol;
-  }
+  valOut[outIdx] = select(bgColorFor(m, kind), encodePixel(filtered[outIdx], kind), covered);
 }
 `;
 
@@ -1110,29 +812,7 @@ fn dilateRings(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_
 `;
 
 const PACK_U8_WGSL = /* wgsl */ `
-struct EncodeConfig {
-  width: u32,
-  height: u32,
-  texels: u32,
-  mapCount: u32,
-  gutterDistSq: u32,
-  flags: u32,
-  pad0: u32,
-  pad1: u32,
-  heightMin: f32,
-  invHeightSpan: f32,
-  invCurvRange: f32,
-  ewNoiseAmt: f32,
-  ew0: f32,
-  ew1: f32,
-  cav0: f32,
-  cav1: f32,
-  posMin: vec4<f32>,
-  posExt: vec4<f32>,
-  enc0: vec4<u32>,
-  enc1: vec4<u32>,
-  bg: array<vec4<f32>, 8>,
-}
+${ENCODE_CONFIG_WGSL}
 
 @group(0) @binding(0) var<uniform> cfg: EncodeConfig;
 @group(0) @binding(1) var<storage, read> srcChart: array<i32>;
@@ -1140,16 +820,7 @@ struct EncodeConfig {
 @group(0) @binding(3) var<storage, read> seeds: array<i32>;
 @group(0) @binding(4) var<storage, read_write> packedOut: array<u32>;
 
-fn encKind(m: u32) -> u32 {
-  if (m < 4u) { return cfg.enc0[m]; }
-  return cfg.enc1[m - 4u];
-}
-
-fn srgbChannel(v: f32) -> f32 {
-  let c = clamp(v, 0.0, 1.0);
-  if (c <= 0.0031308) { return 12.92 * c; }
-  return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
-}
+${ENCODE_FUNCTIONS_WGSL}
 
 fn packRgba8(c: vec4<f32>) -> u32 {
   let r = u32(clamp(round(c.x * 255.0), 0.0, 255.0));
@@ -1191,211 +862,86 @@ fn packU8(@builtin(global_invocation_id) id: vec3<u32>) {
     packedOut[outIdx] = packRgba8(dilated[m * cfg.texels + u32(fallbackIdx)]);
     return;
   }
-  var bgCol = cfg.bg[m];
-  if (kind == 8u || kind == 10u) {
-    bgCol = vec4<f32>(srgbChannel(bgCol.x), srgbChannel(bgCol.y), srgbChannel(bgCol.z), bgCol.w);
-  }
-  packedOut[outIdx] = packRgba8(bgCol);
+  packedOut[outIdx] = packRgba8(bgColorFor(m, kind));
 }
 `;
 
-interface CachedGpuBakePipelines {
-  readonly correspondLayout: GPUBindGroupLayout;
-  readonly correspondPipeline: GPUComputePipeline;
-  readonly correspondOnlyLayout: GPUBindGroupLayout;
-  readonly correspondOnlyPipeline: GPUComputePipeline;
-  readonly evalCorrespondLayout: GPUBindGroupLayout;
-  readonly evalCorrespondPipeline: GPUComputePipeline;
-  readonly filterLayout: GPUBindGroupLayout;
-  readonly prefilterPipeline: GPUComputePipeline;
-  readonly splineFilterPipeline: GPUComputePipeline;
-  readonly jfaLayout: GPUBindGroupLayout;
-  readonly jfaInitPipeline: GPUComputePipeline;
-  readonly jfaInitMaskPipeline: GPUComputePipeline;
-  readonly jfaStepPipeline: GPUComputePipeline;
-  readonly encodeLayout: GPUBindGroupLayout;
-  readonly encodePipeline: GPUComputePipeline;
-  readonly dilateLayout: GPUBindGroupLayout;
-  readonly dilatePipeline: GPUComputePipeline;
-  readonly packLayout: GPUBindGroupLayout;
-  readonly packPipeline: GPUComputePipeline;
-}
-
+type CachedGpuBakePipelines = ReturnType<typeof createGpuBakePipelines>;
 const pipelineCache = new WeakMap<GPUDevice, CachedGpuBakePipelines>();
 
 function getGpuBakePipelines(device: GPUDevice): CachedGpuBakePipelines {
-  const existing = pipelineCache.get(device);
-  if (existing !== undefined) return existing;
+  let cached = pipelineCache.get(device);
+  if (cached === undefined) {
+    cached = createGpuBakePipelines(device);
+    pipelineCache.set(device, cached);
+  }
+  return cached;
+}
 
-  const storageEntry = (binding: number, readOnly: boolean): GPUBindGroupLayoutEntry => ({
-    binding,
-    visibility: 4,
-    buffer: { type: readOnly ? 'read-only-storage' : 'storage' },
-  });
-  const uniformEntry: GPUBindGroupLayoutEntry = {
-    binding: 0,
-    visibility: 4,
-    buffer: { type: 'uniform' },
+function createGpuBakePipelines(device: GPUDevice) {
+  const mk = (label: string, code: string) => device.createShaderModule({ label, code });
+  const stage = <const E extends readonly string[]>(
+    read: readonly number[],
+    write: readonly number[],
+    mod: GPUShaderModule,
+    entries: E,
+  ): [GPUBindGroupLayout, ...{ [K in keyof E]: GPUComputePipeline }] => {
+    const layout = bakeBufferLayout(device, read, write);
+    const pl = device.createPipelineLayout({ bindGroupLayouts: [layout] });
+    return [
+      layout,
+      ...entries.map((entryPoint) =>
+        device.createComputePipeline({ layout: pl, compute: { module: mod, entryPoint } }),
+      ),
+    ] as unknown as [GPUBindGroupLayout, ...{ [K in keyof E]: GPUComputePipeline }];
   };
-
-  const correspondLayout = device.createBindGroupLayout({
-    entries: [
-      uniformEntry,
-      storageEntry(1, true),
-      storageEntry(2, true),
-      storageEntry(3, true),
-      storageEntry(4, true),
-      storageEntry(5, true),
-      storageEntry(6, false),
-      storageEntry(7, false),
-      storageEntry(8, false),
-    ],
-  });
-  const correspondOnlyLayout = device.createBindGroupLayout({
-    entries: [
-      uniformEntry,
-      storageEntry(1, true),
-      storageEntry(2, true),
-      storageEntry(3, true),
-      storageEntry(4, true),
-      storageEntry(5, true),
-      storageEntry(8, false),
-      storageEntry(9, false),
-    ],
-  });
-  const evalCorrespondLayout = device.createBindGroupLayout({
-    entries: [
-      uniformEntry,
-      storageEntry(1, true),
-      storageEntry(2, true),
-      storageEntry(4, true),
-      storageEntry(5, true),
-      storageEntry(6, false),
-      storageEntry(7, false),
-      storageEntry(9, false),
-    ],
-  });
-  const correspondMod = device.createShaderModule({
-    label: 'Modeling GPU correspond + AO baker',
-    code: CORRESPOND_WGSL,
-  });
-  const correspondPipeline = device.createComputePipeline({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [correspondLayout] }),
-    compute: { module: correspondMod, entryPoint: 'correspondAndAo' },
-  });
-  const correspondOnlyPipeline = device.createComputePipeline({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [correspondOnlyLayout] }),
-    compute: { module: correspondMod, entryPoint: 'correspondOnly' },
-  });
-  const evalCorrespondPipeline = device.createComputePipeline({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [evalCorrespondLayout] }),
-    compute: { module: correspondMod, entryPoint: 'evalFromCorrespond' },
-  });
-
-  const filterLayout = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: 4, buffer: { type: 'uniform' } },
-      { binding: 1, visibility: 4, buffer: { type: 'read-only-storage' } },
-      { binding: 2, visibility: 4, buffer: { type: 'read-only-storage' } },
-      { binding: 3, visibility: 4, buffer: { type: 'storage' } },
-      { binding: 4, visibility: 4, buffer: { type: 'storage' } },
-    ],
-  });
-  const filterMod = device.createShaderModule({
-    label: 'Modeling GPU bake filter',
-    code: FILTER_WGSL,
-  });
-  const filterPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [filterLayout] });
-  const prefilterPipeline = device.createComputePipeline({
-    layout: filterPipeLayout,
-    compute: { module: filterMod, entryPoint: 'prefilter' },
-  });
-  const splineFilterPipeline = device.createComputePipeline({
-    layout: filterPipeLayout,
-    compute: { module: filterMod, entryPoint: 'splineFilter' },
-  });
-
-  const jfaLayout = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: 4, buffer: { type: 'uniform' } },
-      { binding: 1, visibility: 4, buffer: { type: 'read-only-storage' } },
-      { binding: 2, visibility: 4, buffer: { type: 'read-only-storage' } },
-      { binding: 3, visibility: 4, buffer: { type: 'storage' } },
-    ],
-  });
-  const jfaMod = device.createShaderModule({
-    label: 'Modeling GPU JFA dilation',
-    code: JFA_WGSL,
-  });
-  const jfaPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [jfaLayout] });
-  const jfaInitPipeline = device.createComputePipeline({
-    layout: jfaPipeLayout,
-    compute: { module: jfaMod, entryPoint: 'jfaInit' },
-  });
-  const jfaInitMaskPipeline = device.createComputePipeline({
-    layout: jfaPipeLayout,
-    compute: { module: jfaMod, entryPoint: 'jfaInitMask' },
-  });
-  const jfaStepPipeline = device.createComputePipeline({
-    layout: jfaPipeLayout,
-    compute: { module: jfaMod, entryPoint: 'jfaStep' },
-  });
-
-  const encodeLayout = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: 4, buffer: { type: 'uniform' } },
-      { binding: 1, visibility: 4, buffer: { type: 'read-only-storage' } },
-      { binding: 2, visibility: 4, buffer: { type: 'read-only-storage' } },
-      { binding: 3, visibility: 4, buffer: { type: 'storage' } },
-      { binding: 4, visibility: 4, buffer: { type: 'storage' } },
-    ],
-  });
-  const encodeMod = device.createShaderModule({
-    label: 'Modeling GPU encode covered texels',
-    code: ENCODE_DILATE_U8_WGSL,
-  });
-  const encodePipeline = device.createComputePipeline({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [encodeLayout] }),
-    compute: { module: encodeMod, entryPoint: 'encodeCovered' },
-  });
-
-  const dilateLayout = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: 4, buffer: { type: 'uniform' } },
-      { binding: 1, visibility: 4, buffer: { type: 'read-only-storage' } },
-      { binding: 2, visibility: 4, buffer: { type: 'storage' } },
-      { binding: 3, visibility: 4, buffer: { type: 'read-only-storage' } },
-      { binding: 4, visibility: 4, buffer: { type: 'storage' } },
-    ],
-  });
-  const dilateMod = device.createShaderModule({
-    label: 'Modeling GPU tiled ring dilation',
-    code: DILATE_RING_WGSL,
-  });
-  const dilatePipeline = device.createComputePipeline({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [dilateLayout] }),
-    compute: { module: dilateMod, entryPoint: 'dilateRings' },
-  });
-
-  const packLayout = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: 4, buffer: { type: 'uniform' } },
-      { binding: 1, visibility: 4, buffer: { type: 'read-only-storage' } },
-      { binding: 2, visibility: 4, buffer: { type: 'read-only-storage' } },
-      { binding: 3, visibility: 4, buffer: { type: 'read-only-storage' } },
-      { binding: 4, visibility: 4, buffer: { type: 'storage' } },
-    ],
-  });
-  const packMod = device.createShaderModule({
-    label: 'Modeling GPU pack RGBA8',
-    code: PACK_U8_WGSL,
-  });
-  const packPipeline = device.createComputePipeline({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [packLayout] }),
-    compute: { module: packMod, entryPoint: 'packU8' },
-  });
-
-  const created: CachedGpuBakePipelines = {
+  const correspondMod = mk('Modeling GPU correspond + AO baker', CORRESPOND_WGSL);
+  const [correspondLayout, correspondPipeline] = stage([1, 2, 3, 4, 5], [6, 7, 8], correspondMod, [
+    'correspondAndAo',
+  ]);
+  const [correspondOnlyLayout, correspondOnlyPipeline] = stage(
+    [1, 2, 3, 4, 5],
+    [8, 9],
+    correspondMod,
+    ['correspondOnly'],
+  );
+  const [evalCorrespondLayout, evalCorrespondPipeline] = stage(
+    [1, 2, 4, 5],
+    [6, 7, 9],
+    correspondMod,
+    ['evalFromCorrespond'],
+  );
+  const [filterLayout, prefilterPipeline, splineFilterPipeline] = stage(
+    [1, 2],
+    [3, 4],
+    mk('Modeling GPU bake filter', FILTER_WGSL),
+    ['prefilter', 'splineFilter'],
+  );
+  const [jfaLayout, jfaInitPipeline, jfaInitMaskPipeline, jfaStepPipeline] = stage(
+    [1, 2],
+    [3],
+    mk('Modeling GPU JFA dilation', JFA_WGSL),
+    ['jfaInit', 'jfaInitMask', 'jfaStep'],
+  );
+  const [encodeLayout, encodePipeline] = stage(
+    [1, 2],
+    [3, 4],
+    mk('Modeling GPU encode covered texels', ENCODE_DILATE_U8_WGSL),
+    ['encodeCovered'],
+  );
+  const [dilateLayout, dilatePipeline] = stage(
+    [1, 3],
+    [2, 4],
+    mk('Modeling GPU tiled ring dilation', DILATE_RING_WGSL),
+    ['dilateRings'],
+  );
+  const [packLayout, packPipeline] = stage(
+    [1, 2, 3],
+    [4],
+    mk('Modeling GPU pack RGBA8', PACK_U8_WGSL),
+    ['packU8'],
+  );
+  return {
     correspondLayout,
     correspondPipeline,
     correspondOnlyLayout,
@@ -1416,8 +962,6 @@ function getGpuBakePipelines(device: GPUDevice): CachedGpuBakePipelines {
     packLayout,
     packPipeline,
   };
-  pipelineCache.set(device, created);
-  return created;
 }
 
 export interface GpuBakeCorrespondResult {
@@ -1432,7 +976,7 @@ export interface GpuBakeCorrespondResult {
  * `evaluateBakeMapsWithGpu` calls can iterate on AO, curvature/edgeWear, slots, or new map sets
  * without re-rasterizing UVs or repeating primary correspondence raycasts.
  */
-export interface GpuCorrespondenceData {
+export interface GpuCorrespondenceData extends FlatGpuBvh {
   readonly prepared: PreparedBake;
   readonly width: number;
   readonly height: number;
@@ -1445,27 +989,28 @@ export interface GpuCorrespondenceData {
   readonly counters: Uint32Array;
   readonly stack: BakeStack;
   readonly handedness: BakeHandedness;
-  readonly nodesU32: Uint32Array;
-  readonly trisU32: Uint32Array;
-  readonly triNormalsF32: Float32Array;
-  readonly groupRoots: Int32Array;
-  readonly groupSolidRoots: Int32Array;
 }
 
-function validateGpuEvalCapabilities(
-  prepared: PreparedBake,
+function fitsGpuGridLimits(
   device: GPUDevice,
-  wantMips: boolean,
-):
-  | {
-      readonly width: number;
-      readonly height: number;
-      readonly texels: number;
-      readonly mapKindIds: number[];
-      readonly encodeKindIds: number[];
-      readonly canEmitU8Direct: boolean;
-    }
-  | undefined {
+  width: number,
+  height: number,
+  maxBindingBytes = 0,
+): boolean {
+  const {
+    maxStorageBuffersPerShaderStage,
+    maxStorageBufferBindingSize,
+    maxComputeWorkgroupsPerDimension,
+  } = device.limits;
+  return (
+    maxStorageBuffersPerShaderStage >= 8 &&
+    maxBindingBytes <= maxStorageBufferBindingSize &&
+    Math.ceil(width / WORKGROUP_2D) <= maxComputeWorkgroupsPerDimension &&
+    Math.ceil(height / WORKGROUP_2D) <= maxComputeWorkgroupsPerDimension
+  );
+}
+
+function validateGpuEvalCapabilities(prepared: PreparedBake, device: GPUDevice, wantMips: boolean) {
   const { params } = prepared;
   if (
     params.target !== 'texture' ||
@@ -1477,8 +1022,7 @@ function validateGpuEvalCapabilities(
     params.ao.scope !== 'group' ||
     params.ao.floor !== undefined ||
     params.ao.attenuation !== 'linear' ||
-    params.ao.rays > 64 ||
-    device.limits.maxStorageBuffersPerShaderStage < 8
+    params.ao.rays > 64
   ) {
     return undefined;
   }
@@ -1497,12 +1041,13 @@ function validateGpuEvalCapabilities(
   }
   const { w: width, h: height } = grid;
   const texels = width * height;
-  const atlasBytes = texels * 16 * params.maps.length;
-  const guideBytes = texels * 32;
   if (
-    Math.max(atlasBytes, guideBytes) > device.limits.maxStorageBufferBindingSize ||
-    Math.ceil(width / WORKGROUP_2D) > device.limits.maxComputeWorkgroupsPerDimension ||
-    Math.ceil(height / WORKGROUP_2D) > device.limits.maxComputeWorkgroupsPerDimension
+    !fitsGpuGridLimits(
+      device,
+      width,
+      height,
+      Math.max(texels * 16 * params.maps.length, texels * 32),
+    )
   ) {
     return undefined;
   }
@@ -1517,46 +1062,39 @@ interface FlatGpuBvh {
   readonly groupSolidRoots: Int32Array;
 }
 
-function buildFlatGpuBvh(prepared: PreparedBake, device: GPUDevice): FlatGpuBvh | undefined {
-  const { baker, groups } = prepared;
-  const gpu = baker._gpuInputs();
+function buildWasmGroupBvhs(
+  groups: PreparedBake['groups'],
+  gpu: ReturnType<PreparedBake['baker']['_gpuInputs']>,
+) {
+  if (getModelingKernelWasm() === undefined) return undefined;
   const detailTriCount = gpu.detail.indices.length / 3;
   const combinedStray = new Uint8Array(detailTriCount);
   let totalGroupTris = 0;
   for (const g of groups) {
     totalGroupTris += g.map.length;
     if (g.solidMap !== g.map) totalGroupTris += g.solidMap.length;
-    if (g.stray.length > 0) {
-      for (let i = 0; i < g.stray.length; i++) {
-        if ((g.stray[i] as number) !== 0) combinedStray[i] = 1;
-      }
+    for (let i = 0; i < g.stray.length; i++) {
+      if ((g.stray[i] as number) !== 0) combinedStray[i] = 1;
     }
   }
   const groupTris = new Uint32Array(totalGroupTris);
   const groupRanges = new Uint32Array(groups.length * 4);
   let cursor = 0;
-  for (let gi = 0; gi < groups.length; gi++) {
-    const g = groups[gi];
-    if (g === undefined) continue;
-    const a0 = cursor;
-    groupTris.set(g.map, cursor);
-    cursor += g.map.length;
-    const a1 = cursor;
-    let s0 = a0;
-    let s1 = a1;
-    if (g.solidMap !== g.map) {
-      s0 = cursor;
-      groupTris.set(g.solidMap, cursor);
-      cursor += g.solidMap.length;
-      s1 = cursor;
+  for (const [i, group] of groups.entries()) {
+    const start = cursor;
+    groupTris.set(group.map, cursor);
+    cursor += group.map.length;
+    groupRanges[i * 4] = start;
+    groupRanges[i * 4 + 1] = cursor;
+    groupRanges[i * 4 + 2] = group.solidMap === group.map ? start : cursor;
+    if (group.solidMap !== group.map) {
+      groupTris.set(group.solidMap, cursor);
+      cursor += group.solidMap.length;
     }
-    groupRanges[gi * 4] = a0;
-    groupRanges[gi * 4 + 1] = a1;
-    groupRanges[gi * 4 + 2] = s0;
-    groupRanges[gi * 4 + 3] = s1;
+    groupRanges[i * 4 + 3] = cursor;
   }
 
-  const wasmBvh = buildGpuBakeBvhGroups({
+  return buildGpuBakeBvhGroups({
     positions: gpu.detail.position,
     normals: gpu.detail.normal,
     indices: gpu.detail.indices,
@@ -1566,96 +1104,85 @@ function buildFlatGpuBvh(prepared: PreparedBake, device: GPUDevice): FlatGpuBvh 
     groupTris,
     groupRanges,
   });
+}
 
+/** Native tree words stay valid through the synchronous reader, including immediate GPU uploads. */
+function withFlatGpuBvh<T>(
+  prepared: PreparedBake,
+  device: GPUDevice,
+  read: (tree: FlatGpuBvh, borrowed: boolean) => T,
+): T | undefined {
+  const { baker, groups } = prepared;
+  const gpu = baker._gpuInputs();
+  const wasmBvh = buildWasmGroupBvhs(groups, gpu);
   if (wasmBvh !== undefined) {
-    const nodesByteLen = wasmBvh.nodesU32.byteLength;
-    const trisByteLen = wasmBvh.trisU32.byteLength;
-    const triNormalsByteLen = wasmBvh.triNormalsF32.byteLength;
-    if (
-      nodesByteLen === 0 ||
-      trisByteLen === 0 ||
-      Math.max(nodesByteLen, trisByteLen, triNormalsByteLen) >
-        device.limits.maxStorageBufferBindingSize
-    ) {
+    try {
+      const { nodesU32, trisU32, triNormalsF32, groupRootsI32 } = wasmBvh;
+      if (
+        !nodesU32.length ||
+        !trisU32.length ||
+        Math.max(nodesU32.byteLength, trisU32.byteLength, triNormalsF32.byteLength) >
+          device.limits.maxStorageBufferBindingSize
+      )
+        return undefined;
+      const groupRoots = new Int32Array(groups.length);
+      const groupSolidRoots = new Int32Array(groups.length);
+      for (let g = 0; g < groups.length; g++) {
+        groupRoots[g] = groupRootsI32[g * 2] as number;
+        groupSolidRoots[g] = groupRootsI32[g * 2 + 1] as number;
+      }
+      return read({ nodesU32, trisU32, triNormalsF32, groupRoots, groupSolidRoots }, true);
+    } finally {
       wasmBvh.release();
-      return undefined;
     }
-    const nodesU32 = wasmBvh.nodesU32.slice(0);
-    const trisU32 = wasmBvh.trisU32.slice(0);
-    const triNormalsF32 = wasmBvh.triNormalsF32.slice(0);
-    const groupRoots = new Int32Array(groups.length);
-    const groupSolidRoots = new Int32Array(groups.length);
-    for (let g = 0; g < groups.length; g++) {
-      groupRoots[g] = wasmBvh.groupRootsI32[g * 2] as number;
-      groupSolidRoots[g] = wasmBvh.groupRootsI32[g * 2 + 1] as number;
-    }
-    wasmBvh.release();
-    return { nodesU32, trisU32, triNormalsF32, groupRoots, groupSolidRoots };
   }
 
   ensureGroupBvhs(prepared);
-  const jsNodesF32: number[] = [];
-  const jsNodesI32Mask: number[] = [];
-  const jsTrisF32: number[] = [];
-  const jsTrisU32: number[] = [];
-  const jsTriNormals: number[] = [];
+  let nodes = 0,
+    triangles = 0;
+  for (const group of groups) {
+    if (group.map.length > 0) nodes += group.bvh.nodes;
+    triangles += group.map.length;
+    if (group.solid !== group.bvh && group.solidMap.length > 0) {
+      nodes += group.solid.nodes;
+      triangles += group.solidMap.length;
+    }
+  }
+  if (
+    !nodes ||
+    !triangles ||
+    Math.max(nodes * 32, triangles * 64) > device.limits.maxStorageBufferBindingSize
+  )
+    return undefined;
+  const nodesF32 = new Float32Array(nodes * 8);
+  const nodesI32 = new Int32Array(nodesF32.buffer);
+  const nodesU32 = new Uint32Array(nodesF32.buffer);
+  const trisF32 = new Float32Array(triangles * 16);
+  const trisU32 = new Uint32Array(trisF32.buffer);
+  const triNormalsF32 = new Float32Array(triangles * 12);
   const groupRoots = new Int32Array(groups.length);
   const groupSolidRoots = new Int32Array(groups.length);
-  for (const [gi, g] of groups.entries()) {
-    const root = g.bvh._appendBakeTree(
-      jsNodesF32,
-      jsNodesI32Mask,
-      jsTrisF32,
-      jsTrisU32,
-      jsTriNormals,
-      g.map,
+  const cursor = { node: 0, triangle: 0 };
+  const append = (tree: GroupBake['bvh'], map: Int32Array, stray: Uint8Array) =>
+    tree._appendBakeTree(
+      nodesF32,
+      nodesI32,
+      trisF32,
+      trisU32,
+      triNormalsF32,
+      map,
       gpu.detail,
       gpu.faceNormal,
       gpu.floater,
-      g.stray,
+      stray,
+      cursor,
     );
-    const solidRoot =
-      g.solid === g.bvh
-        ? root
-        : g.solid._appendBakeTree(
-            jsNodesF32,
-            jsNodesI32Mask,
-            jsTrisF32,
-            jsTrisU32,
-            jsTriNormals,
-            g.solidMap,
-            gpu.detail,
-            gpu.faceNormal,
-            gpu.floater,
-            g.stray,
-          );
-    groupRoots[gi] = root;
-    groupSolidRoots[gi] = solidRoot;
+  for (const [i, g] of groups.entries()) {
+    const root = append(g.bvh, g.map, g.stray);
+    groupRoots[i] = root;
+    groupSolidRoots[i] = g.solid === g.bvh ? root : append(g.solid, g.solidMap, g.stray);
   }
-  const nodesByteLen = jsNodesF32.length * 4;
-  const trisByteLen = jsTrisF32.length * 4;
-  const triNormalsByteLen = jsTriNormals.length * 4;
-  if (
-    nodesByteLen === 0 ||
-    trisByteLen === 0 ||
-    Math.max(nodesByteLen, trisByteLen, triNormalsByteLen) >
-      device.limits.maxStorageBufferBindingSize
-  ) {
-    return undefined;
-  }
-  const nodesF32 = new Float32Array(jsNodesF32);
-  const nodesU32 = new Uint32Array(nodesF32.buffer);
-  const nodesI32 = new Int32Array(nodesF32.buffer);
-  for (let k = 0; k < jsNodesI32Mask.length; k += 2) {
-    nodesI32[jsNodesI32Mask[k] as number] = jsNodesI32Mask[k + 1] as number;
-  }
-  const trisF32 = new Float32Array(jsTrisF32);
-  const trisU32 = new Uint32Array(trisF32.buffer);
-  for (let k = 0; k < jsTrisU32.length; k += 2) {
-    trisU32[jsTrisU32[k] as number] = jsTrisU32[k + 1] as number;
-  }
-  const triNormalsF32 = new Float32Array(jsTriNormals);
-  return { nodesU32, trisU32, triNormalsF32, groupRoots, groupSolidRoots };
+  return read({ nodesU32, trisU32, triNormalsF32, groupRoots, groupSolidRoots }, false);
 }
 
 function rasterizeBaseUv(
@@ -1679,15 +1206,18 @@ function rasterizeBaseUv(
   const { surface: b, islands, tiles, bins } = atlas;
   const weight = new Float64Array(texels);
   const island = new Int32Array(texels).fill(NONE);
-  const claimed = new Uint8Array(texels);
-  const claimant = new Int32Array(texels);
+  const tileWidth = Math.min(width, BAKE_TILE);
+  const claimant = new Int32Array(tileWidth * Math.min(height, BAKE_TILE));
   const [innerH, outerH] = encoding.heightRange;
   const heightTolerance = STACK_HEIGHT * (outerH - innerH);
   const stack = { samples: 0, conflicts: 0, maxAngle: 0, maxHeight: 0, face: -1 };
   const handedness = { samples: 0, face: -1 };
   let firstStackTexel = -1;
 
-  const activeF32 = new Float32Array(texels * 20);
+  // A tile without triangles contributes no active texel or retained sample storage.
+  const occupied = bins.reduce((n, bin) => n + Number(bin.length > 0), 0);
+  const capacity = Math.min(texels, occupied * BAKE_TILE * BAKE_TILE);
+  const activeF32 = new Float32Array(capacity * 20);
   const activeI32 = new Int32Array(activeF32.buffer);
   const activeU32 = new Uint32Array(activeF32.buffer);
   let activeCount = 0;
@@ -1695,96 +1225,51 @@ function rasterizeBaseUv(
   const tileRows = Math.ceil(height / BAKE_TILE);
   const bIdx = b.indices;
   const bUv = b.uv;
-  const bPos = b.position;
-  const bNrm = b.normal;
   const bTan = b.tangent;
   const bFace = b.triangleFace;
-  const triGroup = triangles.group;
-
-  const surfaceAt = (t: number, w0: number, w1: number, w2: number) => {
+  const surfaceAt = baseSurfaceAt(b, triangles, directions, hard);
+  const uvCoords = (t: number) => {
     const i0 = bIdx[t * 3] as number;
     const i1 = bIdx[t * 3 + 1] as number;
     const i2 = bIdx[t * 3 + 2] as number;
-    const px =
-      w0 * (bPos[i0 * 3] as number) + w1 * (bPos[i1 * 3] as number) + w2 * (bPos[i2 * 3] as number);
-    const py =
-      w0 * (bPos[i0 * 3 + 1] as number) +
-      w1 * (bPos[i1 * 3 + 1] as number) +
-      w2 * (bPos[i2 * 3 + 1] as number);
-    const pz =
-      w0 * (bPos[i0 * 3 + 2] as number) +
-      w1 * (bPos[i1 * 3 + 2] as number) +
-      w2 * (bPos[i2 * 3 + 2] as number);
-    let nx =
-      w0 * (bNrm[i0 * 3] as number) + w1 * (bNrm[i1 * 3] as number) + w2 * (bNrm[i2 * 3] as number);
-    let ny =
-      w0 * (bNrm[i0 * 3 + 1] as number) +
-      w1 * (bNrm[i1 * 3 + 1] as number) +
-      w2 * (bNrm[i2 * 3 + 1] as number);
-    let nz =
-      w0 * (bNrm[i0 * 3 + 2] as number) +
-      w1 * (bNrm[i1 * 3 + 2] as number) +
-      w2 * (bNrm[i2 * 3 + 2] as number);
-    const nLen = hypot3(nx, ny, nz);
-    if (nLen > 0) {
-      nx /= nLen;
-      ny /= nLen;
-      nz /= nLen;
-    }
-    const tx =
-      w0 * (bTan[i0 * 4] as number) + w1 * (bTan[i1 * 4] as number) + w2 * (bTan[i2 * 4] as number);
-    const ty =
-      w0 * (bTan[i0 * 4 + 1] as number) +
-      w1 * (bTan[i1 * 4 + 1] as number) +
-      w2 * (bTan[i2 * 4 + 1] as number);
-    const tz =
-      w0 * (bTan[i0 * 4 + 2] as number) +
-      w1 * (bTan[i1 * 4 + 2] as number) +
-      w2 * (bTan[i2 * 4 + 2] as number);
-    const tw =
-      w0 * (bTan[i0 * 4 + 3] as number) +
-      w1 * (bTan[i1 * 4 + 3] as number) +
-      w2 * (bTan[i2 * 4 + 3] as number);
-    const g = triGroup[t] as number;
-    const dir = directions[g] as BakeDirection;
-    const pos: Tuple3 = [px, py, pz];
-    const nrm: Tuple3 = [nx, ny, nz];
-    const ray = dir === 'shading' ? nrm : rayDirection(triangles, t, [w0, w1, w2], dir, pos, hard);
-    const avg = averagedPart(triangles, t, dir, pos, hard);
-    return { g, pos, nrm, ray, tx, ty, tz, tw, avg };
+    return [
+      (bUv[i0 * 2] as number) * width,
+      (bUv[i0 * 2 + 1] as number) * height,
+      (bUv[i1 * 2] as number) * width,
+      (bUv[i1 * 2 + 1] as number) * height,
+      (bUv[i2 * 2] as number) * width,
+      (bUv[i2 * 2 + 1] as number) * height,
+    ] as const;
   };
 
   for (let ty = 0; ty < tileRows; ty++) {
     const y0 = ty * BAKE_TILE;
     const y1 = Math.min(height, y0 + BAKE_TILE);
     for (let tx = 0; tx < tiles; tx++) {
+      const tileLeft = tx * BAKE_TILE;
       for (const t of bins[ty * tiles + tx] as number[]) {
         const i0 = bIdx[t * 3] as number;
         const i1 = bIdx[t * 3 + 1] as number;
         const i2 = bIdx[t * 3 + 2] as number;
-        const x0 = (bUv[i0 * 2] as number) * width;
-        const y0u = (bUv[i0 * 2 + 1] as number) * height;
-        const x1 = (bUv[i1 * 2] as number) * width;
-        const y1u = (bUv[i1 * 2 + 1] as number) * height;
-        const x2 = (bUv[i2 * 2] as number) * width;
-        const y2u = (bUv[i2 * 2 + 1] as number) * height;
+        const [x0, y0u, x1, y1u, x2, y2u] = uvCoords(t);
         const area = (x1 - x0) * (y2u - y0u) - (x2 - x0) * (y1u - y0u);
         if (area === 0) continue;
         const invArea = 1 / area;
-        const xa = Math.max(tx * BAKE_TILE, Math.floor(minOf([x0, x1, x2])));
+        const xa = Math.max(tileLeft, Math.floor(minOf([x0, x1, x2])));
         const xb = Math.min((tx + 1) * BAKE_TILE - 1, width - 1, Math.floor(maxOf([x0, x1, x2])));
         const ya = Math.max(y0, Math.floor(minOf([y0u, y1u, y2u])));
         const yb = Math.min(y1 - 1, Math.floor(maxOf([y0u, y1u, y2u])));
 
         const h0 = (bTan[i0 * 4 + 3] as number) < 0 ? -1 : 1;
-        const h1 = (bTan[i1 * 4 + 3] as number) < 0 ? -1 : 1;
-        const h2 = (bTan[i2 * 4 + 3] as number) < 0 ? -1 : 1;
-        const isMixed = h0 !== h1 || h0 !== h2;
+        const isMixed =
+          h0 !== ((bTan[i1 * 4 + 3] as number) < 0 ? -1 : 1) ||
+          h0 !== ((bTan[i2 * 4 + 3] as number) < 0 ? -1 : 1);
         const isl = islands[t] as number;
         const face = bFace[t] as number;
 
         for (let y = ya; y <= yb; y++) {
           const py = y + 0.5;
+          const tileRow = (y - y0) * tileWidth - tileLeft;
           for (let x = xa; x <= xb; x++) {
             const px = x + 0.5;
             const w1 = ((px - x0) * (y2u - y0u) - (x2 - x0) * (py - y0u)) * invArea;
@@ -1792,40 +1277,20 @@ function rasterizeBaseUv(
             const w0 = 1 - w1 - w2;
             if (w0 < 0 || w1 < 0 || w2 < 0) continue;
             const texel = y * width + x;
-            if (claimed[texel] !== 0) {
+            if (weight[texel] !== 0) {
               if (w0 > 0 && w1 > 0 && w2 > 0) {
                 ensureGroupBvhs(prepared);
-                const first = claimant[texel] as number;
-                const fi0 = bIdx[first * 3] as number;
-                const fi1 = bIdx[first * 3 + 1] as number;
-                const fi2 = bIdx[first * 3 + 2] as number;
-                const fx0 = (bUv[fi0 * 2] as number) * width;
-                const fy0 = (bUv[fi0 * 2 + 1] as number) * height;
-                const fx1 = (bUv[fi1 * 2] as number) * width;
-                const fy1 = (bUv[fi1 * 2 + 1] as number) * height;
-                const fx2 = (bUv[fi2 * 2] as number) * width;
-                const fy2 = (bUv[fi2 * 2 + 1] as number) * height;
+                const first = claimant[tileRow + x] as number;
+                const [fx0, fy0, fx1, fy1, fx2, fy2] = uvCoords(first);
                 const fa = (fx1 - fx0) * (fy2 - fy0) - (fx2 - fx0) * (fy1 - fy0);
                 const fw1 = ((px - fx0) * (fy2 - fy0) - (fx2 - fx0) * (py - fy0)) / fa;
                 const fw2 = ((fx1 - fx0) * (py - fy0) - (px - fx0) * (fy1 - fy0)) / fa;
-                const aAt = surfaceAt(first, 1 - fw1 - fw2, fw1, fw2);
-                const cAt = surfaceAt(t, w0, w1, w2);
-                const aS = baker.stackSample(
-                  aAt.pos,
-                  aAt.nrm,
-                  aAt.ray,
-                  [[aAt.tx, aAt.ty, aAt.tz], aAt.tw],
-                  aAt.g,
-                  aAt.avg,
-                );
-                const cS = baker.stackSample(
-                  cAt.pos,
-                  cAt.nrm,
-                  cAt.ray,
-                  [[cAt.tx, cAt.ty, cAt.tz], cAt.tw],
-                  cAt.g,
-                  cAt.avg,
-                );
+                const sample = (tri: number, w: readonly number[]) => {
+                  const s = surfaceAt(tri, w);
+                  return baker.stackSample(s.pos, s.nrm, s.ray, [s.tan, s.hand], s.g, s.averaged);
+                };
+                const aS = sample(first, [1 - fw1 - fw2, fw1, fw2]);
+                const cS = sample(t, [w0, w1, w2]);
                 const angle =
                   (atan2(length(cross(aS.normal, cS.normal)), dot(aS.normal, cS.normal)) * 180) /
                   Math.PI;
@@ -1843,32 +1308,23 @@ function rasterizeBaseUv(
               }
               continue;
             }
-            claimed[texel] = 1;
-            claimant[texel] = t;
+            claimant[tileRow + x] = t;
             weight[texel] = 1;
             island[texel] = isl;
             if (isMixed) {
               handedness.samples++;
               if (handedness.face === -1 || face < handedness.face) handedness.face = face;
             }
-            const at = surfaceAt(t, w0, w1, w2);
+            const at = surfaceAt(t, [w0, w1, w2]);
             const o = activeCount * 20;
-            activeF32[o] = at.pos[0];
-            activeF32[o + 1] = at.pos[1];
-            activeF32[o + 2] = at.pos[2];
+            activeF32.set(at.pos, o);
             activeI32[o + 3] = at.g;
-            activeF32[o + 4] = at.nrm[0];
-            activeF32[o + 5] = at.nrm[1];
-            activeF32[o + 6] = at.nrm[2];
-            activeU32[o + 7] = at.avg ? 1 : 0;
-            activeF32[o + 8] = at.ray[0];
-            activeF32[o + 9] = at.ray[1];
-            activeF32[o + 10] = at.ray[2];
+            activeF32.set(at.nrm, o + 4);
+            activeU32[o + 7] = at.averaged ? 1 : 0;
+            activeF32.set(at.ray, o + 8);
             activeI32[o + 11] = isl;
-            activeF32[o + 12] = at.tx;
-            activeF32[o + 13] = at.ty;
-            activeF32[o + 14] = at.tz;
-            activeF32[o + 15] = at.tw;
+            activeF32.set(at.tan, o + 12);
+            activeF32[o + 15] = at.hand;
             activeU32[o + 16] = texel;
             activeCount++;
           }
@@ -1948,56 +1404,111 @@ function packMetaBufData(
   return f32;
 }
 
-function jfaStepsFor(width: number, height: number, gutterDist: number): number[] {
-  const jfaSteps: number[] = [];
-  if (gutterDist > 0) {
-    let step = 1;
-    while (step * 2 < Math.min(Math.max(width, height), gutterDist * 2)) step *= 2;
-    for (let s = step; s >= 1; s >>= 1) jfaSteps.push(s);
-  }
-  return jfaSteps;
+type MakeBakeBuffer = (
+  bytes: number,
+  usage: number,
+  init?: (range: ArrayBuffer) => void,
+) => GPUBuffer;
+
+function uploadWords(make: MakeBakeBuffer, words: Float32Array | Uint32Array): GPUBuffer {
+  return make(words.byteLength, STORAGE, (range) => {
+    if (words instanceof Float32Array) new Float32Array(range).set(words);
+    else new Uint32Array(range).set(words);
+  });
+}
+
+/** Both primary-ray passes bind the same tree, group data and active texels after the uniform. */
+function uploadCorrespondInputs(
+  make: MakeBakeBuffer,
+  uniform: GPUBuffer,
+  tree: FlatGpuBvh,
+  meta: Float32Array,
+  active: Float32Array,
+): (GPUBuffer | undefined)[] {
+  return [
+    uniform,
+    uploadWords(make, tree.nodesU32),
+    uploadWords(make, tree.trisU32),
+    uploadWords(make, tree.triNormalsF32),
+    uploadWords(make, meta),
+    uploadWords(make, active),
+  ];
+}
+
+/** The same uniform ABI feeds the fused, correspondence-only and evaluation entry points. */
+function gpuCorrespondConfig(
+  make: MakeBakeBuffer,
+  prepared: PreparedBake,
+  width: number,
+  height: number,
+  activeCount: number,
+  mapKindIds?: readonly number[],
+  needAo = false,
+): GPUBuffer {
+  const { params, baker, groups } = prepared;
+  return make(80, UNIFORM, (range) => {
+    const words = new Uint32Array(range);
+    words[0] = width;
+    words[1] = height;
+    words[2] = activeCount;
+    words[4] = groups.length * 2;
+    words[5] = words[4];
+    words[7] = (params.rawCage === true ? 1 : 0) | (needAo ? 2 : 0);
+    words[11] = width * height;
+    if (mapKindIds !== undefined) {
+      const input = baker._gpuInputs();
+      words[3] = params.maps.length;
+      words[5] += input.slotSurface.length * 4;
+      words[6] = params.ao.rays;
+      const floats = new Float32Array(range);
+      floats[8] = input.eps;
+      floats[9] = params.edgeWear.noise.scale;
+      new Int32Array(range)[10] = params.edgeWear.noise.seed | 0;
+      words.set(mapKindIds, 12);
+    }
+  });
 }
 
 function dispatchJfaCompute(
   encoder: GPUCommandEncoder,
   device: GPUDevice,
   pipes: CachedGpuBakePipelines,
-  make: (bytes: number, usage: number, init?: (range: ArrayBuffer) => void) => GPUBuffer,
-  guidesBuf: GPUBuffer,
+  make: MakeBakeBuffer,
+  guidesBuf: GPUBuffer | undefined,
   initMaskBuf: GPUBuffer | undefined,
-  seedA: GPUBuffer,
-  seedB: GPUBuffer,
-  seedRead: GPUBuffer,
   width: number,
   height: number,
   gutterDist: number,
-): { readonly finalSeedBuf: GPUBuffer; readonly jfaSteps: readonly number[] } {
-  const jfaSteps = jfaStepsFor(width, height, gutterDist);
-  if (jfaSteps.length === 0) return { finalSeedBuf: seedA, jfaSteps };
+) {
+  if (!(gutterDist > 0)) return undefined;
+  const bytes = width * height * 4;
+  const guide = guidesBuf ?? make(32, STORAGE);
+  const seedA = make(bytes, STORAGE | COPY_SRC);
+  const seedB = make(bytes, STORAGE | COPY_SRC);
+  const seedRead = make(bytes, MAP_READ | COPY_DST);
   const wx = Math.ceil(width / WORKGROUP_2D);
   const wy = Math.ceil(height / WORKGROUP_2D);
   const initCfg = make(16, UNIFORM, (range) => {
     new Uint32Array(range).set([width, height, 0, gutterDist]);
   });
-  const initBg = device.createBindGroup({
-    layout: pipes.jfaLayout,
-    entries: [
-      { binding: 0, resource: { buffer: initCfg } },
-      { binding: 1, resource: { buffer: guidesBuf } },
-      { binding: 2, resource: { buffer: initMaskBuf ?? seedB } },
-      { binding: 3, resource: { buffer: seedA } },
-    ],
-  });
-  {
-    const pass = encoder.beginComputePass();
-    pass.setPipeline(initMaskBuf !== undefined ? pipes.jfaInitMaskPipeline : pipes.jfaInitPipeline);
-    pass.setBindGroup(0, initBg);
-    pass.dispatchWorkgroups(wx, wy);
-    pass.end();
-  }
+  const initBg = bindBakeBuffers(device, pipes.jfaLayout, [
+    initCfg,
+    guide,
+    initMaskBuf ?? seedB,
+    seedA,
+  ]);
+  dispatchBakePass(
+    encoder,
+    initMaskBuf !== undefined ? pipes.jfaInitMaskPipeline : pipes.jfaInitPipeline,
+    initBg,
+    wx,
+    wy,
+  );
   let src = seedA;
   let dst = seedB;
-  for (const step of jfaSteps) {
+  let first = 1;
+  while (first * 2 < Math.min(Math.max(width, height), gutterDist * 2)) first *= 2;
+  for (let step = first; step >= 1; step >>= 1) {
     const stepCfg = make(16, UNIFORM, (range) => {
       const u = new Uint32Array(range);
       u[0] = width;
@@ -2005,34 +1516,40 @@ function dispatchJfaCompute(
       new Int32Array(range)[2] = step;
       u[3] = gutterDist;
     });
-    const stepBg = device.createBindGroup({
-      layout: pipes.jfaLayout,
-      entries: [
-        { binding: 0, resource: { buffer: stepCfg } },
-        { binding: 1, resource: { buffer: guidesBuf } },
-        { binding: 2, resource: { buffer: src } },
-        { binding: 3, resource: { buffer: dst } },
-      ],
-    });
-    const pass = encoder.beginComputePass();
-    pass.setPipeline(pipes.jfaStepPipeline);
-    pass.setBindGroup(0, stepBg);
-    pass.dispatchWorkgroups(wx, wy);
-    pass.end();
+    const stepBg = bindBakeBuffers(device, pipes.jfaLayout, [stepCfg, guide, src, dst]);
+    dispatchBakePass(encoder, pipes.jfaStepPipeline, stepBg, wx, wy);
     const tmp = src;
     src = dst;
     dst = tmp;
   }
   encoder.copyBufferToBuffer(src, 0, seedRead, 0, width * height * 4);
-  return { finalSeedBuf: src, jfaSteps };
+  return { finalSeedBuf: src, seedRead };
+}
+
+function writeEncodeConfig(
+  make: MakeBakeBuffer,
+  width: number,
+  height: number,
+  mapCount: number,
+  gutterDist: number,
+  flags: number,
+  encodeKindIds: readonly number[],
+  extra?: (f32: Float32Array) => void,
+): GPUBuffer {
+  return make(256, UNIFORM, (range) => {
+    const u32 = new Uint32Array(range);
+    u32.set([width, height, width * height, mapCount, gutterDist * gutterDist, flags]);
+    u32.set(encodeKindIds, 24);
+    extra?.(new Float32Array(range));
+  });
 }
 
 function dispatchRingDilateAndPack(
   targetEncoder: GPUCommandEncoder,
   device: GPUDevice,
   pipes: CachedGpuBakePipelines,
-  make: (bytes: number, usage: number, init?: (range: ArrayBuffer) => void) => GPUBuffer,
-  params: {
+  make: MakeBakeBuffer,
+  p: {
     readonly width: number;
     readonly height: number;
     readonly texels: number;
@@ -2041,92 +1558,61 @@ function dispatchRingDilateAndPack(
     readonly categoricalMask: number;
     readonly encCfg: GPUBuffer;
     readonly srcA: GPUBuffer;
-    readonly srcB: GPUBuffer;
     readonly valA: GPUBuffer;
-    readonly valB: GPUBuffer;
-    readonly finalSeedBuf: GPUBuffer;
+    readonly valB?: GPUBuffer;
+    readonly finalSeedBuf: GPUBuffer | undefined;
     readonly packedBuf: GPUBuffer;
     readonly packedRead: GPUBuffer;
   },
 ): void {
-  const {
-    width,
-    height,
-    texels,
-    mapCount,
-    gutterDist,
-    categoricalMask,
-    encCfg,
-    srcA,
-    srcB,
-    valA,
-    valB,
-    finalSeedBuf,
-    packedBuf,
-    packedRead,
-  } = params;
-  const wx = Math.ceil(width / WORKGROUP_2D);
-  const wy = Math.ceil(height / WORKGROUP_2D);
-  let curVal = valA;
-  let altVal = valB;
-  let curSrc = srcA;
-  let altSrc = srcB;
-  let rem = Math.min(gutterDist, 64);
-  const dwx = Math.ceil(width / 8);
-  const dwy = Math.ceil(height / 8);
-  while (rem > 0) {
-    const rings = Math.min(4, rem);
-    rem -= rings;
-    const dilCfg = make(32, UNIFORM, (range) => {
-      new Uint32Array(range).set([width, height, texels, rings, categoricalMask]);
-    });
-    const dilBg = device.createBindGroup({
-      layout: pipes.dilateLayout,
-      entries: [dilCfg, curSrc, altSrc, curVal, altVal].map((buffer, binding) => ({
-        binding,
-        resource: { buffer },
-      })),
-    });
-    const pass = targetEncoder.beginComputePass();
-    pass.setPipeline(pipes.dilatePipeline);
-    pass.setBindGroup(0, dilBg);
-    pass.dispatchWorkgroups(dwx, dwy, mapCount);
-    pass.end();
-    const tmpVal = curVal;
-    curVal = altVal;
-    altVal = tmpVal;
-    const tmpSrc = curSrc;
-    curSrc = altSrc;
-    altSrc = tmpSrc;
+  const wx = Math.ceil(p.width / WORKGROUP_2D);
+  const wy = Math.ceil(p.height / WORKGROUP_2D);
+  let curVal = p.valA;
+  let curSrc = p.srcA;
+  let rem = Math.min(p.gutterDist, 64);
+  if (rem > 0) {
+    let altSrc = make(p.texels * 4, STORAGE);
+    let altVal = p.valB ?? make(p.texels * 16 * p.mapCount, STORAGE);
+    while (rem > 0) {
+      const rings = Math.min(4, rem);
+      rem -= rings;
+      const dilCfg = make(32, UNIFORM, (range) => {
+        new Uint32Array(range).set([p.width, p.height, p.texels, rings, p.categoricalMask]);
+      });
+      const dilBg = bindBakeBuffers(device, pipes.dilateLayout, [
+        dilCfg,
+        curSrc,
+        altSrc,
+        curVal,
+        altVal,
+      ]);
+      dispatchBakePass(targetEncoder, pipes.dilatePipeline, dilBg, wx, wy, p.mapCount);
+      [curVal, altVal] = [altVal, curVal];
+      [curSrc, altSrc] = [altSrc, curSrc];
+    }
   }
-  const packBg = device.createBindGroup({
-    layout: pipes.packLayout,
-    entries: [encCfg, curSrc, curVal, finalSeedBuf, packedBuf].map((buffer, binding) => ({
-      binding,
-      resource: { buffer },
-    })),
-  });
-  {
-    const pass = targetEncoder.beginComputePass();
-    pass.setPipeline(pipes.packPipeline);
-    pass.setBindGroup(0, packBg);
-    pass.dispatchWorkgroups(wx, wy, mapCount);
-    pass.end();
-  }
-  targetEncoder.copyBufferToBuffer(packedBuf, 0, packedRead, 0, texels * 4 * mapCount);
+  const packBg = bindBakeBuffers(device, pipes.packLayout, [
+    p.encCfg,
+    curSrc,
+    curVal,
+    p.finalSeedBuf ?? curSrc,
+    p.packedBuf,
+  ]);
+  dispatchBakePass(targetEncoder, pipes.packPipeline, packBg, wx, wy, p.mapCount);
+  targetEncoder.copyBufferToBuffer(p.packedBuf, 0, p.packedRead, 0, p.texels * 4 * p.mapCount);
 }
 
 function computeBleedOwnerFromSeeds(
   width: number,
   height: number,
-  weight: ArrayLike<number>,
+  weight: Float64Array | Uint8Array,
   island: Int32Array,
   seeds: Int32Array | undefined,
   gutterDist: number,
   isFill: boolean,
-): { readonly chart: Uint8Array; readonly owner: Int32Array; readonly bleed: number[] } {
+) {
   const texels = width * height;
-  const chart = new Uint8Array(texels);
+  const chart = weight instanceof Uint8Array ? weight : new Uint8Array(texels);
   const owner = new Int32Array(texels).fill(UNOWNED);
   for (let i = 0; i < texels; i++) {
     if ((weight[i] as number) > 0) {
@@ -2152,28 +1638,38 @@ function computeBleedOwnerFromSeeds(
         }
         const sChart = island[s] as number;
         let own = sChart;
-        if (x > 0) {
-          const ns = seeds[i - 1] as number;
-          if (ns >= 0 && (island[ns] as number) !== sChart) own = MIXED;
-        }
-        if (own !== MIXED && x + 1 < width) {
-          const ns = seeds[i + 1] as number;
-          if (ns >= 0 && (island[ns] as number) !== sChart) own = MIXED;
-        }
-        if (own !== MIXED && y > 0) {
-          const ns = seeds[i - width] as number;
-          if (ns >= 0 && (island[ns] as number) !== sChart) own = MIXED;
-        }
-        if (own !== MIXED && y + 1 < height) {
-          const ns = seeds[i + width] as number;
-          if (ns >= 0 && (island[ns] as number) !== sChart) own = MIXED;
+        const checks = [
+          x > 0 ? i - 1 : -1,
+          x + 1 < width ? i + 1 : -1,
+          y > 0 ? i - width : -1,
+          y + 1 < height ? i + width : -1,
+        ];
+        for (const ni of checks) {
+          if (ni < 0) continue;
+          const ns = seeds[ni] as number;
+          if (ns >= 0 && (island[ns] as number) !== sChart) {
+            own = MIXED;
+            break;
+          }
         }
         owner[i] = own;
       }
     }
   }
-  const bleed = mipBleed(owner, chart, { w: width, h: height, u: false, v: false });
-  return { chart, owner, bleed };
+  return { chart, owner };
+}
+
+/** Expand compact 5-slot GPU per-group atomic counters into the 11-slot CPU summarizeBake layout. */
+export function expandGpuGroupCounters(groupCount: number, counters: Uint32Array): Float64Array {
+  const counts = new Float64Array(groupCount * FINISH_GROUP_COUNTERS);
+  for (let g = 0; g < groupCount; g++) {
+    const src = g * GROUP_COUNTERS;
+    const dst = g * FINISH_GROUP_COUNTERS;
+    for (let k = 0; k < GROUP_COUNTERS; k++) counts[dst + k] = counters[src + k] ?? 0;
+    counts[dst + 6] = counts[dst] as number;
+    counts[dst + 7] = (counts[dst + 1] as number) + (counts[dst + 2] as number);
+  }
+  return counts;
 }
 
 function finalizeGpuOutput(
@@ -2198,7 +1694,7 @@ function finalizeGpuOutput(
   const { params, groups, encoding } = prepared;
   const gutterDist =
     params.gutter === 'fill' ? Math.max(width, height) : Math.max(0, Math.floor(params.gutter));
-  const { chart, owner, bleed } = computeBleedOwnerFromSeeds(
+  const { chart, owner } = computeBleedOwnerFromSeeds(
     width,
     height,
     weight,
@@ -2207,22 +1703,9 @@ function finalizeGpuOutput(
     gutterDist,
     params.gutter === 'fill',
   );
-  const FINISH_GROUP_COUNTERS = 11;
-  const counts = new Float64Array(groups.length * FINISH_GROUP_COUNTERS);
-  for (let g = 0; g < groups.length; g++) {
-    const src = g * GROUP_COUNTERS;
-    const dst = g * FINISH_GROUP_COUNTERS;
-    const samples = gpuOut.counters[src] ?? 0;
-    const rayHits = gpuOut.counters[src + 1] ?? 0;
-    const nearest = gpuOut.counters[src + 2] ?? 0;
-    counts[dst] = samples;
-    counts[dst + 1] = rayHits;
-    counts[dst + 2] = nearest;
-    counts[dst + 3] = gpuOut.counters[src + 3] ?? 0;
-    counts[dst + 4] = gpuOut.counters[src + 4] ?? 0;
-    counts[dst + 6] = samples;
-    counts[dst + 7] = rayHits + nearest;
-  }
+
+  const bleed = mipBleed(owner, chart, { w: width, h: height, u: false, v: false });
+  const counts = expandGpuGroupCounters(groups.length, gpuOut.counters);
   const syntheticPart = {
     rows: [],
     sums: [],
@@ -2236,8 +1719,11 @@ function finalizeGpuOutput(
     stack: new Float64Array(8),
   };
 
+  let values: Float32Array[];
+  let curvatureRange = gpuOut.curvatureRange;
+  let prepackedTextures: Partial<Record<BakeMapKind, TextureAsset>> | undefined;
   if (gpuOut.packedU8 !== undefined) {
-    const prepackedTextures: Partial<Record<BakeMapKind, TextureAsset>> = {};
+    prepackedTextures = {};
     for (let m = 0; m < params.maps.length; m++) {
       const map = params.maps[m] as BakeMapKind;
       const srgb = map === 'baseColor' || map === 'materialId';
@@ -2250,34 +1736,20 @@ function finalizeGpuOutput(
         data: gpuOut.packedU8[m] as Uint8Array,
       };
     }
-    const done = finishBake(prepared, [syntheticPart], work, {
-      values: params.maps.map(() => new Float32Array(0)),
-      covered: activeCount,
-      curvatureRange: gpuOut.curvatureRange,
-      bleed,
-      stack,
-      handedness,
-    });
-    if (!done.ok) return done;
-    return ok({ output: done.value, prepackedTextures });
-  }
-
-  const values = gpuOut.filtered as Float32Array[];
-  const curvatureRange = encodeMaps(params.maps, values, weight, encoding);
-  if (gpuOut.seeds !== undefined && gutterDist > 0) {
-    for (let i = 0; i < texels; i++) {
-      if (chart[i] === 1 || owner[i] === UNOWNED) continue;
-      const s = gpuOut.seeds[i] as number;
-      if (s < 0) continue;
-      const dst4 = i * 4;
-      const src4 = s * 4;
-      for (let m = 0; m < values.length; m++) {
-        const buf = values[m];
-        if (buf === undefined) continue;
-        buf[dst4] = buf[src4] as number;
-        buf[dst4 + 1] = buf[src4 + 1] as number;
-        buf[dst4 + 2] = buf[src4 + 2] as number;
-        buf[dst4 + 3] = buf[src4 + 3] as number;
+    values = params.maps.map(() => new Float32Array(0));
+  } else {
+    values = gpuOut.filtered as Float32Array[];
+    curvatureRange = encodeMaps(params.maps, values, weight, encoding);
+    if (gpuOut.seeds !== undefined && gutterDist > 0) {
+      for (let i = 0; i < texels; i++) {
+        if (chart[i] === 1 || owner[i] === UNOWNED) continue;
+        const s = gpuOut.seeds[i] as number;
+        if (s < 0) continue;
+        const dst4 = i * 4;
+        const src4 = s * 4;
+        for (const buf of values) {
+          if (buf !== undefined) buf.copyWithin(dst4, src4, src4 + 4);
+        }
       }
     }
   }
@@ -2290,13 +1762,39 @@ function finalizeGpuOutput(
     handedness,
   });
   if (!done.ok) return done;
-  return ok({ output: done.value });
+  return ok(
+    prepackedTextures === undefined
+      ? { output: done.value }
+      : { output: done.value, prepackedTextures },
+  );
+}
+
+function mapBakeReadbacks(main: GPUBuffer, counters?: GPUBuffer, seeds?: GPUBuffer) {
+  const reads = [main.mapAsync(MAP_READ)];
+  if (counters) reads.push(counters.mapAsync(MAP_READ));
+  if (seeds) reads.push(seeds.mapAsync(MAP_READ));
+  return Promise.all(reads);
+}
+
+function takeMappedBytes(buffer: GPUBuffer): ArrayBuffer {
+  try {
+    return buffer.getMappedRange().slice(0);
+  } finally {
+    buffer.unmap();
+  }
+}
+
+function bakeAuditReadback(counters?: GPUBuffer, seeds?: GPUBuffer) {
+  return {
+    counters: counters ? new Uint32Array(takeMappedBytes(counters)) : new Uint32Array(0),
+    seeds: seeds ? new Int32Array(takeMappedBytes(seeds)) : undefined,
+  };
 }
 
 async function runFilterJfaAndPackStage(
   device: GPUDevice,
   pipes: CachedGpuBakePipelines,
-  make: (bytes: number, usage: number, init?: (range: ArrayBuffer) => void) => GPUBuffer,
+  make: MakeBakeBuffer,
   firstEncoder: GPUCommandEncoder,
   opts: {
     readonly prepared: PreparedBake;
@@ -2337,25 +1835,16 @@ async function runFilterJfaAndPackStage(
   const curvOutOffset = params.maps.length * texels;
   const curvOutByteOffset = curvOutOffset * 4;
   const filterCfg = make(64, UNIFORM, (range) => {
-    const words = new Uint32Array(range);
-    const i32 = new Int32Array(range);
-    words[0] = width;
-    words[1] = height;
-    words[2] = texels;
-    words[3] = params.ao.denoise;
-    words[4] = params.filter === 'bspline' ? 1 : 0;
-    i32[5] = curvMapIdx;
+    const words = writeBakeFilterConfig(
+      range,
+      width,
+      height,
+      params.maps,
+      params.ao.denoise,
+      params.filter === 'bspline',
+    );
+    new Int32Array(range)[5] = curvMapIdx;
     words[6] = curvOutOffset;
-    for (const [index, map] of params.maps.entries()) {
-      words[8 + index] =
-        map === 'materialId'
-          ? 3
-          : map === 'curvature' || map === 'cavity' || map === 'edgeWear'
-            ? 1
-            : params.ao.denoise > 0 && (map === 'ao' || map === 'ormh')
-              ? 2
-              : 0;
-    }
   });
   const scratchBuf = make(
     curvOutByteOffset + (curvMapIdx >= 0 ? texels * 4 : 0),
@@ -2363,38 +1852,28 @@ async function runFilterJfaAndPackStage(
   );
   const resultBuf = make(atlasBytes, STORAGE | COPY_SRC);
   const seedBytes = texels * 4;
-  const seedA = make(seedBytes, STORAGE | COPY_SRC);
-  const seedB = make(seedBytes, STORAGE | COPY_SRC);
-  const seedRead = make(seedBytes, MAP_READ | COPY_DST);
   const countersRead =
     countersBuf !== undefined ? make(countersBytes, MAP_READ | COPY_DST) : undefined;
 
-  const filterBg = device.createBindGroup({
-    layout: pipes.filterLayout,
-    entries: [filterCfg, guidesBuf, sampledBuf, scratchBuf, resultBuf].map((buffer, binding) => ({
-      binding,
-      resource: { buffer },
-    })),
-  });
+  const filterBg = bindBakeBuffers(device, pipes.filterLayout, [
+    filterCfg,
+    guidesBuf,
+    sampledBuf,
+    scratchBuf,
+    resultBuf,
+  ]);
   const wx = Math.ceil(width / WORKGROUP_2D);
   const wy = Math.ceil(height / WORKGROUP_2D);
   for (const pipe of [pipes.prefilterPipeline, pipes.splineFilterPipeline]) {
-    const pass = firstEncoder.beginComputePass();
-    pass.setPipeline(pipe);
-    pass.setBindGroup(0, filterBg);
-    pass.dispatchWorkgroups(wx, wy, params.maps.length);
-    pass.end();
+    dispatchBakePass(firstEncoder, pipe, filterBg, wx, wy, params.maps.length);
   }
-  const { finalSeedBuf, jfaSteps } = dispatchJfaCompute(
+  const jfa = dispatchJfaCompute(
     firstEncoder,
     device,
     pipes,
     make,
     guidesBuf,
     undefined,
-    seedA,
-    seedB,
-    seedRead,
     width,
     height,
     gutterDist,
@@ -2413,63 +1892,59 @@ async function runFilterJfaAndPackStage(
     const packedBuf = make(packedBytes, STORAGE | COPY_SRC);
     const packedRead = make(packedBytes, MAP_READ | COPY_DST);
     const srcA = make(seedBytes, STORAGE);
-    const srcB = make(seedBytes, STORAGE);
     let categoricalMask = 0;
     for (let m = 0; m < params.maps.length; m++) {
       if (params.maps[m] === 'materialId') categoricalMask |= 1 << m;
     }
     const buildEncodeCfg = (curvRange: number) =>
-      make(256, UNIFORM, (range) => {
-        const u32 = new Uint32Array(range);
-        const f32 = new Float32Array(range);
-        const [hMin, hMax] = encoding.heightRange;
-        const { min, max } = encoding.positionBounds;
-        u32[0] = width;
-        u32[1] = height;
-        u32[2] = texels;
-        u32[3] = params.maps.length;
-        u32[4] = gutterDist * gutterDist;
-        u32[5] = (params.gutter === 'fill' ? 1 : 0) | (jfaSteps.length > 0 ? 2 : 0);
-        f32[8] = hMin;
-        f32[9] = 1 / (hMax - hMin);
-        f32[10] = curvRange > 0 ? 1 / curvRange : 1;
-        f32[11] = params.edgeWear.noise.amount;
-        f32[12] = params.edgeWear.range[0] as number;
-        f32[13] = params.edgeWear.range[1] as number;
-        f32[14] = params.cavity.range[0] as number;
-        f32[15] = params.cavity.range[1] as number;
-        f32[16] = min[0] as number;
-        f32[17] = min[1] as number;
-        f32[18] = min[2] as number;
-        f32[20] = (max[0] as number) - (min[0] as number);
-        f32[21] = (max[1] as number) - (min[1] as number);
-        f32[22] = (max[2] as number) - (min[2] as number);
-        for (let m = 0; m < encodeKindIds.length; m++) u32[24 + m] = encodeKindIds[m] as number;
-        for (let m = 0; m < params.maps.length; m++) {
-          const bg = mapBackground(params.maps[m] as BakeMapKind, params);
-          f32[32 + m * 4] = bg[0] ?? 0;
-          f32[32 + m * 4 + 1] = bg[1] ?? 0;
-          f32[32 + m * 4 + 2] = bg[2] ?? 0;
-          f32[32 + m * 4 + 3] = bg[3] ?? 1;
-        }
-      });
+      writeEncodeConfig(
+        make,
+        width,
+        height,
+        params.maps.length,
+        gutterDist,
+        (params.gutter === 'fill' ? 1 : 0) | (jfa !== undefined ? 2 : 0),
+        encodeKindIds,
+        (f32) => {
+          const [hMin, hMax] = encoding.heightRange;
+          const { min, max } = encoding.positionBounds;
+          f32.set(
+            [
+              hMin,
+              1 / (hMax - hMin),
+              curvRange > 0 ? 1 / curvRange : 1,
+              params.edgeWear.noise.amount,
+              params.edgeWear.range[0] as number,
+              params.edgeWear.range[1] as number,
+              params.cavity.range[0] as number,
+              params.cavity.range[1] as number,
+              min[0] as number,
+              min[1] as number,
+              min[2] as number,
+              0,
+              (max[0] as number) - (min[0] as number),
+              (max[1] as number) - (min[1] as number),
+              (max[2] as number) - (min[2] as number),
+            ],
+            8,
+          );
+          for (let m = 0; m < params.maps.length; m++) {
+            const bg = mapBackground(params.maps[m] as BakeMapKind, params);
+            f32.set([bg[0] ?? 0, bg[1] ?? 0, bg[2] ?? 0, bg[3] ?? 1], 32 + m * 4);
+          }
+        },
+      );
 
     const encodeAndPack = (targetEncoder: GPUCommandEncoder, curvatureRange: number) => {
       const encCfg = buildEncodeCfg(curvatureRange);
-      const encBg = device.createBindGroup({
-        layout: pipes.encodeLayout,
-        entries: [encCfg, guidesBuf, resultBuf, sampledBuf, srcA].map((buffer, binding) => ({
-          binding,
-          resource: { buffer },
-        })),
-      });
-      {
-        const pass = targetEncoder.beginComputePass();
-        pass.setPipeline(pipes.encodePipeline);
-        pass.setBindGroup(0, encBg);
-        pass.dispatchWorkgroups(wx, wy, params.maps.length);
-        pass.end();
-      }
+      const encBg = bindBakeBuffers(device, pipes.encodeLayout, [
+        encCfg,
+        guidesBuf,
+        resultBuf,
+        sampledBuf,
+        srcA,
+      ]);
+      dispatchBakePass(targetEncoder, pipes.encodePipeline, encBg, wx, wy, params.maps.length);
       dispatchRingDilateAndPack(targetEncoder, device, pipes, make, {
         width,
         height,
@@ -2479,10 +1954,9 @@ async function runFilterJfaAndPackStage(
         categoricalMask,
         encCfg,
         srcA,
-        srcB,
         valA: sampledBuf,
         valB: resultBuf,
-        finalSeedBuf,
+        finalSeedBuf: jfa?.finalSeedBuf,
         packedBuf,
         packedRead,
       });
@@ -2492,16 +1966,10 @@ async function runFilterJfaAndPackStage(
     if (curvRead === undefined) {
       encodeAndPack(firstEncoder, 1);
       device.queue.submit([firstEncoder.finish()]);
-      const reads: Promise<void>[] = [packedRead.mapAsync(MAP_READ)];
-      if (countersRead !== undefined) reads.push(countersRead.mapAsync(MAP_READ));
-      if (jfaSteps.length > 0) reads.push(seedRead.mapAsync(MAP_READ));
-      await Promise.all(reads);
+      await mapBakeReadbacks(packedRead, countersRead, jfa?.seedRead);
     } else {
       device.queue.submit([firstEncoder.finish()]);
-      const reads1: Promise<void>[] = [curvRead.mapAsync(MAP_READ)];
-      if (countersRead !== undefined) reads1.push(countersRead.mapAsync(MAP_READ));
-      if (jfaSteps.length > 0) reads1.push(seedRead.mapAsync(MAP_READ));
-      await Promise.all(reads1);
+      await mapBakeReadbacks(curvRead, countersRead, jfa?.seedRead);
 
       const curvView = new Float32Array(curvRead.getMappedRange());
       const mags = new Float32Array(activeCount);
@@ -2520,48 +1988,25 @@ async function runFilterJfaAndPackStage(
       await packedRead.mapAsync(MAP_READ);
     }
 
-    const packedBytesCopy = packedRead.getMappedRange().slice(0);
-    packedRead.unmap();
-    let countersCopy = new Uint32Array(0);
-    if (countersRead !== undefined) {
-      countersCopy = new Uint32Array(countersRead.getMappedRange().slice(0));
-      countersRead.unmap();
-    }
-    let seeds: Int32Array | undefined;
-    if (jfaSteps.length > 0) {
-      seeds = new Int32Array(seedRead.getMappedRange().slice(0));
-      seedRead.unmap();
-    }
+    const packedBytesCopy = takeMappedBytes(packedRead);
+    const audit = bakeAuditReadback(countersRead, jfa?.seedRead);
     const mapU8Bytes = texels * 4;
     const packedU8 = params.maps.map(
       (_, i) => new Uint8Array(packedBytesCopy, i * mapU8Bytes, mapU8Bytes),
     );
-    return { packedU8, curvatureRange, counters: countersCopy, seeds };
+    return { packedU8, curvatureRange, ...audit };
   }
 
   const resultRead = make(atlasBytes, MAP_READ | COPY_DST);
   firstEncoder.copyBufferToBuffer(resultBuf, 0, resultRead, 0, atlasBytes);
   device.queue.submit([firstEncoder.finish()]);
-  const reads: Promise<void>[] = [resultRead.mapAsync(MAP_READ)];
-  if (countersRead !== undefined) reads.push(countersRead.mapAsync(MAP_READ));
-  if (jfaSteps.length > 0) reads.push(seedRead.mapAsync(MAP_READ));
-  await Promise.all(reads);
+  await mapBakeReadbacks(resultRead, countersRead, jfa?.seedRead);
 
-  const atlasCopy = resultRead.getMappedRange().slice(0);
-  resultRead.unmap();
-  let countersCopy = new Uint32Array(0);
-  if (countersRead !== undefined) {
-    countersCopy = new Uint32Array(countersRead.getMappedRange().slice(0));
-    countersRead.unmap();
-  }
-  let seeds: Int32Array | undefined;
-  if (jfaSteps.length > 0) {
-    seeds = new Int32Array(seedRead.getMappedRange().slice(0));
-    seedRead.unmap();
-  }
+  const atlasCopy = takeMappedBytes(resultRead);
+  const audit = bakeAuditReadback(countersRead, jfa?.seedRead);
   const mapBytes = texels * 16;
   const filtered = params.maps.map((_, i) => new Float32Array(atlasCopy, i * mapBytes, texels * 4));
-  return { filtered, curvatureRange: 0, counters: countersCopy, seeds };
+  return { filtered, curvatureRange: 0, ...audit };
 }
 
 /**
@@ -2579,93 +2024,62 @@ export async function runBakeCorrespondGpu(
 ): Promise<Result<GpuBakeCorrespondResult, ModelingError> | undefined> {
   const caps = validateGpuEvalCapabilities(prepared, device, wantMips);
   if (caps === undefined) return undefined;
-  const bvh = buildFlatGpuBvh(prepared, device);
-  if (bvh === undefined) return undefined;
-  const raster = rasterizeBaseUv(prepared, caps.width, caps.height, caps.texels, device);
-  if (raster === undefined) return undefined;
-
   const { width, height, texels, mapKindIds, encodeKindIds, canEmitU8Direct } = caps;
-  const { activeCount, activeF32, weight, island, stack, handedness } = raster;
-  const { params, baker, groups } = prepared;
-  const slotOffset = groups.length * 2;
-  const rayOffset = slotOffset + baker._gpuInputs().slotSurface.length * 4;
-  const needAo = params.maps.some((k) => k === 'ao' || k === 'ormh');
-  const metaData = packMetaBufData(prepared, bvh.groupRoots, bvh.groupSolidRoots, true);
-  const pipes = getGpuBakePipelines(device);
+  const submission = withFlatGpuBvh(prepared, device, (bvh) => {
+    const raster = rasterizeBaseUv(prepared, width, height, texels, device);
+    if (raster === undefined) return undefined;
+    const { activeCount, activeF32, weight } = raster;
+    const { params, groups } = prepared;
+    const needAo = params.maps.some((k) => k === 'ao' || k === 'ormh');
+    const metaData = packMetaBufData(prepared, bvh.groupRoots, bvh.groupSolidRoots, true);
+    const pipes = getGpuBakePipelines(device);
 
-  const gpuOut = await withBakeGpuBuffers(device, async ({ make }) => {
-    const corrCfg = make(80, UNIFORM, (range) => {
-      const u32 = new Uint32Array(range);
-      const i32 = new Int32Array(range);
-      const f32 = new Float32Array(range);
-      u32[0] = width;
-      u32[1] = height;
-      u32[2] = activeCount;
-      u32[3] = params.maps.length;
-      u32[4] = slotOffset;
-      u32[5] = rayOffset;
-      u32[6] = params.ao.rays;
-      u32[7] = (params.rawCage === true ? 1 : 0) | (needAo ? 2 : 0);
-      f32[8] = baker._gpuInputs().eps;
-      f32[9] = params.edgeWear.noise.scale;
-      i32[10] = params.edgeWear.noise.seed | 0;
-      u32[11] = texels;
-      for (let m = 0; m < mapKindIds.length; m++) u32[12 + m] = mapKindIds[m] as number;
-    });
-    const nodeBuf = make(bvh.nodesU32.byteLength, STORAGE, (r) =>
-      new Uint32Array(r).set(bvh.nodesU32),
-    );
-    const triBuf = make(bvh.trisU32.byteLength, STORAGE, (r) =>
-      new Uint32Array(r).set(bvh.trisU32),
-    );
-    const triNormBuf = make(bvh.triNormalsF32.byteLength, STORAGE, (r) =>
-      new Float32Array(r).set(bvh.triNormalsF32),
-    );
-    const metaBuf = make(metaData.byteLength, STORAGE, (r) => new Float32Array(r).set(metaData));
-    const activeBuf = make(activeCount * 80, STORAGE, (r) => new Float32Array(r).set(activeF32));
-    const guidesBuf = make(texels * 32, STORAGE);
-    const sampledBuf = make(texels * 16 * params.maps.length, STORAGE);
-    const countersBytes = Math.max(16, groups.length * GROUP_COUNTERS * 4);
-    const countersBuf = make(countersBytes, STORAGE | COPY_SRC);
+    const done = withBakeGpuBuffers(device, ({ make }) => {
+      const corrCfg = gpuCorrespondConfig(
+        make,
+        prepared,
+        width,
+        height,
+        activeCount,
+        mapKindIds,
+        needAo,
+      );
+      const bindings = uploadCorrespondInputs(make, corrCfg, bvh, metaData, activeF32);
+      const guidesBuf = make(texels * 32, STORAGE);
+      const sampledBuf = make(texels * 16 * params.maps.length, STORAGE);
+      const countersBytes = Math.max(16, groups.length * GROUP_COUNTERS * 4);
+      const countersBuf = make(countersBytes, STORAGE | COPY_SRC);
 
-    const corrBg = device.createBindGroup({
-      layout: pipes.correspondLayout,
-      entries: [
-        { binding: 0, resource: { buffer: corrCfg } },
-        { binding: 1, resource: { buffer: nodeBuf } },
-        { binding: 2, resource: { buffer: triBuf } },
-        { binding: 3, resource: { buffer: triNormBuf } },
-        { binding: 4, resource: { buffer: metaBuf } },
-        { binding: 5, resource: { buffer: activeBuf } },
-        { binding: 6, resource: { buffer: guidesBuf } },
-        { binding: 7, resource: { buffer: sampledBuf } },
-        { binding: 8, resource: { buffer: countersBuf } },
-      ],
+      bindings.push(guidesBuf, sampledBuf, countersBuf);
+      const corrBg = bindBakeBuffers(device, pipes.correspondLayout, bindings);
+      const encoder = device.createCommandEncoder();
+      dispatchBakePass(
+        encoder,
+        pipes.correspondPipeline,
+        corrBg,
+        Math.ceil(activeCount / WORKGROUP_1D),
+      );
+      return runFilterJfaAndPackStage(device, pipes, make, encoder, {
+        prepared,
+        width,
+        height,
+        texels,
+        activeCount,
+        weight,
+        encodeKindIds,
+        canEmitU8Direct,
+        guidesBuf,
+        sampledBuf,
+        countersBuf,
+        countersBytes,
+      });
     });
-    const encoder = device.createCommandEncoder();
-    {
-      const pass = encoder.beginComputePass();
-      pass.setPipeline(pipes.correspondPipeline);
-      pass.setBindGroup(0, corrBg);
-      pass.dispatchWorkgroups(Math.ceil(activeCount / WORKGROUP_1D));
-      pass.end();
-    }
-    return runFilterJfaAndPackStage(device, pipes, make, encoder, {
-      prepared,
-      width,
-      height,
-      texels,
-      activeCount,
-      weight,
-      encodeKindIds,
-      canEmitU8Direct,
-      guidesBuf,
-      sampledBuf,
-      countersBuf,
-      countersBytes,
-    });
+
+    return { raster, done };
   });
-
+  if (!submission) return undefined;
+  const gpuOut = await submission.done;
+  const { activeCount, weight, island, stack, handedness } = submission.raster;
   return finalizeGpuOutput(
     prepared,
     work,
@@ -2692,8 +2106,7 @@ export async function bakeCorrespondGpu(
   if (
     prepared.params.target !== 'texture' ||
     prepared.params.analytic !== undefined ||
-    prepared.params.samples !== 1 ||
-    device.limits.maxStorageBuffersPerShaderStage < 8
+    prepared.params.samples !== 1
   ) {
     return undefined;
   }
@@ -2701,13 +2114,17 @@ export async function bakeCorrespondGpu(
   if (grid.u || grid.v) return undefined;
   const { w: width, h: height } = grid;
   const texels = width * height;
-  if (
-    Math.ceil(width / WORKGROUP_2D) > device.limits.maxComputeWorkgroupsPerDimension ||
-    Math.ceil(height / WORKGROUP_2D) > device.limits.maxComputeWorkgroupsPerDimension
-  ) {
-    return undefined;
-  }
-  const bvh = buildFlatGpuBvh(prepared, device);
+  if (!fitsGpuGridLimits(device, width, height)) return undefined;
+  const bvh = withFlatGpuBvh(prepared, device, (tree, borrowed) =>
+    borrowed
+      ? {
+          ...tree,
+          nodesU32: tree.nodesU32.slice(),
+          trisU32: tree.trisU32.slice(),
+          triNormalsF32: tree.triNormalsF32.slice(),
+        }
+      : tree,
+  );
   if (bvh === undefined) return undefined;
   const raster = rasterizeBaseUv(prepared, width, height, texels, device);
   if (raster === undefined) return undefined;
@@ -2716,69 +2133,37 @@ export async function bakeCorrespondGpu(
   const hitsBytes = activeCount * 48;
   if (hitsBytes > device.limits.maxStorageBufferBindingSize) return undefined;
 
-  const { params, groups } = prepared;
+  const { groups } = prepared;
   const metaData = packMetaBufData(prepared, bvh.groupRoots, bvh.groupSolidRoots, false);
   const pipes = getGpuBakePipelines(device);
 
   const { hitsWords, counters } = await withBakeGpuBuffers(device, async ({ make }) => {
-    const corrCfg = make(80, UNIFORM, (range) => {
-      const u32 = new Uint32Array(range);
-      u32[0] = width;
-      u32[1] = height;
-      u32[2] = activeCount;
-      u32[3] = 0;
-      u32[4] = groups.length * 2;
-      u32[5] = groups.length * 2;
-      u32[6] = 0;
-      u32[7] = params.rawCage === true ? 1 : 0;
-      u32[11] = texels;
-    });
-    const nodeBuf = make(bvh.nodesU32.byteLength, STORAGE, (r) =>
-      new Uint32Array(r).set(bvh.nodesU32),
-    );
-    const triBuf = make(bvh.trisU32.byteLength, STORAGE, (r) =>
-      new Uint32Array(r).set(bvh.trisU32),
-    );
-    const triNormBuf = make(bvh.triNormalsF32.byteLength, STORAGE, (r) =>
-      new Float32Array(r).set(bvh.triNormalsF32),
-    );
-    const metaBuf = make(metaData.byteLength, STORAGE, (r) => new Float32Array(r).set(metaData));
-    const activeBuf = make(activeCount * 80, STORAGE, (r) => new Float32Array(r).set(activeF32));
+    const corrCfg = gpuCorrespondConfig(make, prepared, width, height, activeCount);
+    const bindings = uploadCorrespondInputs(make, corrCfg, bvh, metaData, activeF32);
     const countersBytes = Math.max(16, groups.length * GROUP_COUNTERS * 4);
     const countersBuf = make(countersBytes, STORAGE | COPY_SRC);
     const countersRead = make(countersBytes, MAP_READ | COPY_DST);
     const hitsBuf = make(hitsBytes, STORAGE | COPY_SRC);
     const hitsRead = make(hitsBytes, MAP_READ | COPY_DST);
 
-    const bg = device.createBindGroup({
-      layout: pipes.correspondOnlyLayout,
-      entries: [
-        { binding: 0, resource: { buffer: corrCfg } },
-        { binding: 1, resource: { buffer: nodeBuf } },
-        { binding: 2, resource: { buffer: triBuf } },
-        { binding: 3, resource: { buffer: triNormBuf } },
-        { binding: 4, resource: { buffer: metaBuf } },
-        { binding: 5, resource: { buffer: activeBuf } },
-        { binding: 8, resource: { buffer: countersBuf } },
-        { binding: 9, resource: { buffer: hitsBuf } },
-      ],
-    });
+    bindings.push(undefined, undefined, countersBuf, hitsBuf);
+    const bg = bindBakeBuffers(device, pipes.correspondOnlyLayout, bindings);
     const encoder = device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
-    pass.setPipeline(pipes.correspondOnlyPipeline);
-    pass.setBindGroup(0, bg);
-    pass.dispatchWorkgroups(Math.ceil(activeCount / WORKGROUP_1D));
-    pass.end();
+    dispatchBakePass(
+      encoder,
+      pipes.correspondOnlyPipeline,
+      bg,
+      Math.ceil(activeCount / WORKGROUP_1D),
+    );
     encoder.copyBufferToBuffer(hitsBuf, 0, hitsRead, 0, hitsBytes);
     encoder.copyBufferToBuffer(countersBuf, 0, countersRead, 0, countersBytes);
     device.queue.submit([encoder.finish()]);
 
     await Promise.all([hitsRead.mapAsync(MAP_READ), countersRead.mapAsync(MAP_READ)]);
-    const hCopy = new Uint32Array(hitsRead.getMappedRange().slice(0));
-    hitsRead.unmap();
-    const cCopy = new Uint32Array(countersRead.getMappedRange().slice(0));
-    countersRead.unmap();
-    return { hitsWords: hCopy, counters: cCopy };
+    return {
+      hitsWords: new Uint32Array(takeMappedBytes(hitsRead)),
+      counters: new Uint32Array(takeMappedBytes(countersRead)),
+    };
   });
 
   return {
@@ -2794,11 +2179,7 @@ export async function bakeCorrespondGpu(
     counters,
     stack,
     handedness,
-    nodesU32: bvh.nodesU32,
-    trisU32: bvh.trisU32,
-    triNormalsF32: bvh.triNormalsF32,
-    groupRoots: bvh.groupRoots,
-    groupSolidRoots: bvh.groupSolidRoots,
+    ...bvh,
   };
 }
 
@@ -2819,11 +2200,9 @@ export async function evaluateBakeMapsGpu(
   const { width, height, texels, mapKindIds, encodeKindIds, canEmitU8Direct } = caps;
   if (width !== correspondence.width || height !== correspondence.height) return undefined;
 
-  const { params, baker, groups } = evalParams;
+  const { params } = evalParams;
   const { activeCount, activeF32, hitsWords, weight, island, counters, stack, handedness } =
     correspondence;
-  const slotOffset = groups.length * 2;
-  const rayOffset = slotOffset + baker._gpuInputs().slotSurface.length * 4;
   const needAo = params.maps.some((k) => k === 'ao' || k === 'ormh');
   const metaData = packMetaBufData(
     evalParams,
@@ -2834,61 +2213,42 @@ export async function evaluateBakeMapsGpu(
   const pipes = getGpuBakePipelines(device);
 
   const gpuOut = await withBakeGpuBuffers(device, async ({ make }) => {
-    const corrCfg = make(80, UNIFORM, (range) => {
-      const u32 = new Uint32Array(range);
-      const i32 = new Int32Array(range);
-      const f32 = new Float32Array(range);
-      u32[0] = width;
-      u32[1] = height;
-      u32[2] = activeCount;
-      u32[3] = params.maps.length;
-      u32[4] = slotOffset;
-      u32[5] = rayOffset;
-      u32[6] = params.ao.rays;
-      u32[7] = (params.rawCage === true ? 1 : 0) | (needAo ? 2 : 0);
-      f32[8] = baker._gpuInputs().eps;
-      f32[9] = params.edgeWear.noise.scale;
-      i32[10] = params.edgeWear.noise.seed | 0;
-      u32[11] = texels;
-      for (let m = 0; m < mapKindIds.length; m++) u32[12 + m] = mapKindIds[m] as number;
-    });
-    const nodeBuf = needAo
-      ? make(correspondence.nodesU32.byteLength, STORAGE, (r) =>
-          new Uint32Array(r).set(correspondence.nodesU32),
-        )
-      : make(64, STORAGE);
-    const triBuf = needAo
-      ? make(correspondence.trisU32.byteLength, STORAGE, (r) =>
-          new Uint32Array(r).set(correspondence.trisU32),
-        )
-      : make(64, STORAGE);
-    const metaBuf = make(metaData.byteLength, STORAGE, (r) => new Float32Array(r).set(metaData));
-    const activeBuf = make(activeCount * 80, STORAGE, (r) => new Float32Array(r).set(activeF32));
-    const hitsBuf = make(hitsWords.byteLength, STORAGE, (r) => new Uint32Array(r).set(hitsWords));
+    const corrCfg = gpuCorrespondConfig(
+      make,
+      evalParams,
+      width,
+      height,
+      activeCount,
+      mapKindIds,
+      needAo,
+    );
+    const nodeBuf = needAo ? uploadWords(make, correspondence.nodesU32) : make(64, STORAGE);
+    const triBuf = needAo ? uploadWords(make, correspondence.trisU32) : make(64, STORAGE);
+    const metaBuf = uploadWords(make, metaData);
+    const activeBuf = uploadWords(make, activeF32);
+    const hitsBuf = uploadWords(make, hitsWords);
     const guidesBuf = make(texels * 32, STORAGE);
     const sampledBuf = make(texels * 16 * params.maps.length, STORAGE);
 
-    const evalBg = device.createBindGroup({
-      layout: pipes.evalCorrespondLayout,
-      entries: [
-        { binding: 0, resource: { buffer: corrCfg } },
-        { binding: 1, resource: { buffer: nodeBuf } },
-        { binding: 2, resource: { buffer: triBuf } },
-        { binding: 4, resource: { buffer: metaBuf } },
-        { binding: 5, resource: { buffer: activeBuf } },
-        { binding: 6, resource: { buffer: guidesBuf } },
-        { binding: 7, resource: { buffer: sampledBuf } },
-        { binding: 9, resource: { buffer: hitsBuf } },
-      ],
-    });
+    const evalBg = bindBakeBuffers(device, pipes.evalCorrespondLayout, [
+      corrCfg,
+      nodeBuf,
+      triBuf,
+      undefined,
+      metaBuf,
+      activeBuf,
+      guidesBuf,
+      sampledBuf,
+      undefined,
+      hitsBuf,
+    ]);
     const encoder = device.createCommandEncoder();
-    {
-      const pass = encoder.beginComputePass();
-      pass.setPipeline(pipes.evalCorrespondPipeline);
-      pass.setBindGroup(0, evalBg);
-      pass.dispatchWorkgroups(Math.ceil(activeCount / WORKGROUP_1D));
-      pass.end();
-    }
+    dispatchBakePass(
+      encoder,
+      pipes.evalCorrespondPipeline,
+      evalBg,
+      Math.ceil(activeCount / WORKGROUP_1D),
+    );
     const tail = await runFilterJfaAndPackStage(device, pipes, make, encoder, {
       prepared: evalParams,
       width,
@@ -2949,10 +2309,7 @@ export async function runGpuAtlasDilation(
     grid.v ||
     mapCount > 8 ||
     entries.some(([, t]) => t.format === 'r16unorm') ||
-    texels * 16 * mapCount > device.limits.maxStorageBufferBindingSize ||
-    Math.ceil(width / WORKGROUP_2D) > device.limits.maxComputeWorkgroupsPerDimension ||
-    Math.ceil(height / WORKGROUP_2D) > device.limits.maxComputeWorkgroupsPerDimension ||
-    device.limits.maxStorageBuffersPerShaderStage < 8
+    !fitsGpuGridLimits(device, width, height, texels * 16 * mapCount)
   ) {
     return undefined;
   }
@@ -2974,50 +2331,30 @@ export async function runGpuAtlasDilation(
         for (let i = 0; i < texels * 4; i++) dst[base + i] = (src[i] as number) / 255;
       }
     });
-    const valB = make(texels * 16 * mapCount, STORAGE);
     const frameBuf = make(seedBytes, STORAGE, (range) => new Int32Array(range).set(frame));
-    const srcA = make(seedBytes, STORAGE, (range) => new Int32Array(range).set(frame));
-    const srcB = make(seedBytes, STORAGE);
-    const seedA = make(seedBytes, STORAGE | COPY_SRC);
-    const seedB = make(seedBytes, STORAGE | COPY_SRC);
-    const seedRead = make(seedBytes, MAP_READ | COPY_DST);
-    const dummyGuide = make(32, STORAGE);
     const packedBytes = texels * 4 * mapCount;
     const packedBuf = make(packedBytes, STORAGE | COPY_SRC);
     const packedRead = make(packedBytes, MAP_READ | COPY_DST);
 
-    const encCfg = make(256, UNIFORM, (range) => {
-      const u32 = new Uint32Array(range);
-      const f32 = new Float32Array(range);
-      const jfaCount = jfaStepsFor(width, height, gutterDist).length;
-      u32[0] = width;
-      u32[1] = height;
-      u32[2] = texels;
-      u32[3] = mapCount;
-      u32[4] = gutterDist * gutterDist;
-      u32[5] =
-        (options.gutter === undefined || options.gutter === 'fill' ? 1 : 0) |
-        (jfaCount > 0 ? 2 : 0);
-      for (let m = 0; m < mapCount; m++) u32[24 + m] = 9;
-      for (let m = 0; m < mapCount; m++) {
-        f32[32 + m * 4] = 0;
-        f32[32 + m * 4 + 1] = 0;
-        f32[32 + m * 4 + 2] = 0;
-        f32[32 + m * 4 + 3] = 0;
-      }
-    });
+    const encCfg = writeEncodeConfig(
+      make,
+      width,
+      height,
+      mapCount,
+      gutterDist,
+      (options.gutter === undefined || options.gutter === 'fill' ? 1 : 0) |
+        (gutterDist > 0 ? 2 : 0),
+      Array.from({ length: mapCount }, () => 9),
+    );
 
     const encoder = device.createCommandEncoder();
-    const { finalSeedBuf, jfaSteps } = dispatchJfaCompute(
+    const jfa = dispatchJfaCompute(
       encoder,
       device,
       pipes,
       make,
-      dummyGuide,
+      undefined,
       frameBuf,
-      seedA,
-      seedB,
-      seedRead,
       width,
       height,
       gutterDist,
@@ -3030,34 +2367,27 @@ export async function runGpuAtlasDilation(
       gutterDist,
       categoricalMask,
       encCfg,
-      srcA,
-      srcB,
+      srcA: frameBuf,
+
       valA,
-      valB,
-      finalSeedBuf,
+      finalSeedBuf: jfa?.finalSeedBuf,
       packedBuf,
       packedRead,
     });
     device.queue.submit([encoder.finish()]);
-    const reads: Promise<void>[] = [packedRead.mapAsync(MAP_READ)];
-    if (jfaSteps.length > 0) reads.push(seedRead.mapAsync(MAP_READ));
-    await Promise.all(reads);
+    await mapBakeReadbacks(packedRead, undefined, jfa?.seedRead);
 
-    const packedCopy = packedRead.getMappedRange().slice(0);
-    packedRead.unmap();
-    let seedsCopy: Int32Array | undefined;
-    if (jfaSteps.length > 0) {
-      seedsCopy = new Int32Array(seedRead.getMappedRange().slice(0));
-      seedRead.unmap();
-    }
-    return { packedBytesCopy: packedCopy, seeds: seedsCopy };
+    const packedCopy = takeMappedBytes(packedRead);
+    return {
+      packedBytesCopy: packedCopy,
+      seeds: jfa ? new Int32Array(takeMappedBytes(jfa.seedRead)) : undefined,
+    };
   });
 
-  const weight = Float64Array.from(mask);
   const bleedOwner = computeBleedOwnerFromSeeds(
     width,
     height,
-    weight,
+    mask,
     owner,
     seeds,
     gutterDist,

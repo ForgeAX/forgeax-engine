@@ -6,9 +6,17 @@
 // into model space; a rigid part's mesh is stored in its joint's rest frame, so the part's matrix
 // is its joint's matrix.
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { type Affine, toQuaternion } from './affine';
-import { cos, hypot3, sin } from './dmath';
-import { type ModelingError, modelingError } from './errors';
+import {
+  type Affine,
+  axisAngle,
+  fromAngles,
+  IDENTITY,
+  multiply,
+  toColumnMajor,
+  toQuaternion,
+} from './affine';
+import { hypot3 } from './dmath';
+import { invalidArgument, type ModelingError } from './errors';
 import type { Axis, Tuple3 } from './geom';
 import type { JointKind, JointRecord, JointStop, Range, RigExportForm } from './rig';
 import { KEY } from './rig-kernel';
@@ -187,19 +195,15 @@ export interface RigManifestInputs {
 }
 
 const TOLERANCE = 1e-6;
-const RADIANS = Math.PI / 180;
 const ROUND = 1e9;
 
 /** @internal Builds the manifest of a rig. Rigs with closed loops are refused: the loop solve is not in the artifact. */
 export function buildRigManifest(input: RigManifestInputs): Result<RigManifest, ModelingError> {
   if (input.loops) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'a rig without closed loops has a joint manifest',
-        {},
-        'the manifest carries no loop solver: drop the loops, or model the loop joints as separate driven joints',
-      ),
+    return invalidArgument(
+      'a rig without closed loops has a joint manifest',
+      {},
+      'the manifest carries no loop solver: drop the loops, or model the loop joints as separate driven joints',
     );
   }
   const names = input.joints.map((j) => j.name);
@@ -297,8 +301,6 @@ export interface RigManifestError {
 }
 
 type Obj = Record<string, unknown>;
-/** Column-major 4x4, the Engine's Mat4 layout. */
-type Mat = number[];
 
 const TOP_FIELDS = ['schema', 'key', 'units', 'joints', 'parts'] as const;
 const JOINT_FIELDS = [
@@ -318,7 +320,6 @@ const JOINT_FIELDS = [
 const PART_FIELDS = ['name', 'joint', 'joints', 'skinned', 'sourceKey'] as const;
 const LINK_FIELDS = ['joint', 'ratio', 'offset'] as const;
 const KINDS: readonly JointKind[] = ['fixed', 'revolute', 'prismatic', 'spherical'];
-const IDENTITY: Mat = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
@@ -372,105 +373,40 @@ function noteUnknown(issues: RigManifestIssue[], o: Obj, allowed: readonly strin
   }
 }
 
-function rotationMatrix(q: RigQuat): Mat {
-  const [x, y, z, w] = q;
+/** Transform stored as a quaternion and position in the interchange manifest. */
+function transformMatrix(t: RigTransform): Affine {
+  const [x, y, z, w] = t.rotation;
   return [
     1 - 2 * (y * y + z * z),
-    2 * (x * y + w * z),
-    2 * (x * z - w * y),
-    0,
     2 * (x * y - w * z),
-    1 - 2 * (x * x + z * z),
-    2 * (y * z + w * x),
-    0,
     2 * (x * z + w * y),
+    t.position[0],
+    2 * (x * y + w * z),
+    1 - 2 * (x * x + z * z),
     2 * (y * z - w * x),
+    t.position[1],
+    2 * (x * z - w * y),
+    2 * (y * z + w * x),
     1 - 2 * (x * x + y * y),
-    0,
-    0,
-    0,
-    0,
-    1,
+    t.position[2],
   ];
 }
 
-function transformMatrix(t: RigTransform): Mat {
-  const m = rotationMatrix(t.rotation);
-  m[12] = t.position[0];
-  m[13] = t.position[1];
-  m[14] = t.position[2];
-  return m;
-}
-
-/** Column-major product a * b (math order: b applied first to column vectors). */
-function mul(a: readonly number[], b: readonly number[]): Mat {
-  const out: Mat = new Array<number>(16).fill(0);
-  for (let c = 0; c < 4; c++) {
-    for (let r = 0; r < 4; r++) {
-      let s = 0;
-      for (let k = 0; k < 4; k++) s += (a[k * 4 + r] as number) * (b[c * 4 + k] as number);
-      out[c * 4 + r] = s;
-    }
-  }
-  return out;
-}
-
-function near(a: Mat, b: Mat): boolean {
-  return a.every((v, i) => Math.abs(v - (b[i] as number)) <= TOLERANCE);
-}
-
-/** Rodrigues rotation about a unit axis, `degrees` positive counter-clockwise (Affine axisAngle). */
-function rotation(axis: Tuple3, degrees: number): Mat {
-  const angle = degrees * RADIANS;
-  const c = cos(angle);
-  const s = sin(angle);
-  const t = 1 - c;
-  const [x, y, z] = axis;
-  return [
-    t * x * x + c,
-    t * x * y + s * z,
-    t * x * z - s * y,
-    0,
-    t * x * y - s * z,
-    t * y * y + c,
-    t * y * z + s * x,
-    0,
-    t * x * z + s * y,
-    t * y * z - s * x,
-    t * z * z + c,
-    0,
-    0,
-    0,
-    0,
-    1,
-  ];
-}
-
-/** Spherical motion: Rz * Ry * Rx with per-axis degrees (matches fromAngles). */
-function sphericalMatrix(angles: Tuple3): Mat {
-  return mul(
-    mul(rotation([0, 0, 1], angles[2]), rotation([0, 1, 0], angles[1])),
-    rotation([1, 0, 0], angles[0]),
-  );
-}
-
-function motionMatrix(joint: RigManifestJoint, value: number | Tuple3 | undefined): Mat {
+function motionMatrix(joint: RigManifestJoint, value: number | Tuple3 | undefined): Affine {
   switch (joint.kind) {
     case 'fixed':
       return IDENTITY;
     case 'revolute':
-      return rotation(joint.axis as Tuple3, (value as number | undefined) ?? 0);
+      return axisAngle(joint.axis as Tuple3, (value as number | undefined) ?? 0);
     case 'prismatic': {
       const d = (value as number | undefined) ?? 0;
-      const [ax, ay, az] = joint.axis as Tuple3;
-      const m = [...IDENTITY];
-      m[12] = ax * d;
-      m[13] = ay * d;
-      m[14] = az * d;
-      return m;
+      const [x, y, z] = joint.axis as Tuple3;
+      return [1, 0, 0, x * d, 0, 1, 0, y * d, 0, 0, 1, z * d];
     }
-    case 'spherical':
-      return sphericalMatrix((value as Tuple3 | undefined) ?? [0, 0, 0]);
+    case 'spherical': {
+      const angles = value as Tuple3 | undefined;
+      return fromAngles({ x: angles?.[0] ?? 0, y: angles?.[1] ?? 0, z: angles?.[2] ?? 0 });
+    }
   }
 }
 
@@ -543,8 +479,8 @@ function readJoints(
   issues: RigManifestIssue[],
 ) {
   if (raw.length === 0) note(issues, 'manifest-root', 'joints', 'a root joint');
-  const rests: (Mat | undefined)[] = [];
-  const locals: (Mat | undefined)[] = [];
+  const rests: (Affine | undefined)[] = [];
+  const locals: (Affine | undefined)[] = [];
   raw.forEach((j, i) => {
     const at = `joints[${i}]`;
     if (!isObj(j)) {
@@ -565,8 +501,15 @@ function readJoints(
     const parent = typeof j.parent === 'string' ? names.get(j.parent) : undefined;
     const parentRest = parent === undefined ? undefined : rests[parent];
     const expected =
-      j.parent === null ? local : parentRest === undefined ? undefined : mul(parentRest, local);
-    if (expected !== undefined && !near(rest, expected)) {
+      j.parent === null
+        ? local
+        : parentRest === undefined
+          ? undefined
+          : multiply(parentRest, local);
+    if (
+      expected !== undefined &&
+      !rest.every((v, i) => Math.abs(v - (expected[i] as number)) <= TOLERANCE)
+    ) {
       note(issues, 'manifest-transform', `joints[${i}].rest`, 'parent.rest * restLocal');
     }
   });
@@ -833,17 +776,17 @@ export function poseRigManifest(
     const rootValue = (given[root] as number | undefined) ?? 0;
     given[i] = link.ratio * rootValue + link.offset;
   }
-  const world: Mat[] = [];
-  for (const [i, joint] of manifest.joints.entries()) {
-    const local = mul(transformMatrix(joint.restLocal), motionMatrix(joint, given[i]));
-    world.push(
-      joint.parent === null ? local : mul(world[index.get(joint.parent) as number] as Mat, local),
-    );
-  }
+  const world: Affine[] = [];
   const joints: Record<string, number[]> = {};
-  manifest.joints.forEach((j, i) => {
-    joints[j.name] = [...(world[i] as Mat)];
-  });
+  for (const [i, joint] of manifest.joints.entries()) {
+    const local = multiply(transformMatrix(joint.restLocal), motionMatrix(joint, given[i]));
+    const matrix =
+      joint.parent === null
+        ? local
+        : multiply(world[index.get(joint.parent) as number] as Affine, local);
+    world.push(matrix);
+    joints[joint.name] = toColumnMajor(matrix);
+  }
   const parts: Record<string, number[]> = {};
   for (const p of manifest.parts) {
     if (!p.skinned) parts[p.name] = [...(joints[p.joint] as number[])];

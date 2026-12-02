@@ -1015,6 +1015,71 @@ describe('RenderFeature persistent GPU work', () => {
     expect(resolver.dispose().ok).toBe(true);
   });
 
+  it('retires replacement buffers once when old graph fences finish out of order', async () => {
+    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
+    const destroy = vi.spyOn(device, 'destroyBuffer');
+    const owner = createRenderFeatureGpuWorkOwner({
+      getDevice: () => device,
+      getShaderModuleFactory: () => ({ createShaderModule: () => ok({} as never) }),
+    });
+    const session = owner.beginFeature('replacing-buffers', 0);
+    const first = session.prepareBuffer('slot', { size: 16, usage: ['storage'] }).unwrap();
+    const sibling = session.prepareBuffer('sibling', { size: 16, usage: ['storage'] }).unwrap();
+    session.commitFrame();
+    session.beginFrame();
+    const next = session.prepareBuffer('slot', { size: 32, usage: ['storage'] }).unwrap();
+    const firstFence = session.commitFrame();
+
+    session.beginFrame();
+    expect(session.resolveBuffer(first)).toBeDefined();
+    expect(session.resolveBuffer(next)).toBeDefined();
+    expect(session.commitFrame()).toHaveLength(0);
+    session.beginFrame();
+    expect(session.resolveBuffer(next)).toBeDefined();
+    const lastFence = session.commitFrame();
+    expect(lastFence[0]?.release().ok).toBe(true);
+    expect(destroy).toHaveBeenCalledTimes(1);
+    expect(firstFence[0]?.release().ok).toBe(true);
+    expect(destroy).toHaveBeenCalledTimes(2);
+    expect(session.resolveBuffer(first)).toBeUndefined();
+    expect(session.resolveBuffer(sibling)).toBeUndefined();
+    expect(session.resolveBuffer(next)).toBeDefined();
+    owner.dispose().unwrap();
+    expect(destroy).toHaveBeenCalledTimes(3);
+  });
+
+  it('preserves parked resource age and references across rejected feature frames', async () => {
+    const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
+    const owner = createRenderFeatureGpuWorkOwner({
+      getDevice: () => device,
+      getShaderModuleFactory: () => ({ createShaderModule: () => ok({} as never) }),
+    });
+    const session = owner.beginFeature('forgeax.vfx-render.gpu-particles', 0);
+    const slot = (name: string, size = 16) =>
+      session.prepareBuffer(name, { size, usage: ['storage'] }).unwrap();
+    const first = slot('first');
+    const second = slot('second');
+    session.commitFrame();
+    for (let index = 0; index < 8; index++) {
+      session.beginFrame();
+      expect(session.commitFrame()).toHaveLength(0);
+    }
+    session.beginFrame();
+    expect(slot('first')).toBe(first);
+    const replaced = slot('second', 32);
+    expect(session.abortFrame().ok).toBe(true);
+    expect(session.resolveBuffer(replaced)).toBeUndefined();
+
+    session.beginFrame();
+    expect(slot('second')).toBe(second);
+    const leases = session.commitFrame();
+    expect(leases).toHaveLength(1);
+    expect(leases[0]?.release().ok).toBe(true);
+    expect(session.resolveBuffer(first)).toBeUndefined();
+    expect(session.resolveBuffer(second)).toBeDefined();
+    expect(owner.dispose().ok).toBe(true);
+  });
+
   it('parks short-lived VFX queue slots and revives the same allocation', async () => {
     const adapter = (await rhi.requestAdapter()).unwrap();
     const device = (await adapter.requestDevice()).unwrap();

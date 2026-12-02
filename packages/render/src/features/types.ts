@@ -179,18 +179,20 @@ export interface RenderFeatureExtractContext {
   readonly beginProfileWork?: (
     work: string,
   ) => import('@forgeax/engine-ecs').ScheduleWorkScope | undefined;
-  /**
-   * A publication producer may replace an exactly matching captured payload
-   * with its existing asset handle. An undefined result keeps the feature's
-   * inline value authoritative (for example a custom provider's mesh).
-   * Declare accepted handles through assetDependencies and resolve them in plan.
-   */
+  /** Publish the exact cooked program selected for a feature on a separate render receiver. */
+  readonly referenceMaterialProgram?: (specializationKey: string) => void;
   /** Capture a held exact version for in-flight work. The source asset identity stays unchanged. */
   readonly referenceAssetVersion?: (version: {
     readonly handle: number;
     readonly revision: number;
     readonly value: Asset;
   }) => void;
+  /**
+   * A publication producer may replace an exactly matching captured payload
+   * with its existing asset handle. An undefined result keeps the feature's
+   * inline value authoritative (for example a custom provider's mesh).
+   * Declare accepted handles through assetDependencies and resolve them in plan.
+   */
   readonly referenceAsset?: (identity: string | number, captured: Asset) => number | undefined;
 }
 

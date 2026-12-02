@@ -8,6 +8,7 @@ import {
 } from '../gpu-usage';
 import { renderWorldFor } from '../world/render-world';
 import type { DrawRows, ValidatedRenderable } from './frame-snapshot';
+import type { RenderableDrawReceipt } from './gpu-draw-receipts';
 import {
   type FoldDispatchPlan,
   type FoldDraw,
@@ -95,7 +96,7 @@ export function createFoldedDrawRecorder(
   return (
     entry: ValidatedRenderable,
     submesh?: number,
-    receipt?: import('./gpu-draw-receipts').RenderableDrawReceipt,
+    receipt?: RenderableDrawReceipt,
     bucket?: FoldDraw,
   ): void => {
     if (c.onRenderableDraw === undefined) return;

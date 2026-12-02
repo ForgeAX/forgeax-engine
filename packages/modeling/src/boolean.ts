@@ -31,7 +31,7 @@ import {
   triangulateLoop,
   windingNumber,
 } from './geom';
-import { components, faceContacts } from './intersect';
+import { components, faceContacts, pointTriangleDistance } from './intersect';
 import { EDGE_SHARP, EditMesh, FACE_FLOAT, partRole } from './mesh';
 import type { Attribution, OpDiagnostic, RoleCounts } from './ops';
 import { mergePlanar } from './planar';
@@ -701,6 +701,35 @@ function interiorPoint(mesh: EditMesh, f: number): Tuple3 {
   return best;
 }
 
+function onSourceFace(
+  result: EditMesh,
+  face: number,
+  source: EditMesh,
+  sourceFace: number,
+  sourceTriangles: readonly number[][] | undefined,
+  tolerance: number,
+): boolean {
+  const outline = source.faceVertices(sourceFace).map((v) => source.position(v));
+  const normal = normalize(newell(outline));
+  const origin = outline[0] as Tuple3;
+  const inPlane = (p: Tuple3) => Math.abs(dot(sub(p, origin), normal)) <= tolerance;
+  const vertices = result.faceVertices(face).map((v) => result.position(v));
+  if (outline.every(inPlane)) {
+    return (
+      vertices.every(inPlane) &&
+      insideFace(source, sourceFace, interiorPoint(result, face), tolerance)
+    );
+  }
+  if (sourceTriangles === undefined) return false;
+  // A warped face is clipped as triangles. Its best-fit plane is not its surface.
+  const surface = sourceTriangles.map((tri) =>
+    tri.map((h) => source.position(source.hVert[h] as number)),
+  );
+  const onSurface = (p: Tuple3) =>
+    surface.some((tri) => pointTriangleDistance(p, tri) <= tolerance);
+  return vertices.every(onSurface) && onSurface(interiorPoint(result, face));
+}
+
 function locationOf(mesh: EditMesh, f: number, reason: ComputeLocation['reason']): ComputeLocation {
   return { reason, position: faceCentroid(mesh, f), detail: { face: f } };
 }
@@ -988,12 +1017,9 @@ export function booleanOp(
       const s = source.get(f) as SourceKey;
       const src = sources[s.operand] as EditMesh;
       total++;
-      const n = normalize(newell(src.faceVertices(s.face).map((v) => src.position(v))));
-      const origin = src.position(src.faceVertices(s.face)[0] as number);
-      const onPlane = next
-        .faceVertices(f)
-        .every((v) => Math.abs(dot(sub(next.position(v), origin), n)) <= context.tolerance * 10);
-      if (onPlane && insideFace(src, s.face, interiorPoint(next, f), context.tolerance * 10))
+      if (
+        onSourceFace(next, f, src, s.face, triangles[s.operand]?.[s.face], context.tolerance * 10)
+      )
         mapped++;
       else if (locations.length < 32) locations.push(locationOf(next, f, 'unmapped-face'));
       const onCut = next.faceHalves(f).some((h) => {

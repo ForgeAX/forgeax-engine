@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { assetGuidCommand } from '../asset-guid.js';
+import { assetGuidCommand } from '../commands.js';
 
 const packageId = '019fb7ce-5200-7000-8000-000000000000';
 

@@ -1,6 +1,6 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { pushAll } from './arrays';
-import { type ModelingError, modelingError } from './errors';
+import { invalidArgument, type ModelingError, modelingError } from './errors';
 import type { Point2 } from './primitives';
 import type { Region2, Shape2 } from './region2d';
 import { region2d } from './region2d';
@@ -754,15 +754,13 @@ export function fontRegion(
   const vertical = options.direction === 'vertical';
   const center = options.align === 'center';
   if (!Number.isFinite(size) || size <= 0) {
-    return err(modelingError('model-invalid-argument', 'size is a positive finite length'));
+    return invalidArgument('size is a positive finite length');
   }
   if (!Number.isFinite(tracking) || !Number.isFinite(lineSpacing) || lineSpacing <= 0) {
-    return err(
-      modelingError('model-invalid-argument', 'tracking is finite and lineSpacing is positive'),
-    );
+    return invalidArgument('tracking is finite and lineSpacing is positive');
   }
   if (!Number.isFinite(tolerance) || tolerance <= 0) {
-    return err(modelingError('model-invalid-argument', 'tolerance is a positive finite length'));
+    return invalidArgument('tolerance is a positive finite length');
   }
   if (font.variable) return err(toError(new FontFailure('variable-font')));
   if (vertical && !font.hasVerticalMetrics) {

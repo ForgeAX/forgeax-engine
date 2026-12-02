@@ -46,12 +46,14 @@ describe('EditMeshStore and zero-clone production run path', () => {
       m.uv.project({ mode: 'box', scale: 1 });
       expect(cloneSpy).not.toHaveBeenCalled();
 
+      const before = m.snapshot();
       const attempt = m.try((inner) => {
         inner.extrude(sel.tag('missing'), { distance: 0.1, region: 'merged' });
       });
       expect(attempt.ok).toBe(false);
-      // One clone on try() entry + one clone inside EditMesh.assign() on rollback.
-      expect(cloneSpy).toHaveBeenCalledTimes(2);
+      // Rollback consumes the snapshot captured on entry.
+      expect(cloneSpy).toHaveBeenCalledTimes(1);
+      expect(m.snapshot()).toEqual(before);
       expect(m.finish({ key: 'test' }).ok).toBe(true);
     } finally {
       cloneSpy.mockRestore();

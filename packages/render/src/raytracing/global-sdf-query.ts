@@ -3,14 +3,17 @@ import type {
   RhiCommandEncoder,
   RhiComputePassEncoder,
   RhiDevice,
+  RhiError,
   ShaderModule,
 } from '@forgeax/engine-rhi';
-import { RhiError } from '@forgeax/engine-rhi';
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { isBufferOffsetAligned, isBufferRangeWithinLimits } from './buffer-range';
+import { ok, type Result } from '@forgeax/engine-types';
+import {
+  prepareRayBufferKernel,
+  recordRayBufferPass,
+  validateRayBufferRanges,
+} from './buffer-range';
 import { GLOBAL_SDF_SETTINGS_BYTES, type GlobalSdfComposition } from './global-sdf';
-import { createGlobalSdfBuffers } from './global-sdf-buffers';
-import { prepareComputePipeline } from './prepare-pipeline';
+import { createRayBuffers } from './global-sdf-buffers';
 import {
   packReferenceRays,
   RAY_INPUT_STRIDE,
@@ -69,14 +72,12 @@ fn sampleGlobal(p: vec3f) -> Sample {
 /** Region traversal core. The composing kernel declares `Ray` (the shared
  * 48-byte ray ABI), `grid`, and `voxels`; it owns its bindings and entry points. */
 export const GLOBAL_SDF_TRACE_WGSL = globalSdfTraceWgsl(false);
-/** World-only refinement uses the already bound complete Mesh SDF roster. */
-export const GLOBAL_SDF_REFINED_TRACE_WGSL = globalSdfTraceWgsl(true);
 
 /** Shares a work bank with Mesh DF. Each trilinear sample reserves its eight
  * possible taps, including the six samples used to estimate a hit normal. */
-export const GLOBAL_SDF_SHARED_BANK_TRACE_WGSL = globalSdfTraceWgsl(false, true);
+export const GLOBAL_SDF_SHARED_BANK_TRACE_WGSL = globalSdfTraceWgsl(true);
 
-function globalSdfTraceWgsl(refine: boolean, sharedBank = false): string {
+function globalSdfTraceWgsl(sharedBank: boolean): string {
   return `
 // state: status, unavailable voxel status, steps, reserved.
 // metrics: ray t, surface expansion, first sampled distance, geometry coverage.
@@ -99,7 +100,7 @@ fn traceGlobal(ray: Ray, maxSteps: u32, minStepFactor: f32) -> Hit {
  }
  let scale=max(abs(ray.direction.x),max(abs(ray.direction.y),abs(ray.direction.z)));
  let speed=scale*length(ray.direction/scale);
- var t=ray.tMin;var maxDistance=0.0;var expansion=0.0;${refine ? 'var refined=false;' : ''}
+ var t=ray.tMin;var maxDistance=0.0;var expansion=0.0;
  for(var step=0u;step<maxSteps;step++){
   ${
     sharedBank
@@ -131,29 +132,7 @@ ${
     }
     gradient[a]=positive.distance-negative.distance;
    }
-${
-  refine
-    ? `   let certificate=worldRayClearance(ray,t);
-   if(certificate.originalEmpty){result.state.x=${GlobalSdfQueryStatus.miss}u;result.metrics.x=ray.tMax;result.position=vec4f(ray.origin+ray.direction*ray.tMax,1);result.normal=vec4f(0);return result;}
-   if(certificate.advance>0.0){
-    let next=t+min(certificate.advance,h/speed);
-    if(next>t){
-     if(next>far){result.state.x=select(${GlobalSdfQueryStatus.outsideRegion}u,${GlobalSdfQueryStatus.miss}u,far==ray.tMax);result.metrics.x=far;result.position=vec4f(ray.origin+ray.direction*far,1);return result;}
-     t=next;refined=true;continue;
-    }
-   }
-   if(refined){
-    hitPosition=p;
-    for(var a=0u;a<3u;a++){
-     var offset=vec3f(0);offset[a]=h;
-     let positive=sampleGlobal(hitPosition+offset);let negative=sampleGlobal(hitPosition-offset);
-     if(positive.status!=1u||negative.status!=1u){result.state.x=${GlobalSdfQueryStatus.missingField}u;result.state.y=select(negative.status,positive.status,positive.status!=1u);return result;}
-     gradient[a]=positive.distance-negative.distance;
-    }
-   }
-`
-    : ''
-}   result.state.x=${GlobalSdfQueryStatus.hit}u;result.metrics.x=${refine ? 'select(hitT,t,refined)' : 'hitT'};result.position=vec4f(hitPosition,1);
+   result.state.x=${GlobalSdfQueryStatus.hit}u;result.metrics.x=hitT;result.position=vec4f(hitPosition,1);
    result.normal=vec4f(gradient/max(length(gradient),1e-20),0);return result;
   }
   let next=t+max(sample.distance,h*minStepFactor)/speed;
@@ -263,21 +242,17 @@ export async function createGlobalSdfQuery(
   const settings = querySettings.value;
   const data = {
     rays: packed.value,
-    hits: new Uint8Array(rays.length * GLOBAL_SDF_HIT_STRIDE),
+    hits: rays.length * GLOBAL_SDF_HIT_STRIDE,
     settings,
   };
-  const allocated = createGlobalSdfBuffers(device, 'global-sdf.query', data);
+  const allocated = createRayBuffers(device, 'global-sdf.query', data);
   if (!allocated.ok) return allocated;
   const allocation = allocated.value;
-  const { dispose } = allocation;
+  const { dispose, fail } = allocation;
   const buffers = {
     ...allocation.buffers,
     voxels: composition.buffers.voxels,
     grid: composition.buffers.settings,
-  };
-  const fail = <T>(result: Result<never, T>) => {
-    dispose();
-    return result;
   };
   const rayCount = packed.value.byteLength / RAY_INPUT_STRIDE;
   const input: GlobalSdfQueryInputs = {
@@ -316,60 +291,32 @@ export async function createGlobalSdfQuery(
  * RHI validates actual allocation capacity, usage and device ownership. */
 export type GlobalSdfQueryInputs = Readonly<
   Record<
-    'voxels' | 'grid' | 'rays' | 'hits' | 'settings',
+    (typeof GLOBAL_QUERY_BUFFER_SLOTS)[number][0],
     { readonly buffer: Buffer; readonly offset?: number; readonly size: number }
   >
 >;
 
+const GLOBAL_QUERY_BUFFER_SLOTS = [
+  ['voxels', 16, 'read-only-storage'],
+  ['grid', GLOBAL_SDF_SETTINGS_BYTES, 'uniform'],
+  ['rays', RAY_INPUT_STRIDE, 'read-only-storage'],
+  ['hits', GLOBAL_SDF_HIT_STRIDE, 'storage'],
+  ['settings', 16, 'uniform'],
+] as const;
+
 /** One query kernel for CPU-authored and GPU-produced rays. Owns no buffers or queue work. */
 export async function createGlobalSdfQueryRecorder(device: RhiDevice, module: ShaderModule) {
-  const failure = (expected: string, code: RhiError['code'] = 'rhi-descriptor-invalid') =>
-    err(
-      new RhiError({
-        code,
-        expected,
-        hint: 'Supply supported limits, exact borrowed ranges and producer-validated Global SDF inputs.',
-      }),
-    );
-  if (!device.caps.compute || !device.caps.storageBuffer)
-    return failure('compute and storage-buffer support for Global SDF query', 'rhi-not-available');
-  for (const [name, required] of [
-    ['maxBindGroups', 1],
-    ['maxBindingsPerBindGroup', 5],
-    ['maxStorageBuffersPerShaderStage', 3],
-    ['maxUniformBuffersPerShaderStage', 2],
-    ['maxUniformBufferBindingSize', GLOBAL_SDF_SETTINGS_BYTES],
-    ['maxComputeWorkgroupSizeX', 64],
-    ['maxComputeInvocationsPerWorkgroup', 64],
-  ] as const)
-    if (!(device.limits[name] >= required))
-      return failure(`Global SDF query requires ${name} >= ${required}`, 'limit-exceeded');
-  const layout = device.createBindGroupLayout({
-    entries: [16, GLOBAL_SDF_SETTINGS_BYTES, RAY_INPUT_STRIDE, GLOBAL_SDF_HIT_STRIDE, 16].map(
-      (minBindingSize, binding) => ({
-        binding,
-        visibility: 4,
-        buffer: {
-          type:
-            binding === 1 || binding === 4
-              ? ('uniform' as const)
-              : binding === 3
-                ? ('storage' as const)
-                : ('read-only-storage' as const),
-          minBindingSize,
-        },
-      }),
-    ),
-  });
-  if (!layout.ok) return layout;
-  const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout.value] });
-  if (!pipelineLayout.ok) return pipelineLayout;
-  const pipeline = await prepareComputePipeline(device, {
-    label: 'global-sdf.query',
-    layout: pipelineLayout.value,
-    compute: { module, entryPoint: 'main' },
-  });
-  if (!pipeline.ok) return pipeline;
+  const prepared = await prepareRayBufferKernel(
+    device,
+    module,
+    GLOBAL_QUERY_BUFFER_SLOTS,
+    'global-sdf.query',
+    'main',
+    'Global SDF query',
+    'Supply supported limits, exact borrowed ranges and producer-validated Global SDF inputs.',
+  );
+  if (!prepared.ok) return prepared;
+  const { layout, pipeline, fail } = prepared.value;
   return ok({
     record(
       pass: RhiComputePassEncoder,
@@ -382,7 +329,7 @@ export async function createGlobalSdfQueryRecorder(device: RhiDevice, module: Sh
         rayCount > RAY_REFERENCE_LIMIT ||
         !(Math.ceil(rayCount / 64) <= device.limits.maxComputeWorkgroupsPerDimension)
       )
-        return failure('Global SDF ray count in 1..65536 within dispatch limits', 'limit-exceeded');
+        return fail('Global SDF ray count in 1..65536 within dispatch limits', 'limit-exceeded');
       if (
         input.rays.size !== rayCount * RAY_INPUT_STRIDE ||
         input.hits.size !== rayCount * GLOBAL_SDF_HIT_STRIDE ||
@@ -393,33 +340,24 @@ export async function createGlobalSdfQueryRecorder(device: RhiDevice, module: Sh
         input.voxels.size > 128 ** 3 * 16 ||
         input.voxels.size % 16 !== 0
       )
-        return failure('exact ray/hit/grid/settings ranges and a complete Global SDF voxel range');
-      for (const name of ['voxels', 'grid', 'rays', 'hits', 'settings'] as const) {
-        const range = input[name],
-          offset = range.offset ?? 0;
-        const uniform = name === 'grid' || name === 'settings';
-        if (!isBufferOffsetAligned(device.limits, offset, uniform))
-          return failure(`device-aligned nonnegative ${name} offset`);
-        if (!isBufferRangeWithinLimits(device.limits, range, uniform))
-          return failure(`${name} range within device buffer limits`, 'limit-exceeded');
-      }
-      if (
-        (['voxels', 'grid', 'rays', 'settings'] as const).some(
-          (name) => input[name].buffer === input.hits.buffer,
-        )
-      )
-        return failure('Global SDF query hits must not alias any borrowed input');
-      const group = device.createBindGroup({
-        layout: layout.value,
-        entries: [input.voxels, input.grid, input.rays, input.hits, input.settings].map(
-          (value, binding) => ({ binding, resource: { kind: 'buffer' as const, value } }),
-        ),
-      });
-      if (!group.ok) return group;
-      pass.setPipeline(pipeline.value);
-      pass.setBindGroup(0, group.value);
-      pass.dispatchWorkgroups(Math.ceil(rayCount / 64));
-      return ok(undefined);
+        return fail('exact ray/hit/grid/settings ranges and a complete Global SDF voxel range');
+      const valid = validateRayBufferRanges(
+        device.limits,
+        GLOBAL_QUERY_BUFFER_SLOTS,
+        input,
+        fail,
+        'Global SDF query hits must not alias any borrowed input',
+      );
+      if (!valid.ok) return valid;
+      return recordRayBufferPass(
+        device,
+        layout,
+        pipeline,
+        pass,
+        GLOBAL_QUERY_BUFFER_SLOTS,
+        input,
+        Math.ceil(rayCount / 64),
+      );
     },
   });
 }

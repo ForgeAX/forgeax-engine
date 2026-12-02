@@ -16,6 +16,7 @@ import type { MeshFrame } from '../scene/mesh-frame';
 import { hasRasterDemand } from '../scene/raster-demand';
 import type { RenderSceneApplyResult, RenderSceneSlot } from '../scene/render-scene-types';
 import type { RowContent } from '../scene/row-contents';
+import { GPU_LOD_ROOT_SCREEN_SIZE } from '../scene/visibility/gpu-lod';
 import { sphereProjectedHeight } from '../scene/visibility/lod-selector';
 import { type BatchGeometry, captureBatchGeometry } from './batch-execution';
 import { batchVisibleSpan } from './batch-layout';
@@ -112,7 +113,7 @@ export interface GpuDrivenBatchMember {
  */
 export interface GpuDrivenBatchLod {
   /** Absolute coverage rows uploaded to the GPU selector; root is implicit. */
-  readonly coverages: readonly number[];
+  readonly screenSizes: readonly number[];
   readonly hysteresis?: number;
   /** Adjacent levels blend across a transition band instead of a hard cut. */
   readonly crossfade?: boolean;
@@ -653,7 +654,10 @@ function drawLod(
   const hysteresis = snapshot.lodHysteresis;
   return {
     lod: Object.freeze({
-      coverages: Object.freeze([1, ...snapshot.lods.map((lod) => lod.screenCoverage)]),
+      screenSizes: Object.freeze([
+        GPU_LOD_ROOT_SCREEN_SIZE,
+        ...snapshot.lods.map((lod) => lod.screenSize),
+      ]),
       ...(hysteresis === undefined ? {} : { hysteresis }),
       ...(ranges === undefined
         ? {}

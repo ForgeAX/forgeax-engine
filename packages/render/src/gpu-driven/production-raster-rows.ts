@@ -205,9 +205,7 @@ function sameRetainedRow(
     retained.execution === execution &&
     retained.renderState === renderState &&
     capturedGpuDrivenBatchKey(sourceBatch) !== undefined &&
-    retained.value.mesh === mesh &&
-    retained.value.meshContentEpoch === mesh?.contentEpoch &&
-    samePreparedBatchLod(retained.value.lod, sourceBatch, mesh)
+    sameCachedMesh(retained, sourceBatch, mesh)
   );
 }
 
@@ -814,9 +812,8 @@ function staleContribution(): GpuDrivenPreparationError {
 }
 
 function invalidContribution(): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
-    expected: 'one owned native resident contribution at its current index',
-    hint: 'prepare producer-owned resident tasks using the actual source-owner guard',
-  });
+  return RhiError.invalidDescriptor(
+    'one owned native resident contribution at its current index',
+    'prepare producer-owned resident tasks using the actual source-owner guard',
+  );
 }

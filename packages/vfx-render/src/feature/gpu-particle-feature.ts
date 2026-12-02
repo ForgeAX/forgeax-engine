@@ -39,7 +39,6 @@ import {
 } from '@forgeax/engine-vfx';
 import { RenderFeatureStageFailedError } from '../../../render/src/errors/render';
 import type { RenderFeatureGpuProgramDescriptor } from '../../../render/src/features/prepared-gpu-work';
-import type { VfxDataInterfaceRegistry } from '../host/data-interface-providers.js';
 import {
   compileVfxComputeBatchProgram,
   type VfxComputeBatchProgram,
@@ -80,7 +79,6 @@ import {
   groupNames,
   type IntentOutcome,
   type IntentOutcomeState,
-  type PendingEntry,
   type PlannedIntent,
   type ProgramRecord,
   planResolver,
@@ -94,9 +92,7 @@ import {
 } from './gpu-particle-stream-state.js';
 
 import { submittedObservation, type VfxRenderObservation } from './inspect.js';
-
 import { createVfxInstanceArena, type VfxArenaInstance } from './instance-arena.js';
-
 import {
   adoptSubmittedRetained,
   createQueuedIntentResolution,
@@ -108,9 +104,7 @@ import {
   retainedStreamKey,
   type VfxIntentReference,
 } from './intent-publication.js';
-
 import { isHostParticleMaterialSource, projectParticleMaterial } from './material-source.js';
-
 import {
   createTopologyResourcePlan,
   PARTICLE_INPUT_SHADER_IDENTIFIERS,
@@ -125,7 +119,6 @@ import {
   particleRendererRenderState,
   prepareParticleMaterialInputs,
 } from './particle-resources.js';
-
 import {
   BILLBOARD_INSTANCE_BYTES,
   batchStorageSizes,
@@ -159,7 +152,6 @@ import {
   vertexLayoutId,
   viewBindingValues,
 } from './plan-declarations.js';
-
 import {
   directProjectionRows,
   directSimulationRanges,
@@ -173,28 +165,21 @@ import {
   sameEntries,
   simulationEntries,
 } from './plan-memos.js';
-
 import {
   compareKeys,
   type GroupDeclarationRanges,
-  type KeyedDeclarationRanges,
   remapTickPassRanges,
+  reorderDeclarations,
   reorderStreamTickBlocks,
-  restoreGroupDeclarationOrder,
-  sortGroupDeclarations,
 } from './plan-order.js';
-
 import { resolveDataInterfaces, resolveFields } from './provider-resolution.js';
-
 import { coalesceVfxRasterPasses } from './raster-passes.js';
-
 import {
   type RetainedEmitterResources,
   retainEmitterResources,
   retainProjectionResources,
   uploadEmitterResource,
 } from './retained-emitter-resources.js';
-
 import {
   createRuntimeStorage,
   RUNTIME_BYTES,
@@ -202,22 +187,58 @@ import {
   WATER_GRID_EMISSION_BYTES,
   waterGridEmissionData,
 } from './runtime-uniform.js';
-
 import { shareVfxGraphicsPrograms, vfxGraphicsProgramKey } from './shared-graphics-programs.js';
-
 import type { VfxValidatedStagePlan } from './stage-plan.js';
-
 import { retainTickCapacity } from './tick-capacity.js';
 
 const IDENTITY_MATRIX = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
-
+const EMPTY_FIELDS: ReadonlySet<string> = new Set();
 const NO_PREPARATION_PLAYERS: ReadonlySet<EntityHandle> = new Set();
 
-/** The steady frame has no paused preparation; only a non-empty list needs a lookup set. */
-function preparationPlayerSet(
-  players: readonly EntityHandle[] | undefined,
-): ReadonlySet<EntityHandle> {
+function preparationPlayerSet(players?: readonly EntityHandle[]): ReadonlySet<EntityHandle> {
   return players === undefined || players.length === 0 ? NO_PREPARATION_PLAYERS : new Set(players);
+}
+
+function getOrCreate<K, V>(map: Map<K, V>, key: K, create: () => V): V {
+  let value = map.get(key);
+  if (value === undefined) {
+    value = create();
+    map.set(key, value);
+  }
+  return value;
+}
+
+function makeWeakIdAssigner<K extends object>(): (key: K) => number {
+  const ids = new WeakMap<K, number>();
+  let next = 0;
+  return (key: K) => {
+    const prior = ids.get(key);
+    if (prior !== undefined) return prior;
+    const assigned = next++;
+    ids.set(key, assigned);
+    return assigned;
+  };
+}
+
+function emptyObservation(frameNumber: number): VfxRenderObservation {
+  return Object.freeze({ frameNumber, dispatches: 0, indirectDraws: 0, subjectOutputs: 0 });
+}
+
+function pruneWeakRefs<T extends object>(map: Map<number, WeakRef<T>>): void {
+  for (const [id, ref] of map) if (!ref.deref()) map.delete(id);
+}
+
+type BufferResource = Extract<PlanResource, { readonly kind: 'buffer' }>;
+
+function bufferResource(
+  name: string,
+  size: number,
+  usage: BufferResource['usage'],
+  data?: BufferResource['data'],
+): BufferResource {
+  return data === undefined
+    ? { kind: 'buffer', name, size, usage }
+    : { kind: 'buffer', name, size, usage, data };
 }
 
 export {
@@ -229,26 +250,10 @@ export {
   type VfxRenderObservation,
 } from './inspect.js';
 
-const worldBoundsFor = (
-  entry: Pick<ExtractedWorld, 'emitterState'>,
-  player: EntityHandle,
-  id: string,
-) => {
-  for (const state of entry.emitterState.values())
-    if (state.player === player && state.emitter.id === id) return state.worldBounds;
-  return undefined;
-};
-type VfxDataInterfaceOwner = Pick<VfxDataInterfaceRegistry, 'resolve'> &
-  Partial<Pick<VfxDataInterfaceRegistry, 'retainRecovery'>>;
-
 export function gpuParticleRenderFeature(
   options: GpuParticleFeatureOptions,
 ): VfxParticleRenderFeature {
   const gpuEventReadbacks = createVfxGpuEventReadbacks();
-  const eventFeedbacks = new Map<
-    number,
-    { runtimeId: number; batches: readonly VfxGpuOutputBatch[] }[]
-  >();
   const sourceEventStreams = new Map<number, WeakRef<VfxGpuEventOutput>>();
   const worldInterfaces = new Map<number, WeakRef<VfxDataInterfaceOwner>>();
   const interfacesFor = (entry: Pick<ExtractedWorld, 'worldId'>) =>
@@ -257,30 +262,23 @@ export function gpuParticleRenderFeature(
   const pendingFrames = new Map<
     number,
     {
-      readonly entries: readonly PendingEntry[];
-      readonly fields: readonly string[];
+      readonly receipt?:
+        | {
+            readonly runtimeId: number;
+            readonly ledger: RuntimeState['submitted'];
+            readonly rebuilt: boolean;
+            readonly outcomes: readonly IntentOutcome[];
+            readonly gpuEvents: readonly VfxGpuOutputBatch[];
+            readonly requiredPasses: readonly string[];
+            readonly observation: VfxRenderObservation;
+          }
+        | undefined;
+      readonly fields: ReadonlySet<string>;
       readonly generation: number;
     }
   >();
   const prepareFields = createVfxForceFieldPreparation();
   const uploadedFields = new Map<string, number>();
-  /** Names derived from one group prefix. Built once per stream program. */
-  /**
-   * One renderer view's last graphics program descriptor, with the content
-   * key that names the view-shared program declaration (undefined when the
-   * render state is not plain data and the declaration stays private).
-   */
-  /** One plan view's shared graphics declarations for one program content key. */
-  /** One player/emitter program group: its plan key and persistent storage owner. */
-  /** One player/emitter stream in one runtime render generation. */
-  /**
-   * Published frames cross a structured-clone boundary, so nothing in them is
-   * identity-stable. Resolution is keyed by exact values instead: effect
-   * handle/revision (validated against the resolver's current object), emitter
-   * id and intent sequence. A queued intent is immutable for its sequence
-   * within one renderGeneration; device or render generation changes discard
-   * the whole cache, and entries absent from a frame retire immediately.
-   */
   const runtimeStates = new Map<number, RuntimeState>();
   const emitterPrograms = createVfxEmitterProgramOwner(
     immutableEmitters,
@@ -290,84 +288,52 @@ export function gpuParticleRenderFeature(
   const computeProgramIds = new WeakMap<object, number>();
   let nextComputeProgramId = 0;
   type ComputeBindings = Extract<PlanResource, { readonly kind: 'compute-bindings' }>;
-  // Only plain logical bindings survive a plan. Uploads, providers, and GPU
-  // references keep their ordinary per-frame ownership and validation.
   let bindingLayouts = new Map<
     string,
     { readonly emitter: VfxGpuTickIntent['emitter']; readonly resource: ComputeBindings }
   >();
   type StaticBuffer = Extract<PlanResource, { readonly kind: 'buffer' }>;
   let bufferLayouts = new Map<string, StaticBuffer>();
-  // Two tables per kind alternate: the previous plan's table stays readable
-  // while the other is cleared and refilled, so steady plans grow no tables.
   let spareBindingLayouts: typeof bindingLayouts = new Map();
   let spareBufferLayouts: typeof bufferLayouts = new Map();
   const freshBindingLayouts = (): typeof bindingLayouts => {
     spareBindingLayouts.clear();
     return spareBindingLayouts;
   };
-  const runtimeState = (identity: number): RuntimeState => {
-    let state = runtimeStates.get(identity);
-    if (state === undefined) {
-      state = {
-        submittedDeviceGeneration: undefined,
-        submitted: undefined,
-        emitters: new Map(),
-        resolution: undefined,
-        keys: undefined,
-      };
-      runtimeStates.set(identity, state);
-    }
-    return state;
-  };
+  const runtimeState = (identity: number): RuntimeState =>
+    getOrCreate(runtimeStates, identity, () => ({
+      submittedDeviceGeneration: undefined,
+      submitted: undefined,
+      emitters: new Map(),
+      resolution: undefined,
+      keys: undefined,
+    }));
   const sourceRuntimes = new Map<number, VfxGpuRuntime>();
-  /** Source ledger: retained intent sequence the receiver adopted, per stream. */
   const adoptedRetained = new Map<string, number>();
-  /** Source ledger: queued intent payloads already published, per runtime render session. */
   const intentPublication = createVfxIntentPublication();
   const intentPayloads = createVfxIntentPayloads();
   let receiverSession: string | undefined;
   const recentQueued = createRecentQueuedIntents<PublishedIntent>();
-  /** Receiver cache: last published retained intent, per stream. */
   const receivedRetained = new Map<
     string,
     { readonly sequence: number; readonly intent: PublishedIntent }
   >();
-  let lastObservation: VfxRenderObservation = Object.freeze({
-    frameNumber: -1,
-    dispatches: 0,
-    indirectDraws: 0,
-    subjectOutputs: 0,
-  });
-  const worldIds = new WeakMap<World, number>();
-  const runtimeIds = new WeakMap<VfxGpuRuntime, number>();
+  let lastObservation = emptyObservation(-1);
   let nextEmitterResourceId = 0;
-  /** Plan invocations; ages stream program owners. */
   let planSerial = 0;
-  /** Before first emitter work there are no runtime, arena or program owners to retire. */
   let planningStarted = false;
-  /** Absent streams keep their identity briefly so a short gap does not rename storage. */
   const STREAM_RETENTION_PLANS = 8;
   const emitterResource = (states: RuntimeState['emitters'], key: string) => {
-    let state = states.get(key);
-    if (state === undefined) {
-      state = {
-        id: nextEmitterResourceId++,
-        tickCapacity: 0,
-        tickWindowPeak: 1,
-        tickWindowStart: planSerial,
-        seen: planSerial,
-      };
-      states.set(key, state);
-    }
+    const state = getOrCreate(states, key, () => ({
+      id: nextEmitterResourceId++,
+      tickCapacity: 0,
+      tickWindowPeak: 1,
+      tickWindowStart: planSerial,
+      seen: planSerial,
+    }));
     state.seen = planSerial;
     return state;
   };
-  /**
-   * Interned per-stream names. Every string here was previously rebuilt for
-   * each live intent/retained row on every plan; keeping the same string
-   * objects also keeps their hashes warm for every downstream Map lookup.
-   */
   const streamKeys = (
     state: RuntimeState,
     world: number,
@@ -390,15 +356,10 @@ export function gpuParticleRenderFeature(
     const keys = cache;
     const stream = (player: EntityHandle, emitterId: string): StreamRecord => {
       const playerId = Number(player);
-      let emitters = keys.players.get(playerId);
-      if (emitters === undefined) {
-        emitters = new Map();
-        keys.players.set(playerId, emitters);
-      }
-      let record = emitters.get(emitterId);
-      if (record === undefined) {
+      const emitters = getOrCreate(keys.players, playerId, () => new Map());
+      const record = getOrCreate(emitters, emitterId, () => {
         const baseKey = `${world}:${renderGeneration}:${playerId}:${emitterId}`;
-        record = {
+        return {
           player: playerId,
           emitterId,
           stateKey: `${playerId}:${emitterId}`,
@@ -408,8 +369,7 @@ export function gpuParticleRenderFeature(
           owners: new Map(),
           seen: planSerial,
         };
-        emitters.set(emitterId, record);
-      }
+      });
       record.seen = planSerial;
       return record;
     };
@@ -430,35 +390,24 @@ export function gpuParticleRenderFeature(
       }
       return program;
     };
-    /** Arena owner of one stream for one compute program name. */
-    const owner = (record: StreamRecord, program: string): string => {
-      let owner = record.owners.get(program);
-      if (owner === undefined) {
-        owner = `${runtime}:${renderGeneration}:${record.player}:${record.emitterId}:${program}`;
-        record.owners.set(program, owner);
-      }
-      return owner;
-    };
-    /** Arena instance of one group for one compute program name. */
+    const owner = (record: StreamRecord, program: string): string =>
+      getOrCreate(
+        record.owners,
+        program,
+        () => `${runtime}:${renderGeneration}:${record.player}:${record.emitterId}:${program}`,
+      );
     const instance = (
       record: StreamRecord,
       group: ProgramRecord,
       program: string,
-    ): VfxArenaInstance => {
-      let instance = group.instances.get(program);
-      if (instance === undefined) {
-        instance = {
-          prefix: group.key,
-          program: `${program}.a-${runtime}.r-${renderGeneration}`,
-          owner: owner(record, program),
-        };
-        group.instances.set(program, instance);
-      }
-      return instance;
-    };
+    ): VfxArenaInstance =>
+      getOrCreate(group.instances, program, () => ({
+        prefix: group.key,
+        program: `${program}.a-${runtime}.r-${renderGeneration}`,
+        owner: owner(record, program),
+      }));
     return { stream, program, owner, instance };
   };
-  /** Forget stream records that aged out with their storage owners in `state.emitters`. */
   const pruneStreamKeys = (state: RuntimeState) => {
     const keys = state.keys;
     if (keys === undefined) return;
@@ -473,33 +422,12 @@ export function gpuParticleRenderFeature(
       if (emitters.size === 0) keys.players.delete(player);
     }
   };
-  /** Stable small ids for content keys and string sources of shared declaration names. */
   const internedId = createInterner();
   const sharedProgramNames: string[] = [];
-  const sharedProgramName = (id: number): string => {
-    let name = sharedProgramNames[id];
-    if (name === undefined) {
-      name = `vfx.compute-program-${id}`;
-      sharedProgramNames[id] = name;
-    }
-    return name;
-  };
-  let nextWorldId = 0;
-  let nextRuntimeId = 0;
-  const worldId = (world: World): number => {
-    const prior = worldIds.get(world);
-    if (prior !== undefined) return prior;
-    const assigned = nextWorldId++;
-    worldIds.set(world, assigned);
-    return assigned;
-  };
-  const runtimeId = (runtime: VfxGpuRuntime): number => {
-    const prior = runtimeIds.get(runtime);
-    if (prior !== undefined) return prior;
-    const assigned = nextRuntimeId++;
-    runtimeIds.set(runtime, assigned);
-    return assigned;
-  };
+  const sharedProgramName = (id: number): string =>
+    (sharedProgramNames[id] ??= `vfx.compute-program-${id}`);
+  const worldId = makeWeakIdAssigner<World>();
+  const runtimeId = makeWeakIdAssigner<VfxGpuRuntime>();
   type StreamKeys = ReturnType<typeof streamKeys>;
   type ResourceCopy = Extract<PlanPass, { kind: 'copy' }>['copies'][number];
   type ComputeProgramResource = Extract<PlanResource, { readonly kind: 'compute-program' }>;
@@ -538,21 +466,14 @@ export function gpuParticleRenderFeature(
     readonly meshGeometry: Map<string, SharedMeshGeometry>;
     /** Graphics programs and bindings declared once per view, keyed by shared program name. */
     readonly graphics: Map<string, SharedViewProgram>;
-    /**
-     * View-shared declarations. They belong to no player group, so they are
-     * appended in name order after group declarations are sorted: queued and
-     * retained players exchanging positions keep one resource topology.
-     */
     readonly shared: PlanResource[];
   }
-  /** Declarations and ledgers one plan accumulates across its emitter groups. */
   interface FramePlan {
     readonly resolution: FrameResolution;
     readonly frame: ExtractedFrame;
     readonly runtimeScratch: ReturnType<typeof createRuntimeStorage>;
     readonly nativePlan: NativePlan | undefined;
     readonly resourceAdmission: NativePlan['resourceAdmission'];
-    /** Opened after stream owners are pruned; undefined when resources are not retained. */
     retainedArena: RetainedArenaFrame | undefined;
     readonly directCompute: ReturnType<typeof createVfxDirectComputeFrame>;
     readonly resources: PlanResource[];
@@ -566,18 +487,11 @@ export function gpuParticleRenderFeature(
     readonly nextBindingLayouts: typeof bindingLayouts;
     readonly groups: Map<string, EmitterGroup>;
     readonly streams: Map<string, EmitterStream>;
-    readonly outcomesByEntry: Map<ExtractedWorld, IntentOutcome[]>;
+    readonly outcomes: IntentOutcome[];
     readonly liveArenaOwners: Set<string>;
-    /** Per published world, the facts of every emitter this plan described. */
     readonly emitterFacts: Map<ExtractedWorld, Map<VfxGpuTickIntent['emitter'], EmitterFrameFacts>>;
-    /** Largest reset copy; one zero buffer of this size serves every group. */
     resetZeroBytes: number;
-    readonly resourceRanges: KeyedDeclarationRanges[];
-    readonly executionRanges: Map<string, GroupDeclarationRanges>;
-    readonly resourceArrays: readonly PlanResource[][];
-    readonly executionArrays: readonly PlanPass[][];
   }
-  /** Program facts shared by every tick and view of one emitter group. */
   interface GroupFacts {
     readonly group: EmitterGroup;
     readonly first: PlannedIntent | undefined;
@@ -593,7 +507,6 @@ export function gpuParticleRenderFeature(
     readonly capacity: number;
     readonly renderers: readonly ParticleRenderer[];
     readonly meshes: readonly (MeshAsset | undefined)[];
-    /** Published mesh source key per renderer (asset handle or player-owned mesh). */
     readonly meshKeys: readonly (string | number | undefined)[];
     readonly preparedProgram: ReturnType<typeof emitterPrograms>;
     readonly batchProgram: VfxComputeBatchProgram | undefined;
@@ -607,15 +520,8 @@ export function gpuParticleRenderFeature(
     readonly scratchBytes: number;
     readonly eventBufferBytes: number;
     readonly emitterFacts: EmitterFrameFacts;
-    /** Built on first use: most frames neither reset nor declare ordinary tick passes. */
     resetCopyList: ResourceCopy[] | undefined;
   }
-  /**
-   * Facts of one immutable emitter in one published world, derived once per
-   * plan and shared by every player group of that emitter. They depend only
-   * on the emitter, the plan's limits and arena admission, and that world's
-   * published materials and meshes; per-player state stays in GroupFacts.
-   */
   interface EmitterFrameFacts {
     readonly sharedProgramId: number | undefined;
     readonly sharedProgramName: string | undefined;
@@ -623,7 +529,6 @@ export function gpuParticleRenderFeature(
     readonly preparedProgram: ReturnType<typeof emitterPrograms>;
     readonly maxParticleInputBytes: number;
     readonly customStride: number;
-    /** The batched program when plan limits and arena slabs admit it. */
     readonly batchCandidate: VfxComputeBatchProgram | undefined;
     readonly ordinaryComputeProgram: RenderFeatureGpuProgramDescriptor;
     readonly parameterBytes: number;
@@ -632,33 +537,26 @@ export function gpuParticleRenderFeature(
     readonly sharedInstanceBytes: number;
     readonly scratchBytes: number;
     readonly eventBufferBytes: number;
-    /** Largest zero-fill copy of one reset, including trail history. */
     readonly resetZeroBytes: number;
     readonly hasMeshRenderer: boolean;
     readonly noMeshKeys: readonly undefined[];
     readonly dataInterfaceFree: boolean;
-    /** Initial indirect arguments per resolved mesh list (one entry without mesh renderers). */
     readonly indirect: {
       readonly meshes: readonly (MeshAsset | undefined)[];
       readonly words: Uint32Array | undefined;
     }[];
-    /** Renderer facts per renderer index, for the last mesh and batch they were derived for. */
     readonly renderers: (RendererFrameFacts | RenderFeatureStageFailedError | undefined)[];
   }
-  /** View-independent facts of one renderer, shared by the groups of one emitter in one plan. */
   interface RendererFrameFacts {
     readonly mesh: MeshAsset | undefined;
     readonly batch: VfxComputeBatchProgram | undefined;
     readonly statics: RendererStatics;
-    /** Projection program for batched storage without a batched projection; else the group's. */
     readonly singleProjection: string | undefined;
     readonly dispatches: ComputeDispatch[];
   }
-  /** Data-interface resources and binding slots of one group. */
   interface GroupDataInterfaces {
     readonly bindings: Record<number, string>;
     readonly tickBindings?: ReadonlyMap<number, Readonly<Record<number, string>>>;
-    /** Slot of the force-field buffer, whose name follows each tick's field revision. */
     readonly fieldBinding: number | undefined;
     readonly resources: PlanResource[];
   }
@@ -666,10 +564,8 @@ export function gpuParticleRenderFeature(
     readonly dataInterfaces: GroupDataInterfaces;
     readonly indirectWords: Uint32Array;
     readonly programDeclaration: ComputeProgramResource;
-    /** Arena storage the group retained this frame; undefined when it declares its buffers. */
     readonly retained: RetainedEmitterResources | undefined;
   }
-  /** One view of a group: its work lists, camera, targets and presentation visibility. */
   interface GroupView {
     readonly work: ViewWork;
     readonly camera: ParticleRenderCamera;
@@ -677,7 +573,6 @@ export function gpuParticleRenderFeature(
     readonly depthTarget: PlanTarget | undefined;
     readonly visible: boolean;
   }
-  /** Renderer view facts that do not depend on the player or the view. */
   interface RendererStatics {
     readonly castsShadow: boolean;
     readonly material: MaterialAsset | undefined;
@@ -854,18 +749,15 @@ export function gpuParticleRenderFeature(
       if (published === undefined) continue;
       const intent = resolver.intent(published);
       if (intent === undefined) continue;
-      retained.set(keys.stream(row.player, intent.emitter.id).stateKey, {
+      const key = keys.stream(row.player, intent.emitter.id).stateKey;
+      const bounds = emitterState.get(key)?.worldBounds;
+      retained.set(key, {
         player: row.player,
         localToWorld: row.localToWorld,
         intent,
         emitter: intent.emitter,
         visible: views.some((view) =>
-          emitterVisible(
-            intent.emitter,
-            view.camera,
-            row.localToWorld,
-            worldBoundsFor({ emitterState }, row.player, intent.emitter.id),
-          ),
+          emitterVisible(intent.emitter, view.camera, row.localToWorld, bounds),
         ),
       });
     }
@@ -887,7 +779,8 @@ export function gpuParticleRenderFeature(
       } else if (terminal === 'dispatched' && !preparationPlayers.has(intent.player)) {
         const key = keys.stream(intent.player, intent.emitter.id).stateKey;
         const prior = retained.get(key);
-        const localToWorld = emitterState.get(key)?.localToWorld ?? IDENTITY_MATRIX;
+        const source = emitterState.get(key);
+        const localToWorld = source?.localToWorld ?? IDENTITY_MATRIX;
         if (prior === undefined || prior.intent.sequence < intent.sequence)
           retained.set(key, {
             player: intent.player,
@@ -895,12 +788,7 @@ export function gpuParticleRenderFeature(
             intent,
             localToWorld,
             visible: views.some((view) =>
-              emitterVisible(
-                intent.emitter,
-                view.camera,
-                localToWorld,
-                worldBoundsFor({ emitterState }, intent.player, intent.emitter.id),
-              ),
+              emitterVisible(intent.emitter, view.camera, localToWorld, source?.worldBounds),
             ),
           });
       }
@@ -1019,17 +907,10 @@ export function gpuParticleRenderFeature(
       nextBindingLayouts: freshBindingLayouts(),
       groups: new Map(),
       streams: new Map(),
-      outcomesByEntry: new Map(),
+      outcomes: [],
       liveArenaOwners: new Set(),
       emitterFacts: new Map(),
       resetZeroBytes: 0,
-      resourceRanges: [],
-      executionRanges: new Map(),
-      resourceArrays: [resources, ...viewWork.map((work) => work.resources)],
-      executionArrays: [
-        passes,
-        ...viewWork.flatMap((work) => [work.passes, work.opaque, work.blended]),
-      ],
     };
   };
   /** Plain logical bindings of immutable emitters keep their identity across plans. */
@@ -1061,36 +942,23 @@ export function gpuParticleRenderFeature(
     return owned;
   };
 
-  // First classify every queued intent.  A deferred intent is an ordered
-  // barrier: later intents in the same runtime cannot be dispatched until
-  // the provider/target is ready.  Session masks and paused consumption
-  // skip ordinary ticks, but a reset remains deferred so a new authored
-  // timeline cannot be mixed into the previous GPU state.
-  // A program owns persistent storage for one player/emitter. Resets run
-  // in encoder order alongside ticks; preparation never clears live state.
   const classifyQueuedIntents = (
     plan: FramePlan,
     entry: ExtractedWorld,
   ): RenderFeatureStageFailedError | undefined => {
-    const outcomes: IntentOutcome[] = [];
-    plan.outcomesByEntry.set(entry, outcomes);
+    const { outcomes } = plan;
     const keys = keysOf(plan, entry);
-    // Ordering barriers belong to one player/emitter stream.  A paused
-    // reset or unavailable provider must not head-of-line block unrelated
-    // players that share the same VfxGpuRuntime/World.
     const blockedEmitters = new Set<string>();
     const preparationPlayers = preparationPlayerSet(entry.preparationPlayers);
     for (const intent of entry.intents) {
-      // Explicit paused preparation retires expired playback, including a
-      // queued reset. Acknowledge its exact sequence without GPU work.
       if (preparationPlayers.has(intent.player)) {
-        outcomes.push({ intent, state: 'skipped' });
+        outcomes.push({ sequence: intent.sequence, state: 'skipped' });
         continue;
       }
       const record = keys.stream(intent.player, intent.emitter.id);
       const state = classifyIntent(plan, entry, record, intent, blockedEmitters);
       if (state instanceof RenderFeatureStageFailedError) return state;
-      outcomes.push({ intent, state });
+      if (state !== 'deferred') outcomes.push({ sequence: intent.sequence, state });
     }
     return undefined;
   };
@@ -1389,11 +1257,7 @@ export function gpuParticleRenderFeature(
     entry: ExtractedWorld,
     emitter: VfxGpuTickIntent['emitter'],
   ): EmitterFrameFacts => {
-    let table = plan.emitterFacts.get(entry);
-    if (table === undefined) {
-      table = new Map();
-      plan.emitterFacts.set(entry, table);
-    }
+    const table = getOrCreate(plan.emitterFacts, entry, () => new Map());
     const prior = table.get(emitter);
     if (prior !== undefined) return prior;
     const sharedProgramId = sharedComputeProgramId(emitter);
@@ -1580,23 +1444,13 @@ export function gpuParticleRenderFeature(
     const incremental =
       predecessor !== undefined &&
       (plan.fieldNames.has(predecessor) || uploadedFields.get(predecessor) === generation);
-    resources.push({
-      kind: 'buffer',
-      name,
-      size: prepared.byteLength,
-      usage: ['storage', 'copy-src'],
-    });
+    resources.push(bufferResource(name, prepared.byteLength, ['storage', 'copy-src']));
     if (uploadedFields.get(name) === generation) return name;
     const copies: ResourceCopy[] = [];
     if (incremental && predecessor !== undefined) {
       if (!plan.fieldNames.has(predecessor)) {
         plan.fieldNames.add(predecessor);
-        resources.push({
-          kind: 'buffer',
-          name: predecessor,
-          size: prepared.byteLength,
-          usage: ['storage', 'copy-src'],
-        });
+        resources.push(bufferResource(predecessor, prepared.byteLength, ['storage', 'copy-src']));
       }
       copies.push({ source: predecessor, destination: name, size: prepared.byteLength });
     }
@@ -1605,13 +1459,7 @@ export function gpuParticleRenderFeature(
       const upload = uploads[index] as (typeof uploads)[number];
       if (upload.data.byteLength === 0) continue;
       const staging = `${name}.upload.${index}`;
-      resources.push({
-        kind: 'buffer',
-        name: staging,
-        size: upload.data.byteLength,
-        usage: ['copy-src'],
-        data: upload.data,
-      });
+      resources.push(bufferResource(staging, upload.data.byteLength, ['copy-src'], upload.data));
       copies.push({
         source: staging,
         destination: name,
@@ -1621,6 +1469,80 @@ export function gpuParticleRenderFeature(
     }
     if (copies.length > 0) plan.passes.push({ kind: 'copy', name: `${name}.prepare`, copies });
     return name;
+  };
+  const resolveWaterTextureView = (
+    context: RenderFeaturePlanContext,
+    view: VfxDataInterfaceTextureView,
+  ) => {
+    if (view.asset === undefined) return view;
+    const resolvedView = context.resolveResidentTextureView?.(
+      0,
+      view.asset.guid,
+      view.asset.revision,
+    );
+    if (!resolvedView?.ok) return undefined;
+    return {
+      value: resolvedView.value.view,
+      retainResidency: () => ({ release: resolvedView.value.retain() }),
+      ...(view.logicalTarget === undefined ? {} : { logicalTarget: view.logicalTarget }),
+    };
+  };
+  const admitWaterSurface = (
+    plan: FramePlan,
+    groupKey: string,
+    sequence: number,
+    waterEmission: VfxGpuTickIntent['emitter']['waterGridEmission'],
+    requirement: ReturnType<typeof reflectedDataInterfaceRequirements>[number],
+    waterSurface: VfxDataInterfaceResource | undefined,
+    resources: PlanResource[],
+    bindings: Record<number, string>,
+  ): RenderFeatureStageFailedError | undefined => {
+    const identity = waterSurface?.waterSurface;
+    if (
+      requirement.waterEmissionBinding !== undefined &&
+      (waterEmission === undefined ||
+        identity === undefined ||
+        identity.domain.resolution[0] * identity.domain.resolution[1] >
+          waterEmission.scanCellCapacity)
+    )
+      return planFailure('water-emission-domain-unavailable');
+    const sourcePair = waterSurface?.textureViewPair;
+    const grid = sourcePair && resolveWaterTextureView(plan.resolution.context, sourcePair.grid);
+    const solverNormal =
+      sourcePair && resolveWaterTextureView(plan.resolution.context, sourcePair.solverNormal);
+    const prefix = `${groupKey}.di-water-surface.tick-${sequence}`;
+    const pair = preparedWaterSurfaceResources(
+      prefix,
+      grid && solverNormal ? { grid, solverNormal } : undefined,
+      identity,
+    );
+    if (
+      pair === undefined ||
+      requirement.solverNormalBinding === undefined ||
+      requirement.domainBinding === undefined ||
+      requirement.solverNormalBinding === requirement.binding ||
+      requirement.domainBinding === requirement.binding ||
+      requirement.domainBinding === requirement.solverNormalBinding
+    )
+      return planFailure('water-surface-bindings-incompatible');
+    resources.push(...pair);
+    bindings[requirement.binding] = `${prefix}.grid`;
+    bindings[requirement.solverNormalBinding] = `${prefix}.solver-normal`;
+    bindings[requirement.domainBinding] = `${prefix}.domain`;
+    if (requirement.waterEmissionBinding !== undefined) {
+      if (waterEmission === undefined) return planFailure('water-emission-input-missing');
+      const emissionName = `${prefix}.emission`;
+      resources.push(
+        bufferResource(
+          emissionName,
+          WATER_GRID_EMISSION_BYTES,
+          ['uniform'],
+          waterGridEmissionData(waterEmission),
+        ),
+      );
+      bindings[requirement.waterEmissionBinding] = emissionName;
+    }
+    return undefined;
   };
   const declareSharedDataInterface = (
     plan: FramePlan,
@@ -1679,109 +1601,32 @@ export function gpuParticleRenderFeature(
           continue;
         }
         if (requirement.kind === 'gpu-events' && recovering) {
-          // Historical observations must neither republish effects nor consume
-          // the current frame's shared output capacity. No particle readback.
           const name = `vfx.a-${group.entry.runtimeId}.di-gpu-events.recovery-sink`;
           if (!plan.sharedDataInterfaces.has(name))
-            plan.sharedDataInterfaces.set(name, {
-              kind: 'buffer',
+            plan.sharedDataInterfaces.set(
               name,
-              size: VFX_GPU_OUTPUT_HEADER_BYTES + 32,
-              usage: ['storage'],
-              data: new Uint8Array(VFX_GPU_OUTPUT_HEADER_BYTES + 32),
-            });
+              bufferResource(
+                name,
+                VFX_GPU_OUTPUT_HEADER_BYTES + 32,
+                ['storage'],
+                new Uint8Array(VFX_GPU_OUTPUT_HEADER_BYTES + 32),
+              ),
+            );
           bindings[requirement.binding] = name;
           continue;
         }
         const prepared = resolved.get(requirement.token)?.resource;
         if (requirement.kind === 'water-surface') {
-          const admitWaterSurface = () => {
-            const waterSurface = resolved.get(requirement.token);
-            const identity = waterSurface?.waterSurface;
-            const waterEmission = input.emitter.waterGridEmission;
-            const validateWaterSurfaceEmissionCapacity = () => {
-              if (
-                requirement.waterEmissionBinding !== undefined &&
-                (waterEmission === undefined ||
-                  identity === undefined ||
-                  identity.domain.resolution[0] * identity.domain.resolution[1] >
-                    waterEmission.scanCellCapacity)
-              )
-                return planFailure('water-emission-domain-unavailable');
-              return undefined;
-            };
-            const emissionCapacityFailure = validateWaterSurfaceEmissionCapacity();
-            if (emissionCapacityFailure !== undefined) return emissionCapacityFailure;
-            const resolveWaterSurfaceTexturePair = () => {
-              const sourcePair = waterSurface?.textureViewPair;
-              const resolveTextureView = (view: VfxDataInterfaceTextureView) => {
-                if (view.asset === undefined) return view;
-                const resolvedView = plan.resolution.context.resolveResidentTextureView?.(
-                  0,
-                  view.asset.guid,
-                  view.asset.revision,
-                );
-                if (!resolvedView?.ok) return undefined;
-                return {
-                  value: resolvedView.value.view,
-                  retainResidency: () => ({ release: resolvedView.value.retain() }),
-                  ...(view.logicalTarget === undefined
-                    ? {}
-                    : { logicalTarget: view.logicalTarget }),
-                };
-              };
-              const grid =
-                sourcePair === undefined ? undefined : resolveTextureView(sourcePair.grid);
-              const solverNormal =
-                sourcePair === undefined ? undefined : resolveTextureView(sourcePair.solverNormal);
-              const textureViewPair =
-                grid === undefined || solverNormal === undefined
-                  ? undefined
-                  : { grid, solverNormal };
-              const pair = preparedWaterSurfaceResources(
-                `${group.key}.di-water-surface.tick-${sequence}`,
-                textureViewPair,
-                identity,
-              );
-              return pair;
-            };
-            const pair = resolveWaterSurfaceTexturePair();
-            if (
-              pair === undefined ||
-              requirement.solverNormalBinding === undefined ||
-              requirement.domainBinding === undefined ||
-              requirement.solverNormalBinding === requirement.binding ||
-              requirement.domainBinding === requirement.binding ||
-              requirement.domainBinding === requirement.solverNormalBinding
-            )
-              return planFailure('water-surface-bindings-incompatible');
-            resources.push(...pair);
-            bindings[requirement.binding] = `${group.key}.di-water-surface.tick-${sequence}.grid`;
-            bindings[requirement.solverNormalBinding] =
-              `${group.key}.di-water-surface.tick-${sequence}.solver-normal`;
-            bindings[requirement.domainBinding] =
-              `${group.key}.di-water-surface.tick-${sequence}.domain`;
-            const appendWaterSurfaceEmissionResource = () => {
-              if (requirement.waterEmissionBinding !== undefined) {
-                const waterEmission = input.emitter.waterGridEmission;
-                if (waterEmission === undefined) return planFailure('water-emission-input-missing');
-                const emissionName = `${group.key}.di-water-surface.tick-${sequence}.emission`;
-                resources.push({
-                  kind: 'buffer',
-                  name: emissionName,
-                  size: WATER_GRID_EMISSION_BYTES,
-                  usage: ['uniform'],
-                  data: waterGridEmissionData(waterEmission),
-                });
-                bindings[requirement.waterEmissionBinding] = emissionName;
-              }
-              return undefined;
-            };
-            const waterEmissionFailure = appendWaterSurfaceEmissionResource();
-            if (waterEmissionFailure !== undefined) return waterEmissionFailure;
-            return undefined;
-          };
-          const waterFailure = admitWaterSurface();
+          const waterFailure = admitWaterSurface(
+            plan,
+            group.key,
+            sequence,
+            input.emitter.waterGridEmission,
+            requirement,
+            resolved.get(requirement.token),
+            resources,
+            bindings,
+          );
           if (waterFailure !== undefined) return waterFailure;
           continue;
         }
@@ -1901,10 +1746,41 @@ export function gpuParticleRenderFeature(
   /** A queued, non-retained reset rewrites the group's initial indirect arguments this frame. */
   const resetsThisFrame = (group: EmitterGroup): boolean =>
     group.intents.some((planned) => !planned.retained && planned.intent.reset);
-  /**
-   * Provider-free shared programs retain simulation storage. Events and parameters
-   * keep their existing frame declarations, uploads, and bindings.
-   */
+  const keepBindingLayout = (
+    plan: FramePlan,
+    emitter: VfxGpuTickIntent['emitter'],
+    resource: ComputeBindings,
+  ) => {
+    const prior = bindingLayouts.get(resource.name);
+    plan.nextBindingLayouts.set(
+      resource.name,
+      prior?.emitter === emitter && prior.resource === resource ? prior : { emitter, resource },
+    );
+  };
+  const simBindings = (
+    gp: GroupPlan,
+    runtime: string,
+    slot5: string,
+    slot6: string,
+    events: string,
+    params: string,
+    extra: Readonly<Record<number, string>>,
+    alive = gp.names.aliveIndices,
+    counters = gp.names.counters,
+    indirect = gp.names.indirect,
+  ): Record<number, string> => ({
+    0: gp.names.particles,
+    1: runtime,
+    2: alive,
+    3: counters,
+    4: indirect,
+    5: slot5,
+    6: slot6,
+    ...(gp.hasEvents ? { 8: events } : {}),
+    ...(gp.parameterBytes === 0 ? {} : { 10: params }),
+    ...(gp.customStride === 0 ? {} : { 11: gp.names.custom }),
+    ...extra,
+  });
   const retainGroupStorage = (
     plan: FramePlan,
     facts: GroupFacts,
@@ -1948,15 +1824,8 @@ export function gpuParticleRenderFeature(
     const views = plan.resolution.context.views;
     for (const view of retained.views.keys())
       if (!views.some((row) => row.identity === view)) retained.views.delete(view);
-    for (const binding of retained.bindings) {
-      const prior = bindingLayouts.get(binding.name);
-      plan.nextBindingLayouts.set(
-        binding.name,
-        prior?.emitter === facts.firstIntent.emitter && prior.resource === binding
-          ? prior
-          : { emitter: facts.firstIntent.emitter, resource: binding },
-      );
-    }
+    for (const binding of retained.bindings)
+      keepBindingLayout(plan, facts.firstIntent.emitter, binding);
     if (resetsThisFrame(facts.group))
       uploadEmitterResource(
         resourceAdmission,
@@ -1966,111 +1835,64 @@ export function gpuParticleRenderFeature(
       );
     return retained;
   };
-  /** Frame-scope buffers of a group whose storage is not retained in the arena. */
   const declareGroupStorage = (plan: FramePlan, gp: GroupPlan, coreRetained = false): void => {
     const { names, capacity, parameterBytes, customStride, latest, first } = gp;
-    plan.resources.push(
-      ...gp.dataInterfaces.resources,
-      ...(gp.sharedProgramId === undefined ? [gp.programDeclaration] : []),
-      ...(coreRetained
-        ? []
-        : [
-            {
-              kind: 'buffer' as const,
-              name: names.particles,
-              size: capacity * VFX_PARTICLE_CORE_STRIDE,
-              usage: ['storage'] as const,
-            },
-          ]),
-      ...(parameterBytes === 0
-        ? []
-        : [
-            {
-              kind: 'buffer' as const,
-              name: names.parameters,
-              size: parameterBytes,
-              usage: ['uniform'] as const,
-              ...(latest === undefined ? {} : { data: latest.intent.parameterBlock }),
-            },
-          ]),
-      ...(customStride === 0 || coreRetained
-        ? []
-        : [
-            {
-              kind: 'buffer' as const,
-              name: names.custom,
-              size: capacity * customStride,
-              usage: ['storage'] as const,
-            },
-          ]),
-      ...(coreRetained
-        ? []
-        : [
-            {
-              kind: 'buffer' as const,
-              name: names.aliveIndices,
-              size: capacity * 4,
-              usage: ['storage', 'copy-src'] as const,
-            },
-            {
-              kind: 'buffer' as const,
-              name: names.counters,
-              size: COUNTERS_BYTES,
-              usage: ['storage', 'copy-src'] as const,
-            },
-            {
-              kind: 'buffer' as const,
-              name: names.indirect,
-              size: gp.indirectWords.byteLength,
-              usage: ['storage', 'indirect', 'copy-src'] as const,
-            },
-            {
-              kind: 'buffer' as const,
-              name: names.indirectInitial,
-              size: gp.indirectWords.byteLength,
-              usage: ['copy-src'] as const,
-              ...(resetsThisFrame(gp.group) ? { data: gp.indirectWords } : {}),
-            },
-            {
-              kind: 'buffer' as const,
-              name: names.scratch,
-              size: gp.scratchBytes,
-              usage: ['storage'] as const,
-            },
-            {
-              kind: 'buffer' as const,
-              name: names.sharedInstances,
-              size: gp.sharedInstanceBytes,
-              usage: ['storage', 'vertex'] as const,
-            },
-          ]),
-      ...(gp.hasEvents
-        ? [
-            {
-              kind: 'buffer' as const,
-              name: names.projectionEventInputs,
-              size: gp.eventBufferBytes,
-              usage: ['storage'] as const,
-              ...(first === undefined ? {} : { data: encodeEventBuffer(first.intent) }),
-            },
-          ]
-        : []),
-    );
+    plan.resources.push(...gp.dataInterfaces.resources);
+    if (gp.sharedProgramId === undefined) plan.resources.push(gp.programDeclaration);
+    if (!coreRetained) {
+      plan.resources.push(
+        bufferResource(names.particles, capacity * VFX_PARTICLE_CORE_STRIDE, ['storage']),
+        ...(customStride === 0
+          ? []
+          : [bufferResource(names.custom, capacity * customStride, ['storage'])]),
+        bufferResource(names.aliveIndices, capacity * 4, ['storage', 'copy-src']),
+        bufferResource(names.counters, COUNTERS_BYTES, ['storage', 'copy-src']),
+        bufferResource(names.indirect, gp.indirectWords.byteLength, [
+          'storage',
+          'indirect',
+          'copy-src',
+        ]),
+        bufferResource(
+          names.indirectInitial,
+          gp.indirectWords.byteLength,
+          ['copy-src'],
+          resetsThisFrame(gp.group) ? gp.indirectWords : undefined,
+        ),
+        bufferResource(names.scratch, gp.scratchBytes, ['storage']),
+        bufferResource(names.sharedInstances, gp.sharedInstanceBytes, ['storage', 'vertex']),
+      );
+    }
+    if (parameterBytes !== 0)
+      plan.resources.push(
+        bufferResource(
+          names.parameters,
+          parameterBytes,
+          ['uniform'],
+          latest?.intent.parameterBlock,
+        ),
+      );
+    if (gp.hasEvents)
+      plan.resources.push(
+        bufferResource(
+          names.projectionEventInputs,
+          gp.eventBufferBytes,
+          ['storage'],
+          first === undefined ? undefined : encodeEventBuffer(first.intent),
+        ),
+      );
   };
-  /** Trail history is simulation state: reset with the group and declared unless retained. */
   const declareTrailHistory = (plan: FramePlan, gp: GroupPlan): void => {
+    if (gp.retained !== undefined) return;
     for (let rendererIndex = 0; rendererIndex < gp.renderers.length; rendererIndex++) {
       const renderer = gp.renderers[rendererIndex] as (typeof gp.renderers)[number];
       if (renderer.enabled === false || renderer.kind !== 'trail') continue;
-      const historyBytes = gp.capacity * (Math.max(2, renderer.historyLength) + 1) * 16;
-      const history = rendererNames(gp.group.program, rendererIndex).history;
-      if (gp.retained === undefined)
-        plan.resources.push({
-          kind: 'buffer',
-          name: history,
-          size: historyBytes,
-          usage: ['storage', 'copy-src'],
-        });
+      plan.resources.push(
+        bufferResource(
+          rendererNames(gp.group.program, rendererIndex).history,
+          gp.capacity * (Math.max(2, renderer.historyLength) + 1) * 16,
+          ['storage', 'copy-src'],
+        ),
+      );
     }
   };
   /** Batched simulation: each admitted tick becomes one direct compute job over retained ranges. */
@@ -2153,63 +1975,43 @@ export function gpuParticleRenderFeature(
         uploadEmitterResource(admission, retained, tick.runtime, tickData);
       return;
     }
-    const { names, hasEvents, parameterBytes, customStride } = gp;
+    const { names, hasEvents, parameterBytes } = gp;
     const template = planned?.intent ?? gp.firstIntent;
     plan.resources.push(
-      {
-        kind: 'buffer',
-        name: tick.runtime,
-        size: RUNTIME_BYTES,
-        usage: ['uniform'],
-        ...(tickData === undefined ? {} : { data: tickData }),
-      },
+      bufferResource(tick.runtime, RUNTIME_BYTES, ['uniform'], tickData),
       ...(hasEvents
         ? [
-            {
-              kind: 'buffer' as const,
-              name: tick.eventInputs,
-              size: gp.eventBufferBytes,
-              usage: ['storage'] as const,
-              ...(live === undefined ? {} : { data: encodeEventBuffer(live.intent) }),
-            },
+            bufferResource(
+              tick.eventInputs,
+              gp.eventBufferBytes,
+              ['storage'],
+              live === undefined ? undefined : encodeEventBuffer(live.intent),
+            ),
           ]
         : []),
       ...(parameterBytes === 0
         ? []
         : [
-            {
-              kind: 'buffer' as const,
-              name: tick.parameters,
-              size: parameterBytes,
-              usage: ['uniform'] as const,
-              ...(live === undefined ? {} : { data: live.intent.parameterBlock }),
-            },
+            bufferResource(
+              tick.parameters,
+              parameterBytes,
+              ['uniform'],
+              live?.intent.parameterBlock,
+            ),
           ]),
-      computeBindings(
-        plan.nextBindingLayouts,
-        tick.bindings,
-        gp.computeProgramName,
-        template,
-        () => ({
-          0: names.particles,
-          1: tick.runtime,
-          2: names.aliveIndices,
-          3: names.counters,
-          4: names.indirect,
-          5: names.scratch,
-          6: names.sharedInstances,
-          ...(hasEvents ? { 8: tick.eventInputs } : {}),
-          ...(parameterBytes === 0 ? {} : { 10: tick.parameters }),
-          ...(customStride === 0 ? {} : { 11: names.custom }),
-          ...tickDataInterfaceBindings(gp, template),
-        }),
+      computeBindings(plan.nextBindingLayouts, tick.bindings, gp.computeProgramName, template, () =>
+        simBindings(
+          gp,
+          tick.runtime,
+          names.scratch,
+          names.sharedInstances,
+          tick.eventInputs,
+          tick.parameters,
+          tickDataInterfaceBindings(gp, template),
+        ),
       ),
     );
   };
-  // Trail history is part of the per-tick simulation state.  It must
-  // be written immediately after each tick, before the next tick can
-  // mutate particles; projecting history once after the whole batch
-  // would overwrite only the latest ring slot.
   const planTrailHistoryWrites = (
     plan: FramePlan,
     gp: GroupPlan,
@@ -2217,19 +2019,19 @@ export function gpuParticleRenderFeature(
     planned: PlannedIntent,
     enabled: boolean,
   ): RenderFeatureStageFailedError | undefined => {
-    const { names, hasEvents, parameterBytes, customStride } = gp;
     const admission = plan.resourceAdmission;
     const retained = gp.retained;
     for (let rendererIndex = 0; rendererIndex < gp.renderers.length; rendererIndex++) {
       const renderer = gp.renderers[rendererIndex] as (typeof gp.renderers)[number];
-      if (renderer.enabled === false) continue;
-      if (renderer.kind !== 'trail') continue;
-      if (!gp.entryPoints.has('forgeax_vfx_trail_history_main')) continue;
+      if (
+        renderer.enabled === false ||
+        renderer.kind !== 'trail' ||
+        !gp.entryPoints.has('forgeax_vfx_trail_history_main')
+      )
+        continue;
       const history = rendererNames(gp.group.program, rendererIndex).history;
       const historyNames = tick.history[rendererIndex];
       if (historyNames === undefined) return planFailure('recovery-history-bindings-missing');
-      const historyRuntime = historyNames.runtime;
-      const historyBindings = historyNames.bindings;
       const historyData = enabled
         ? runtimeData(
             retained?.inputs === 'retained' && admission !== undefined
@@ -2245,34 +2047,25 @@ export function gpuParticleRenderFeature(
         : undefined;
       if (retained?.inputs === 'retained' && admission !== undefined) {
         if (historyData !== undefined)
-          uploadEmitterResource(admission, retained, historyRuntime, historyData);
+          uploadEmitterResource(admission, retained, historyNames.runtime, historyData);
       } else
         plan.resources.push(
-          {
-            kind: 'buffer',
-            name: historyRuntime,
-            size: RUNTIME_BYTES,
-            usage: ['uniform'],
-            ...(historyData === undefined ? {} : { data: historyData }),
-          },
+          bufferResource(historyNames.runtime, RUNTIME_BYTES, ['uniform'], historyData),
           computeBindings(
             plan.nextBindingLayouts,
-            historyBindings,
+            historyNames.bindings,
             gp.computeProgramName,
             planned.intent,
-            () => ({
-              0: names.particles,
-              1: historyRuntime,
-              2: names.aliveIndices,
-              3: names.counters,
-              4: names.indirect,
-              5: history,
-              6: names.sharedInstances,
-              ...(hasEvents ? { 8: tick.eventInputs } : {}),
-              ...(parameterBytes === 0 ? {} : { 10: tick.parameters }),
-              ...(customStride === 0 ? {} : { 11: names.custom }),
-              ...tickDataInterfaceBindings(gp, planned.intent),
-            }),
+            () =>
+              simBindings(
+                gp,
+                historyNames.runtime,
+                history,
+                gp.names.sharedInstances,
+                tick.eventInputs,
+                tick.parameters,
+                tickDataInterfaceBindings(gp, planned.intent),
+              ),
           ),
         );
       plan.passes.push({
@@ -2280,7 +2073,7 @@ export function gpuParticleRenderFeature(
         enabled,
         name: historyNames.write,
         program: gp.computeProgramName,
-        bindings: historyBindings,
+        bindings: historyNames.bindings,
         dispatches: [
           {
             kind: 'direct',
@@ -2292,12 +2085,6 @@ export function gpuParticleRenderFeature(
     }
     return undefined;
   };
-  // Each tick gets only its own immutable runtime/event input and
-  // bindings.  The particle/counter/scratch/event/history resources are
-  // shared, so dispatch order advances one emitter state rather than
-  // simulating independent q-0/q-1 copies.
-  // Tick occupancy is frame data. Retain the recent largest admitted batch's
-  // slots so a catch-up or recovery batch does not rebuild the graph.
   const recoveryTemporalOrder = (intent: VfxGpuTickIntent) => {
     if (!intent.recovering) return undefined;
     const points = (intent.recoveryContext?.dataInterfaces ?? []).flatMap((resource) =>
@@ -2338,9 +2125,6 @@ export function gpuParticleRenderFeature(
       );
       if (dispatches.length === 0) continue;
       const tickPassStart = plan.passes.length;
-      // Keep the ordinary reset boundary before the complete compute chain.
-      // A rare mid-batch reset needs a real boundary; reserving disabled
-      // copies between every tick would split steady-state compute passes.
       if (tickIndex === 0 || (enabled && planned.intent.reset))
         plan.passes.push({
           kind: 'copy',
@@ -2533,18 +2317,10 @@ export function gpuParticleRenderFeature(
       arena: retainedArena,
       admission: resourceAdmission,
     });
-    if (retained?.binding !== undefined) {
-      const prior = bindingLayouts.get(rv.names.computeBindings);
-      plan.nextBindingLayouts.set(
-        rv.names.computeBindings,
-        prior?.emitter === gp.firstIntent.emitter && prior.resource === retained.binding
-          ? prior
-          : { emitter: gp.firstIntent.emitter, resource: retained.binding },
-      );
-    }
+    if (retained?.binding !== undefined)
+      keepBindingLayout(plan, gp.firstIntent.emitter, retained.binding);
     return retained;
   };
-  /** Per-view copies of the simulated state the projection consumes. */
   const declareProjectionCopies = (
     gp: GroupPlan,
     rv: RendererView,
@@ -2555,21 +2331,11 @@ export function gpuParticleRenderFeature(
     const indirectBytes = gp.indirectWords.byteLength;
     if (retained === undefined)
       resources.push(
-        {
-          kind: 'buffer',
-          name: names.instances,
-          size: rv.instanceBytes,
-          usage: ['storage', 'vertex'],
-        },
-        { kind: 'buffer', name: names.history, size: rv.historyBytes, usage: ['storage'] },
-        { kind: 'buffer', name: names.aliveIndices, size: gp.capacity * 4, usage: ['storage'] },
-        { kind: 'buffer', name: names.counters, size: COUNTERS_BYTES, usage: ['storage'] },
-        {
-          kind: 'buffer',
-          name: names.indirect,
-          size: indirectBytes,
-          usage: ['storage', 'indirect'],
-        },
+        bufferResource(names.instances, rv.instanceBytes, ['storage', 'vertex']),
+        bufferResource(names.history, rv.historyBytes, ['storage']),
+        bufferResource(names.aliveIndices, gp.capacity * 4, ['storage']),
+        bufferResource(names.counters, COUNTERS_BYTES, ['storage']),
+        bufferResource(names.indirect, indirectBytes, ['storage', 'indirect']),
       );
     passes.push({
       kind: 'copy',
@@ -2585,7 +2351,6 @@ export function gpuParticleRenderFeature(
       ],
     });
   };
-  /** Projection runtime uniform: uploaded into retained storage (and returned) or declared. */
   const declareProjectionRuntime = (
     plan: FramePlan,
     gp: GroupPlan,
@@ -2620,33 +2385,26 @@ export function gpuParticleRenderFeature(
         );
       return projectionData;
     }
-    const { names: groupNames, hasEvents, parameterBytes, customStride } = gp;
     view.work.resources.push(
-      {
-        kind: 'buffer',
-        name: names.runtime,
-        size: RUNTIME_BYTES,
-        usage: ['uniform'],
-        ...(projectionData === undefined ? {} : { data: projectionData }),
-      },
+      bufferResource(names.runtime, RUNTIME_BYTES, ['uniform'], projectionData),
       computeBindings(
         plan.nextBindingLayouts,
         names.computeBindings,
         rv.projectionProgram,
         gp.firstIntent,
-        () => ({
-          0: groupNames.particles,
-          1: names.runtime,
-          2: names.aliveIndices,
-          3: names.counters,
-          4: names.indirect,
-          5: names.history,
-          6: names.instances,
-          ...(hasEvents ? { 8: groupNames.projectionEventInputs } : {}),
-          ...(parameterBytes === 0 ? {} : { 10: groupNames.parameters }),
-          ...(customStride === 0 ? {} : { 11: groupNames.custom }),
-          ...gp.dataInterfaces.bindings,
-        }),
+        () =>
+          simBindings(
+            gp,
+            names.runtime,
+            names.history,
+            names.instances,
+            gp.names.projectionEventInputs,
+            gp.names.parameters,
+            gp.dataInterfaces.bindings,
+            names.aliveIndices,
+            names.counters,
+            names.indirect,
+          ),
       ),
     );
     return undefined;
@@ -2714,15 +2472,6 @@ export function gpuParticleRenderFeature(
     }
     return retained;
   };
-  /**
-   * Graphics program, bindings and instance stream of one renderer view.
-   *
-   * Particle draw bindings resolve the renderer-owned View (and scene depth)
-   * group or a material group; they carry no player data. Every player of one
-   * view whose descriptor has the same content therefore draws with one
-   * program and one bindings declaration, named by that content, and only
-   * its instance stream and draw record remain per player.
-   */
   const declareGraphics = (
     gp: GroupPlan,
     rv: RendererView,
@@ -2784,7 +2533,6 @@ export function gpuParticleRenderFeature(
       drawBindings.push(declareMaterialBindings(rv));
     return { program: names.graphicsProgram, bindings: drawBindings };
   };
-  /** One view-shared program, bindings and material bindings per content key. */
   const declareSharedGraphics = (
     rv: RendererView,
     descriptor: GraphicsProgramDescriptor,
@@ -2792,42 +2540,37 @@ export function gpuParticleRenderFeature(
   ): { readonly program: string; readonly bindings: string[] } => {
     const { view } = rv;
     const sceneDepthBinding = rv.sceneDepthBinding;
-    let declared = view.work.graphics.get(shared);
-    if (declared === undefined) {
-      declared = { bindings: new Map(), materials: new Map() };
-      view.work.graphics.set(shared, declared);
+    const declared = getOrCreate(view.work.graphics, shared, () => {
       view.work.shared.push({ kind: 'graphics-program', name: shared, program: descriptor });
-    }
-    let bindings = declared.bindings.get(sceneDepthBinding);
-    if (bindings === undefined) {
-      bindings = `${shared}.bindings${sceneDepthBinding === undefined ? '' : `.d-${sceneDepthBinding}`}`;
-      declared.bindings.set(sceneDepthBinding, bindings);
+      return { bindings: new Map(), materials: new Map() };
+    });
+    const bindings = getOrCreate(declared.bindings, sceneDepthBinding, () => {
+      const name = `${shared}.bindings${sceneDepthBinding === undefined ? '' : `.d-${sceneDepthBinding}`}`;
       view.work.shared.push({
         kind: 'graphics-bindings',
-        name: bindings,
+        name,
         program: shared,
         values: viewBindingValues(sceneDepthBinding),
         ...(sceneDepthBinding !== undefined && view.depthTarget !== undefined
           ? { logicalTargets: { sceneDepth: view.depthTarget.name } }
           : {}),
       });
-    }
+      return name;
+    });
     if (!particleMaterialUsesBindings(rv.materialBindingContract))
       return { program: shared, bindings: [bindings] };
-    const worldMaterials = declared.materials;
     const material = rv.renderer.material;
-    let materialBindings = worldMaterials.get(material);
-    if (materialBindings === undefined) {
+    const materialBindings = getOrCreate(declared.materials, material, () => {
       const source = typeof material === 'number' ? `h${material}` : `s${internedId(material)}`;
-      materialBindings = `${shared}.material-bindings.${source}`;
-      worldMaterials.set(material, materialBindings);
+      const name = `${shared}.material-bindings.${source}`;
       view.work.shared.push({
         kind: 'graphics-bindings',
-        name: materialBindings,
+        name,
         program: shared,
         values: Object.freeze({ group: 1, material: Object.freeze({ handle: material }) }),
       });
-    }
+      return name;
+    });
     return { program: shared, bindings: [bindings, materialBindings] };
   };
   const declareMaterialBindings = (rv: RendererView): string => {
@@ -2842,12 +2585,6 @@ export function gpuParticleRenderFeature(
     });
     return materialBindings;
   };
-  /**
-   * Mesh geometry belongs to the mesh source, not to the player. Every player
-   * of one view that draws the same published mesh with the same vertex
-   * layout reads one geometry/index declaration (uploaded once per frame)
-   * instead of a private copy each.
-   */
   const sharedMeshGeometry = (
     gp: GroupPlan,
     rv: RendererView,
@@ -2870,13 +2607,7 @@ export function gpuParticleRenderFeature(
     const geometryBuffer = `${prefix}.geometry-buffer`;
     const geometry = `${prefix}.geometry`;
     work.shared.push(
-      {
-        kind: 'buffer',
-        name: geometryBuffer,
-        size: geometryData.byteLength,
-        usage: ['vertex'],
-        data: geometryData,
-      },
+      bufferResource(geometryBuffer, geometryData.byteLength, ['vertex'], geometryData),
       { kind: 'vertex-data', name: geometry, layout: rv.vertexLayout, buffer: geometryBuffer },
     );
     const indexUpload = particleMeshIndices(mesh);
@@ -2885,13 +2616,7 @@ export function gpuParticleRenderFeature(
       const indexBuffer = `${prefix}.index-buffer`;
       const indices = `${prefix}.indices`;
       work.shared.push(
-        {
-          kind: 'buffer',
-          name: indexBuffer,
-          size: indexUpload.byteLength,
-          usage: ['index'],
-          data: indexUpload,
-        },
+        bufferResource(indexBuffer, indexUpload.byteLength, ['index'], indexUpload),
         { kind: 'index-data', name: indices, format: rv.indexFormat, buffer: indexBuffer },
       );
       indexData = { resource: indices, format: rv.indexFormat };
@@ -3048,7 +2773,7 @@ export function gpuParticleRenderFeature(
           latest.intent.emitter,
           camera,
           gp.latestTransform,
-          worldBoundsFor(gp.group.entry, latest.intent.player, latest.intent.emitter.id),
+          gp.source?.worldBounds,
         ) &&
         latest.visible,
     };
@@ -3086,11 +2811,6 @@ export function gpuParticleRenderFeature(
     plan: FramePlan,
     group: EmitterGroup,
   ): RenderFeatureStageFailedError | undefined => {
-    const resourceStarts = plan.resourceArrays.map((array) => array.length);
-    const executionStarts =
-      plan.retainedArena === undefined
-        ? undefined
-        : plan.executionArrays.map((array) => array.length);
     const firstIntent = group.intents[0]?.intent ?? group.preparation;
     if (firstIntent === undefined) return undefined;
     const facts = describeGroup(plan, group, firstIntent);
@@ -3125,49 +2845,64 @@ export function gpuParticleRenderFeature(
     if (tickFailure !== undefined) return tickFailure;
     const viewFailure = planGroupViews(plan, gp);
     if (viewFailure !== undefined) return viewFailure;
-    plan.resourceRanges.push({
-      key: group.key,
-      starts: resourceStarts,
-      ends: plan.resourceArrays.map((array) => array.length),
-    });
-    if (executionStarts !== undefined)
-      plan.executionRanges.set(group.key, {
-        starts: executionStarts,
-        ends: plan.executionArrays.map((array) => array.length),
-      });
     return undefined;
   };
-  /**
-   * Restore authored command order after sorted arena allocation, then
-   * finish shared declarations and coalesce compute, copy and raster work.
-   */
-  const finishPlanOrder = (plan: FramePlan, originalGroups: readonly EmitterGroup[]): void => {
-    // Allocate cold slots in the same sorted declaration order as the Arena
-    // owner, then restore the original command and transparent draw order.
-    if (plan.retainedArena !== undefined) {
-      const frameIndices = restoreGroupDeclarationOrder(
-        plan.executionArrays,
-        plan.executionRanges,
-        originalGroups,
-      );
-      for (const stream of plan.streams.values())
-        if (stream.ranges !== undefined) remapTickPassRanges(stream.ranges, frameIndices);
+  const declareGroups = (plan: FramePlan): RenderFeatureStageFailedError | undefined => {
+    // Matching orders need neither range tracking nor a second copy of any declarations.
+    let previous: EmitterGroup | undefined;
+    let orderedGroups = true;
+    for (const group of plan.groups.values()) {
+      if (previous && compareKeys(previous, group) > 0) {
+        orderedGroups = false;
+        break;
+      }
+      previous = group;
     }
+    if (orderedGroups) {
+      for (const group of plan.groups.values()) {
+        const failure = planGroup(plan, group);
+        if (failure) return failure;
+      }
+      return undefined;
+    }
+    const authored = [...plan.groups.values()];
+    const sorted = authored.slice().sort(compareKeys);
+    const retained = plan.retainedArena !== undefined;
+    const arrays: (PlanPass | PlanResource)[][] = retained
+      ? [plan.passes, ...plan.viewWork.flatMap((work) => [work.passes, work.opaque, work.blended])]
+      : [plan.resources, ...plan.viewWork.map((work) => work.resources)];
+    const ranges = new Map<EmitterGroup, GroupDeclarationRanges>();
+    const offsets = arrays.map((array) => array.length);
+    let starts = offsets;
+    for (const group of retained ? sorted : authored) {
+      const failure = planGroup(plan, group);
+      if (failure) return failure;
+      const ends = arrays.map((array) => array.length);
+      ranges.set(group, { starts, ends });
+      starts = ends;
+    }
+    // The Arena needs stable key order. Commands, including translucent draws, use authored order.
+    const frameIndices = retained ? ([] as number[]) : undefined;
+    const ordered = (retained ? authored : sorted).map(
+      (group) => ranges.get(group) as GroupDeclarationRanges,
+    );
+    reorderDeclarations(arrays, ordered, offsets, frameIndices);
+    if (frameIndices) {
+      for (const stream of plan.streams.values()) {
+        if (stream.ranges) remapTickPassRanges(stream.ranges, frameIndices);
+      }
+    }
+    return undefined;
+  };
+  const finishPlanOrder = (plan: FramePlan): void => {
     reorderStreamTickBlocks(plan.passes, plan.streams.values());
-    // View passes retain authored stream order for premultiplied-alpha composition.
-    sortGroupDeclarations(plan.resourceArrays, plan.resourceRanges);
     for (const work of plan.viewWork) {
       if (work.shared.length === 0) continue;
       work.shared.sort(compareSharedDeclarations);
       for (const resource of work.shared) work.resources.push(resource);
     }
     if (plan.resetZeroBytes > 0)
-      plan.resources.push({
-        kind: 'buffer',
-        name: RESET_ZERO,
-        size: plan.resetZeroBytes,
-        usage: ['copy-src'],
-      });
+      plan.resources.push(bufferResource(RESET_ZERO, plan.resetZeroBytes, ['copy-src']));
     const bindingsOf = (name: string) => plan.nextBindingLayouts.get(name)?.resource;
     coalesceComputeWork(plan.passes, plan.privateComputePrograms, bindingsOf);
     for (const work of plan.viewWork)
@@ -3184,24 +2919,13 @@ export function gpuParticleRenderFeature(
         ...coalesceVfxRasterPasses(work.blended, 'blended'),
       );
   };
-  const pendingEntry = (
-    plan: FramePlan,
-    entry: ExtractedWorld,
-    observation: VfxRenderObservation,
-    requiredPasses: readonly string[],
-  ): PendingEntry => ({
-    source: entry,
-    generation: plan.resolution.context.generation,
-    outcomes:
-      plan.outcomesByEntry.get(entry) ??
-      entry.intents.map((intent) => ({ intent, state: 'deferred' as const })),
-    observation,
-    requiredPasses,
-    // Device state is rebuilt only when this plan saw the full retained roster.
-    rebuilt: !plan.resolution.missingRetained.has(entry.runtimeId),
-  });
   const sourceFeedback = (plan: FramePlan, entry: ExtractedWorld) => {
-    const outcomes = plan.outcomesByEntry.get(entry) ?? [];
+    const acknowledged: number[] = [];
+    const published: number[] = [];
+    for (const { sequence, state } of plan.outcomes) {
+      acknowledged.push(sequence);
+      if (state === 'dispatched') published.push(sequence);
+    }
     return {
       runtimeId: entry.runtimeId,
       renderGeneration: entry.renderGeneration,
@@ -3224,12 +2948,8 @@ export function gpuParticleRenderFeature(
           ),
         ),
       })),
-      acknowledged: outcomes
-        .filter((row) => row.state !== 'deferred')
-        .map((row) => row.intent.sequence),
-      published: outcomes
-        .filter((row) => row.state === 'dispatched')
-        .map((row) => row.intent.sequence),
+      acknowledged,
+      published,
       missingRetained: plan.resolution.missingRetained.get(entry.runtimeId) ?? [],
       missingIntents: plan.resolution.missingIntents.get(entry.runtimeId) ?? [],
     };
@@ -3310,22 +3030,25 @@ export function gpuParticleRenderFeature(
       plan.passes,
       ...plan.viewWork.map((work) => work.passes),
     ]);
-    // Every entry of one frame requires the same enabled frame passes.
+    const source = frame.source;
+    const feedback = source === undefined ? undefined : sourceFeedback(plan, source);
     const requiredPasses: string[] = [];
     for (const pass of plan.passes) if (pass.enabled !== false) requiredPasses.push(pass.name);
     pendingFrames.set(frame.frameNumber, {
-      entries:
-        frame.source === undefined
-          ? []
-          : [pendingEntry(plan, frame.source, observation, requiredPasses)],
-      fields: [...plan.fieldNames],
+      receipt: source &&
+        feedback && {
+          runtimeId: source.runtimeId,
+          ledger: runtimeStates.get(source.runtimeId)?.submitted,
+          rebuilt: !plan.resolution.missingRetained.has(source.runtimeId),
+          outcomes: plan.outcomes,
+          gpuEvents: feedback.gpuEvents,
+          requiredPasses,
+          observation,
+        },
+      fields: plan.fieldNames,
       generation: context.generation,
     });
-    const feedback = frame.source === undefined ? [] : [sourceFeedback(plan, frame.source)];
-    eventFeedbacks.set(
-      frame.frameNumber,
-      feedback.map((row) => ({ runtimeId: row.runtimeId, batches: row.gpuEvents })),
-    );
+    const sourceRows = feedback === undefined ? [] : [feedback];
     for (const key of receivedRetained.keys())
       if (!plan.resolution.liveRetained.has(key)) receivedRetained.delete(key);
     recentQueued.endFrame();
@@ -3361,23 +3084,16 @@ export function gpuParticleRenderFeature(
       retainBufferLayouts(nextBufferLayouts, row.resources as PlanResource[]);
     spareBufferLayouts = bufferLayouts;
     bufferLayouts = nextBufferLayouts;
-    if (nativePlan === undefined) return { work: packed, sourceFeedback: feedback, readbacks };
-    return nativePlan.finish(packed, feedback, { batchReadOnlyDepthRaster: true, readbacks });
+    if (nativePlan === undefined) return { work: packed, sourceFeedback: sourceRows, readbacks };
+    return nativePlan.finish(packed, sourceRows, { batchReadOnlyDepthRaster: true, readbacks });
   };
   const feature: VfxParticleRenderFeature = {
     identity: IDENTITY,
     ...(options.dependencies === undefined ? {} : { dependencies: options.dependencies }),
     capture: options.capture ?? 'all',
-    // Particles are scene radiance. The post placement runs after the TAA
-    // resolve and writes the pre-resolve scene target, which the post chain no
-    // longer reads, so every particle vanished whenever TAA was enabled.
     placement: 'scene',
     ...(options.isolateViewGraph === true ? { viewGraph: 'transient' as const } : {}),
     requiredCapabilities: ['compute', 'indirectDrawing'],
-    // Generated emitter programs are first-use assets. They must hand a
-    // WebGPU module to the prepared feature pipeline without waiting for the
-    // diagnostic-only getCompilationInfo() round trip; pipeline creation still
-    // validates the module before the pass is submitted.
     shaderModuleMode: 'immediate',
     requiredMaterialShaders: Object.freeze([
       ...Object.values(PARTICLE_SHADER_IDENTIFIERS),
@@ -3387,15 +3103,11 @@ export function gpuParticleRenderFeature(
     ]),
     extract: (context) => {
       let visibility: ReturnType<typeof createEmitterVisibility> | undefined;
-      // A rejected recovery candidate can outlive the frame that produced it.
-      // Keep the producer-owned submission ledger bounded even when a host
-      // disappears before it can call onFrameAborted.
       const resetExtractionSession = () => {
         for (const frameNumber of pendingFrames.keys()) {
           if (frameNumber + 4 < context.frameNumber) pendingFrames.delete(frameNumber);
         }
         sourceRuntimes.clear();
-        // A new receiver session starts with empty caches: adopt and send everything again.
         if (context.receiverSession !== receiverSession) {
           receiverSession = context.receiverSession;
           adoptedRetained.clear();
@@ -3408,11 +3120,7 @@ export function gpuParticleRenderFeature(
       const world = context.world;
       const scopedInterfaces = options.dataInterfacesForWorld?.(world);
       if (scopedInterfaces) worldInterfaces.set(worldId(world), new WeakRef(scopedInterfaces));
-      const releaseDeadInterfaceOwners = () => {
-        for (const [id, registry] of worldInterfaces)
-          if (!registry.deref()) worldInterfaces.delete(id);
-      };
-      releaseDeadInterfaceOwners();
+      pruneWeakRefs(worldInterfaces);
       const camera = world.hasResource(VFX_GPU_RUNTIME_RESOURCE_KEY)
         ? options.camera.read(world, context.views)
         : undefined;
@@ -3456,8 +3164,7 @@ export function gpuParticleRenderFeature(
           ? world.getResource(VFX_GPU_EVENT_OUTPUT)
           : undefined;
         if (eventOutput) sourceEventStreams.set(runtimeId(runtime), new WeakRef(eventOutput));
-        for (const [id, stream] of sourceEventStreams)
-          if (!stream.deref()) sourceEventStreams.delete(id);
+        pruneWeakRefs(sourceEventStreams);
         const retained: PublishedWorld['retained'][number][] = [];
         const preparationPlayers = new Set<EntityHandle>();
         const emitterState = new Map<string, PublishedEmitterState>();
@@ -3490,11 +3197,10 @@ export function gpuParticleRenderFeature(
           worldSource: Float32Array | undefined;
         }
         const playerFacts = new Map<EntityHandle, PlayerFacts>();
-        const factsOf = (player: EntityHandle): PlayerFacts => {
-          let facts = playerFacts.get(player);
-          if (facts === undefined) {
+        const factsOf = (player: EntityHandle): PlayerFacts =>
+          getOrCreate(playerFacts, player, () => {
             const intent = world.get(player, ParticleEffectPlayer);
-            facts = {
+            return {
               renderLayers: intent.ok ? intent.value.renderLayers : 1,
               preparePipelines: intent.ok && intent.value.preparePipelines,
               prepareOnly: intent.ok && intent.value.preparePipelines && !intent.value.playing,
@@ -3502,21 +3208,13 @@ export function gpuParticleRenderFeature(
               world: undefined,
               worldSource: undefined,
             };
-            playerFacts.set(player, facts);
-          }
-          return facts;
-        };
+          });
         const playerTransforms = new Map<EntityHandle, Float32Array>();
-        /** Scene world transform of one player, read once per extracted frame. */
-        const playerWorld = (player: EntityHandle): Float32Array => {
-          let transform = playerTransforms.get(player);
-          if (transform === undefined) {
+        const playerWorld = (player: EntityHandle): Float32Array =>
+          getOrCreate(playerTransforms, player, () => {
             const read = world.get(player, GlobalTransform);
-            transform = read.ok ? read.value.world : IDENTITY_MATRIX;
-            playerTransforms.set(player, transform);
-          }
-          return transform;
-        };
+            return read.ok ? read.value.world : IDENTITY_MATRIX;
+          });
         let identityCopy: Float32Array | undefined;
         /** Snapshot of one emitter transform; identical sources share one published copy. */
         const publishedTransform = (player: EntityHandle, localToWorld: Float32Array) => {
@@ -3682,13 +3380,9 @@ export function gpuParticleRenderFeature(
             }
           }
         };
-        // Refresh frustum state from live emitter sources even when a paused
-        // or restart-on-visible emitter has no queued tick.  Otherwise a
-        // camera move back into its bounds can never produce the next intent.
         runtime.forEachEmitterSource(
           world,
           ({ player, emitter, effect, instanceGeneration, forceFields }) => {
-            // Capture only reads the runtime, so this is also the committed intent below.
             const intent = runtime.lastCommittedEmitter(player, emitter.id);
             const localToWorld =
               (intent?.emitter ?? emitter).space === 'world'
@@ -3697,10 +3391,7 @@ export function gpuParticleRenderFeature(
             const visible = visibleInAnyView(emitter, localToWorld, player);
             captureEmitter(player, emitter, effect, localToWorld, instanceGeneration, forceFields);
             if (intent !== undefined && !preparationPlayers.has(player)) {
-              // Retained queued work owns its previous geometry and material leases.
               if (intent.emitter !== emitter) captureResources(player, intent.emitter);
-              // Field texture versions stay referenced even when the receiver
-              // already holds this exact intent.
               const published = publishIntent(intent);
               const adopted =
                 adoptedRetained.get(
@@ -3722,14 +3413,8 @@ export function gpuParticleRenderFeature(
             }
           },
         );
-        // Keep every queued intent in the extracted frame.  Plan assigns each
-        // intent an explicit terminal state (dispatched/skipped/deferred), so a
-        // filtered head can never block an acknowledged tail or be silently
-        // removed by a later global commit.
         const intents = runtime.snapshot();
         for (const intent of intents) {
-          // A parked player keeps only its current resource intent. Queued
-          // ticks remain below for exact acknowledgement, never stale metadata.
           if (preparationPlayers.has(intent.player)) continue;
           const localToWorld =
             intent.emitter.space === 'world' ? IDENTITY_MATRIX : playerWorld(intent.player);
@@ -3745,6 +3430,7 @@ export function gpuParticleRenderFeature(
         if (meshFailure !== undefined) return err(meshFailure);
         const sceneSdf = options.sceneSdf?.read(world);
         queuedSessions ??= new Map();
+        const sessionKey = `${runtimeId(runtime)}:${runtime.renderGeneration ?? 0}`;
         const recovery: NonNullable<PublishedWorld['recovery']>[number][] = [];
         const recoveryErrors: VfxGpuRecoveryError[] = [];
         const recoverySessions = queuedSessions;
@@ -3763,7 +3449,7 @@ export function gpuParticleRenderFeature(
               inputs: publishQueuedIntents(
                 intentPublication,
                 recoverySessions,
-                `${String(runtimeId(runtime))}:${String(runtime.renderGeneration ?? 0)}`,
+                sessionKey,
                 captured.value,
                 publishIntent,
                 (input) => !input.forceFields,
@@ -3792,11 +3478,10 @@ export function gpuParticleRenderFeature(
           renderGeneration: runtime.renderGeneration ?? 0,
           camera,
           views,
-          // Field intents carry exact per-tick texture versions and are always published.
           intents: publishQueuedIntents(
             intentPublication,
             queuedSessions,
-            `${runtimeId(runtime)}:${runtime.renderGeneration ?? 0}`,
+            sessionKey,
             intents,
             publishIntent,
             (intent) => !intent.forceFields,
@@ -3817,18 +3502,13 @@ export function gpuParticleRenderFeature(
     requiresPreparation: (frame) => vfxFrameRequiresPreparation(frame.source),
     plan: (sourceFrame, context) => {
       if (!planningStarted && isEmptyVfxSource(sourceFrame.source)) {
-        // Preserve the ordinary submission/abort and source-feedback barrier.
-        // First playback enters full planning; subsequent empty frames retain
-        // its normal retirement and recovery path.
         pendingFrames.set(sourceFrame.frameNumber, {
-          entries: [],
-          fields: [],
+          fields: EMPTY_FIELDS,
           generation: context.generation,
         });
         return emptyVfxFramePlan(sourceFrame.source, context);
       }
       planningStarted = true;
-      // Retained writes consume bytes now; declaration payloads remain independent.
       const runtimeScratch = createRuntimeStorage();
       const emitterVisible = createEmitterVisibility();
       packArenas?.discardRetainedFrame();
@@ -3857,16 +3537,8 @@ export function gpuParticleRenderFeature(
       const plan = createFramePlan(resolution, frame, runtimeScratch);
       if (frame.source !== undefined) {
         const entry = frame.source;
-        const failure = classifyQueuedIntents(plan, entry);
+        const failure = classifyQueuedIntents(plan, entry) ?? keepRetainedGroups(plan, entry);
         if (failure !== undefined) return err(failure);
-      }
-      if (frame.source !== undefined) {
-        const entry = frame.source;
-        const failure = keepRetainedGroups(plan, entry);
-        if (failure !== undefined) return err(failure);
-      }
-      if (frame.source !== undefined) {
-        const entry = frame.source;
         addPreparationGroups(plan, entry);
       }
       collectArenaOwners(plan);
@@ -3879,64 +3551,39 @@ export function gpuParticleRenderFeature(
               generation: context.generation,
               ...(context.limits === undefined ? {} : { limits: context.limits }),
             });
-      // Declaration order can be stable without changing pass execution order.
-      // These ranges belong to this producer's private arrays; no author names,
-      // getters or metadata are inspected to establish the group identity.
-      // New GPU buffers are zero initialized. One immutable source serves all
-      // reset copies without per-emitter mirrors or CPU zero-array uploads.
-      const originalGroups = [...plan.groups.values()];
-      const orderedGroups =
-        plan.retainedArena === undefined ? originalGroups : [...originalGroups].sort(compareKeys);
-      for (const group of orderedGroups) {
-        const failure = planGroup(plan, group);
-        if (failure !== undefined) return err(failure);
-      }
-      finishPlanOrder(plan, originalGroups);
+      const failure = declareGroups(plan);
+      if (failure) return err(failure);
+      finishPlanOrder(plan);
       return ok<RenderFeaturePlan>(publishPlan(plan));
     },
     onFrameSubmitted: (frame, submission?: RenderFeatureSubmission) => {
       const pending = pendingFrames.get(frame.frameNumber);
       if (pending === undefined) return;
       pendingFrames.delete(frame.frameNumber);
+      const { receipt } = pending;
       if (submission !== undefined) {
         const executed = submission.works.find((work) => work.scope === 'frame');
-        const names = new Set(executed?.passes.map((pass) => pass.name));
-        if (
-          executed === undefined ||
-          pending.entries.some((entry) => entry.requiredPasses.some((name) => !names.has(name)))
-        )
-          return;
-      }
-      for (const row of eventFeedbacks.get(frame.frameNumber) ?? [])
-        gpuEventReadbacks.submitted(row.runtimeId, row.batches);
-      eventFeedbacks.delete(frame.frameNumber);
-      const live = new Set(pending.fields);
-      for (const name of uploadedFields.keys()) if (!live.has(name)) uploadedFields.delete(name);
-      for (const name of pending.fields) uploadedFields.set(name, pending.generation);
-      for (const entry of pending.entries) {
-        const state = runtimeState(entry.source.runtimeId);
-        // Device rebuild replays every retained stream at once. Keep rebuilding
-        // until a submitted frame planned the full roster, including resends.
-        if (entry.rebuilt) state.submittedDeviceGeneration = entry.generation;
-        // A deferred provider or target is an ordered barrier for its own
-        // player/emitter stream. Other streams may still have terminal work in
-        // this frame, so acknowledge those exact sequences without dropping
-        // the deferred intents that must retry later.
-        for (const outcome of entry.outcomes) {
-          if (outcome.state === 'deferred') continue;
-          state.submitted?.terminal.set(outcome.intent.sequence, outcome.state);
+        if (executed === undefined) return;
+        if (receipt && receipt.requiredPasses.length > 0) {
+          const names = new Set(executed.passes.map((pass) => pass.name));
+          if (receipt.requiredPasses.some((name) => !names.has(name))) return;
         }
       }
-      const planned = pending.entries[0]?.observation;
+      if (receipt) {
+        const state = runtimeStates.get(receipt.runtimeId);
+        // A late submission only commits ticks to the runtime and device that planned them.
+        if (!state || !receipt.ledger || state.submitted !== receipt.ledger) return;
+        gpuEventReadbacks.submitted(receipt.runtimeId, receipt.gpuEvents);
+        if (receipt.rebuilt) state.submittedDeviceGeneration = pending.generation;
+        for (const { sequence, state: outcome } of receipt.outcomes)
+          receipt.ledger.terminal.set(sequence, outcome);
+      }
+      for (const name of uploadedFields.keys())
+        if (!pending.fields.has(name)) uploadedFields.delete(name);
+      for (const name of pending.fields) uploadedFields.set(name, pending.generation);
+      const planned = receipt?.observation;
       if (planned === undefined) {
-        // A valid frame may have no attached worlds.  Publish that empty
-        // submission so inspection cannot retain a detached world's receipt.
-        lastObservation = Object.freeze({
-          frameNumber: frame.frameNumber,
-          dispatches: 0,
-          indirectDraws: 0,
-          subjectOutputs: 0,
-        });
+        lastObservation = emptyObservation(frame.frameNumber);
       } else {
         lastObservation =
           submission === undefined ? planned : submittedObservation(frame.frameNumber, submission);
@@ -4037,7 +3684,6 @@ export function gpuParticleRenderFeature(
     onSourceFrameDiscarded: (frame) => intentPublication.discard(frame.frameNumber),
     onFrameAborted: (frame) => {
       gpuEventReadbacks.abort(frame.frameNumber);
-      eventFeedbacks.delete(frame.frameNumber);
       pendingFrames.delete(frame.frameNumber);
     },
     inspect: () => lastObservation,
@@ -4063,6 +3709,7 @@ import {
   planFailure,
   RESET_ZERO,
   type RetainedEmitter,
+  type VfxDataInterfaceOwner,
   type VfxGpuTickIntent,
   type VfxParticleRenderFeature,
 } from './gpu-particle-publication';

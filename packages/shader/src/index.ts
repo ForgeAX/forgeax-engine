@@ -21,13 +21,9 @@
 // - ManifestEntry — re-exported from `@forgeax/engine-types` (manifest schema SSOT)
 
 export type { ManifestEntry, ParamSchemaEntry } from '@forgeax/engine-types';
-export {
-  CANONICAL_RECEIVER_REASON,
-  CANONICAL_RECEIVER_RECONSTRUCTION_BODY_WGSL,
-  CANONICAL_RECEIVER_RECONSTRUCTION_WGSL,
-  CANONICAL_RECEIVER_STATE,
-} from './canonical-receiver-reconstruction-wgsl.js';
+export * from './canonical-receiver-reconstruction-wgsl.js';
 export { DIRECT_DFG_LUT_SIZE, directDfgLutBytes } from './direct-dfg-lut-data.js';
+export * from './embedded-wgsl.js';
 export {
   expandShaderManifestPublication,
   materialShaderSourceEquals,
@@ -36,24 +32,13 @@ export {
   SHADER_MANIFEST_PUBLICATION_VERSION,
   shaderSourceDigestInput,
 } from './manifest-publication.js';
-export { SCREEN_PROBE_CANDIDATE_WGSL } from './screen-probe-candidate-source';
-export {
-  SCREEN_PROBE_CURRENT_SUPPORT_MASK,
-  SCREEN_PROBE_RECONSTRUCTION_WGSL,
-} from './screen-probe-reconstruction';
+export * from './screen-probe-reconstruction';
 export { SDF_INSTANCE_WORD_GUARDS_WGSL } from './sdf-instance-word-guards-wgsl.js';
 export { SDF_MESH_DF_APPROX_WGSL } from './sdf-mesh-df-approx-wgsl.js';
 export { SDF_MESH_MARCH_STATE, SDF_MESH_MARCH_WGSL } from './sdf-mesh-march-wgsl.js';
 export { SDF_SCENE_TEXTURE_LAYOUT, SDF_SCENE_TEXTURE_READ_WGSL } from './sdf-scene-texture-wgsl.js';
-export {
-  SDF_SURFACE_CANDIDATE_STATE,
-  SDF_SURFACE_CANDIDATES_WGSL,
-  sdfSurfaceCandidatesWgsl,
-} from './sdf-surface-candidates-wgsl.js';
-export {
-  SDF_SURFACE_INTERSECTION_WGSL,
-  SDF_SURFACE_LOCAL_RAY_WGSL,
-} from './sdf-surface-intersection-wgsl.js';
+export * from './sdf-surface-candidates-wgsl.js';
+export * from './sdf-surface-intersection-wgsl.js';
 export { SDF_SURFACE_MARCH_FOUNDATION_WGSL } from './sdf-surface-march-wgsl.js';
 export { SDF_SURFACE_POOL_LAYOUT, SDF_SURFACE_POOL_WGSL } from './sdf-surface-pool-wgsl.js';
 export {
@@ -206,25 +191,14 @@ export const BUILTIN_MATERIAL_MODULES = {
 export const DEFAULT_STANDARD_SURFACE_MODULE =
   'forgeax_material::default_standard_surface' as const;
 
-/** Runtime WGSL for the fixed-cohort, same-frame auto exposure meter. */
-export { AUTO_EXPOSURE_FRAGMENT_WGSL, AUTO_EXPOSURE_METER_WGSL } from './auto-exposure-source';
-export {
-  LIGHT_TEXTURE_RESAMPLE_COMPUTE_IDENTIFIER,
-  LIGHT_TEXTURE_RESAMPLE_FRAGMENT_IDENTIFIER,
-} from './light-texture-resample.js';
+export * from './light-texture-resample.js';
 /**
  * Full-resolution raw-depth producer used by the Standard single-layer
  * medium graph. This is a post-process source rather than a material module:
  * it copies the opaque depth attachment into an independent sampled r32float
  * target before the medium color pass writes scene depth.
  */
-export {
-  SINGLE_LAYER_MEDIUM_MSAA_PAIRED_COLOR_WGSL,
-  SINGLE_LAYER_MEDIUM_MSAA_PAIRED_WGSL,
-  SINGLE_LAYER_MEDIUM_MSAA_RAW_DEPTH_WGSL,
-  SINGLE_LAYER_MEDIUM_RAW_DEPTH_WGSL,
-} from './single-layer-medium-raw-depth.js';
-export { SKY_SH_WGSL } from './sky-sh-source';
+export * from './single-layer-medium-raw-depth.js';
 
 /**
  * Material modules whose shader source and parameter contract are owned by
@@ -347,8 +321,6 @@ export function createBuiltinMaterialAsset(kind: BuiltinMaterialKind): MaterialA
  */
 export const TONEMAP_LUMINANCE_EPSILON = 1e-5;
 
-export { BLOOM_PREFILTER_WGSL, POST_SCENE_COLOR_HALF_WGSL } from './bloom-source';
-export { DEPTH_OF_FIELD_TILES_WGSL } from './depth-of-field-tiles-source';
 export { FIELD_VISIBILITY_BOUNDS_WGSL } from './field-visibility-wgsl';
 export { manifestShaderSource } from './manifest-publication';
 export { materialShaderSource } from './manifest-publication.js';
@@ -365,15 +337,7 @@ export {
   materialShaderVertexInputRequired,
   type PipelineGroup2Contract,
 } from './material/program.js';
-export {
-  admitRayMaterial,
-  admitRayMaterialValues,
-  type RayMaterialError,
-  type RaySurfaceProgram,
-  rayMaterialContract,
-  rayMaterialFailure,
-  rayMaterialNeedsCoverage,
-} from './material/ray-program';
+export * from './material/ray-program';
 export { isRuntimeMaterialVariantFamily } from './material/variant-family.js';
 export { declaredMaterialVertexInputs } from './material/vertex-inputs.js';
 export {
@@ -408,70 +372,16 @@ export {
   type ShaderTemplateManifest,
   shaderTemplateVariantEntry,
 } from './program-template-manifest.js';
-export {
-  MOTION_BLUR_SCENE_VELOCITY_WGSL,
-  SCENE_VELOCITY_RECONSTRUCTION_WGSL,
-  SCENE_VELOCITY_WITH_DEPTH_OVERRIDE,
-  TAA_SCENE_VELOCITY_WGSL,
-} from './scene-velocity-source';
+export * from './scene-velocity-source';
 export {
   SDF_SURFACE_BOUNDS_WGSL,
   SDF_SURFACE_TRACE_ROOT_WGSL,
   SDF_SURFACE_TRACE_WGSL,
   SDF_SURFACE_TRACE_WITH_BOUNDS_WGSL,
 } from './sdf-surface-trace-wgsl';
-export { SMAA_BLEND_WGSL } from './smaa-blend-source';
 export { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from './standard-output.js';
-export {
-  TEXTURE_GENERATOR_VERTEX_ENTRY,
-  TEXTURE_GENERATOR_VERTEX_SOURCE,
-  TEXTURE_GENERATOR_VOLUME_GROUP,
-  TEXTURE_GENERATOR_VOLUME_SOURCE,
-} from './texture-generator-source.js';
+export * from './texture-generator-source.js';
 export { TONEMAP_PARAMS_LAYOUT, TONEMAP_SHADER_MODE } from './tonemap.js';
 /** Renderer-owned TSR analysis and reconstruction programs. */
-export {
-  TSR_ANALYZE_FRAGMENT_WGSL,
-  TSR_ANALYZE_WGSL,
-  TSR_CLAMP_FRAGMENT_WGSL,
-  TSR_CLAMP_WGSL,
-  TSR_DILATE_FRAGMENT_VELOCITY_WGSL,
-  TSR_DILATE_FRAGMENT_WGSL,
-  TSR_DILATE_VELOCITY_WGSL,
-  TSR_DILATE_WGSL,
-  TSR_FLICKER_LUMA_FRAGMENT_WGSL,
-  TSR_FLICKER_LUMA_WGSL,
-  TSR_MEASURE_FRAGMENT_WGSL,
-  TSR_MEASURE_WGSL,
-  TSR_MOIRE_CLAMP_FRAGMENT_WGSL,
-  TSR_MOIRE_CLAMP_WGSL,
-  TSR_MOIRE_HISTORY_FRAGMENT_WGSL,
-  TSR_MOIRE_HISTORY_WGSL,
-  TSR_MOIRE_MEASURE_FRAGMENT_WGSL,
-  TSR_MOIRE_MEASURE_WGSL,
-  TSR_MOIRE_UPDATE_FRAGMENT_WGSL,
-  TSR_MOIRE_UPDATE_WGSL,
-  TSR_MOIRE_WGSL,
-  TSR_OPAQUE_FRAGMENT_WGSL,
-  TSR_OPAQUE_WGSL,
-  TSR_RECONSTRUCT_FRAGMENT_VELOCITY_WGSL,
-  TSR_RECONSTRUCT_FRAGMENT_WGSL,
-  TSR_RECONSTRUCT_HALF_VELOCITY_WGSL,
-  TSR_RECONSTRUCT_HALF_WGSL,
-  TSR_RECONSTRUCT_VELOCITY_WGSL,
-  TSR_RECONSTRUCT_WGSL,
-  TSR_REJECT_FRAGMENT_WGSL,
-  TSR_REJECT_FUSED_WGSL,
-  TSR_REJECT_WGSL,
-  TSR_RESOLVE_FRAGMENT_WGSL,
-  TSR_RESOLVE_WGSL,
-  TSR_RESURRECT_CLAMP_FRAGMENT_WGSL,
-  TSR_RESURRECT_CLAMP_WGSL,
-  TSR_RESURRECT_GUIDE_FRAGMENT_WGSL,
-  TSR_RESURRECT_GUIDE_WGSL,
-  TSR_RESURRECT_MEASURE_FRAGMENT_WGSL,
-  TSR_RESURRECT_MEASURE_WGSL,
-  TSR_SPATIAL_FRAGMENT_WGSL,
-  TSR_SPATIAL_WGSL,
-} from './tsr-source';
+export * from './tsr-source';
 export { materialShaderAxes, materialShaderHasVariants } from './types.js';

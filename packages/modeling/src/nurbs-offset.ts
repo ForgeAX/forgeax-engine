@@ -1,5 +1,10 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { type ModelingError, modelingError } from './errors';
+import {
+  degenerateGeometry,
+  failedPrecondition,
+  type ModelingError,
+  modelingError,
+} from './errors';
 import type { Tuple3 } from './geom';
 import {
   checkSurface,
@@ -97,13 +102,7 @@ function parameterError(
       const v = v0 + (v1 - v0) * tv;
       const curvature = surfaceCurvature(source, u, v);
       if (curvature === undefined)
-        return err(
-          modelingError(
-            'model-degenerate',
-            'the surface normal is defined at every offset sample',
-            { u, v },
-          ),
-        );
+        return degenerateGeometry('the surface normal is defined at every offset sample', { u, v });
       const exact: Tuple3 = [
         curvature.point[0] + distance * curvature.normal[0],
         curvature.point[1] + distance * curvature.normal[1],
@@ -192,13 +191,7 @@ export function offsetSurface(
       const v = v0 + (v1 - v0) * tv;
       const curvature = surfaceCurvature(s, u, v);
       if (curvature === undefined)
-        return err(
-          modelingError(
-            'model-degenerate',
-            'the surface normal is defined at every offset sample',
-            { u, v },
-          ),
-        );
+        return degenerateGeometry('the surface normal is defined at every offset sample', { u, v });
 
       // Principal curvature is normal-dot-second-derivative. With this convention, the
       // offset derivative has factor (1 - distance * k); an outward cylinder has k = -1/R.
@@ -219,12 +212,9 @@ export function offsetSurface(
     }
   }
   if (limiting !== undefined && Math.abs(distance) >= limiting.radius)
-    return err(
-      modelingError(
-        'model-precondition',
-        'offset distance is smaller than every sampled radius on the side of motion',
-        limiting,
-      ),
+    return failedPrecondition(
+      'offset distance is smaller than every sampled radius on the side of motion',
+      limiting,
     );
 
   const parameters = { u: us, v: vs };

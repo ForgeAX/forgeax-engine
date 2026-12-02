@@ -12,9 +12,9 @@ import type {
   ImportProduct,
   Result,
 } from '@forgeax/engine-types';
-import { err, ok } from '@forgeax/engine-types';
+import { err, ok, sha256Async } from '@forgeax/engine-types';
 import { projectMaterialPayloadTransport } from './material-pack-transport.js';
-import { normaliseForPack } from './pack-value.js';
+import { buildArtifactDescriptor, defined, normaliseForPack } from './pack-value.js';
 
 export interface TerminalImportProduct<P = unknown> extends ImportProduct<P> {
   readonly refs: readonly AssetRef[];
@@ -46,32 +46,31 @@ function invalidProduct(field: string): Result<never, ImportProductContractError
   });
 }
 
+export function flattenAssetArtifacts(
+  assets: readonly Pick<ImportedAsset<unknown>, 'guid' | 'artifacts'>[],
+) {
+  return Object.fromEntries(
+    assets.flatMap((asset) =>
+      Object.entries(asset.artifacts).map(([key, artifact]) => [`${asset.guid}/${key}`, artifact]),
+    ),
+  );
+}
+
 export function createImportProduct<P = unknown>(
   input: TerminalImportProduct<P>,
 ): Result<TerminalImportProduct<P>, ImportProductContractError> {
-  if (!Array.isArray(input.assets)) return invalidProduct('assets');
-  if (!Array.isArray(input.sourceDependencies)) return invalidProduct('sourceDependencies');
+  for (const field of ['assets', 'sourceDependencies', 'refs', 'receipts', 'diagnostics'] as const)
+    if (!Array.isArray(input[field])) return invalidProduct(field);
   if (input.sourceRevision.trim().length === 0) return invalidProduct('sourceRevision');
-  if (!Array.isArray(input.refs)) return invalidProduct('refs');
-  if (input.artifacts === null || typeof input.artifacts !== 'object') {
+  if (input.artifacts === null || typeof input.artifacts !== 'object')
     return invalidProduct('artifacts');
-  }
-  if (!Array.isArray(input.receipts)) return invalidProduct('receipts');
-  if (!Array.isArray(input.diagnostics)) return invalidProduct('diagnostics');
   return ok({ ...input });
 }
 
-async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  const subtle = globalThis.crypto?.subtle;
-  if (subtle === undefined) throw new Error('Web Crypto API is required for importer digests');
-  const owned = new Uint8Array(bytes.byteLength);
-  owned.set(bytes);
-  const digest = await subtle.digest('SHA-256', owned.buffer);
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
-}
-
-async function artifactDigest(bytes: Uint8Array): Promise<string> {
-  return `sha256:${await sha256Hex(bytes)}`;
+async function sha256DigestWebCrypto(bytes: Uint8Array): Promise<string> {
+  if (!globalThis.crypto?.subtle)
+    throw new Error('Web Crypto API is required for importer digests');
+  return `sha256:${await sha256Async(bytes)}`;
 }
 
 function concatBytes(chunks: readonly (Uint8Array | string)[]): Uint8Array {
@@ -79,8 +78,7 @@ function concatBytes(chunks: readonly (Uint8Array | string)[]): Uint8Array {
   const encoded = chunks.map((chunk) =>
     typeof chunk === 'string' ? encoder.encode(chunk) : chunk,
   );
-  const totalLength = encoded.reduce((total, chunk) => total + chunk.byteLength, 0);
-  const bytes = new Uint8Array(totalLength);
+  const bytes = new Uint8Array(encoded.reduce((total, chunk) => total + chunk.byteLength, 0));
   let offset = 0;
   for (const chunk of encoded) {
     bytes.set(chunk, offset);
@@ -100,12 +98,11 @@ async function productDigest(
     JSON.stringify(asset.refs.map((ref) => ref.guid)),
     JSON.stringify(artifacts),
   ];
-  for (const [key, artifact] of Object.entries(asset.artifacts).sort(([left], [right]) =>
-    left.localeCompare(right),
-  )) {
+  for (const [key, artifact] of Object.entries(asset.artifacts).sort(([a], [b]) =>
+    a.localeCompare(b),
+  ))
     chunks.push(key, artifact.bytes);
-  }
-  return `sha256:${await sha256Hex(concatBytes(chunks))}`;
+  return sha256DigestWebCrypto(concatBytes(chunks));
 }
 
 async function artifactDescriptors(
@@ -115,14 +112,13 @@ async function artifactDescriptors(
   for (const [path, artifact] of Object.entries(artifacts)) {
     entries.push([
       path,
-      {
+      buildArtifactDescriptor(
         path,
-        mediaType: artifact.mediaType,
-        byteLength: artifact.bytes.byteLength,
-        integrity: { algorithm: 'sha256' as const, digest: await artifactDigest(artifact.bytes) },
-        ...(artifact.delivery === undefined ? {} : { delivery: artifact.delivery }),
-        ...(artifact.assetCodec === undefined ? {} : { assetCodec: artifact.assetCodec }),
-      },
+        artifact.bytes,
+        artifact.mediaType,
+        await sha256DigestWebCrypto(artifact.bytes),
+        { delivery: artifact.delivery, assetCodec: artifact.assetCodec },
+      ),
     ]);
   }
   return Object.fromEntries(entries);
@@ -136,10 +132,7 @@ export function projectImportedAssetPayload(
   if (asset.kind === 'material')
     return projectMaterialPayloadTransport(payload, asset.artifacts) as Record<string, unknown>;
   if (asset.kind === 'mesh' && asset.artifacts.body !== undefined)
-    return {
-      kind: 'mesh',
-      ...(payload.distanceField === undefined ? {} : { distanceField: payload.distanceField }),
-    };
+    return { kind: 'mesh', ...defined({ distanceField: payload.distanceField }) };
   if (
     asset.kind === 'animation-clip' &&
     asset.artifacts[ANIMATION_CLIP_SAMPLES_ARTIFACT] !== undefined
@@ -160,30 +153,28 @@ export function projectImportedAssetPayload(
 }
 
 /** Convert each importer asset into the shared completed producer product. */
-export function finalizeImportProducts(
+export async function finalizeImportProducts(
   product: ImportProduct<unknown>,
   inputFingerprint: string,
 ): Promise<readonly CookProduct[]> {
-  return (async () => {
-    const products: CookProduct[] = [];
-    for (const asset of product.assets) {
-      const artifacts = await artifactDescriptors(asset.artifacts);
-      const digest = await productDigest(asset, artifacts);
-      products.push({
+  const products: CookProduct[] = [];
+  for (const asset of product.assets) {
+    const artifacts = await artifactDescriptors(asset.artifacts);
+    const digest = await productDigest(asset, artifacts);
+    products.push({
+      guid: asset.guid,
+      payload: asset.payload,
+      refs: asset.refs.map((ref) => ref.guid),
+      artifacts,
+      digest,
+      receipt: {
         guid: asset.guid,
-        payload: asset.payload,
-        refs: asset.refs.map((ref) => ref.guid),
-        artifacts,
-        digest,
-        receipt: {
-          guid: asset.guid,
-          origin: 'sourceMeta' as const,
-          status: 'succeeded' as const,
-          inputFingerprint,
-          outputDigest: digest,
-        },
-      });
-    }
-    return products;
-  })();
+        origin: 'sourceMeta' as const,
+        status: 'succeeded' as const,
+        inputFingerprint,
+        outputDigest: digest,
+      },
+    });
+  }
+  return products;
 }

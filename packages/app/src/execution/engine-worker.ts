@@ -1,6 +1,6 @@
 import { createVideoFrameHost } from '@forgeax/engine-graphics-extras';
 import { addLoadWork, err, loadProgressScope, ok, type Result } from '@forgeax/engine-types';
-import { APP_ERROR_HINTS, APP_EXPECTED, AppError, type AppError as AppErrorType } from '../errors';
+import { type AppError as AppErrorType, makeAppError } from '../errors';
 import { validateExecutionBootstrapData } from './bootstrap-url';
 import { browserTaskWorker } from './browser-task-worker';
 import { forwardGpuStub } from './gpu-stub';
@@ -11,11 +11,10 @@ import {
   type ExecutionInitMessage,
   type ExecutionReadyMessage,
   type ExecutionRenderErrorMessage,
-  forwardPipelinePreparation,
-  forwardResourceBudgets,
   type HostToEngineMessage,
+  RENDER_HOST_FIELDS,
+  rendererStartupFields,
 } from './protocol';
-import { forwardRenderBackend } from './render-backend';
 import type { BrowserRenderWorkerControl } from './render-worker-browser-channel';
 import { type FrameNotice, WorkerFrameSource } from './worker-frame-source';
 import { shutdownWorker } from './worker-shutdown';
@@ -43,20 +42,14 @@ interface StartEngineWorkerOptions
 }
 
 function deadlineError(timeoutMs: number): AppErrorType {
-  return new AppError({
-    code: 'app-execution-deadline-exceeded',
-    expected: APP_EXPECTED['app-execution-deadline-exceeded'],
-    hint: APP_ERROR_HINTS['app-execution-deadline-exceeded'],
-    detail: { phase: 'handshake', timeoutMs },
-  });
+  return makeAppError('app-execution-deadline-exceeded', { phase: 'handshake', timeoutMs });
 }
 
 function startupFault(message: ExecutionFaultMessage, moduleUrl: string): AppErrorType {
-  return new AppError({
-    code: 'app-execution-bootstrap-failed',
-    expected: APP_EXPECTED['app-execution-bootstrap-failed'],
-    hint: APP_ERROR_HINTS['app-execution-bootstrap-failed'],
-    detail: { phase: 'bootstrap', moduleUrl, cause: message.detail },
+  return makeAppError('app-execution-bootstrap-failed', {
+    phase: 'bootstrap',
+    moduleUrl,
+    cause: message.detail,
   });
 }
 
@@ -400,12 +393,7 @@ export async function startEngineWorker(
     ...(options.animation === undefined ? {} : { animation: options.animation }),
     ...(options.diagnostics === undefined ? {} : { diagnostics: options.diagnostics }),
     ...forwardGpuStub(options),
-    ...forwardPipelinePreparation(options),
-    ...(options.outputColorSpace === undefined
-      ? {}
-      : { outputColorSpace: options.outputColorSpace }),
-    ...forwardRenderBackend(options),
-    ...forwardResourceBudgets(options),
+    ...rendererStartupFields(options, RENDER_HOST_FIELDS),
     ...(options.startup === undefined ? {} : { startup: options.startup }),
     ...(options.featureTextureReadbackBudgetBytes === undefined
       ? {}

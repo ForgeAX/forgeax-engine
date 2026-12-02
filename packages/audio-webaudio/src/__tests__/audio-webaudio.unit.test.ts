@@ -32,8 +32,7 @@ import { mat4, quat, vec3 } from '@forgeax/engine-math';
 import type { ImportContext, ImportSubAsset } from '@forgeax/engine-types';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { audioImporter } from '../audio-importer.js';
-import { syncListenerFromWorldMatrix } from '../audio-listener-sync-system';
-import { WebAudioEngine } from '../web-audio-engine';
+import { syncListenerFromWorldMatrix, WebAudioEngine } from '../web-audio-engine';
 
 {
   // --- from root-surface.unit.test.ts ---

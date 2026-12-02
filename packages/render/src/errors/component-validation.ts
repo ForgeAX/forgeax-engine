@@ -1,25 +1,25 @@
-export class InstanceTransformsStrideMismatchError extends Error {
-  override readonly name = 'InstanceTransformsStrideMismatchError';
-  readonly code = 'instance-transforms-stride-mismatch' as const;
-  readonly hint: string;
-  readonly expected: string;
-  readonly detail: { readonly actualLength: number; readonly expectedStride: 16 };
+import { defineRenderError } from './factory';
 
-  constructor(actualLength: number) {
+export class InstanceTransformsStrideMismatchError extends defineRenderError(
+  'instance-transforms-stride-mismatch',
+  (actualLength: number) => {
     const hint = `Instances.transforms length ${actualLength} violates stride 16 (mat4); ensure transforms.length % 16 === 0 before render frame; verify world.set / world.push call sites`;
-    const expectedStr = 'actualLength % 16 === 0';
-    super(
-      `Instances.transforms: stride mismatch.\n` +
+    return {
+      message:
+        `Instances.transforms: stride mismatch.\n` +
         `  code: instance-transforms-stride-mismatch\n` +
         `  actualLength: ${actualLength}\n` +
         `  expectedStride: 16\n` +
         `  hint: ${hint}`,
-    );
-    this.hint = hint;
-    this.expected = expectedStr;
-    this.detail = { actualLength, expectedStride: 16 };
-  }
-}
+      expected: 'actualLength % 16 === 0',
+      hint,
+      detail: { actualLength, expectedStride: 16 as const } as {
+        readonly actualLength: number;
+        readonly expectedStride: 16;
+      },
+    };
+  },
+) {}
 
 const SPAWN_LIGHT_INVALID_BOUNDS_POLICY = {
   intensity: {
@@ -80,167 +80,140 @@ const SPAWN_LIGHT_INVALID_BOUNDS_POLICY = {
   }
 >;
 
-export class SpawnLightInvalidBoundsError extends Error {
-  override readonly name = 'SpawnLightInvalidBoundsError';
-  readonly code = 'spawn-light-invalid-bounds' as const;
-  readonly hint: string;
-  readonly expected: string;
-  readonly detail: {
-    readonly field: keyof typeof SPAWN_LIGHT_INVALID_BOUNDS_POLICY;
-    readonly got: number | readonly number[];
-  };
-
-  constructor(
+export class SpawnLightInvalidBoundsError extends defineRenderError(
+  'spawn-light-invalid-bounds',
+  (
     componentName: string,
     field: keyof typeof SPAWN_LIGHT_INVALID_BOUNDS_POLICY,
     got: number | readonly number[],
-  ) {
+  ) => {
     const policy = SPAWN_LIGHT_INVALID_BOUNDS_POLICY[field];
     const hint = policy.hint(componentName, got);
-    const expectedStr = policy.expected;
-    super(
-      `${componentName}: spawn payload bound violation.\n` +
+    return {
+      message:
+        `${componentName}: spawn payload bound violation.\n` +
         `  code: spawn-light-invalid-bounds\n` +
         `  component: ${componentName}\n` +
         `  field: ${field}\n` +
         `  got: ${got}\n` +
-        `  expected: ${expectedStr}\n` +
+        `  expected: ${policy.expected}\n` +
         `  hint: ${hint}`,
-    );
-    this.hint = hint;
-    this.expected = expectedStr;
-    this.detail = { field, got };
-  }
-}
+      expected: policy.expected,
+      hint,
+      detail: { field, got } as {
+        readonly field: keyof typeof SPAWN_LIGHT_INVALID_BOUNDS_POLICY;
+        readonly got: number | readonly number[];
+      },
+    };
+  },
+) {}
 
-export class ResourceInvalidValueError extends Error {
-  override readonly name = 'ResourceInvalidValueError';
-  readonly code = 'resource-invalid-value' as const;
-  readonly hint: string;
-  readonly expected: string;
-  readonly detail: { readonly receivedMode: number; readonly receivedKey?: string };
-
-  constructor(
+export class ResourceInvalidValueError extends defineRenderError(
+  'resource-invalid-value',
+  (
     expected: string,
     hint: string,
     detail: { readonly receivedMode: number; readonly receivedKey?: string },
-  ) {
-    const keyClause = detail.receivedKey === undefined ? '' : `  key: ${detail.receivedKey}\n`;
-    super(
+  ) => ({
+    message:
       `resource: invalid value.\n` +
-        `  code: resource-invalid-value\n` +
-        keyClause +
-        `  receivedMode: ${detail.receivedMode}\n` +
-        `  expected: ${expected}\n` +
-        `  hint: ${hint}`,
-    );
-    this.hint = hint;
-    this.expected = expected;
-    this.detail = detail;
-  }
-}
+      `  code: resource-invalid-value\n` +
+      `${detail.receivedKey === undefined ? '' : `  key: ${detail.receivedKey}\n`}` +
+      `  receivedMode: ${detail.receivedMode}\n` +
+      `  expected: ${expected}\n` +
+      `  hint: ${hint}`,
+    expected,
+    hint,
+    detail,
+  }),
+) {}
 
-export class SpriteInstancesCountMismatchError extends Error {
-  override readonly name = 'SpriteInstancesCountMismatchError';
-  readonly code = 'sprite-instances-count-mismatch' as const;
-  readonly hint: string;
-  readonly expected: string;
-  readonly detail: {
-    readonly code: 'sprite-instances-count-mismatch';
-    readonly transformsLength: number;
-    readonly regionsLength: number;
-    readonly expectedStride: { readonly transforms: 16; readonly regions: 4 };
-  };
+const SPRITE_COUNT_HINT =
+  'SpriteInstances.transforms (stride 16) and SpriteInstances.regions (stride 4) ' +
+  'must describe the same instance count: ensure transforms.length / 16 === regions.length / 4 ' +
+  'at the spawn / set site (resize both arrays together).';
+const SPRITE_COUNT_EXPECTED = 'transforms.length / 16 === regions.length / 4';
 
-  constructor(transformsLength: number, regionsLength: number) {
-    const hint =
-      'SpriteInstances.transforms (stride 16) and SpriteInstances.regions (stride 4) ' +
-      'must describe the same instance count: ensure transforms.length / 16 === regions.length / 4 ' +
-      'at the spawn / set site (resize both arrays together).';
-    const expected = 'transforms.length / 16 === regions.length / 4';
-    super(
+export class SpriteInstancesCountMismatchError extends defineRenderError(
+  'sprite-instances-count-mismatch',
+  SPRITE_COUNT_EXPECTED,
+  SPRITE_COUNT_HINT,
+  (transformsLength: number, regionsLength: number) =>
+    [
       `SpriteInstances: per-instance count mismatch between transforms and regions.\n` +
         `  code: sprite-instances-count-mismatch\n` +
         `  transformsLength: ${transformsLength} (count = ${transformsLength / 16})\n` +
         `  regionsLength: ${regionsLength} (count = ${regionsLength / 4})\n` +
-        `  expected: ${expected}\n` +
-        `  hint: ${hint}`,
-    );
-    this.hint = hint;
-    this.expected = expected;
-    this.detail = {
-      code: 'sprite-instances-count-mismatch',
-      transformsLength,
-      regionsLength,
-      expectedStride: { transforms: 16, regions: 4 },
-    };
-  }
-}
+        `  expected: ${SPRITE_COUNT_EXPECTED}\n` +
+        `  hint: ${SPRITE_COUNT_HINT}`,
+      {
+        code: 'sprite-instances-count-mismatch' as const,
+        transformsLength,
+        regionsLength,
+        expectedStride: { transforms: 16 as const, regions: 4 as const },
+      } as {
+        readonly code: 'sprite-instances-count-mismatch';
+        readonly transformsLength: number;
+        readonly regionsLength: number;
+        readonly expectedStride: { readonly transforms: 16; readonly regions: 4 };
+      },
+    ] as const,
+) {}
 
-export class SpriteInstancesRequiresSpriteShaderError extends Error {
-  override readonly name = 'SpriteInstancesRequiresSpriteShaderError';
-  readonly code = 'sprite-instances-requires-sprite-shader' as const;
-  readonly hint: string;
-  readonly expected: string;
-  readonly detail: {
-    readonly code: 'sprite-instances-requires-sprite-shader';
-    readonly entityId: number;
-    readonly observedMaterialShaderId: string;
-  };
+const SPRITE_SHADER_HINT =
+  "bind a MaterialAsset whose first pass `shader` is 'forgeax::sprite' " +
+  "or 'forgeax::sprite-lit' to this entity's MeshRenderer (SpriteInstances " +
+  'requires a sprite-family shader so the per-instance UV region is consumed ' +
+  'by the sprite vertex shader path).';
+const SPRITE_SHADER_EXPECTED =
+  "MaterialAsset.passes[0].shader === 'forgeax::sprite' || 'forgeax::sprite-lit'";
 
-  constructor(entityId: number, observedMaterialShaderId: string) {
-    const hint =
-      "bind a MaterialAsset whose first pass `shader` is 'forgeax::sprite' " +
-      "or 'forgeax::sprite-lit' to this entity's MeshRenderer (SpriteInstances " +
-      'requires a sprite-family shader so the per-instance UV region is consumed ' +
-      'by the sprite vertex shader path).';
-    const expected =
-      "MaterialAsset.passes[0].shader === 'forgeax::sprite' || 'forgeax::sprite-lit'";
-    super(
+export class SpriteInstancesRequiresSpriteShaderError extends defineRenderError(
+  'sprite-instances-requires-sprite-shader',
+  SPRITE_SHADER_EXPECTED,
+  SPRITE_SHADER_HINT,
+  (entityId: number, observedMaterialShaderId: string) =>
+    [
       `SpriteInstances: entity ${entityId} requires a sprite-shaded MaterialAsset.\n` +
         `  code: sprite-instances-requires-sprite-shader\n` +
         `  entityId: ${entityId}\n` +
         `  observedMaterialShaderId: ${observedMaterialShaderId}\n` +
-        `  expected: ${expected}\n` +
-        `  hint: ${hint}`,
-    );
-    this.hint = hint;
-    this.expected = expected;
-    this.detail = {
-      code: 'sprite-instances-requires-sprite-shader',
-      entityId,
-      observedMaterialShaderId,
-    };
-  }
-}
+        `  expected: ${SPRITE_SHADER_EXPECTED}\n` +
+        `  hint: ${SPRITE_SHADER_HINT}`,
+      {
+        code: 'sprite-instances-requires-sprite-shader' as const,
+        entityId,
+        observedMaterialShaderId,
+      } as {
+        readonly code: 'sprite-instances-requires-sprite-shader';
+        readonly entityId: number;
+        readonly observedMaterialShaderId: string;
+      },
+    ] as const,
+) {}
 
-export class SpriteInstancesMutuallyExclusiveWithInstancesError extends Error {
-  override readonly name = 'SpriteInstancesMutuallyExclusiveWithInstancesError';
-  readonly code = 'sprite-instances-mutually-exclusive-with-instances' as const;
-  readonly hint: string;
-  readonly expected: string;
-  readonly detail: {
-    readonly code: 'sprite-instances-mutually-exclusive-with-instances';
-    readonly entityId: number;
-  };
+const SPRITE_MUTEX_HINT =
+  'remove Instances or replace with SpriteInstances; SpriteInstances supersedes ' +
+  'Instances when per-instance region is needed.';
+const SPRITE_MUTEX_EXPECTED = 'entity carries Instances XOR SpriteInstances (not both)';
 
-  constructor(entityId: number) {
-    const hint =
-      'remove Instances or replace with SpriteInstances; SpriteInstances supersedes ' +
-      'Instances when per-instance region is needed.';
-    const expected = 'entity carries Instances XOR SpriteInstances (not both)';
-    super(
+export class SpriteInstancesMutuallyExclusiveWithInstancesError extends defineRenderError(
+  'sprite-instances-mutually-exclusive-with-instances',
+  SPRITE_MUTEX_EXPECTED,
+  SPRITE_MUTEX_HINT,
+  (entityId: number) =>
+    [
       `SpriteInstances: entity ${entityId} carries both Instances and SpriteInstances.\n` +
         `  code: sprite-instances-mutually-exclusive-with-instances\n` +
         `  entityId: ${entityId}\n` +
-        `  expected: ${expected}\n` +
-        `  hint: ${hint}`,
-    );
-    this.hint = hint;
-    this.expected = expected;
-    this.detail = {
-      code: 'sprite-instances-mutually-exclusive-with-instances',
-      entityId,
-    };
-  }
-}
+        `  expected: ${SPRITE_MUTEX_EXPECTED}\n` +
+        `  hint: ${SPRITE_MUTEX_HINT}`,
+      {
+        code: 'sprite-instances-mutually-exclusive-with-instances' as const,
+        entityId,
+      } as {
+        readonly code: 'sprite-instances-mutually-exclusive-with-instances';
+        readonly entityId: number;
+      },
+    ] as const,
+) {}

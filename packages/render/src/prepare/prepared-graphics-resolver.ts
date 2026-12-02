@@ -20,6 +20,7 @@ import type {
   PreparedGraphicsKind,
   PreparedGraphicsNormalizedDescriptor,
 } from '../features/prepared-graphics-store';
+import { definedProps } from '../gpu-resource';
 import { materialDepthStencil } from '../material-render-state';
 import { type TranslucentFogComposition, translucentFogComposition } from '../record/view-ubo';
 
@@ -42,34 +43,31 @@ export type PreparedGraphicsReference =
   | RenderFeaturePreparedRef<'vertex-data'>
   | RenderFeaturePreparedRef<'index-data'>;
 
+interface PreparedGraphicsShadingBase {
+  readonly fog?: false;
+  readonly forwardFog?: 'height-vertex/1';
+  readonly reference: RenderFeaturePreparedRef;
+  readonly bindingContract?: RenderFeatureMaterialShaderBindingContract;
+  /** Derived from the pipeline blend; selects the translucent View copy. */
+  readonly fogComposition?: TranslucentFogComposition;
+}
+
 export type PreparedGraphicsResolvedResource =
-  | {
+  | (PreparedGraphicsShadingBase & {
       readonly kind: 'pipeline';
-      readonly fog?: false;
-      readonly forwardFog?: 'height-vertex/1';
-      readonly reference: RenderFeaturePreparedRef;
       readonly handle: RenderPipeline;
       /** Renderer-selected context; never authored by a RenderFeature. */
       readonly standardLighting?: boolean;
-      readonly bindingContract?: RenderFeatureMaterialShaderBindingContract;
       /** Derived from the same material state used to construct the pipeline. */
       readonly writesDepth?: boolean;
-      /** Derived from the pipeline blend; selects the translucent View copy. */
-      readonly fogComposition?: TranslucentFogComposition;
-    }
-  | {
+    })
+  | (PreparedGraphicsShadingBase & {
       readonly kind: 'bindings';
-      readonly fog?: false;
-      readonly forwardFog?: 'height-vertex/1';
-      readonly reference: RenderFeaturePreparedRef;
       readonly handle: BindGroup | undefined;
       readonly pipeline?: RenderPipeline;
-      readonly bindingContract?: RenderFeatureMaterialShaderBindingContract;
       readonly descriptor?: RenderFeatureBindingsDescriptor;
       readonly dynamicOffsets?: readonly number[];
-      /** The bound pipeline's translucent fog composition, when it blends. */
-      readonly fogComposition?: TranslucentFogComposition;
-    }
+    })
   | {
       readonly kind: PreparedBufferKind;
       readonly reference: RenderFeaturePreparedRef;
@@ -177,28 +175,14 @@ function stateMismatch(
   reference: RenderFeaturePreparedRef,
   detail: PreparedGraphicsMismatch,
 ): RenderError {
-  if (detail.reason === 'missing-prepared-state') {
-    return new RenderFeaturePreparedStateMismatchError({
-      featureIdentity: input.featureIdentity ?? 'unknown',
-      order: input.featureOrder ?? -1,
-      stage: 'contribute',
-      operation: 'resolve',
-      resourceKind: reference.kind,
-      reason: detail.reason,
-      missingResource: detail.missingResource,
-      recovery: 'next-frame',
-    });
-  }
   return new RenderFeaturePreparedStateMismatchError({
     featureIdentity: input.featureIdentity ?? 'unknown',
     order: input.featureOrder ?? -1,
     stage: 'contribute',
     operation: 'resolve',
     resourceKind: reference.kind,
-    reason: detail.reason,
-    expectedGeneration: detail.expectedGeneration,
-    actualGeneration: detail.actualGeneration,
     recovery: 'next-frame',
+    ...detail,
   });
 }
 
@@ -235,23 +219,13 @@ function uploadBuffer(
   return ok(created.value);
 }
 
-function descriptorFor(
+function descriptorFor<K extends PreparedGraphicsNormalizedDescriptor['kind']>(
   item: PreparedGraphicsItem,
-  kind: 'pipeline',
-): Extract<PreparedGraphicsNormalizedDescriptor, { readonly kind: 'pipeline' }> | undefined;
-function descriptorFor(
-  item: PreparedGraphicsItem,
-  kind: 'bindings',
-): Extract<PreparedGraphicsNormalizedDescriptor, { readonly kind: 'bindings' }> | undefined;
-function descriptorFor(
-  item: PreparedGraphicsItem,
-  kind: PreparedBufferKind,
-): Extract<PreparedGraphicsNormalizedDescriptor, { readonly kind: PreparedBufferKind }> | undefined;
-function descriptorFor(
-  item: PreparedGraphicsItem,
-  kind: PreparedGraphicsNormalizedDescriptor['kind'],
-): PreparedGraphicsNormalizedDescriptor | undefined {
-  return item.descriptor?.kind === kind ? item.descriptor : undefined;
+  kind: K,
+): Extract<PreparedGraphicsNormalizedDescriptor, { readonly kind: K }> | undefined {
+  return item.descriptor?.kind === kind
+    ? (item.descriptor as Extract<PreparedGraphicsNormalizedDescriptor, { readonly kind: K }>)
+    : undefined;
 }
 
 export function createPreparedGraphicsResolver(
@@ -260,31 +234,46 @@ export function createPreparedGraphicsResolver(
   const resolved = new WeakMap<object, PreparedGraphicsResolvedResource>();
   const leases: PreparedGraphicsResourceLease[] = [];
   let requiresGraphRebuild = false;
+  const fail = (
+    item: PreparedGraphicsItem | undefined,
+    kind: RenderFeaturePreparedRef['kind'],
+    name: string,
+    reason: string,
+  ): Result<never, RenderError> => err(preparationFailure(item, input, kind, name, reason));
+  const pushLease = (item: PreparedGraphicsItem, dispose: () => Result<void, unknown>) => {
+    let released = false;
+    leases.push({
+      release: () => {
+        if (released) return ok(undefined);
+        released = true;
+        return dispose().ok
+          ? ok(undefined)
+          : err(
+              new RenderFeatureStageFailedError(
+                item.featureIdentity,
+                input.featureOrder ?? -1,
+                'dispose',
+                'renderer-recover',
+              ),
+            );
+      },
+    });
+  };
 
   const resolve = (
     reference: PreparedGraphicsReference,
   ): Result<PreparedGraphicsResolvedResource, RenderError> => {
-    if (!input.capabilityAvailable) {
-      return err(
-        preparationFailure(
-          undefined,
-          input,
-          reference.kind,
-          reference.kind,
-          'required capability is unavailable',
-        ),
-      );
-    }
+    if (!input.capabilityAvailable)
+      return fail(undefined, reference.kind, reference.kind, 'required capability is unavailable');
     const item = input.lookup(reference);
-    if (item === undefined || item.reference !== reference) {
+    if (item === undefined || item.reference !== reference)
       return err(
         stateMismatch(input, reference, {
           reason: 'missing-prepared-state',
           missingResource: reference.kind,
         }),
       );
-    }
-    if (item.generation !== input.generation || reference.generation !== input.generation) {
+    if (item.generation !== input.generation || reference.generation !== input.generation)
       return err(
         stateMismatch(input, reference, {
           reason: 'generation-mismatch',
@@ -292,19 +281,16 @@ export function createPreparedGraphicsResolver(
           actualGeneration: reference.generation,
         }),
       );
-    }
     const cached = resolved.get(reference);
     if (cached !== undefined) return ok(cached);
-
-    switch (reference.kind) {
-      case 'pipeline':
-        return resolvePipeline(item, reference);
-      case 'bindings':
-        return resolveBindings(item, reference);
-      case 'vertex-data':
-      case 'index-data':
-        return resolveBuffer(item, reference);
-    }
+    const result =
+      reference.kind === 'pipeline'
+        ? resolvePipeline(item, reference)
+        : reference.kind === 'bindings'
+          ? resolveBindings(item, reference)
+          : resolveBuffer(item, reference);
+    if (result.ok) resolved.set(reference, result.value);
+    return result;
   };
 
   const resolvePipeline = (
@@ -312,59 +298,40 @@ export function createPreparedGraphicsResolver(
     reference: RenderFeaturePreparedRef<'pipeline'>,
   ): Result<PreparedGraphicsResolvedResource, RenderError> => {
     const descriptor = descriptorFor(item, 'pipeline');
-    if (descriptor === undefined) {
-      return err(
-        preparationFailure(
-          item,
-          input,
-          reference.kind,
-          item.name,
-          'pipeline descriptor is missing',
-        ),
-      );
-    }
+    if (descriptor === undefined)
+      return fail(item, reference.kind, item.name, 'pipeline descriptor is missing');
     const created = input.resolvePipeline(descriptor, reference);
-    if (!created.ok || created.value === undefined) {
-      return err(
-        preparationFailure(
-          item,
-          input,
-          reference.kind,
-          item.name,
-          created.ok ? 'pipeline resolution failed' : pipelineResolutionReason(created.error),
-        ),
+    if (!created.ok || created.value === undefined)
+      return fail(
+        item,
+        reference.kind,
+        item.name,
+        created.ok ? 'pipeline resolution failed' : pipelineResolutionReason(created.error),
       );
-    }
     const fogComposition =
       descriptor.renderState?.fog === false
         ? undefined
         : translucentFogComposition(descriptor.renderState?.blend);
-    const resource: PreparedGraphicsResolvedResource = {
-      kind: 'pipeline',
-      reference,
-      ...(descriptor.renderState?.fog === false || descriptor.colorFormats.length === 0
-        ? { fog: false as const }
-        : {}),
-      writesDepth:
-        descriptor.depthFormat !== undefined &&
-        materialDepthStencil(descriptor.depthFormat, descriptor.renderState).depthWriteEnabled ===
-          true,
-      ...('handle' in created.value
-        ? {
-            handle: created.value.handle,
-            standardLighting: created.value.standardLighting,
-            ...(created.value.forwardFog === undefined
-              ? {}
-              : { forwardFog: created.value.forwardFog }),
-            ...(created.value.bindingContract === undefined
-              ? {}
-              : { bindingContract: created.value.bindingContract }),
-          }
-        : { handle: created.value }),
-      ...(fogComposition === undefined ? {} : { fogComposition }),
-    };
-    resolved.set(reference, resource);
-    return ok(resource);
+    const detailed = 'handle' in created.value ? created.value : undefined;
+    return ok(
+      definedProps({
+        kind: 'pipeline' as const,
+        reference,
+        fog:
+          descriptor.renderState?.fog === false || descriptor.colorFormats.length === 0
+            ? (false as const)
+            : undefined,
+        writesDepth:
+          descriptor.depthFormat !== undefined &&
+          materialDepthStencil(descriptor.depthFormat, descriptor.renderState).depthWriteEnabled ===
+            true,
+        handle: detailed ? detailed.handle : (created.value as RenderPipeline),
+        standardLighting: detailed?.standardLighting,
+        forwardFog: detailed?.forwardFog,
+        bindingContract: detailed?.bindingContract,
+        fogComposition,
+      }),
+    );
   };
 
   const resolveBindings = (
@@ -372,31 +339,18 @@ export function createPreparedGraphicsResolver(
     reference: RenderFeaturePreparedRef<'bindings'>,
   ): Result<PreparedGraphicsResolvedResource, RenderError> => {
     const descriptor = descriptorFor(item, 'bindings');
-    if (descriptor === undefined) {
-      return err(
-        preparationFailure(
-          item,
-          input,
-          reference.kind,
-          item.name,
-          'bindings descriptor is missing',
-        ),
-      );
-    }
+    if (descriptor === undefined)
+      return fail(item, reference.kind, item.name, 'bindings descriptor is missing');
     const pipeline = resolve(descriptor.pipeline);
     if (!pipeline.ok || pipeline.value.kind !== 'pipeline') return pipeline;
     const created = input.resolveBindings(descriptor, pipeline.value.handle);
-    if (!created.ok) {
-      return err(
-        preparationFailure(
-          item,
-          input,
-          reference.kind,
-          item.name,
-          `bindings resolution failed: ${created.error instanceof Error ? created.error.message : String(created.error)}`,
-        ),
+    if (!created.ok)
+      return fail(
+        item,
+        reference.kind,
+        item.name,
+        `bindings resolution failed: ${created.error instanceof Error ? created.error.message : String(created.error)}`,
       );
-    }
     const binding =
       created.value !== undefined &&
       typeof created.value === 'object' &&
@@ -405,44 +359,21 @@ export function createPreparedGraphicsResolver(
       'release' in created.value
         ? created.value
         : undefined;
-    const resource: PreparedGraphicsResolvedResource = {
-      kind: 'bindings',
-      reference,
-      ...(pipeline.value.fog === undefined ? {} : { fog: pipeline.value.fog }),
-      ...(pipeline.value.forwardFog === undefined ? {} : { forwardFog: pipeline.value.forwardFog }),
+    if (binding !== undefined) pushLease(item, () => binding.release());
+    return ok({
       handle: binding?.handle ?? (created.value as BindGroup | undefined),
-      pipeline: pipeline.value.handle,
-      ...(pipeline.value.bindingContract === undefined
-        ? {}
-        : { bindingContract: pipeline.value.bindingContract }),
-      descriptor,
-      ...(binding?.dynamicOffsets === undefined ? {} : { dynamicOffsets: binding.dynamicOffsets }),
-      ...(pipeline.value.fogComposition === undefined
-        ? {}
-        : { fogComposition: pipeline.value.fogComposition }),
-    };
-    if (binding !== undefined) {
-      let released = false;
-      leases.push({
-        release: () => {
-          if (released) return ok(undefined);
-          released = true;
-          const result = binding.release();
-          return result.ok
-            ? ok(undefined)
-            : err(
-                new RenderFeatureStageFailedError(
-                  item.featureIdentity,
-                  input.featureOrder ?? -1,
-                  'dispose',
-                  'renderer-recover',
-                ),
-              );
-        },
-      });
-    }
-    resolved.set(reference, resource);
-    return ok(resource);
+      ...definedProps({
+        kind: 'bindings' as const,
+        reference,
+        fog: pipeline.value.fog,
+        forwardFog: pipeline.value.forwardFog,
+        pipeline: pipeline.value.handle,
+        bindingContract: pipeline.value.bindingContract,
+        descriptor,
+        dynamicOffsets: binding?.dynamicOffsets,
+        fogComposition: pipeline.value.fogComposition,
+      }),
+    });
   };
 
   const resolveBuffer = (
@@ -450,24 +381,12 @@ export function createPreparedGraphicsResolver(
     reference: RenderFeaturePreparedRef<PreparedBufferKind>,
   ): Result<PreparedGraphicsResolvedResource, RenderError> => {
     const descriptor = descriptorFor(item, reference.kind);
-    if (descriptor === undefined) {
-      return err(
-        preparationFailure(
-          item,
-          input,
-          reference.kind,
-          item.name,
-          `${reference.kind} descriptor is missing`,
-        ),
-      );
-    }
+    if (descriptor === undefined)
+      return fail(item, reference.kind, item.name, `${reference.kind} descriptor is missing`);
     if ('buffer' in descriptor && descriptor.buffer !== undefined) {
       const handle = input.resolveGpuBuffer?.(descriptor.buffer);
-      if (handle === undefined) {
-        return err(
-          preparationFailure(item, input, reference.kind, item.name, 'GPU buffer is unavailable'),
-        );
-      }
+      if (handle === undefined)
+        return fail(item, reference.kind, item.name, 'GPU buffer is unavailable');
       const offset = descriptor.offset ?? 0;
       const size = descriptor.size ?? handle.size - offset;
       const alignment = descriptor.kind === 'index-data' && descriptor.format === 'uint16' ? 2 : 4;
@@ -479,12 +398,9 @@ export function createPreparedGraphicsResolver(
         size <= 0 ||
         size % alignment !== 0 ||
         size > handle.size - offset
-      ) {
-        return err(
-          preparationFailure(item, input, reference.kind, item.name, 'GPU buffer range is invalid'),
-        );
-      }
-      const resource: PreparedGraphicsResolvedResource = {
+      )
+        return fail(item, reference.kind, item.name, 'GPU buffer range is invalid');
+      return ok({
         kind: reference.kind,
         reference,
         handle: handle.buffer,
@@ -494,46 +410,20 @@ export function createPreparedGraphicsResolver(
         physicalUsage: handle.physicalUsage,
         ...(descriptor.offset === undefined && descriptor.size === undefined
           ? {}
-          : {
-              byteOffset: offset,
-              byteLength: size,
-            }),
-      };
-      resolved.set(reference, resource);
-      return ok(resource);
+          : { byteOffset: offset, byteLength: size }),
+      });
     }
     const buffer = uploadBuffer(input, item, reference.kind);
     if (!buffer.ok) return buffer;
     requiresGraphRebuild = true;
-    const resource: PreparedGraphicsResolvedResource = {
+    pushLease(item, () => input.device.destroyBuffer(buffer.value));
+    return ok({
       kind: reference.kind,
       reference,
       handle: buffer.value,
       size: Math.max(4, ((item.uploadBytes?.length ?? 0) + 3) & ~3),
       physicalUsage: bufferUsage(reference.kind),
-    };
-    leases.push({
-      release: (() => {
-        let released = false;
-        return () => {
-          if (released) return ok(undefined);
-          released = true;
-          const destroyed = input.device.destroyBuffer(buffer.value);
-          return destroyed.ok
-            ? ok(undefined)
-            : err(
-                new RenderFeatureStageFailedError(
-                  item.featureIdentity,
-                  input.featureOrder ?? -1,
-                  'dispose',
-                  'renderer-recover',
-                ),
-              );
-        };
-      })(),
     });
-    resolved.set(reference, resource);
-    return ok(resource);
   };
 
   return {

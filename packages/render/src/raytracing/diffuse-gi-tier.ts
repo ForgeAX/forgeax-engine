@@ -102,7 +102,7 @@ export const DIFFUSE_GI_TIER_BUDGETS: Readonly<Record<DiffuseGiTier, DiffuseGiTi
         cardResolution: 16,
         cardBudget: 256,
         cardRadiosity: Object.freeze({
-          probeSpacing: 8,
+          probeSpacing: 4,
           hemisphereResolution: 3,
           updateFactor: 64,
         }),
@@ -116,7 +116,6 @@ export const DIFFUSE_GI_TIER_BUDGETS: Readonly<Record<DiffuseGiTier, DiffuseGiTi
         adaptiveCandidates: 16,
         irradiance: 'probe-octahedral',
         integration: 'screen-space',
-        interpolation: 'stochastic',
         shortRangeAo: 0.5,
         shortRangeAoMode: 'half-scalar',
       }),
